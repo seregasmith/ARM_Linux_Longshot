@@ -1,15 +1,14 @@
 # The target side of build_docker.sh: what the game is compiled and linked against. The tools that run in the container
 # (Python, Ninja, ...) are in scripts/nix/shell.nix. After the TotK port's tools/nix/default.nix, with the same nixpkgs.
 #
-#   nix-build scripts/nix -A toolchain                       clang, clang++, lld and the LLVM tools (EMSDK/upstream/bin)
+#   nix-build scripts/nix -A toolchain                       clang, clang++, lld and the LLVM tools (LONGSHOT_LLVM)
 #   nix-build scripts/nix -A sysroot --argstr arch aarch64   Ubuntu 24.04: glibc 2.39, libstdc++ 13 (LONGSHOT_SYSROOT)
 #   nix-build scripts/nix -A ffmpeg --argstr arch aarch64    FFmpeg with dav1d, static, against it (LONGSHOT_FFMPEG)
 #   nix-build scripts/nix -A sdl2 --argstr arch aarch64      libSDL2-2.0.so.0 against it (LONGSHOT_SDL2)
 #   nix-build scripts/nix -A headers                         Vulkan-Headers, SPIRV-Headers, VMA (LONGSHOT_*_HEADERS)
 #
-# FFmpeg's, dav1d's, SDL2's and the headers' versions and checksums are scripts/linux/deps.sh's, read from it here, so
-# this build and the AppImage's take the same sources: a download by its SHA-256, a tag by what it unpacks to (deps.sh
-# tree_is). What runs on the handheld (longshot, longshot_vk.so, libSDL2-2.0.so.0) is linked against the sysroot, not
+# FFmpeg, dav1d, SDL2 and the headers use builder/tools/pins.sh: a download by its SHA-256, a tag by what it unpacks to
+# (builder/tools/lib.sh tree_is). What runs on the handheld (longshot, longshot_vk.so, libSDL2-2.0.so.0) is linked against the sysroot, not
 # against Nix's glibc, so it runs on any distribution with glibc 2.39 or newer, outside Nix. The sysroot's packages are
 # pinned by sysroot-<deb arch>.lock.json (scripts/nix/sysroot_lock.py writes it; ./build_docker.sh lock runs that).
 { pkgs ? import <nixpkgs> { }, arch ? "aarch64" }:
@@ -26,16 +25,15 @@ let
   # Store names allow neither '~' nor '%', which Debian file names may hold.
   storeName = url: builtins.replaceStrings [ "~" "%" ] [ "_" "_" ] (baseNameOf url);
 
-  # A NAME=value line of scripts/linux/deps.sh
-  depsLines = lib.splitString "\n" (builtins.readFile ../linux/deps.sh);
+  # A NAME=value line of the shared build tool pins.
+  pinLines = lib.splitString "\n" (builtins.readFile ../../builder/tools/pins.sh);
   pin = name:
-    let line = lib.findFirst (l: lib.hasPrefix "${name}=" l) null depsLines;
-    in if line == null then throw "scripts/linux/deps.sh has no ${name}= line"
+    let line = lib.findFirst (l: lib.hasPrefix "${name}=" l) null pinLines;
+    in if line == null then throw "builder/tools/pins.sh has no ${name}= line"
        else lib.head (lib.splitString " " (lib.removePrefix "${name}=" line));
 
-  # A git tag, held to what deps.sh pins it to unpack to (its tree_is: the SHA-256 of the files' sha256sum lines, by
-  # name; anything but files and folders refused), so a tag that moved stops the build instead of changing what is
-  # compiled.
+  # A git tag, checked by the SHA-256 of the files' sha256sum lines in name order. The check rejects moved tags and
+  # entries other than files or directories.
   # (builtins.fetchGit by tag: build_docker.sh does not evaluate in pure mode)
   tagged = name: url: tag: tree:
     let src = builtins.fetchGit { inherit url; ref = "refs/tags/${tag}"; shallow = true; };
@@ -44,7 +42,7 @@ let
       other=$(find . ! -type f ! -type d -print -quit)
       got=$(find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
       if [ -n "$other" ] || [ "$got" != ${tree} ]; then
-        echo "${name} ${tag}: not what scripts/linux/deps.sh pins" \
+        echo "${name} ${tag}: does not match builder/tools/pins.sh" \
           "(''${other:+$other is not a file; }its files hash to $got, expected ${tree})" >&2
         exit 1
       fi
@@ -54,7 +52,7 @@ let
   # build_docker.sh setup: prebuilt programs the setup AppImage carries, which run on the handheld itself, outside Nix:
   # LLVM's clang and lld, python-build-standalone, and appimagetool with the type-2 runtime that packs it. aarch64: the
   # TotK port's setup pins (its tools/make_release_linux.py PINS): LLVM 23.1.4, which reads the play profiles as 23.1.5
-  # does, and Python 3.14, which Longshot's Windows builder runs too (tools.lock). x86_64: scripts/linux/deps.sh's.
+  # does, and Python 3.14. On x86-64, LLVM follows the shared pin and the setup-only downloads have their own pins.
   release = {
     aarch64 = {
       llvm = {
@@ -82,18 +80,17 @@ let
         sha256 = pin "LLVM_SHA256";
       };
       python = {
-        url = "https://github.com/astral-sh/python-build-standalone/releases/download/${pin "PY_TAG"}/"
-          + "cpython-${pin "PY_VER"}%2B${pin "PY_TAG"}-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz";
-        sha256 = pin "PY_SHA256";
+        url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261026/"
+          + "cpython-3.12.16%2B20261026-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz";
+        sha256 = "ce4f6d0a6cfdb3bed6e44c2f9affd85943c76a42e25ad3a259002f31d6fb8a20";
       };
       appimagetool = {
-        url = "https://github.com/AppImage/appimagetool/releases/download/${pin "APPIMAGETOOL"}/"
-          + "appimagetool-x86_64.AppImage";
-        sha256 = pin "APPIMAGETOOL_SHA256";
+        url = "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage";
+        sha256 = "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0";
       };
       runtime = {
-        url = "https://github.com/AppImage/type2-runtime/releases/download/${pin "APPIMAGE_RUNTIME"}/runtime-x86_64";
-        sha256 = pin "APPIMAGE_RUNTIME_SHA256";
+        url = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64";
+        sha256 = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d";
       };
     };
   }.${arch};
@@ -104,8 +101,7 @@ rec {
   inherit triple;
 
   # Nix's clang for the target, without Nix's cc-wrapper (clang-wrapper.sh), next to lld and the LLVM tools.
-  # nx2/make_game.py finds it as EMSDK/upstream/bin (build_docker.sh links it there); llvm-profdata reads the play
-  # profiles.
+  # longshot-builder finds it through LONGSHOT_LLVM. llvm-profdata reads the play profiles.
   toolchain = pkgs.runCommand "longshot-llvm-${llvm.clang-unwrapped.version}" { } ''
     mkdir -p $out/bin
     for t in clang clang++; do
@@ -193,8 +189,7 @@ rec {
     set(CMAKE_INCLUDE_PATH ${sysroot}/usr/include/${triple} ${sysroot}/usr/include)
   '';
 
-  # dav1d, static and position independent, as scripts/linux/deps.sh builds it (the movies are AV1). stdenv, not
-  # stdenvNoCC: meson wants a compiler for the build machine too, though nothing is built for it
+  # Static, position-independent dav1d for AV1 movies. Meson needs a compiler for the build machine too.
   dav1d = pkgs.stdenv.mkDerivation {
     pname = "longshot-dav1d-${arch}";
     version = pin "DAV1D_VER";
@@ -211,8 +206,8 @@ rec {
     installPhase = "ninja -C build install";
   };
 
-  # FFmpeg's libavcodec, libswscale, libswresample and libavutil, static and LGPL, with dav1d: scripts/linux/deps.sh's
-  # configuration, compiled against the sysroot. LONGSHOT_FFMPEG: nx2/build.py ffmpeg_linux takes lib/*.a and include/
+  # FFmpeg's libavcodec, libswscale, libswresample and libavutil, static and LGPL, with dav1d, built against the sysroot.
+  # longshot-builder reads the static libraries and headers from LONGSHOT_FFMPEG.
   ffmpeg = pkgs.stdenv.mkDerivation {
     pname = "longshot-ffmpeg-${arch}";
     version = pin "FFMPEG_VER";
@@ -242,14 +237,14 @@ rec {
     postInstall = ''
       cp ${dav1d}/lib/libdav1d.a $out/lib/
       rm -rf $out/share $out/lib/pkgconfig
-      # (the licences, named as scripts/linux/deps.sh names them: the setup AppImage carries this folder)
+      # The setup AppImage carries this folder and its licences.
       cp COPYING.LGPLv2.1 $out/FFmpeg-COPYING.LGPLv2.1
       cp LICENSE.md $out/FFmpeg-LICENSE.md
       cp ${dav1d.src}/COPYING $out/dav1d-COPYING
     '';
   };
 
-  # SDL2, as scripts/linux/deps.sh builds it, against the sysroot: libSDL2-2.0.so.0 goes beside the game
+  # SDL2 against the sysroot: libSDL2-2.0.so.0 goes beside the game
   # (LONGSHOT_SDL2), which loads it at run time (host/posix). Its window, sound and input back ends load their own
   # libraries at run time, so it needs only glibc from the system.
   sdl2 = pkgs.stdenvNoCC.mkDerivation {
@@ -284,7 +279,7 @@ rec {
     '';
   };
 
-  # The Vulkan back end's headers at deps.sh's tags, each a package root with include/ in it (nx2/build.py VK_HEADERS)
+  # The Vulkan back end's headers, each a package root with include/.
   vulkanHeaders = tagged "vulkan-headers" "https://github.com/KhronosGroup/Vulkan-Headers.git"
     (pin "VK_HEADERS") (pin "VK_HEADERS_TREE");
   spirvHeaders = tagged "spirv-headers" "https://github.com/KhronosGroup/SPIRV-Headers.git"
@@ -300,7 +295,7 @@ rec {
 
   # ---- the setup AppImage's parts (build_docker.sh setup) ----
 
-  # The same headers as a CPM cache, as scripts/linux/deps.sh lays it out for tools.lock's cpm (RX_CPM):
+  # The same headers in the CPM layout used by longshot-builder (RX_CPM):
   # <package>/<tag>/include with the licences
   cpm = pkgs.runCommand "longshot-cpm" { } ''
     put() {
@@ -313,10 +308,8 @@ rec {
     put vulkanmemoryallocator ${pin "VMA"} ${vma}
   '';
 
-  # LLVM's release for the target, as scripts/linux/deps.sh keeps it (tools.lock's emsdk: upstream/bin and clang's own
-  # headers and runtimes), untouched by Nix. Its clang.cfg and clang++.cfg make the carried sysroot and lld the
-  # defaults, for what is compiled with no target flags (a64emit and zbic, which the AppImage builds and carries);
-  # nx2/build.py names its own (LONGSHOT_SYSROOT), which come after them and win.
+  # LLVM's release with clang's headers and runtimes. Its configuration files default to the carried sysroot and lld
+  # when no target flags are supplied.
   setupLlvm = pkgs.runCommand "longshot-setup-llvm-${arch}" { nativeBuildInputs = [ pkgs.xz ]; } ''
     mkdir -p x $out/upstream/bin $out/upstream/lib
     tar -xJf ${released "llvm" "llvm-${arch}.tar.xz"} -C x --strip-components=1 --wildcards \

@@ -441,19 +441,22 @@ if [ "$mode" = setup ]; then
          cp $roots/appimageRuntime $s/deps/runtime-$LONGSHOT_ARCH"
     case $LONGSHOT_ARCH in aarch64) platform=linux-arm64 ;; x86_64) platform=linux-x64 ;; esac
     rust_target=$LONGSHOT_ARCH-unknown-linux-gnu
+    cargo_target=/work/target
+    setup_builder=$cargo_target/$rust_target/release/longshot-builder
     in_shell "the setup's native Rust builder and game library" \
-        "export RUSTFLAGS='-C linker=$toolchain/bin/clang -C link-arg=--sysroot=$sysroot -C link-arg=-fuse-ld=lld' &&
+        "cd /work/src &&
+         export RUSTFLAGS='-C linker=$toolchain/bin/clang -C link-arg=--sysroot=$sysroot -C link-arg=-fuse-ld=lld' &&
          rustup toolchain install 1.99.1 --profile minimal &&
-         cargo +1.99.1 build --locked --release -p longshot-builder --target $rust_target --jobs $LONGSHOT_JOBS &&
-         cargo +1.99.1 build --locked --profile game -p longshot-rs --target $rust_target --jobs $LONGSHOT_JOBS &&
+         cargo +1.99.1 build --locked --release -p longshot-builder --target $rust_target --target-dir $cargo_target --jobs $LONGSHOT_JOBS &&
+         cargo +1.99.1 build --locked --profile game -p longshot-rs --target $rust_target --target-dir $cargo_target --jobs $LONGSHOT_JOBS &&
          mkdir -p $s/$platform &&
-         cp target/$rust_target/game/liblongshot_rs.a $s/$platform/ &&
-         target/$rust_target/release/longshot-builder dev rust-key > $s/$platform/sources.key"
+         cp $cargo_target/$rust_target/game/liblongshot_rs.a $s/$platform/ &&
+         $setup_builder dev rust-key > $s/$platform/sources.key"
     in_shell "the setup AppImage (scripts/linux/appimage.sh, with the build tools inside it)" \
         "cd /work/src && rm -f build-linux/Longshot-*-$LONGSHOT_ARCH.AppImage &&
          env -u LONGSHOT_SYSROOT -u LONGSHOT_FFMPEG -u LONGSHOT_SDL2 -u LONGSHOT_VULKAN_HEADERS \
              -u LONGSHOT_SPIRV_HEADERS -u LONGSHOT_VMA_HEADERS DEPS=$s/deps LONGSHOT_APPIMAGE_TOOLS=$s/tools \
-             LONGSHOT_SETUP_BUILDER=/work/src/target/$rust_target/release/longshot-builder LONGSHOT_RUST_TARGET=$s/$platform \
+             LONGSHOT_SETUP_BUILDER=$setup_builder LONGSHOT_RUST_TARGET=$s/$platform \
              bash scripts/linux/appimage.sh &&
          cp build-linux/Longshot-*-$LONGSHOT_ARCH.AppImage /out/ && ls -l /out/Longshot-*-$LONGSHOT_ARCH.AppImage"
     exit 0

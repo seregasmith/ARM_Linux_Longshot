@@ -103,6 +103,20 @@ class TreeIsTests(unittest.TestCase):
 
 
 class RecipeTests(unittest.TestCase):
+    def test_nix_setup_pins_resolve_from_the_checkout(self):
+        nix = ROOT / "scripts" / "nix" / "default.nix"
+        source = nix.read_text(encoding="utf-8")
+        pin_files = re.findall(r"builtins\.readFile\s+(\.\./[^\s)]+)", source)
+        self.assertTrue(pin_files, "Nix reads the shared build tool pins")
+        declared = set()
+        for relative in pin_files:
+            path = (nix.parent / relative).resolve()
+            self.assertTrue(path.is_file(), f"Nix reads missing pin file {relative}")
+            declared.update(re.findall(r"^([A-Z0-9_]+)=", path.read_text(encoding="utf-8"), re.M))
+        used = set(re.findall(r'\bpin "([A-Z0-9_]+)"', source))
+        self.assertTrue(used)
+        self.assertEqual(used - declared, set(), "Nix references undefined tool pins")
+
     def test_each_tag_archive_is_checked_after_it_is_unpacked_and_before_it_is_used(self):
         dav1d = FFMPEG.index('tar -xzf "$DL/dav1d.tar.gz"')
         self.assertLess(dav1d, FFMPEG.index('tree_is "$DEPS/src-dav1d" "$DAV1D_TREE" dav1d.tar.gz'))
