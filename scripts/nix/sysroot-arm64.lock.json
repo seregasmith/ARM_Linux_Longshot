@@ -242,15 +242,15 @@
   },
   {
    "name": "libelf1t64",
-   "version": "0.190-1.1ubuntu0.1",
-   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/e/elfutils/libelf1t64_0.190-1.1ubuntu0.1_arm64.deb",
-   "sha256": "ba200bd93e3a1ade40e2c71540f55e7016c60f11e1b9fe1a76ef975de99b87f5"
+   "version": "0.190-1.1ubuntu0.2",
+   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/e/elfutils/libelf1t64_0.190-1.1ubuntu0.2_arm64.deb",
+   "sha256": "10ea480f1dffd40caf87639a0685d5b6a99dbb1649d4f2326cc1c1b21a320a50"
   },
   {
    "name": "libexpat1",
-   "version": "2.6.1-2ubuntu0.6",
-   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.6_arm64.deb",
-   "sha256": "9782206e359ccd50dd5686c2fd5182ed87c777a6d76b0269e38e89dbaac9f3b2"
+   "version": "2.6.1-2ubuntu0.7",
+   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.7_arm64.deb",
+   "sha256": "5b3b84ad285767ef98b0c74f6cd06d04a0c9d068e1ee633fdb9b3b2b38c9beb8"
   },
   {
    "name": "libffi-dev",
@@ -890,15 +890,15 @@
   },
   {
    "name": "libxrender-dev",
-   "version": "1:0.9.10-1.1build1",
-   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxrender/libxrender-dev_0.9.10-1.1build1_arm64.deb",
-   "sha256": "74a00e089f4d16c9de451dbf87a987cd0322ebef3ee89b2cf1f8c06bec5ebf2f"
+   "version": "1:0.9.10-1.1ubuntu0.1",
+   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxrender/libxrender-dev_0.9.10-1.1ubuntu0.1_arm64.deb",
+   "sha256": "0394ec7d29546862ace6651d3536002d70f229fd6b27be85113161f889fe1d0a"
   },
   {
    "name": "libxrender1",
-   "version": "1:0.9.10-1.1build1",
-   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxrender/libxrender1_0.9.10-1.1build1_arm64.deb",
-   "sha256": "0a3aedab15d9b0d7a74b0b043676f0caacc104f188be16a008196dbc20e9e2e2"
+   "version": "1:0.9.10-1.1ubuntu0.1",
+   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxrender/libxrender1_0.9.10-1.1ubuntu0.1_arm64.deb",
+   "sha256": "f910031ed49174ab9a86adc7978226584d15cbe87eecc3afadfec9af2adaeec4"
   },
   {
    "name": "libxshmfence1",
