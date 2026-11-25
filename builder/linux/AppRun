@@ -1,20 +1,6 @@
 #!/bin/sh
-# The Longshot AppImage: the Linux builder, for the command line. Its Python, Longshot's sources and nx2/make_game.py (the
-# player's build compiles the Vulkan back end from them too). It has no window: players use the Longshot Launcher, which
-# unpacks this AppImage and runs make_game.py with its Python. The build tools (clang and lld, a glibc 2.35 sysroot, FFmpeg, SDL2, the Vulkan headers) are
-# tools.lock's linux-x64 lines, outside the image: builder/linux/linux_tools.py finds them (the Longshot Launcher's, or the
-# builder's own toolchains folder) and, for --cli, downloads what is missing.
-#   Longshot.AppImage --cli <args>     nx2/make_game.py itself, e.g. --cli --nup game.nup --out ~/Games/Longshot
-#                                      (RecompLauncher's prepare: --cli --prepare --game=<copy> --out <folder>, or with no
-#                                      --game, built again from the game files the folder kept)
-#   Longshot.AppImage --play           start the game in ~/Games/Longshot
-#   Longshot.AppImage --play <folder>  start the game in that folder (RecompLauncher's start)
-#   Longshot.AppImage <folder>         the same
-#   Longshot.AppImage --launch <dir>  the same (a game folder's longshot, builder/linux/longshot-folder, when --cli built it)
-#   Longshot.AppImage                  a message: get the Longshot Launcher
-#   Longshot.AppImage [--setup]        (ARM64 setup AppImage) the setup window, builder/linux/setup_ui
-#   Longshot.AppImage --dump-shaders <folder> [destination]   export an installed shader cache
-#   Longshot.AppImage --restore-shaders <folder> <dump.zip>   restore into an existing install
+# The Linux setup AppImage. --cli builds from the player's .nup, --play starts a built game,
+# and --setup opens the setup window. Shader dump commands run independently of the builder.
 HERE="$(dirname "$(readlink -f "$0")")"
 # (arm64 port) Steam's overlay libraries, those for this CPU only (as builder/linux/longshot-launch for the game): Steam
 # preloads its x86 ones too, and the loader says "ERROR: ld.so: ... cannot be preloaded" for each in every program it starts
@@ -47,13 +33,6 @@ PY="$HERE/usr/python/bin/python3"
 # (ARM64 Linux: the CPU level the game is built for, until nx2/host_cpu.py knows ARM's: docs/arm64-port-plan.md. The setup
 # AppImage's third-party objects were made at it, so a player's build takes them)
 case "$(uname -m)" in aarch64) export RX_MARCH="${RX_MARCH:-armv8.2-a+lse+rcpc+dotprod}" ;; esac
-# The build tools' places (EMSDK, LONGSHOT_SYSROOT, LONGSHOT_FFMPEG, LONGSHOT_SDL2, RX_CPM), each downloaded first when it is
-# missing, its progress on stderr. A tool that cannot be had stops --cli
-build_tools() {
-    tools_env=$("$PY" -I "$LONGSHOT_TOOLS/builder/linux/linux_tools.py" env --install) && tools_ok=1 || tools_ok=
-    eval "$tools_env"
-    [ -n "$tools_ok" ]
-}
 # (arm64 port) A build's log goes next to the AppImage, in Longshot-logs/build-<date>-<time>.log: in Game Mode there is no
 # terminal to read it in, and the setup window shows its path. Where that folder can't be written (a read-only medium):
 # $XDG_STATE_HOME/longshot/logs. Only for the AppImage itself ($APPIMAGE): RecompLauncher unpacks it and keeps its own log
@@ -75,7 +54,10 @@ if [ "${1:-}" = "--cli" ]; then
     # (arm64 port) Not Steam's overlay, which Steam preloads into what it starts (the setup window, and the build it runs):
     # its x86 libraries cannot load into ARM64 programs, and the loader said so twice for every one the build started
     unset LD_PRELOAD
-    build_tools || exit 1
+    export LONGSHOT_ROOT="$LONGSHOT_TOOLS" LONGSHOT_OWN_TOOLS=1
+    export EMSDK="$HERE/usr/lib/longshot/emsdk" LONGSHOT_LLVM="$HERE/usr/lib/longshot/emsdk/upstream"
+    export LONGSHOT_SYSROOT="$HERE/usr/lib/longshot/sysroot" LONGSHOT_FFMPEG="$HERE/usr/lib/longshot/ffmpeg"
+    export LONGSHOT_SDL2="$HERE/usr/lib/longshot/sdl2" RX_CPM="$LONGSHOT_TOOLS/cpm"
     has_log=
     for arg in "$@"; do
         case $arg in --log|--log=*) has_log=1 ;; esac
@@ -85,7 +67,7 @@ if [ "${1:-}" = "--cli" ]; then
         echo "Longshot: this build's log is $log" >&2
         set -- "$@" --log "$log"
     fi
-    exec "$PY" -I "$LONGSHOT_TOOLS/nx2/make_game.py" "$@"
+    exec "$PY" -I "$LONGSHOT_TOOLS/builder/linux/setup_ui/build_game.py" "$HERE/usr/bin/longshot-builder" "$@"
 fi
 if [ "${1:-}" = "--dump-shaders" ]; then
     unset LD_PRELOAD
@@ -94,18 +76,18 @@ if [ "${1:-}" = "--dump-shaders" ]; then
         echo "Usage: Longshot.AppImage --dump-shaders <game folder> [destination]" >&2
         exit 2
     fi
-    exec "$PY" -I "$LONGSHOT_TOOLS/nx2/shader_dump.py" "$1" "${2:-$(dirname "$LONGSHOT_BUILDER_EXE")}"
+    exec "$PY" -I "$LONGSHOT_TOOLS/assets/shader_dump.py" "$1" "${2:-$(dirname "$LONGSHOT_BUILDER_EXE")}"
 fi
 if [ "${1:-}" = "--inspect-shader-dump" ] || [ "${1:-}" = "--restore-shaders" ]; then
     unset LD_PRELOAD
     mode=--restore
     [ "$1" != "--inspect-shader-dump" ] || mode=--inspect
     shift
-    exec "$PY" -I "$LONGSHOT_TOOLS/nx2/shader_dump.py" "$mode" "$@"
+    exec "$PY" -I "$LONGSHOT_TOOLS/assets/shader_dump.py" "$mode" "$@"
 fi
 if [ "${1:-}" = "--steam-driver" ] && [ "$#" -eq 2 ]; then
     unset LD_PRELOAD LD_LIBRARY_PATH
-    exec "$PY" -I "$LONGSHOT_TOOLS/nx2/shader_dump.py" --steam-driver "$2" "$HERE/usr/bin/longshot-vulkan-driver"
+    exec "$PY" -I "$LONGSHOT_TOOLS/assets/shader_dump.py" --steam-driver "$2" "$HERE/usr/bin/longshot-vulkan-driver"
 fi
 # Play is the same AppImage: the start script drops this image's libraries, then runs the built game. It needs no build tool.
 if [ "${1:-}" = "--play" ]; then

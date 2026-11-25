@@ -15,7 +15,7 @@ import zipfile
 
 RUN_ALL_SKIP = {"windows": "the Linux Setup AppImage exports under POSIX cache locks"}
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "nx2"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assets"))
 import shader_dump
 
 
@@ -142,9 +142,9 @@ class ShaderDumpTest(unittest.TestCase):
     def run_apprun(self, *args, driver=None, probe=None):
         source = Path(__file__).resolve().parents[1]
         appdir = self.root / "unpacked"
-        tools = appdir / "usr/share/longshot/nx2"
+        tools = appdir / "usr/share/longshot/assets"
         tools.mkdir(parents=True)
-        shutil.copyfile(source / "nx2/shader_dump.py", tools / "shader_dump.py")
+        shutil.copyfile(source / "assets/shader_dump.py", tools / "shader_dump.py")
         python = appdir / "usr/python/bin/python3"
         python.parent.mkdir(parents=True)
         python.symlink_to(sys.executable)

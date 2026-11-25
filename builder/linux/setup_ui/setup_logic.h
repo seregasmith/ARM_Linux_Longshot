@@ -22,13 +22,14 @@ namespace setup {
 struct Stage {
     const char* id;
     const char* title;
-    double lo, hi;   // (the share of the whole build it takes: make_game.py STAGE_SPAN)
+    double lo, hi;   // (the share of the whole build it takes: build-core's Stage::span)
 };
 inline constexpr Stage STAGES[] = {
     {"read", "Reading your game files", 0.0, 0.15},
     {"lift", "Translating the game", 0.15, 0.26},
     {"compile", "Compiling", 0.26, 0.87},
     {"finish", "Putting the game folder together", 0.87, 1.0},
+    {"shaders", "Preparing the shaders", 1.0, 1.0},
 };
 inline constexpr int STAGE_COUNT = (int)(sizeof STAGES / sizeof STAGES[0]);
 
@@ -119,7 +120,7 @@ inline Event parse_line(const std::string& raw) {
 // What the build has said so far, for the window: the stage, how far, the files, the time left, how it ended
 struct Progress {
     int stage = -1;             // (STAGES' index; -1: none yet, or one the window doesn't know)
-    std::string stage_text;     // (what make_game.py calls it)
+    std::string stage_text;     // (what the builder calls it)
     double step = 0;            // (how far the stage is, 0..1)
     double best = 0;            // (the most the bar has shown: it doesn't go back when a step's own count starts again)
     int plan_changed = -1, plan_total = -1, files = 0;

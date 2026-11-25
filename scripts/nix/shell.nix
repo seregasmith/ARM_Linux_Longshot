@@ -4,7 +4,7 @@
 #
 #   nix-shell scripts/nix/shell.nix --argstr arch aarch64 --run 'python3.12 --version'
 #
-# Python 3.12 for nx2/ and the tests (requirements.txt's pins, through uv into the container's /venv), LLVM 23
+# Python 3.12 for the tests, Rustup for the pinned builder toolchain, LLVM 23
 # (default.nix toolchain), and what the build and the tests call by name. Programs built for a usual Linux (Python's
 # binary wheels) run through nix-ld: build_docker.sh links the container's /lib/ld-linux-*.so.* to LONGSHOT_NIX_LD_STUB.
 { pkgs ? import <nixpkgs> { }, arch ? (if pkgs.stdenv.hostPlatform.isAarch64 then "aarch64" else "x86_64") }:
@@ -18,7 +18,7 @@ in
 pkgs.mkShell {
   packages = with pkgs; [
     llvm.lld llvm.llvm ninja gnumake cmake pkg-config git curl xz zstd file which rsync
-    python312 uv glslang spirv-tools
+    python312 rustup glslang spirv-tools
   ];
   # clang, clang++, lld and the LLVM tools for the target (build_docker.sh links them as EMSDK/upstream/bin)
   LONGSHOT_LLVM = target.toolchain;

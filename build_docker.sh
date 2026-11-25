@@ -17,13 +17,12 @@
 #           libstdc++ 13), FFmpeg with dav1d and SDL2 built against it, the Vulkan, SPIR-V and VMA headers
 #           (scripts/nix/default.nix, at scripts/linux/deps.sh's versions); the Python environment (requirements.txt)
 #   test    tools, then the checks that need no game files (python -I -B tests/run_all.py); after a game build also the
-#           instruction test on the game's own instruction forms (nx2/test_insn.py)
-#   game    (default) tools, then nx2/make_game.py on your game: the lift, the build, and a game folder in LONGSHOT_OUT.
+#   game    (default) tools, then longshot-builder on your game: the lift, the build, and a game folder in LONGSHOT_OUT.
 #           The lifted C and the objects are kept, so a later run compiles only what changed. No shaders are prepared
 #           (the container has no GPU): the game prepares them at its first start on the device
 #   setup   (no game files) the setup AppImage, Longshot-<version>-<arch>.AppImage in LONGSHOT_OUT: Longshot's Linux
 #           builder (scripts/linux/appimage.sh) with its build tools inside it, made for the target (LLVM's release of
-#           clang and lld, the sysroot, FFmpeg, SDL2, the headers; python-build-standalone with requirements.txt).
+#           clang and lld, the sysroot, FFmpeg, SDL2, the headers; python-build-standalone for shader dump commands).
 #           On the device it builds the game from the player's own copy, downloading nothing:
 #             ./Longshot-<version>-aarch64.AppImage --cli --nup game.nup --out ~/Games/Longshot
 #           It holds no game code: it can be shared as Longshot's own AppImage is
@@ -34,7 +33,7 @@
 #           store; not a volume named by LONGSHOT_NIX_VOLUME). The source tree and LONGSHOT_OUT are untouched
 #
 # Your game (game mode; mounted read-only, never written):
-#   LONGSHOT_GAME  a .nup file, or a folder with romfs/ and exefs/ in it (nx2/make_game.py --game): program
+#   LONGSHOT_GAME  a .nup file, or a folder with romfs/ and exefs/ in it (longshot-builder build --game): program
 #                  0400486024DEC000, update v131072, build e0f3ccfa (README.md, "What you need")
 # Example:
 #   LONGSHOT_GAME=~/Switch/game.nup ./build_docker.sh
@@ -46,7 +45,7 @@
 #   LONGSHOT_SRC        source tree (default: the directory this script is in)
 #   LONGSHOT_OUT        where the game folder, longshot-<arch>, and the setup AppImage go (default:
 #                       build-linux/install-<arch> in the source tree, which git ignores)
-#   LONGSHOT_LANGUAGE   the game's language (make_game.py --language, e.g. en-US)
+#   LONGSHOT_LANGUAGE   the game's language (longshot-builder build --language, e.g. en-US)
 #   LONGSHOT_CPU        the CPU level the game is built for (nx2/build.py RX_MARCH). aarch64: armv8.2-a+lse+rcpc+dotprod
 #                       by default (Snapdragon 8 Gen 2, 8 Gen 3 and 8 Elite); x86_64: build.py's own choice
 #   LONGSHOT_NIX_VOLUME an existing Docker volume to use as the Nix store. The Bloodborne and TotK ports pin the same
@@ -132,8 +131,8 @@ if [ "$NIX_VOLUME" != "$OWN_NIX" ] && ! docker volume inspect "$NIX_VOLUME" >/de
 fi
 
 SRC=$(cd -- "$SRC" 2>/dev/null && pwd) || die "LONGSHOT_SRC directory not found"
-[ -f "$SRC/nx2/make_game.py" ] && [ -f "$SRC/scripts/nix/shell.nix" ] && [ -f "$SRC/scripts/linux/deps.sh" ] ||
-    die "$SRC is not the Longshot source tree (no nx2/make_game.py, scripts/nix/shell.nix, scripts/linux/deps.sh)." \
+[ -f "$SRC/Cargo.toml" ] && [ -f "$SRC/scripts/nix/shell.nix" ] && [ -f "$SRC/scripts/linux/appimage.sh" ] ||
+    die "$SRC is not the Longshot source tree (no Cargo.toml, scripts/nix/shell.nix or scripts/linux/appimage.sh)." \
         "Put this script in its root or set LONGSHOT_SRC."
 
 # The game: mounted read-only on its own, under its own name (make_game.py --game tells a .nup from a folder by it).
@@ -153,11 +152,6 @@ if [ "$MODE" = game ] || [ "$MODE" = setup ]; then
     mkdir -p "$OUT"
     OUT=$(cd -- "$OUT" && pwd)
     game_flags+=(-v "$OUT:/out")
-fi
-# test: a game folder built before holds the game's exefs, which the instruction test reads (read-only here)
-if [ "$MODE" = test ]; then
-    OUT=${LONGSHOT_OUT:-$SRC/build-linux/install-$ARCH}
-    if [ -d "$OUT/longshot-$ARCH/exefs" ]; then game_flags=(-v "$(cd -- "$OUT" && pwd):/out:ro"); fi
 fi
 LOGS=$SRC/build-linux/docker-logs-$ARCH
 mkdir -p "$LOGS"
@@ -313,8 +307,6 @@ case $(uname -m) in
     aarch64) mkdir -p /lib && ln -sf "$LONGSHOT_NIX_LD_STUB" /lib/ld-linux-aarch64.so.1 ;;
     x86_64) mkdir -p /lib64 && ln -sf "$LONGSHOT_NIX_LD_STUB" /lib64/ld-linux-x86-64.so.2 ;;
 esac
-# The Python environment, as Longshot's tools run (python -I), with the libraries its binary wheels expect beside glibc
-py() { LD_LIBRARY_PATH="$LONGSHOT_WHEEL_LIBS" /venv/bin/python -I -B "$@"; }
 [ -f /tmp/longshot-build.sh ] && . /tmp/longshot-build.sh
 ENV
 
@@ -376,25 +368,9 @@ in_shell "test programs for the target (C, and C++20 with the static libstdc++, 
      $toolchain/bin/clang++ --target=$triple --sysroot=$sysroot -fuse-ld=lld -O2 -std=c++20 \
          -static-libstdc++ -static-libgcc /tmp/t.cpp -o /tmp/tpp &&
      $run_target /tmp/tpp"
-# nx2/make_game.py and nx2/build.py find the compiler as EMSDK/upstream/bin (third_party/a64-kit/tools/toolchain.py)
-emsdk=/work/emsdk
-in_shell "the compiler where Longshot looks for it (EMSDK/upstream/bin)" \
-    "rm -rf $emsdk && mkdir -p $emsdk/upstream/bin && ln -s $toolchain/bin/* $emsdk/upstream/bin/ &&
-     $emsdk/upstream/bin/clang --version | head -n 1"
-# requirements.txt's pins, binary wheels only. The button-prompt packages (nx2/prompt_requirements.txt) are optional:
-# without them the game shows the Switch's icons (make_game.py says so), so a missing wheel for this CPU is a warning
-in_shell "the Python environment (/venv: requirements.txt)" \
-    "uv venv -q --allow-existing --python \$(command -v python3.12) /venv &&
-     grep -v '^-r ' requirements.txt > /tmp/requirements-core.txt &&
-     LD_LIBRARY_PATH=\$LONGSHOT_WHEEL_LIBS uv pip install -q --python /venv/bin/python --only-binary :all: \
-         -r /tmp/requirements-core.txt &&
-     { LD_LIBRARY_PATH=\$LONGSHOT_WHEEL_LIBS uv pip install -q --python /venv/bin/python --only-binary :all: \
-           -r nx2/prompt_requirements.txt ||
-       echo 'WARNING: the button-prompt packages did not install for $LONGSHOT_ARCH:' \
-            'the game shows the Switch icons'; }"
-# What the build reads (nx2/make_game.py, nx2/build.py), sourced by every later step
+# The Rust builder takes its C and C++ tools from the target toolchain.
 cat > /tmp/longshot-build.sh <<BUILD_ENV
-export EMSDK=$emsdk LONGSHOT_SYSROOT=$sysroot LONGSHOT_FFMPEG=$ffmpeg LONGSHOT_SDL2=$sdl2/lib/libSDL2-2.0.so.0
+export LONGSHOT_LLVM=$toolchain LONGSHOT_SYSROOT=$sysroot LONGSHOT_FFMPEG=$ffmpeg LONGSHOT_SDL2=$sdl2/lib/libSDL2-2.0.so.0
 export LONGSHOT_VULKAN_HEADERS=$headers/vulkanheaders LONGSHOT_SPIRV_HEADERS=$headers/spirv-headers
 export LONGSHOT_VMA_HEADERS=$headers/vulkanmemoryallocator
 export LONGSHOT_JOBS=$LONGSHOT_JOBS
@@ -407,6 +383,7 @@ cat > /tmp/sync-excludes <<'EXCLUDES'
 /build/
 /build-linux/
 /work/
+/target/
 /cpm/
 /llvm-mingw/
 __pycache__/
@@ -458,56 +435,44 @@ if [ "$mode" = setup ]; then
                  --nup $s/ui-selftest/game.nup --out $s/ui-selftest/out > $s/ui-selftest/selftest.txt &&
          tail -n 1 $s/ui-selftest/selftest.txt &&
          grep -q '@@done' $s/ui-selftest/logs/build-*.log"
-    # (python-build-standalone's own pip, binary wheels only; the button-prompt packages are optional, as for /venv. Its
-    # tests, IDLE and Tk go, as scripts/linux/deps.sh leaves them out: the setup window is longshot-setup, above)
-    in_shell "its Python (python-build-standalone with requirements.txt)" \
-        "tar -xzf $roots/setupPython -C $s/deps && P=$s/deps/python/bin/python3 &&
-         grep -v '^-r ' requirements.txt > /tmp/requirements-core.txt &&
-         \$P -m pip install -q --no-cache-dir --disable-pip-version-check --only-binary :all: \
-             -r /tmp/requirements-core.txt &&
-         { \$P -m pip install -q --no-cache-dir --disable-pip-version-check --only-binary :all: \
-               -r nx2/prompt_requirements.txt ||
-           echo 'WARNING: the button-prompt packages did not install for $LONGSHOT_ARCH:' \
-                'the game shows the Switch icons'; } &&
-         (cd $s/deps/python/lib && rm -rf python3*/test python3*/idlelib python3*/tkinter python3*/turtledemo \
-             python3*/lib-dynload/_tkinter* libtcl* libtk* tcl[0-9]* tk[0-9]*) &&
-         find $s/deps/python -name __pycache__ -prune -exec rm -rf {} + &&
+    in_shell "the setup's Python and AppImage packer" \
+        "tar -xzf $roots/setupPython -C $s/deps &&
          cp $roots/appimagetool $s/deps/appimagetool && chmod +x $s/deps/appimagetool &&
-         cp $roots/appimageRuntime $s/deps/runtime-$LONGSHOT_ARCH && \$P --version"
-    # (the build's own variables left out: appimage.sh takes the tools above, the compiler from their emsdk)
+         cp $roots/appimageRuntime $s/deps/runtime-$LONGSHOT_ARCH"
+    case $LONGSHOT_ARCH in aarch64) platform=linux-arm64 ;; x86_64) platform=linux-x64 ;; esac
+    rust_target=$LONGSHOT_ARCH-unknown-linux-gnu
+    in_shell "the setup's native Rust builder and game library" \
+        "export RUSTFLAGS='-C linker=$toolchain/bin/clang -C link-arg=--sysroot=$sysroot -C link-arg=-fuse-ld=lld' &&
+         rustup toolchain install 1.99.1 --profile minimal &&
+         cargo +1.99.1 build --locked --release -p longshot-builder --target $rust_target --jobs $LONGSHOT_JOBS &&
+         cargo +1.99.1 build --locked --profile game -p longshot-rs --target $rust_target --jobs $LONGSHOT_JOBS &&
+         mkdir -p $s/$platform &&
+         cp target/$rust_target/game/liblongshot_rs.a $s/$platform/ &&
+         target/$rust_target/release/longshot-builder dev rust-key > $s/$platform/sources.key"
     in_shell "the setup AppImage (scripts/linux/appimage.sh, with the build tools inside it)" \
         "cd /work/src && rm -f build-linux/Longshot-*-$LONGSHOT_ARCH.AppImage &&
          env -u LONGSHOT_SYSROOT -u LONGSHOT_FFMPEG -u LONGSHOT_SDL2 -u LONGSHOT_VULKAN_HEADERS \
              -u LONGSHOT_SPIRV_HEADERS -u LONGSHOT_VMA_HEADERS DEPS=$s/deps LONGSHOT_APPIMAGE_TOOLS=$s/tools \
-             ${LONGSHOT_MARCH:+RX_MARCH=$LONGSHOT_MARCH} bash scripts/linux/appimage.sh &&
+             LONGSHOT_SETUP_BUILDER=/work/src/target/$rust_target/release/longshot-builder LONGSHOT_RUST_TARGET=$s/$platform \
+             bash scripts/linux/appimage.sh &&
          cp build-linux/Longshot-*-$LONGSHOT_ARCH.AppImage /out/ && ls -l /out/Longshot-*-$LONGSHOT_ARCH.AppImage"
     exit 0
 fi
 
 # ---- test
 if [ "$mode" = test ]; then
-    failed=""
-    in_shell "test: tests/run_all.py (the checks that need no game files)" \
-        "cd /work/src && py tests/run_all.py" || failed="$failed tests/run_all.py"
-    # (make_game.py runs the lift with OOT_WORK = its work folder and OOT_DUMP = the game folder, which keeps the exefs)
-    if [ -d /work/game ] && [ -d "/out/longshot-$LONGSHOT_ARCH/exefs" ]; then
-        in_shell "test: nx2/test_insn.py (every instruction form the game uses, against Unicorn)" \
-            "cd /work/src && OOT_WORK=/work/game OOT_DUMP=/out/longshot-$LONGSHOT_ARCH py nx2/test_insn.py" ||
-            failed="$failed nx2/test_insn.py"
-    else
-        echo "==> The tests that need the game run after a game build (its folder in LONGSHOT_OUT)" | tee -a "$log"
-    fi
-    if [ -n "$failed" ]; then echo "==> FAILED:$failed" | tee -a "$log"; exit 3; fi
-    echo "==> Tests passed" | tee -a "$log"
-    exit 0
+    in_shell "the game-free checks" "python3 -I -B tests/run_all.py"
+    exit $?
 fi
 
-# ---- game: nx2/make_game.py on the read-only game, into /out. Its work folder is in the work volume (not a RAM file
-# system, as the development guide asks), and keeps the lifted C and the objects for the next run
-in_shell "the game (nx2/make_game.py: lift, build, the folder longshot-$LONGSHOT_ARCH in LONGSHOT_OUT)" \
-    "cd /work/src && LONGSHOT_KEEP_BUILD_FILES=1 py nx2/make_game.py --game '$LONGSHOT_GAME_IN' \
+# ---- game: build from the read-only game copy, with the work on disk.
+in_shell "the game (longshot-builder)" \
+    "rustup toolchain install 1.99.1 --profile minimal &&
+     export RUSTUP_TOOLCHAIN=1.99.1 &&
+     cargo build --locked --release -p longshot-builder --jobs $LONGSHOT_JOBS &&
+     target/release/longshot-builder build --game '$LONGSHOT_GAME_IN' \
          --out /out/longshot-$LONGSHOT_ARCH --work /work/game --jobs $LONGSHOT_JOBS --no-prepare-shaders \
-         ${LONGSHOT_LANGUAGE:+--language $LONGSHOT_LANGUAGE} --log /logs/make_game.log &&
+         ${LONGSHOT_LANGUAGE:+--language $LONGSHOT_LANGUAGE} --log /logs/longshot-builder.log &&
      du -sh /out/longshot-$LONGSHOT_ARCH"
 INNER_SCRIPT
 

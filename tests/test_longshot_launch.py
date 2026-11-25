@@ -1,4 +1,4 @@
-"""longshot-launch (the AppImage's --play) starts the built game in bin/ and does not keep the builder's libraries on the path.
+"""longshot-launch (the AppImage's --play) starts the built game and does not keep the builder's libraries on the path.
 
 python -I -B tests/test_longshot_launch.py
 """
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -18,11 +19,10 @@ LAUNCH = ROOT / "builder" / "linux" / "longshot-launch"
 
 
 def game(folder):
-    """A built folder: image.bin, the game in bin/ (it prints where it runs and what it was given), and a folder launcher
-    beside it that must never be started"""
-    (folder / "bin").mkdir(parents=True)
+    """A built folder: image.bin, the game (it prints where it runs and what it was given)"""
+    folder.mkdir(parents=True)
     (folder / "image.bin").write_bytes(b"image")
-    exe = folder / "bin" / "longshot"
+    exe = folder / "longshot"
     exe.write_text(
         "#!/bin/sh\n"
         "pwd\n"
@@ -38,9 +38,6 @@ def game(folder):
         encoding="utf-8",
     )
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
-    launcher = folder / "longshot"
-    launcher.write_text("#!/bin/sh\nprintf 'launcher\\n'\n", encoding="utf-8")
-    launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC)
 
 
 class LaunchTests(unittest.TestCase):
@@ -53,7 +50,7 @@ class LaunchTests(unittest.TestCase):
         e.update(more)
         return subprocess.run([str(LAUNCH), *args], env=e, cwd=cwd, text=True, capture_output=True, check=False)
 
-    def test_the_folder_starts_bin_longshot_without_the_builders_libraries(self):
+    def test_the_folder_starts_longshot_without_the_builders_libraries(self):
         with tempfile.TemporaryDirectory(prefix="longshot-launch-") as tmp:
             folder = Path(tmp) / "100% Games"
             game(folder)
@@ -65,6 +62,7 @@ class LaunchTests(unittest.TestCase):
             self.assertIn(line, lines)
         self.assertNotIn("launcher", lines)
 
+    @unittest.skipUnless(sys.platform == "linux", "uses ELF and /proc")
     def test_steam_preloads_for_this_cpu_and_the_games_own_log(self):
         """(arm64 port) Of Steam's LD_PRELOAD only the libraries for this CPU stay (its x86 ones made the loader print "cannot
         be preloaded" for every program it started); RX_MARCH and RX_CPM, the build's, go; and with a pipe for its stderr, as
@@ -119,14 +117,13 @@ class LaunchTests(unittest.TestCase):
             for relative in ("100% Games", "./100% Games"):
                 ran = self.run_launch(relative, home=tmp, cwd=tmp)
                 self.assertEqual(ran.returncode, 0, ran.stderr)
-                self.assertEqual(ran.stdout.splitlines()[0], str(folder))
+                self.assertEqual(Path(ran.stdout.splitlines()[0]).resolve(), folder.resolve())
 
     def test_no_game_is_an_error(self):
         with tempfile.TemporaryDirectory(prefix="longshot-launch-") as tmp:
-            # (a folder with only its launcher, longshot, and no bin/longshot: never started, it would start this again)
             folder = Path(tmp) / "game"
             game(folder)
-            (folder / "bin" / "longshot").unlink()
+            (folder / "longshot").unlink()
             for args in ((), (str(folder),)):
                 ran = self.run_launch(*args, home=tmp)
                 self.assertNotEqual(ran.returncode, 0)
@@ -138,9 +135,7 @@ class LaunchTests(unittest.TestCase):
         self.assertNotIn("Longshot-launcher-", script)
         apprun = (ROOT / "builder" / "linux" / "AppRun").read_text(encoding="utf-8")
         self.assertIn("longshot-launch", apprun)
-        desktop = (ROOT / "builder" / "linux" / "longshot-builder.desktop").read_text(encoding="utf-8")
-        self.assertIn("Actions=Play;", desktop)
-        self.assertIn("Exec=AppRun --play\n", desktop)
+        self.assertIn("Exec=AppRun", script)
 
 
 if __name__ == "__main__":

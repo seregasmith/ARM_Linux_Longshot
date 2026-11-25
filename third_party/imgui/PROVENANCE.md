@@ -6,7 +6,7 @@ Kept: the core (imgui*.cpp, imgui*.h, imstb_*.h, imconfig.h), the Vulkan rendere
 (backends/imgui_impl_vulkan.*), and the SDL2 platform and SDL_Renderer backends (backends/imgui_impl_sdl2.*,
 backends/imgui_impl_sdlrenderer2.*: added 2026-11-17 for the setup AppImage's window, builder/linux/setup_ui, from the same
 tag). Left out: the demo, the examples, the docs, the other backends and misc/.
-Settings are given as compiler defines by nx2/build.py, not by editing imconfig.h.
+Settings are given as compiler defines by longshot-builder (build-compile's plan.rs), not by editing imconfig.h.
 Used by gpu/vk/vk_imgui.cpp and vk_menu.cpp: the Insert menu, the FPS counter and the start-up screen, drawn over the
 window's image. ImGui's own widgets and input are not used: the menu draws on its draw lists and keeps its own keys, gamepad
 and mouse. Textures go to the GPU through vk_imgui.cpp's own copies, not the backend's (which waits on the queue).

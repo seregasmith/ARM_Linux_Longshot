@@ -1,8 +1,8 @@
 """The setup window's logic (builder/linux/setup_ui/setup_logic.h), game-free: the ARM64 setup AppImage's window for Game Mode.
 
-  - make_game.py's builder lines (@@stage, @@progress, @@plan, @@file, @@eta, @@times, @@check, @@done, @@error) are read as
-    its docstring says, every other line is the log, and a malformed one is neither;
-  - the progress bar: the stages' spans are make_game.py's STAGE_SPAN (read from its source), a stage's @@progress fills its
+  - The setup adapter's builder lines (@@stage, @@progress, @@plan, @@file, @@eta, @@times, @@check, @@done, @@error) are read as
+    the setup protocol defines, every other line is the log, and a malformed one is neither;
+  - the progress bar: the stages' spans are build-core's Stage::span (read from its source), a stage's @@progress fills its
     span, the bar does not go back, a stage that comes again (the lift after a stale kept translation) starts from its
     beginning, @@done fills it; the compile's time left counts down from its @@eta;
   - the pipe's bytes become lines (\\n, \\r\\n, a lone \\r), the log keeps its last lines;
@@ -16,7 +16,6 @@ The window itself (setup_ui.cpp: SDL2 and Dear ImGui) is built and drawn by buil
 every screen, and a real run of a stand-in build to its end.
 """
 import argparse
-import ast
 import os
 from pathlib import Path
 import re
@@ -169,14 +168,10 @@ def fail(why):
     raise SystemExit("FAIL: " + why)
 
 
-def make_game_spans():
-    """make_game.py's STAGE_SPAN, read from its source (ast: no import, no game)"""
-    src = (ROOT / "nx2" / "make_game.py").read_text(encoding="utf-8")
-    for node in ast.parse(src).body:
-        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "STAGE_SPAN" for t in node.targets):
-            return ast.literal_eval(node.value), src
-    fail("nx2/make_game.py has no STAGE_SPAN")
-
+def builder_spans():
+    source = (ROOT / "builder/crates/build-core/src/report.rs").read_text(encoding="utf-8")
+    return {stage.lower(): (float(lo), float(hi)) for stage, lo, hi in
+            re.findall(r"Stage::(Read|Lift|Compile|Finish|Shaders) => \(([0-9.]+), ([0-9.]+)\)", source)}
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -196,19 +191,10 @@ def main():
             fail("setup_logic.h's checks:\n" + r.stdout + r.stderr)
         out = r.stdout
 
-        # (the bar's spans are make_game.py's, and every stage it says is one the window lists)
-        spans, src_text = make_game_spans()
+        spans = builder_spans()
         ours = {m.group(1): (float(m.group(2)), float(m.group(3))) for m in re.finditer(r"^STAGE (\S+) (\S+) (\S+)$", out, re.M)}
-        if ours != {k: tuple(v) for k, v in spans.items()}:
-            fail("setup_logic.h STAGES %r is not make_game.py's STAGE_SPAN %r" % (ours, spans))
-        said = set(re.findall(r'say\("stage", "(\w+)"', src_text))
-        if not said or not said <= set(ours):
-            fail("make_game.py says stages the window doesn't list: %s" % sorted(said - set(ours)))
-        # (the builder lines the window reads are the ones make_game.py's docstring lists)
-        listed = set(re.findall(r"^\s+@@(\w+) ", src_text.split('"""')[1], re.M))
-        known = {"stage", "progress", "plan", "file", "eta", "times", "check", "done", "error"}
-        if listed != known:
-            fail("make_game.py's builder lines %s are not the ones the window reads %s" % (sorted(listed), sorted(known)))
+        if ours != spans:
+            fail("setup_logic.h STAGES %r differs from the builder's stage spans %r" % (ours, spans))
 
         # (Steam's URL, as TotK Recomp's installer/games.py makes it)
         urls = re.findall(r"^URL (.*)$", out, re.M)

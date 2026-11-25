@@ -8,7 +8,9 @@ set -eu
 
 folder=${1:-$HOME/Games/Longshot}
 
-if ! [ -f "$folder/image.bin" ] || ! [ -x "$folder/bin/longshot" ]; then
+game=./longshot
+[ -x "$folder/longshot" ] || game=./bin/longshot
+if ! [ -f "$folder/image.bin" ] || ! [ -x "$folder/$game" ]; then
     echo "Longshot: no built game to start in $folder. Build one with the Longshot Launcher, or pass its folder." >&2
     if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ ! -t 2 ]; then
         if command -v zenity >/dev/null 2>&1; then
@@ -58,4 +60,4 @@ export LONGSHOT_NO_UPDATE_CHECK=1
 # in its folder with the four runs before it, which it does when its stderr is no terminal, no pipe and no file
 # (host/hos_main.c). Steam gives it a pipe, which nobody reads in Game Mode
 [ -t 2 ] || exec 2>/dev/null
-exec ./bin/longshot
+exec "$game"

@@ -1,6 +1,6 @@
 // The Longshot setup window: the ARM64 setup AppImage's front end for Game Mode on a handheld (builder/linux/AppRun starts it
 // with no arguments when there is a display). It picks the game file (.nup) and the game folder with its own big-row file
-// browser, runs the AppImage's own --cli build (nx2/make_game.py), shows its log as it comes and its progress from the builder
+// browser, runs the AppImage's own --cli build (longshot-builder), shows its log as it comes and its progress from the builder
 // lines (@@stage, @@progress ...), keeps the log next to the AppImage (LONGSHOT_LOG_DIR, AppRun's), and adds the built game
 // to Steam. SDL2 and Dear ImGui (third_party/imgui and its SDL2 backends), so a controller works as well as touch, a mouse
 // and a keyboard. The decisions without a window are setup_logic.h's.
@@ -436,7 +436,9 @@ struct App {
     }
 
     bool built(const std::string& folder) const {
-        return access(setup::join(folder, "bin/longshot").c_str(), X_OK) == 0 && is_file(setup::join(folder, "image.bin"));
+        return is_file(setup::join(folder, "image.bin")) &&
+               (access(setup::join(folder, "longshot").c_str(), X_OK) == 0 ||
+                access(setup::join(folder, "bin/longshot").c_str(), X_OK) == 0);
     }
 
     void go(Screen s) {

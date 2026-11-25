@@ -62,7 +62,12 @@ def main():
     # (vk_menu.cpp and its modules' rows as table lines, #1633: rows the feature modules of gpu/vk/menu/ describe too)
     menu = menu_text(args.source) if (args.source / "gpu" / "vk" / "menu").is_dir() else         (args.source / "gpu" / "vk" / "vk_menu.cpp").read_text(encoding="utf-8")
     preset = block(menu, menu.index("void apply_preset(int p)"))
-    set_by_preset = set(re.findall(r"opts\.(\w+)\s*=(?!=)", preset))
+    handheld = block(preset, preset.index("if (p == Options::kHandheldPreset)"))
+    set_by_preset = set(re.findall(r"opts\.(\w+)\s*=(?!=)", preset.replace(handheld, "")))
+    if "opts.menu_theme = defaults.menu_theme;" not in handheld or (
+        "opts.preset == Options::kHandheldPreset && r.value == &opts.menu_theme" not in menu
+    ):
+        raise SystemExit("Menu theme must affect the Handheld preset only")
     if not {"resolution", "pace", "realtime", "handheld"} <= set_by_preset:
         raise SystemExit("apply_preset: the rows it sets were not found (%s)" % sorted(set_by_preset))
 
