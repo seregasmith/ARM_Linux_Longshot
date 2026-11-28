@@ -360,11 +360,29 @@ bool gp_table_probe_on() {
 }
 
 std::atomic<uint64_t> gp_probe_count[(size_t)TableCover::Count]{};
-void gp_table_probe(const Stage& st, uint64_t base, uint64_t n, const BufferRef& b, bool stream) {
+struct PageTableMismatch {
+    uint64_t base, size, count;
+};
+std::mutex gp_probe_mu;
+std::map<std::pair<uint64_t, int>, PageTableMismatch> gp_probe_mismatches;
+uint64_t gp_probe_unlisted = 0;
+
+void gp_table_probe(uint64_t prog, const Stage& st, uint64_t base, uint64_t n, const BufferRef& b, bool stream) {
     if (!gp_table_probe_on() || !st.info.uses_global_memory || st.info.uses_render_area) return;
     const uint64_t address = stream ? 0 : bound_device_address(b);
     const TableCover result = memory_table_cover(base, n, address, /*check_only=*/true);
     gp_probe_count[(size_t)result].fetch_add(1, std::memory_order_relaxed);
+    if (result != TableCover::Mismatch && result != TableCover::Conflict) return;
+
+    std::lock_guard lk(gp_probe_mu);
+    const auto key = std::make_pair(prog, (int)st.nvn_stage);
+    if (const auto it = gp_probe_mismatches.find(key); it != gp_probe_mismatches.end()) {
+        it->second.count++;
+    } else if (gp_probe_mismatches.size() < 32) {
+        gp_probe_mismatches.emplace(key, PageTableMismatch{base, n, 1});
+    } else {
+        gp_probe_unlisted++;
+    }
 }
 
 void gp_table_probe_log(bool final) {
@@ -375,6 +393,17 @@ void gp_table_probe_log(bool final) {
          "%llu conflict with a queued write, %llu outside table, %llu no device address, %llu before table initialization",
          final ? " (close)" : "", count(TableCover::Held), count(TableCover::Mismatch), count(TableCover::Conflict),
          count(TableCover::Outside), count(TableCover::Copy), count(TableCover::NoTable));
+    if (!final) return;
+
+    std::lock_guard lk(gp_probe_mu);
+    for (const auto& [key, miss] : gp_probe_mismatches) {
+        logf("vk: page table coverage: program %016llx stage %d: %llu mismatched bindings, first at %#llx (%llu bytes)",
+             (unsigned long long)key.first, key.second, (unsigned long long)miss.count, (unsigned long long)miss.base,
+             (unsigned long long)miss.size);
+    }
+    if (gp_probe_unlisted)
+        logf("vk: page table coverage: %llu mismatched bindings in program stages beyond the first 32",
+             (unsigned long long)gp_probe_unlisted);
 }
 
 /// (longshot, RX_VK_GP_TABLE: vk_memory.cpp memory_table_cover) a storage buffer bound to a stage that reads global memory through the
@@ -5234,7 +5263,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // pointer table's, a wide binding's): not copied back, but a GPU write hazard for the readback refresh of a later
                 // recording in the submission (vk_memory.cpp memory_rb_refresh)
                 if (b && d.is_written && (bare || wide_n)) memory_note_gpu_write(base, n);
-                if (b) gp_table_probe(st, base, n, b, cur && b.buffer == cur->stream);
+                if (b) gp_table_probe(p.key, st, base, n, b, cur && b.buffer == cur->stream);
                 if (b) gp_table_cover(p.key, st, base, n, b);   // (as bound at last, the smaller retry's and the wide one's)
                 {   // (EvilOOT) the wanted programs' storage descriptors in order, once: descriptor n = the IR's "#n"
                     static std::mutex lm;
