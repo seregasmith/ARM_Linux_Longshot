@@ -1548,8 +1548,9 @@ VkDeviceAddress buffer_address(VkBuffer buffer);
 /// as every change of the table). Then a stage that reads global memory through the table alone reads what the storage buffer
 /// search read. A binding found right is remembered with the generation it was found at: next time only the 64 KB pieces of
 /// its range written since are looked at again, page by page
-TableCover memory_table_cover(uint64_t gpu, uint64_t n, uint64_t address) {
-    if (!guest_pages) return TableCover::Outside;
+TableCover memory_table_cover(uint64_t gpu, uint64_t n, uint64_t address, bool check_only) {
+    if (!guest_pages) return check_only ? TableCover::NoTable : TableCover::Outside;
+    if (check_only && !address) return TableCover::Copy;
     n = std::max<uint64_t>(n, 1);
     struct Seen { uint64_t gpu, n, address; uint32_t generation; TableCover how; };
     static thread_local Seen seen[4096]{};
@@ -1603,6 +1604,8 @@ TableCover memory_table_cover(uint64_t gpu, uint64_t n, uint64_t address) {
         m = {gpu, n, address, now, TableCover::Held};
         return TableCover::Held;
     }
+    // The coverage log observes the bindings without changing what the shaders read.
+    if (check_only) return c.conflicts ? TableCover::Conflict : TableCover::Mismatch;
     {
         std::lock_guard lk(pools_mu);
         // (only a pool's memory or its mirror's: a binding served from a copy in the recording's stream (RX_VK_ASYNC_IMPORT) is

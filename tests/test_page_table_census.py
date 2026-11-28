@@ -22,6 +22,7 @@ that no bound buffer holds reads 0, and whether the game has such pools was neve
   read in place or through mirrors made and given back, virtual pages mapped and moved, storage buffers bound a submission at a
   time and covered as memory_table_cover covers them: every byte of every binding is found through the table at the binding's
   own memory;
+- the read-only coverage check reports a mismatch or queued conflict without replacing the table entry;
 - memory_sync refreshes the census with the pool table it is about to take, and mkwvk_close_asked logs the summary.
 
 No Vulkan, GPU or game. python -I -B tests/test_page_table_census.py [--cxx clang++] [--source <tree>]
@@ -51,8 +52,10 @@ def block(text, marker):
 
 FIXTURE = r"""
 #include "page_table_census.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <vector>
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); std::exit(1); } } while (0)
 using namespace mkwvk;
@@ -61,7 +64,9 @@ constexpr uint64_t KB = 1ull << 10, MB = 1ull << 20, GB = 1ull << 30;
 void out(const std::vector<std::string>& lines) {
     for (const std::string& line : lines) std::printf("LOG %s\n", line.c_str());
 }
+// READ_ONLY_COVER_FIXTURE
 int main() {
+    check_read_only_cover();
     for (const PageWindow& w : kPageWindows)
         std::printf("WINDOW %llu %llu %llu\n", (unsigned long long)w.base, (unsigned long long)w.bytes, (unsigned long long)w.first);
     std::printf("ENTRIES %llu\n", (unsigned long long)kPageTableEntries);
@@ -316,6 +321,9 @@ def source_checks(vk, fails):
         fails.append("vk_draw.cpp gp_table_cover: not by page_table_cover_wanted, or not through memory_table_cover")
     if "if (b) gp_table_cover(p.key, st, base, n, b);" not in draw or draw.index("if (b) gp_table_cover(") < draw.index("if (b && wide_n) {"):
         fails.append("vk_draw.cpp: the cover is not on the binding as finally made (after the smaller retry and the wide one)")
+    probe = block(draw, "void gp_table_probe(")
+    if "memory_table_cover(base, n, address, /*check_only=*/true)" not in probe:
+        fails.append("vk_draw.cpp gp_table_probe: the probe must use the read-only check")
     sync = block(memory, "void memory_sync(")
     refresh, swap = sync.find("page_census.refresh(next)"), sync.find("guest_pools.swap(next);")
     if refresh < 0 or swap < 0 or refresh > swap or "page_census_mu" not in sync:
@@ -327,6 +335,49 @@ def source_checks(vk, fails):
     if 'page_table_census_log("close");' not in close:
         fails.append("vk_main.cpp mkwvk_close_asked: the census's summary is not logged at close")
     return shaders
+
+
+def read_only_cover_fixture(vk):
+    cover_type = block((vk / "vk_internal.h").read_text(encoding="utf-8"), "enum class TableCover")
+    cover = block((vk / "vk_memory.cpp").read_text(encoding="utf-8"), "TableCover memory_table_cover(")
+    return cover_type + ";" + r"""
+uint64_t* guest_pages = nullptr;
+using TableRun = PageTableRun;
+std::vector<TableRun> table_pending;
+std::vector<std::vector<TableRun>> table_flushed;
+std::mutex table_flushed_mu, pools_mu;
+std::atomic<uint32_t> table_generation{1}, table_changed_16m[kPageTableEntries / 4096]{},
+                      table_changed_64k[kPageTableEntries / 16]{};
+struct Pool { uint64_t lo, address, mirror; };
+constexpr uint64_t probe_gpu = 64 * GB, probe_address = 0x800000;
+const Pool probe_pool{probe_gpu, probe_address, 0};
+const Pool* pool_of(uint64_t, uint64_t) { return &probe_pool; }
+struct Host { uint64_t gpu_guest(uint64_t gpu) { return gpu; } } probe_host, *host = &probe_host;
+uint64_t buffer_address(uint64_t address) { return address; }
+unsigned table_writes = 0;
+void guest_pages_set(uint64_t lo, uint64_t, uint64_t address) {
+    table_writes++;
+    guest_pages[page_table_index(lo)] = address;
+}
+""" + cover + r"""
+void check_read_only_cover() {
+    CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::NoTable);
+    std::vector<uint64_t> entries(kPageTableEntries);
+    guest_pages = entries.data();
+    CHECK(memory_table_cover(probe_gpu, 4, 0, true) == TableCover::Copy);
+    CHECK(memory_table_cover(128 * GB, 4, probe_address, true) == TableCover::Outside);
+    CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::Mismatch);
+    CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::Mismatch);
+    table_flushed = {{{0, 1, probe_address + 4 * KB}}};
+    CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::Conflict);
+    CHECK(entries.front() == 0 && table_writes == 0);
+    table_flushed.clear();
+    CHECK(memory_table_cover(probe_gpu, 4, probe_address, false) == TableCover::Written);
+    CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::Held);
+    CHECK(entries.front() == probe_address && table_writes == 1);
+    guest_pages = nullptr;
+}
+"""
 
 
 def main():
@@ -342,7 +393,7 @@ def main():
         shaders = source_checks(vk, fails)
         with tempfile.TemporaryDirectory(prefix="page-table-census-") as tmp:
             src, exe = Path(tmp) / "fixture.cpp", Path(tmp) / ("fixture" + (".exe" if os.name == "nt" else ""))
-            src.write_text(FIXTURE, encoding="utf-8")
+            src.write_text(FIXTURE.replace("// READ_ONLY_COVER_FIXTURE", read_only_cover_fixture(vk)), encoding="utf-8")
             r = subprocess.run([a.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(vk), str(src), "-o", str(exe)],
                                capture_output=True, text=True, timeout=180)
             if r.returncode:

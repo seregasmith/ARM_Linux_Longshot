@@ -642,6 +642,7 @@ SW(RX_VK_OCC_LOG, diag, bool, "off", "Logs occlusion query statistics about ever
 SW(RX_VK_OCC_QUERIES, kill, int, "on (1) where the device can reset queries from the CPU", "=0 turns real occlusion queries off (every report reads 4096); =2 also counts runs with colour draws.")
 SW(RX_VK_OUTPUT_PREVIEW_TEST, diag, string, "off", "Exercise the output preview fallback with reservation, allocation, or no-frame.")
 SW(RX_VK_PACE, player, bool, "the Frame pacing row", "Turns frame pacing on or off for one run, over the Frame pacing row.")
+SW(RX_VK_PAGE_TABLE_COVER, diag, bool, "off", "Checks on the CPU if guest page table entries match storage buffer bindings. Logs counts during play and at close. Uses the existing shader cache.")
 SW(RX_VK_PART_FIRST, tune, int, "32 draws and dispatches", "The fewest draws and dispatches before a submission's first part ends, at the next place the game has ended its render pass (0: as RX_VK_PART_MIN).")
 SW(RX_VK_PART_MAX, tune, int, "512 draws and dispatches", "The most draws and dispatches in a submission's part: it ends there even inside a render pass.")
 SW(RX_VK_PART_MIN, tune, int, "120 draws and dispatches", "The fewest draws and dispatches before a submission's part ends, at the next place the game has ended its render pass.")

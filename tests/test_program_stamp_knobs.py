@@ -45,8 +45,9 @@ def main():
     prefixes = re.findall(r'"([A-Z0-9_]+)"', loop[:loop.index("add(*e")])
     if "EDEN_" not in prefixes:
         raise SystemExit("translator_stamp: the list of prefixes was not found")
-    if any("LONGSHOT_REPLAY_MESH_CONV".startswith(p) for p in prefixes):
-        raise SystemExit("translator_stamp hashes the indirect mesh replay mode, which changes no translated shader")
+    for name in ("LONGSHOT_REPLAY_MESH_CONV", "RX_VK_PAGE_TABLE_COVER"):
+        if any(name.startswith(p) for p in prefixes):
+            raise SystemExit(f"translator_stamp hashes {name}, which changes no translated shader")
 
     names = {}
     for path in sorted((args.source / "gpu" / "vk" / "eden" / "shader_recompiler").rglob("*")):

@@ -347,6 +347,36 @@ VkDescriptorBufferInfo miss_binding(uint64_t prog) {
     }
     return {miss_buf, (VkDeviceSize)it->second * kMissSlice, kMissSlice};
 }
+uint64_t bound_device_address(const BufferRef& b) {
+    VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    da.buffer = b.buffer;
+    const VkDeviceAddress at = vkGetBufferDeviceAddress(dev.device, &da);
+    return at ? at + b.offset : 0;
+}
+
+bool gp_table_probe_on() {
+    static const bool on = env_on("RX_VK_PAGE_TABLE_COVER");
+    return on && dev.facts.buffer_device_address;
+}
+
+std::atomic<uint64_t> gp_probe_count[(size_t)TableCover::Count]{};
+void gp_table_probe(const Stage& st, uint64_t base, uint64_t n, const BufferRef& b, bool stream) {
+    if (!gp_table_probe_on() || !st.info.uses_global_memory || st.info.uses_render_area) return;
+    const uint64_t address = stream ? 0 : bound_device_address(b);
+    const TableCover result = memory_table_cover(base, n, address, /*check_only=*/true);
+    gp_probe_count[(size_t)result].fetch_add(1, std::memory_order_relaxed);
+}
+
+void gp_table_probe_log(bool final) {
+    const auto count = [](TableCover c) {
+        return (unsigned long long)gp_probe_count[(size_t)c].load(std::memory_order_relaxed);
+    };
+    logf("vk: page table coverage%s: storage buffer bindings: %llu match, %llu different mapping, "
+         "%llu conflict with a queued write, %llu outside table, %llu no device address, %llu before table initialization",
+         final ? " (close)" : "", count(TableCover::Held), count(TableCover::Mismatch), count(TableCover::Conflict),
+         count(TableCover::Outside), count(TableCover::Copy), count(TableCover::NoTable));
+}
+
 /// (longshot, RX_VK_GP_TABLE: vk_memory.cpp memory_table_cover) a storage buffer bound to a stage that reads global memory through the
 /// guest page table alone must have its memory in the table, or a load the storage buffer search found there reads otherwise. The
 /// table follows the pools by itself: a pool's pages give its memory from its import, its mirror's from the moment the mirror is
@@ -365,10 +395,7 @@ void gp_table_cover(uint64_t prog, const Stage& st, uint64_t base, uint64_t n, c
     if (!page_table_cover_wanted(base, every)) return;
     if (!Shader::Backend::SPIRV::graphics_table_loads || !st.info.uses_global_memory || st.info.uses_render_area) return;
     // (what the binding reads: its buffer's device address, the pool's or its mirror's; 0 for one without, a copy)
-    VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
-    da.buffer = b.buffer;
-    const VkDeviceAddress at = vkGetBufferDeviceAddress(dev.device, &da);
-    const uint64_t address = at ? at + b.offset : 0;
+    const uint64_t address = bound_device_address(b);
     const TableCover c = memory_table_cover(base, n, address);
     gp_cover_count[(int)c].fetch_add(1, std::memory_order_relaxed);
     if (c == TableCover::Held || (c == TableCover::Written && base >= (1ull << 40))) return;   // (written: a virtual pool's, as meant)
@@ -397,11 +424,13 @@ void gp_table_check_log(bool final) {
         const char* e = getenv("RX_VK_GP_TABLE");
         return e ? atoi(e) : 0;
     }();
-    if (!Shader::Backend::SPIRV::graphics_table_loads) return;
+    if (!Shader::Backend::SPIRV::graphics_table_loads && !gp_table_probe_on()) return;
     static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     const auto now = std::chrono::steady_clock::now();
     if (!final && now < next) return;
     next = now + std::chrono::seconds(30);
+    if (gp_table_probe_on()) gp_table_probe_log(final);
+    if (!Shader::Backend::SPIRV::graphics_table_loads) return;
     uint64_t c[5];
     for (int i = 0; i < 5; i++) c[i] = gp_cover_count[i].load(std::memory_order_relaxed);
     static uint64_t told_bad = 0;
@@ -5205,6 +5234,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // pointer table's, a wide binding's): not copied back, but a GPU write hazard for the readback refresh of a later
                 // recording in the submission (vk_memory.cpp memory_rb_refresh)
                 if (b && d.is_written && (bare || wide_n)) memory_note_gpu_write(base, n);
+                if (b) gp_table_probe(st, base, n, b, cur && b.buffer == cur->stream);
                 if (b) gp_table_cover(p.key, st, base, n, b);   // (as bound at last, the smaller retry's and the wide one's)
                 {   // (EvilOOT) the wanted programs' storage descriptors in order, once: descriptor n = the IR's "#n"
                     static std::mutex lm;
