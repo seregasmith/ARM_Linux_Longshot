@@ -157,6 +157,8 @@ def main():
         draw = (src / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
         (tmp / "mesh_conv_real.inc").write_text(
             block(draw, "bool mesh_indirect_convert(VkCommandBuffer cmd, const DrawArgs& d) {") + "\n" +
+            block(draw, "bool mesh_conv_batching() {") + "\n" +
+            block(draw, "void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n) {") + "\n" +
             block(draw, "bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {") + "\n",
             encoding="utf-8")
         real_exe = tmp / ("mesh_conv_real.exe" if os.name == "nt" else "mesh_conv_real")
@@ -169,7 +171,7 @@ def main():
         r = subprocess.run([str(real_exe)], capture_output=True, text=True, timeout=120, creationflags=flags)
         if r.returncode:
             print(r.stdout + r.stderr)
-            fail("the fallback did not copy, publish and dispatch the converted arguments")
+            fail("the fallback did not copy and dispatch the converted arguments with the expected batching")
         (tmp / "mesh_conv_pass_ops.inc").write_text("#define PASS_OPS " + " ".join(pass_ops.split()) + "\n"
                                                      "#define REPLAY_OPS(pass_ops) " + make_ops + "\n", encoding="utf-8")
         exe = tmp / ("mesh_conv.exe" if os.name == "nt" else "mesh_conv")

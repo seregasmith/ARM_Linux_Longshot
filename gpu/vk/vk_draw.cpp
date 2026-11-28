@@ -8372,7 +8372,7 @@ bool mesh_indirect_convert(VkCommandBuffer cmd, const DrawArgs& d) {
     // returned here when the device had no mesh shaders, which is where the fallback runs: every RADV GPU by default (the Steam
     // Deck: Automatic is the compute path there, and dev.mesh_shader false), cards without mesh shaders, RX_VK_MESH_SHADERS=compute.
     // There every GPU-culled mesh draw was left out: no grass, ferns, falling leaves or fireflies, and leaf cards whose depth was
-    // drawn without their colour. No batch there (mesh_conv_batching): each converts here, one by one, as mode 1 does
+    // drawn without their colour. Turnip's compute path can also take a converted slot from the batch.
     if (mode >= 2 && mesh_ring_filled.load(std::memory_order_acquire)) {   // (converted at the barrier before it: mesh_conv_batch)
         if (const mesh_conv::Entry* e = mesh_batch.take(cmd, d.op)) {
             if (mesh_conv::still_holds(mesh_ring_pos.load(std::memory_order_relaxed), e->start, kMeshRing)) {
@@ -8438,8 +8438,10 @@ void mesh_conv_begin_recording() {
     mesh_batch.clear();
 }
 } // namespace
-/// (vk_replay.cpp) RX_VK_MESH_CONV=2 on a GPU with mesh shaders: the replay scans after each barrier of the game's
-bool mesh_conv_batching() { return mesh_mode >= 2 && dev.mesh_shader && !mesh_args_rewrite(); }
+/// (vk_replay.cpp) RX_VK_MESH_CONV=2 batches the copies for native mesh draws and Turnip's compute fallback.
+bool mesh_conv_batching() {
+    return mesh_mode >= 2 && (dev.mesh_shader || dev.driver_id == VK_DRIVER_ID_MESA_TURNIP) && !mesh_args_rewrite();
+}
 /// this recording's RX_VK_MESH_CONV (the recording thread's)
 int mesh_conv_mode() { return mesh_mode; }
 /// (vk_replay.cpp, right after a barrier of the game's: the pass ended, a full barrier recorded) The indirect mesh draws up to

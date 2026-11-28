@@ -1,10 +1,11 @@
-// The real conversion and fallback_record, cut from vk_draw.cpp by test_mesh_conv.py.
+// The real conversion, batching and fallback_record, cut from vk_draw.cpp by test_mesh_conv.py.
 // Vulkan, allocation and pipeline setup are stand-ins; copies and indirect dispatches are observed.
 #include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <vector>
 #include "gpu/vk/mesh_conv.h"
 
@@ -41,17 +42,22 @@ constexpr uint64_t WARP_COUNTER_BYTES = 4;
 bool MeshFallbackCounters() { return false; }
 uint64_t MeshFallbackRecordsBytes() { return 128; }
 }
-struct { bool mesh_shader = false; } dev;
+constexpr int VK_DRIVER_ID_MESA_TURNIP = 18;
+struct { bool mesh_shader = false; int driver_id = 0; } dev;
 constexpr uint64_t kMeshRing = 4ull << 20;
 VkBuffer mesh_ring = 2, mesh_conv_buf = 0, fallback_draw_records = 0;
+std::mutex mesh_ring_mu;
+uint64_t mesh_ring_at = 48;
 uint64_t mesh_conv_off = 0, fallback_indirect_input = 0, fallback_payload_address = 0, fallback_records_address = 0;
 int mesh_mode = 2;
 std::atomic<bool> mesh_ring_filled{true};
 std::atomic<uint64_t> mesh_ring_pos{0};
 mesh_conv::Batch mesh_batch;
-enum { kMcOne, kMcBatched, kMcStale, kMcFallback, kMcNoMesh, kMcCount };
+enum { kMcOne, kMcBatched, kMcBatches, kMcBatchItems, kMcDropped, kMcStale, kMcFallback, kMcCount };
 std::atomic<int64_t> st_mc[kMcCount];
-bool mesh_args_rewrite() { return false; }
+bool mesh_ring_make() { return false; }
+bool rewrite_args = false;
+bool mesh_args_rewrite() { return rewrite_args; }
 uint32_t mesh_count_word() { return 0; }
 BufferRef gpu_buffer_bind(uint64_t, uint64_t, bool) { return {1, 16}; }
 bool mesh_ring_slot(uint32_t, uint64_t* off, uint64_t* start) { *off = 48; *start = 48; return true; }
@@ -66,7 +72,9 @@ void vkCmdFillBuffer(VkCommandBuffer, VkBuffer, uint64_t, uint64_t, uint32_t) {}
 std::vector<VkBufferCopy> copies;
 VkBuffer copy_src = 0, copy_dst = 0, dispatch_buf = 0;
 uint64_t dispatch_off = 0;
+uint32_t copy_calls = 0;
 void vkCmdCopyBuffer(VkCommandBuffer, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy* regions) {
+    ++copy_calls;
     copy_src = src; copy_dst = dst; copies.assign(regions, regions + n);
 }
 void vkCmdDispatchIndirect(VkCommandBuffer, VkBuffer b, uint64_t off) { dispatch_buf = b; dispatch_off = off; }
@@ -100,4 +108,33 @@ int main() {
     assert(mesh_conv_buf == mesh_ring && mesh_conv_off == 48);
     assert(fallback_record(cmd, p, d));
     assert(dispatch_buf == mesh_ring && dispatch_off == 48);
+
+    assert(!mesh_conv_batching());
+    dev.driver_id = VK_DRIVER_ID_MESA_TURNIP;
+    mesh_mode = 1;
+    assert(!mesh_conv_batching());
+    mesh_mode = 2;
+    assert(mesh_conv_batching());
+    rewrite_args = true;
+    assert(!mesh_conv_batching());
+    rewrite_args = false;
+
+    DrawArgs next;
+    d.op = &d;
+    next.op = &next;
+    const mesh_conv::Item items[] = {{d.op, d.indirect, d.max, d.stride}, {next.op, next.indirect, next.max, next.stride}};
+    const uint32_t copies_before_batch = copy_calls;
+    mesh_conv_batch(cmd, items, 2);
+    assert(copy_calls == copies_before_batch + 2);
+    assert(st_mc[kMcBatches] == 1 && st_mc[kMcBatchItems] == 2);
+
+    uint64_t offset = 48;
+    for (const DrawArgs* draw : {&d, &next}) {
+        assert(mesh_indirect_convert(cmd, *draw));
+        assert(mesh_conv_buf == mesh_ring && mesh_conv_off == offset);
+        assert(fallback_record(cmd, p, *draw));
+        assert(dispatch_buf == mesh_ring && dispatch_off == offset);
+        offset += mesh_conv::slot_bytes(draw->max);
+    }
+    assert(copy_calls == copies_before_batch + 2 && st_mc[kMcBatched] == 2);
 }
