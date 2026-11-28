@@ -6,6 +6,9 @@ run does not fall back to the player's switches. A switch already in the environ
 the file's line for it. HOS_CONTROL_PEER_SID, which lets another account into the control bridge's pipe, is refused from
 the player's file and still read from the environment.
 
+RX_VK_MESH_CONV reaches replay with the requested value. The original name is removed from the process environment
+so the shader cache stamp does not pick it up through its RX_VK_MESH prefix.
+
 python -I -B tests/test_env_file.py [--cc gcc]
 """
 import argparse
@@ -14,7 +17,7 @@ import tempfile
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import block   # noqa: E402
+from srccut import between   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,7 +27,7 @@ def main():
     p.add_argument("--cc", default="gcc")
     a = p.parse_args()
     main_c = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
-    fn = block(main_c, "static int env_line_allowed(") + "\n" + block(main_c, "static void load_longshot_env(void) {")
+    fn = between(main_c, "static int env_line_allowed(", "/* Switches this build no longer reads")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -32,7 +35,7 @@ def main():
         game.mkdir()
         # (the player's file sets the game's switches only: not the system's variables, HOS_ENV_FILE or paths)
         (game / "longshot_env.txt").write_text(
-            "HOS_T_BESIDE=1\nHOS_T_SHARED=beside\nHOS_FILE_LOG=1\n"
+            "HOS_T_BESIDE=1\nHOS_T_SHARED=beside\nHOS_FILE_LOG=1\nRX_VK_MESH_CONV=1\nRX_VK_MESH_NOCULL=1\n"
             "VK_ADD_LAYER_PATH=/x\nLD_PRELOAD=/x.so\nPATH=C:\\x\nSDL_DYNAMIC_API=/x.so\n"
             "HOS_ENV_FILE=other.txt\nHOS_SAMPLE_FILE=/home/x/.bashrc\nRX_VK_DUMP_DIR=C:\\Users\\x\nRX_VK_SKIP_CODE=2c56,ab\n"
             "RX_VK_DLSS_DIR=/opt/ngx\nHOS_T_HOME=~\nSDL_VULKAN_LIBRARY=x.dll\nSDL_VIDEO_EGL_DRIVER=x.so\n"
@@ -73,12 +76,24 @@ static int is(const char *name, const char *want) {
 }
 static void clear(void) { unsetenv("HOS_T_NOTE"); unsetenv("HOS_T_TAB"); unsetenv("HOS_T_HASH"); unsetenv("HOS_T_ONLY"); unsetenv("HOS_T_BESIDE"); unsetenv("HOS_T_OTHER"); unsetenv("HOS_T_SHARED"); unsetenv("VK_T_LAYER"); }
 int main(int argc, char **argv) {
-    (void)argc;
+    if (argc == 2) {
+        /* Start with a fresh environment so the file has never set this name in the process. */
+        unsetenv("HOS_ENV_FILE");
+        if (*argv[1]) setenv("HOS_ENV_FILE", argv[1], 1);
+        setenv("RX_VK_MESH_CONV", "2", 1);
+        load_longshot_env();
+        CHECK(is("RX_VK_MESH_CONV", NULL) && is("LONGSHOT_REPLAY_MESH_CONV", "2"));
+        return 0;
+    }
     unsetenv("HOS_ENV_FILE");                      /* out of the box: the file beside the game */
     unsetenv("HOS_FILE_LOG");
+    unsetenv("RX_VK_MESH_CONV");
+    unsetenv("LONGSHOT_REPLAY_MESH_CONV");
     load_longshot_env();
     CHECK(is("HOS_T_BESIDE", "1") && is("HOS_T_SHARED", "beside") && is("HOS_T_OTHER", NULL));
     CHECK(is("HOS_FILE_LOG", "1"));
+    CHECK(is("RX_VK_MESH_CONV", NULL) && is("LONGSHOT_REPLAY_MESH_CONV", "1"));
+    CHECK(is("RX_VK_MESH_NOCULL", "1"));
     CHECK(is("VK_ADD_LAYER_PATH", NULL) && is("SDL_DYNAMIC_API", NULL) && is("HOS_ENV_FILE", NULL));
     CHECK(is("HOS_SAMPLE_FILE", NULL) && is("RX_VK_DUMP_DIR", NULL) && is("HOS_T_HOME", NULL));
     CHECK(is("HOS_AUDIO_DUMP", NULL) && is("RX_VK_HANG_DUMP", NULL) && is("RX_VK_SHOTS", NULL));
@@ -140,6 +155,8 @@ int main(int argc, char **argv) {
                        check=True)
         before = (game / "longshot_env.txt").read_text(encoding="utf-8")
         subprocess.run([str(out), str(tmp / "test_env.txt"), str(tmp / "missing.txt"), str(tmp / "precedence.txt")], check=True)
+        subprocess.run([str(out), ""], check=True)
+        subprocess.run([str(out), str(tmp / "missing.txt")], check=True)
         if (game / "longshot_env.txt").read_text(encoding="utf-8") != before:
             raise SystemExit("the player's longshot_env.txt was changed")
 

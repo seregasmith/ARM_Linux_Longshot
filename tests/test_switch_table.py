@@ -114,6 +114,9 @@ int main() {
     int strangers = -1;
     auto lines = run({"PATH=/usr/bin", "LONGSHOT_NOT_THE_GAMES=1", "RXVK=1", "HOSTNAME=pc"}, &strangers);
     need(lines.size() == 1 && lines[0] == "vk: switches set: none" && strangers == 0, "nothing set");
+    lines = run({"LONGSHOT_REPLAY_MESH_CONV=1"}, &strangers);
+    need(lines.size() == 1 && lines[0] == "vk: switches set (1): RX_VK_MESH_CONV=1 (kill)" && strangers == 0,
+         "the mesh replay mode is reported under the switch name");
     const std::string first = rows[0].name, kind = kind_name(rows[0].kind);
     const std::string a = first + "=1", b = "RX_VK_NO_SUCH_SWITCH=1", c = first + "=" + std::string(60, 'x');
     lines = run({"PATH=/usr/bin", a.c_str(), b.c_str()}, &strangers);

@@ -97,7 +97,8 @@ template <class Log> int report(const char* const* env, Log log) {
     for (const char* const* e = env; e && *e; e++) {
         const char* eq = std::strchr(*e, '=');
         if (!eq || !listed_family(*e, (size_t)(eq - *e))) continue;
-        const std::string name(*e, (size_t)(eq - *e));
+        std::string name(*e, (size_t)(eq - *e));
+        if (name == "LONGSHOT_REPLAY_MESH_CONV") name = "RX_VK_MESH_CONV";   // report the switch the player set
         if (const Row* r = find(name.c_str())) {
             std::string value(eq + 1);
             if (value.find_first_of("/\\") != std::string::npos) value = "<a path>";   // (a log is shared: no folder names)

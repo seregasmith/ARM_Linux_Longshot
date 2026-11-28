@@ -677,7 +677,7 @@ static int env_line_allowed(const char *name, const char *value) {
     const int drive = ((value[0] | 0x20) >= 'a' && (value[0] | 0x20) <= 'z' && value[1] == ':');
     return !strpbrk(value, "/\\") && !drive && value[0] != '~' && strcmp(value, ".") && strcmp(value, "..");
 }
-static void load_longshot_env(void) {
+static void read_longshot_env(void) {
     char path[HOS_PATH_CAP + 32];
     const char *other = getenv("HOS_ENV_FILE");
     if (other && *other) {
@@ -736,6 +736,20 @@ static void load_longshot_env(void) {
 #endif
     }
     fclose(f);
+}
+
+static void load_longshot_env(void) {
+    read_longshot_env();
+
+    /* This replay setting does not change shader code. Pass it to the renderer under a name outside the shader
+       cache stamp's RX_VK_MESH prefix, after the usual environment and file precedence has been applied. */
+    const char *mesh_conv = getenv("RX_VK_MESH_CONV");
+    if (!mesh_conv) return;
+#ifdef _WIN32
+    if (!_putenv_s("LONGSHOT_REPLAY_MESH_CONV", mesh_conv)) _putenv_s("RX_VK_MESH_CONV", "");
+#else
+    if (!setenv("LONGSHOT_REPLAY_MESH_CONV", mesh_conv, 1)) unsetenv("RX_VK_MESH_CONV");
+#endif
 }
 
 /* Switches this build no longer reads, still set (in the environment or longshot_env.txt, as older issues told players):

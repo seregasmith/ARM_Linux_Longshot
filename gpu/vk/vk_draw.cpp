@@ -8431,7 +8431,7 @@ void mesh_batch_drop() {
     mesh_batch.clear();
 }
 void mesh_conv_begin_recording() {
-    static const int env = std::clamp(env_int("RX_VK_MESH_CONV", 2), 0, 2);
+    static const int env = std::clamp(env_int("LONGSHOT_REPLAY_MESH_CONV", 2), 0, 2);
     // (HOS_AB=RX_VK_MESH_CONV=<v>: each recording converts one way whole)
     const int v = host && host->ab_value ? host->ab_value("RX_VK_MESH_CONV", env) : env;
     mesh_mode = std::clamp(v, 0, 2);
