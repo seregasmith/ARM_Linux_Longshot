@@ -8,6 +8,8 @@ an anonymous FIFO drained into Steam's console-linux.txt, a sink the player cann
 player controls: the game writes its own log anyway, keyed on Steam's own environment markers — the case the
 steam-pipe and shell-pipe runs check here (#1259).
 
+HOS_FILE_LOG forces the game log for a play run with external stderr. The shader preparation step keeps its pipe.
+
 The code is cut out of hos_main.c and run with stubs for the Windows calls it makes. The log's path is made unopenable
 by a file named logs where the folder would be, which no user, root included, can open a file under; the fixture checks
 that before it runs the code. A second run with a real logs/ folder checks that the log is opened there at all.
@@ -34,6 +36,7 @@ FIXTURE = r'''#include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "longshot_env.h"
 #define MAX_PATH 4096
 #define HOS_PATH_CAP MAX_PATH
 typedef unsigned long DWORD;
@@ -71,9 +74,11 @@ int main(int real_argc, char **real_argv) {
     const char *mode = real_argv[2];
     const int unopenable = !strcmp(mode, "unopenable");
     const int steampipe = !strcmp(mode, "steam-pipe");
-    const int shellpipe = !strcmp(mode, "shell-pipe");
+    const int forced = !strcmp(mode, "forced-pipe");
+    const int shellpipe = forced || !strcmp(mode, "shell-pipe");
     const int steamtty = !strcmp(mode, "steam-tty");
-    const int steamprep = !strcmp(mode, "steam-prepare");
+    const int forcedprep = !strcmp(mode, "forced-prepare");
+    const int steamprep = forcedprep || !strcmp(mode, "steam-prepare");
     if (steamprep) argc = 2;   /* (the builder's command line: this run carries --prepare-shaders) */
     char log[MAX_PATH];
     snprintf(log, sizeof log, "%s", game_exe);
@@ -99,6 +104,8 @@ int main(int real_argc, char **real_argv) {
             why = "stdin is /dev/null"; CHECK(nul0 >= 0 && dup2(nul0, 0) == 0 && close(nul0) == 0);
         }
         if (steampipe || steamtty || steamprep) setenv("SteamGameId", "14308674106319437824", 1);   /* (a real non-Steam tile id from the Deck) */
+        if (forced || forcedprep) setenv("HOS_FILE_LOG", "1", 1);
+        else if (shellpipe) setenv("HOS_FILE_LOG", "0", 1);
     } else {
         const int null = open("/dev/null", O_WRONLY);   /* (stderr as a desktop launcher leaves it) */
         why = "set up";
@@ -122,13 +129,15 @@ int main(int real_argc, char **real_argv) {
         FILE *f = fopen(log, "r");
         char line[64] = "";
         struct stat st;
-        if (steampipe) {
-            why = "Steam's log pipe is not an stderr the player can see: the game must write its own log anyway";
+        if (steampipe || forced) {
+            why = forced ? "HOS_FILE_LOG=1 writes into logs/ when the launcher supplies a pipe"
+                         : "Steam's log pipe is not an stderr the player can see: the game must write its own log anyway";
             CHECK(f && fgets(line, sizeof line, f) && !strcmp(line, "the line after\n"));
             fclose(f);
             why = "and stderr is the log now, so the crash record's readlink of fd/2 finds the file";
             CHECK(fstat(2, &st) == 0 && S_ISREG(st.st_mode));
-            printf("PASS: a Steam gaming-mode log pipe still gets the game's own longshot_log.txt\n");
+            printf("PASS: %s\n", forced ? "HOS_FILE_LOG=1 saves the game log even with a pipe"
+                                         : "a Steam gaming-mode log pipe still gets the game's own longshot_log.txt");
         } else {
             why = (shellpipe ? "a pipe the player chose (game | tee) is an external stderr: no file, stderr still the pipe"
                              : steamtty ? "Steam's markers in a developer's own terminal session (stdin a tty): stream, no surprise file"
@@ -137,6 +146,7 @@ int main(int real_argc, char **real_argv) {
             CHECK(fstat(2, &st) == 0 && S_ISFIFO(st.st_mode));
             printf("PASS: %s\n", shellpipe ? "a shell-piped stderr is left exactly as the player made it"
                                            : steamtty ? "a Steam-marked terminal session keeps its live stream and writes no file"
+                                           : forcedprep ? "HOS_FILE_LOG=1 preserves the builder's shader preparation pipe"
                                                       : "a Steam-marked --prepare-shaders build step keeps its pipe: the builder still reads its stderr");
         }
     } else {
@@ -163,11 +173,13 @@ def main():
         src = tmp / "fixture.c"
         src.write_text(FIXTURE.replace("{body}", text[start:end]), encoding="utf-8")
         exe = tmp / "fixture"
-        subprocess.run([a.cc, "-std=c11", "-D_XOPEN_SOURCE=700", "-Wall", "-Werror", str(src), "-o", str(exe)],
+        subprocess.run([a.cc, "-std=c11", "-D_XOPEN_SOURCE=700", "-Wall", "-Werror", "-I", str(ROOT / "gpu/vk/compat"),
+                        str(src), "-o", str(exe)],
                        check=True)
         failed = 0
-        base_env = {k: v for k, v in os.environ.items() if k not in ("SteamGameId", "SteamAppId")}   # (a dev machine with Steam open: the fixture sets the marker per case itself)
-        for case in ("openable", "unopenable", "steam-pipe", "shell-pipe", "steam-tty", "steam-prepare"):
+        base_env = {k: v for k, v in os.environ.items() if k not in ("SteamGameId", "SteamAppId", "HOS_FILE_LOG")}
+        for case in ("openable", "unopenable", "steam-pipe", "shell-pipe", "steam-tty", "steam-prepare", "forced-pipe",
+                     "forced-prepare"):
             game = tmp / case
             game.mkdir()
             if case != "unopenable":

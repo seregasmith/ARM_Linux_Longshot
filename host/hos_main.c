@@ -1040,7 +1040,7 @@ static int game_main(int argc, char **argv) {
            the programs it starts /dev/null there (measured), while a developer's own terminal session has a tty and
            keeps its live stream even with Steam's markers in the environment. A player's `game | tee` carries neither
            marker; a terminal stderr streams; a redirect to a real file (DISK) is honored as it was) */
-        if (err_kind == FILE_TYPE_UNKNOWN
+        if ((!prepare_only && env_on("HOS_FILE_LOG")) || err_kind == FILE_TYPE_UNKNOWN
 #ifndef _WIN32
             || (!prepare_only && err_kind == FILE_TYPE_PIPE &&
                 (getenv("SteamGameId") || getenv("SteamAppId")) && !isatty(STDIN_FILENO))
