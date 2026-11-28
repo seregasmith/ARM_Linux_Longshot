@@ -667,14 +667,36 @@ void wmma16_init() {
     logf("vk: native matrix multiplies on (WMMA 16x16x16 through workgroup tiles, %s, %s)",
          mma_wmma16_fused ? "fused" : "unfused", mma_wmma16_fast ? "fast K=16" : "exact K=8");
 }
-/// (longshot, mma_layout.h graphics_table_loads) 1 by default, RX_VK_GP_TABLE's 0, 1 or 2 over it (anything else 0); 0 where the
-/// table cannot hold the pools: the guest's memory not imported, or no device addresses (tests/test_mesh_fallback_pages.py)
-int table_loads_wanted(const char* env, bool host_import, bool device_addresses) {
-    int v = env ? std::atoi(env) : 1;
-    if (v != 1 && v != 2) v = 0;
-    return host_import && device_addresses ? v : 0;
+/// Turnip's placed buffers have device addresses. Use comparison mode on explicit request to check their coverage first.
+int table_loads_wanted(const char* env, bool host_import, bool device_addresses, bool placed_comparison) {
+    const int mode = env ? std::atoi(env) : 1;
+    if (!device_addresses || (mode != 1 && mode != 2)) return 0;
+    if (host_import) return mode;
+    return placed_comparison && mode == 2 ? 2 : 0;
 }
 } // namespace
+
+void page_table_loads_init() {
+    const char* e = std::getenv("RX_VK_GP_TABLE");
+    const bool turnip_placements = dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && memory_uses_placements();
+    // Level 1 keeps a storage buffer miss from reading the new table as a fallback. The comparison still tests the table on hits.
+    const char* pointer_test = std::getenv("RX_VK_GP_TEST");
+    const bool table_fallback_off = pointer_test && std::atoi(pointer_test) == 1;
+    const bool can_compare_placements = turnip_placements && table_fallback_off;
+    const int mode = table_loads_wanted(e, dev.external_memory_host, dev.facts.buffer_device_address, can_compare_placements);
+    Shader::Backend::SPIRV::graphics_table_loads = mode;
+    if (mode == 1)
+        logf("vk: vertex, fragment, compute, task and mesh stages' global loads read the guest page table alone (RX_VK_GP_TABLE=0: "
+             "they search the storage buffers)");
+    else if (mode == 2)
+        logf("vk: vertex, fragment, compute, task and mesh stages' global loads checked against the guest page table (RX_VK_GP_TABLE=2)%s",
+             turnip_placements ? "; Turnip placed memory" : "");
+    else if (turnip_placements && dev.facts.buffer_device_address && e && std::atoi(e) == 2)
+        logf("vk: Turnip placed memory: RX_VK_GP_TABLE=2 needs RX_VK_GP_TEST=1 to preserve storage buffer misses");
+    else if (table_loads_wanted(e, true, true, false))
+        logf("vk: global loads search the storage buffers: the guest page table needs device addresses and host memory import "
+             "(or Turnip placed memory in RX_VK_GP_TABLE=2)");
+}
 
 void coopmat_init() {
     // (amd-fix) NaN guard on float colour outputs (mma_layout.h frag_nan_guard), on every card since v2.0.6 as NX2navi's patch 0027
@@ -691,20 +713,6 @@ void coopmat_init() {
     Shader::Backend::SPIRV::global_table_loop = table_loop_wanted(dev.driver_id, dev.features.shaderStorageBufferArrayDynamicIndexing,
                                                                   std::getenv("RX_VK_GM_LOOP"));
     if (Shader::Backend::SPIRV::global_table_loop) logf("vk: storage buffer tables searched in loops (RX_VK_GM_LOOP=0: written out)");
-    {   // (mma_layout.h graphics_table_loads: on where the table can hold the pools, the guest's memory imported with device addresses;
-        // elsewhere it stays empty and every load through it would read 0)
-        const char* e = std::getenv("RX_VK_GP_TABLE");
-        const int v = table_loads_wanted(e, dev.external_memory_host, dev.facts.buffer_device_address);
-        if (!v && table_loads_wanted(e, true, true))
-            logf("vk: global loads search the storage buffers: the guest page table needs host memory import and buffer device "
-                 "addresses (RX_VK_GP_TABLE not taken)");
-        Shader::Backend::SPIRV::graphics_table_loads = v;
-    }
-    if (Shader::Backend::SPIRV::graphics_table_loads == 1)
-        logf("vk: vertex, fragment, compute, task and mesh stages' global loads read the guest page table alone (RX_VK_GP_TABLE=0: "
-             "they search the storage buffers)");
-    else if (Shader::Backend::SPIRV::graphics_table_loads == 2)
-        logf("vk: vertex, fragment, compute, task and mesh stages' global loads checked against the guest page table (RX_VK_GP_TABLE=2)");
     Shader::Backend::SPIRV::mesh_fallback_pages = mesh_pages_wanted(dev.driver_id, std::getenv("RX_VK_MESH_PAGES"));
     if (Shader::Backend::SPIRV::mesh_fallback_pages)
         logf("vk: the mesh fallback's global loads read the guest page table (RX_VK_MESH_PAGES=0: they search the storage buffers)");

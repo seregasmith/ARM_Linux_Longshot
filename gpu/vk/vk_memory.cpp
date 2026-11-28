@@ -1737,6 +1737,14 @@ uint64_t memory_guest_pages() {
     return guest_pages_address;
 }
 
+bool memory_uses_placements() {
+#ifdef __linux__
+    return placed_on.load(std::memory_order_acquire);
+#else
+    return false;
+#endif
+}
+
 bool memory_init() {
 #ifdef __linux__
     ram_census_start();   // (RX_VK_LOG_RAM)

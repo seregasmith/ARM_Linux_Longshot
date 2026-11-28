@@ -8284,6 +8284,7 @@ bool replay_start() {
     menu_init();
     if (opts.reshade) reshade::select(opts.reshade);
     if (!memory_init() || !vma_init(instance_proc())) return false;
+    page_table_loads_init();
     {   // (longshot) the guest page table made now, before a shader is translated: the stages that read global memory through it
         // alone (mma_layout.h graphics_table_loads, mesh_fallback_pages) would read address 0 without it, so without one they
         // search the storage buffers instead

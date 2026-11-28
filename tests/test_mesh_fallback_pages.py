@@ -7,6 +7,7 @@ cache's stamp, that only the fallback's task and mesh stages take the table, and
 writes: the same two windows, the same page numbering, 0 where a page is not mapped. And RX_VK_GP_TABLE, which sends the vertex,
 fragment, compute and native task and mesh stages' loads through the same table: its rule, its stamp bits and the stages it reaches
 (tests/global_load_16_ir.cpp emits and inspects its modules).
+Turnip with placed guest memory can opt into mode 2 with RX_VK_GP_TEST=1 to preserve the result of storage buffer misses.
 """
 import argparse
 from pathlib import Path
@@ -172,16 +173,33 @@ def table_loads(cxx):
     hold the pools; its value in the stamp's flags on bits of its own; and which stages take it"""
     coopmat = (ROOT / "gpu/vk/vk_coopmat.cpp").read_text(encoding="utf-8")
     fn = block(coopmat, "int table_loads_wanted(")
-    if "table_loads_wanted(e, dev.external_memory_host, dev.facts.buffer_device_address)" not in block(coopmat, "void coopmat_init("):
-        raise SystemExit("coopmat_init does not set graphics_table_loads from table_loads_wanted with the device's import and addresses")
-    cases = [  # RX_VK_GP_TABLE, host memory import, device addresses, wanted
-        (None, True, True, 1, "unset"), ("0", True, True, 0, "=0"), ("1", True, True, 1, "=1"), ("2", True, True, 2, "=2"),
-        ("3", True, True, 0, "=3"), ("off", True, True, 0, "=off"), (None, False, True, 0, "no host memory import"),
-        (None, True, False, 0, "no device addresses"), ("2", False, True, 0, "=2, no host memory import"),
+    init = block(coopmat, "void page_table_loads_init()")
+    for needed in ("dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && memory_uses_placements()",
+                   'std::getenv("RX_VK_GP_TEST")', "pointer_test && std::atoi(pointer_test) == 1",
+                   "can_compare_placements = turnip_placements && table_fallback_off",
+                   "table_loads_wanted(e, dev.external_memory_host, dev.facts.buffer_device_address, can_compare_placements)"):
+        if needed not in init:
+            raise SystemExit(f"page_table_loads_init lacks the Turnip comparison guard: {needed}")
+    replay = (ROOT / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
+    start = block(replay, "bool replay_start()")
+    if not start.index("memory_init()") < start.index("page_table_loads_init();") < start.index("memory_guest_pages()"):
+        raise SystemExit("replay_start must select the mode after memory_init and before making the page table")
+    cases = [  # RX_VK_GP_TABLE, host memory import, device addresses, Turnip placements with RX_VK_GP_TEST=1, wanted
+        (None, True, True, False, 1, "unset"), ("0", True, True, False, 0, "=0"),
+        ("1", True, True, False, 1, "=1"), ("2", True, True, False, 2, "=2"),
+        ("3", True, True, False, 0, "=3"), ("off", True, True, False, 0, "=off"),
+        (None, False, True, False, 0, "no host memory import"),
+        (None, True, False, False, 0, "no device addresses"), ("2", False, True, False, 0, "=2, no host memory import"),
+        (None, False, True, True, 0, "Turnip placements, unset"),
+        ("0", False, True, True, 0, "Turnip placements, =0"),
+        ("1", False, True, True, 0, "Turnip placements, =1"),
+        ("2", False, True, True, 2, "Turnip placements, =2"),
+        ("2", False, False, True, 0, "Turnip placements, =2, no device addresses"),
     ]
     checks = "\n".join(
-        f'    if (table_loads_wanted({"nullptr" if e is None else chr(34) + e + chr(34)}, {str(h).lower()}, {str(d).lower()}) != {w}) '
-        f'{{ std::puts("FAIL: RX_VK_GP_TABLE {name}"); return 1; }}' for e, h, d, w, name in cases)
+        f'    if (table_loads_wanted({"nullptr" if e is None else chr(34) + e + chr(34)}, {str(h).lower()}, '
+        f'{str(d).lower()}, {str(p).lower()}) != {w}) '
+        f'{{ std::puts("FAIL: RX_VK_GP_TABLE {name}"); return 1; }}' for e, h, d, p, w, name in cases)
     source = "#include <cstdio>\n#include <cstdlib>\n" + fn + "\nint main() {\n" + checks + "\n    return 0;\n}\n"
     with tempfile.TemporaryDirectory(prefix="table-loads-") as folder:
         folder = Path(folder)

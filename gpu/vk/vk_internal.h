@@ -282,6 +282,7 @@ struct BufferRef {
     }
 };
 bool memory_init();                                   // vk_memory.cpp
+bool memory_uses_placements();
 /// (vk_memory.cpp memory_table_cover, RX_VK_GP_TABLE) a storage buffer's pages in the guest page table: they already gave its memory,
 /// were made to, were made to over another binding's this submission, or cannot be: outside the table's windows (or no address),
 /// or the binding reads a copy rather than a pool's memory or its mirror's
@@ -343,6 +344,7 @@ void checkpoints_report();
 /// VK_AMD_buffer_marker's buffer, for RX_VK_CHECKPOINTS on a device without the NV checkpoints (vk_draw.cpp)
 void buffer_markers_init();
 void coopmat_init();   // vk_coopmat.cpp (once the device is made)
+void page_table_loads_init();   // vk_coopmat.cpp (after memory_init chooses how guest pools reach the GPU)
 /// A marker of another kind of GPU work (m: mirror sync, b: write-back, u: texture upload, g: GPU unswizzle; key: its
 /// pool or texture), RX_VK_CHECKPOINTS
 void checkpoint_mark(VkCommandBuffer cmd, uint64_t key, char kind);
