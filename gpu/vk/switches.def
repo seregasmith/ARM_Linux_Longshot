@@ -393,6 +393,7 @@ SW(RX_VK_DLSS_PREWARM, kill, bool, "on: DLSS's or DLAA's feature, the chain's im
 SW(RX_VK_DLSS_PRE_BLOOM, player, bool, "the Graphics tab's DLAA before the bloom row (off: NVIDIA DLAA runs after the game's bloom and tone map)", "=1 runs DLAA on the scene's linear colour before the game's bloom and tone map, =0 after them, over the DLAA before the bloom row for this run.")
 SW(RX_VK_DLSS_TRACE, diag, int, "0: off", "Every <n> frames, logs one frame's draws into scene-sized targets for the temporal upscaler's motion.")
 SW(RX_VK_DMABUF_PIECE_MB, tune, int, "udmabuf's size limit from /sys (64 MB unless raised)", "Caps each dma-buf piece of a pool at n MB, to try the sparse multi-piece path with the kernel limit raised.")
+SW(RX_VK_DRAW_COMPARE, diag, string, "unset: no comparison", "Comma-separated 16-digit graphics program keys. The first matching draw starts a 15-second warm-up, then 30 seconds each with draws present, omitted, and restored.")
 SW(RX_VK_DRAW_STATS, diag, string, "unset: no statistics", "Names a folder: one measured frame's per-draw statistics and the wanted programs' descriptors and buffers are written there.")
 SW(RX_VK_DRAW_STATS_PROGS, diag, string, "no programs dumped", "A list of hex program keys whose uniform and storage buffers are dumped in hex with the frame statistics.")
 SW(RX_VK_DRIVER_FAULTS, kill, enum, "1: programs the driver faulted on are left out, this run and later ones", "0 asks the driver again for programs it faulted on; 2 builds one program at a time on every driver (unset, only with AMD's Windows driver).")

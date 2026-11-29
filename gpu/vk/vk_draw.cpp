@@ -11,6 +11,7 @@
 #include <iterator>
 #include <tuple>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <memory>
 #include <cstdio>
@@ -761,6 +762,64 @@ bool stats_prog_wanted(uint64_t key) {
     return std::find(want.begin(), want.end(), key) != want.end();
 }
 bool stats_frame_now();   // (below: the frame being measured is the current one)
+
+enum class DrawComparePhase { Waiting, Warmup, Baseline, Omit, Restored, Done };
+
+DrawComparePhase draw_compare_phase(std::chrono::seconds elapsed) {
+    using namespace std::chrono_literals;
+    if (elapsed < 15s) return DrawComparePhase::Warmup;
+    if (elapsed < 45s) return DrawComparePhase::Baseline;
+    if (elapsed < 75s) return DrawComparePhase::Omit;
+    if (elapsed < 105s) return DrawComparePhase::Restored;
+    return DrawComparePhase::Done;
+}
+
+std::vector<uint64_t> draw_compare_keys(const char* text) {
+    std::vector<uint64_t> keys;
+    if (!text || !*text) return keys;
+    for (const char* p = text;;) {
+        const char* comma = std::strchr(p, ',');
+        const char* end = comma ? comma : p + std::strlen(p);
+        uint64_t key = 0;
+        const auto parsed = std::from_chars(p, end, key, 16);
+        if (end - p != 16 || parsed.ec != std::errc{} || parsed.ptr != end) return {};
+        keys.push_back(key);
+        if (!comma) break;
+        p = comma + 1;
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return keys;
+}
+
+// Run the same draw omission test as RX_VK_SKIP_FILE without needing to edit a file during play.
+bool skip_compare(uint64_t key) {
+    static const auto keys = [] {
+        const char* value = getenv("RX_VK_DRAW_COMPARE");
+        auto parsed = draw_compare_keys(value);
+        if (value && *value && parsed.empty())
+            logf("vk: draw comparison: expected comma-separated 16-digit program keys");
+        return parsed;
+    }();
+    static std::atomic<bool> done{false};
+    if (keys.empty() || done.load(std::memory_order_relaxed) || !std::binary_search(keys.begin(), keys.end(), key)) return false;
+
+    static std::mutex mu;
+    static DrawComparePhase phase = DrawComparePhase::Waiting;
+    static std::chrono::steady_clock::time_point start;
+    std::lock_guard lk(mu);
+    const auto now = std::chrono::steady_clock::now();
+    if (phase == DrawComparePhase::Waiting) start = now;
+    const auto next = draw_compare_phase(std::chrono::duration_cast<std::chrono::seconds>(now - start));
+    if (phase != next) {
+        static constexpr const char* names[] = {"waiting", "warm-up", "baseline", "omit draws", "draws restored", "done"};
+        logf("vk: draw comparison: %s (%zu selected programs)", names[(int)next], keys.size());
+        phase = next;
+        if (phase == DrawComparePhase::Done) done.store(true, std::memory_order_relaxed);
+    }
+    return phase == DrawComparePhase::Omit;
+}
+
 /// (EvilOOT) RX_VK_SKIP_FILE=<file>: the draws of the programs listed in it (hex keys, comma or newline separated) left out,
 /// the file read again whenever it changes (checked every 300 ms): a bisection in one run, from the scene being looked at
 bool skip_live(uint64_t key) {
@@ -9544,6 +9603,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (pipeline_ram_heavy_n.load(std::memory_order_relaxed)) pipeline_ram_used(cp->key, "draw");   // (RX_VK_LOG_PIPELINE_RAM)
     if (cp->key == 0x1a7482c0ec9991eaULL) world_drawn_at.store(presents_now, std::memory_order_relaxed);
     if (cp->key == 0x02ff9920c2571cc2ULL) wheel_drawn_at.store(presents_now, std::memory_order_relaxed);
+    if (skip_compare(cp->key)) return;
     if (skip_live(cp->key)) return;   // (EvilOOT, RX_VK_SKIP_FILE)
     {   // (longshot, RX_VK_SKIP_PROG=<key prefix,...>: draws too, their native code keys logged once; =-: none)
         // (OoT's 53509044401d78d2, by default only while its targets have no view: 128 draws, once while an area loads, that render
