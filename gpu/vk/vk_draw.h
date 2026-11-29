@@ -43,6 +43,9 @@ struct Item;   // (mesh_conv.h)
 
 namespace mkwvk {
 
+struct Program;
+struct FallbackPair;
+
 struct DrawArgs {
     int prim = 0;
     bool indexed = false;
@@ -61,7 +64,22 @@ struct DrawArgs {
     uint32_t occ_query = 0;
     // (longshot) its op in the stream (a mesh draw's: RX_VK_MESH_CONV=2 finds its arguments converted at the barrier before it)
     const void* op = nullptr;
+    FallbackPair* next_fallback = nullptr;
+    const FallbackPair* prepared_fallback = nullptr;
 };
+
+/// A look-ahead draw in the same NVN command stream. Its query is assigned when replay reaches its packet.
+struct FallbackPair {
+    NvnState state;
+    DrawArgs next;
+    const Program* program = nullptr;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkBuffer records = VK_NULL_HANDLE;
+    uint64_t records_address = 0, payload_address = 0, indirect_input = 0;
+};
+
+bool fallback_pairing_on();
+void fallback_pair_report(double frames);
 
 /// A recording starts (its slot's descriptor pool and upload stream are reset); value: the timeline value it signals
 void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value);

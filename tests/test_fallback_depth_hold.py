@@ -71,7 +71,7 @@ int main() {
 
 STEPS = [  # draw(): hold depth, then hold colour only for a failed record whose compute build is still running
     "if (fallback_role == FallbackRole::DepthOnly && fallback_list_held(d.indirect)) SKIP_HERE();",
-    "if (p.fallback && d.mesh && !fallback_record(cmd, p, d)) {",
+    "if (p.fallback && d.mesh && !prepared_fallback && !fallback_record(cmd, p, d)) {",
     "if (fallback_role == FallbackRole::Colour && p.compute_state.load(std::memory_order_acquire) == 1)",
     "fallback_list_hold(d.indirect, true);",
     "if (fallback_role == FallbackRole::Colour) fallback_list_hold(d.indirect, false);",
@@ -84,7 +84,10 @@ def main():
     cxx = parser.parse_args().cxx
     src = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
     draw = src.index("void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {")
-    helpers = src[src.index("static bool writes_memory"):draw]
+    start = src.index("static bool writes_memory")
+    pairing = src.index("// The first draw can update its attachments.", start)
+    storage = src.index("static std::mutex fallback_held_mu;", pairing)
+    helpers = src[start:pairing] + src[storage:draw]
     at = draw
     for step in STEPS:
         at = src.index(step, at)   # (ValueError: missing, or out of order)

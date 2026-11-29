@@ -34,8 +34,10 @@ def main():
     handles = block(source, "bool handles_unchanged(")
     bufs = block(source, "bool buf_unchanged(")
     before(source, "case NOP_BIND_TEX:", "case NOP_STENCIL:", "handles_unchanged(", "s.bind_gen++")
-    before(source, "case NOP_BIND_UBO:", "case NOP_BIND_TEX:", "buf_unchanged(", "s.bind_gen++")
-    before(source, "case NOP_BIND_BUFS:", "case NOP_BIND_UBO:", "buf_unchanged(", "s.bind_gen++")
+    before(source, "void replay_buffer_bind(", "DrawArgs mesh_draw_args(", "buf_unchanged(", "s.bind_gen++")
+    for start, end in (("case NOP_BIND_BUFS:", "case NOP_BIND_UBO:"), ("case NOP_BIND_UBO:", "case NOP_BIND_TEX:")):
+        if "replay_buffer_bind(" not in source[source.index(start):source.index(end)]:
+            raise SystemExit(start + " does not share the captured buffer binding logic")
     before(source, "case NOP_BIND_PROGRAM:", "case NOP_BIND_STATE:", "std::memcmp(&s.prog", "s.bind_gen++")
     fixture = f'''#include <cstdint>
 #include <cstdio>

@@ -8772,8 +8772,14 @@ struct FallbackBuffers {
     bool warp_counters_cleared = false;   // (mma_layout.h mesh_fallback_shared_warp: its counters past the records, at zero once)
 };
 // (grown pairs stay: a command buffer recorded before the growth may still read them)
-TLS_OBJECT(fallback_buffers, std::vector<FallbackBuffers>)
+TLS_OBJECT(fallback_primary_buffers, std::vector<FallbackBuffers>)
+TLS_OBJECT(fallback_secondary_buffers, std::vector<FallbackBuffers>)
+thread_local bool fallback_use_secondary = false;
+auto& fallback_buffers() {
+    return fallback_use_secondary ? fallback_secondary_buffers() : fallback_primary_buffers();
+}
 thread_local VkBuffer fallback_draw_records = VK_NULL_HANDLE;   // (the last fallback_record's: its header is the draw's command)
+std::atomic<uint64_t> fallback_pairs_prepared{0}, fallback_pairs_merged{0};
 
 uint32_t fallback_task_groups(const Program& p) {
     return Shader::Backend::SPIRV::MESH_FALLBACK_CAPACITY / std::max(1u, p.fallback_task_threads);
@@ -9206,6 +9212,19 @@ bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {
 }
 } // namespace
 
+bool fallback_pairing_on() {
+    static const bool on = dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && env_on("RX_VK_BATCH_FALLBACK");
+    return on;
+}
+
+void fallback_pair_report(double frames) {
+    if (!fallback_pairing_on()) return;
+    const uint64_t prepared = fallback_pairs_prepared.exchange(0, std::memory_order_relaxed);
+    const uint64_t merged = fallback_pairs_merged.exchange(0, std::memory_order_relaxed);
+    logf("vk: a frame: mesh fallback pairs (RX_VK_BATCH_FALLBACK): %.1f prepared, %.1f drawn in the same pass",
+         prepared / frames, merged / frames);
+}
+
 void bind_index(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
     const uint64_t b = (uint64_t)(uintptr_t)buffer;
     CmdBound& cb = bound();
@@ -9612,6 +9631,70 @@ static FallbackRole fallback_role_of(const Program& p, const NvnState& s, const 
     if (wm) return FallbackRole::Colour;
     return at.depth && s.ds.dw ? FallbackRole::DepthOnly : FallbackRole::None;
 }
+
+// The first draw can update its attachments. A second compute stage that uses only buffers
+// cannot observe those writes. A guest shader write would make moving the dispatch unsafe.
+static bool fallback_pair_safe(const Program& p) {
+    if (writes_memory(p)) return false;
+    return std::none_of(p.stages.begin(), p.stages.end(), [](const Stage& st) {
+        const auto& info = st.info;
+        return !info.texture_descriptors.empty() || !info.image_descriptors.empty() ||
+               !info.texture_buffer_descriptors.empty() || !info.image_buffer_descriptors.empty();
+    });
+}
+
+static bool fallback_list_held(uint64_t list);
+
+static void prepare_fallback_pair(VkCommandBuffer cmd, Program& p, const NvnState& s, const Targets& at,
+                                  const uint8_t types[8], FallbackPair& pair) {
+    static thread_local bool allocation_failed = false;
+    if (allocation_failed || at.has_block_images || dump_on() || probe_on() || !fallback_pair_safe(p) ||
+        (p.fallback_task && !pair.next.indirect && pair.next.groups[0] > (int)fallback_task_groups(p))) return;
+    if (program_for(pair.state, ProgramKind::Mesh, types) != &p) return;
+    if (fallback_role_of(p, pair.state, at, pair.next) == FallbackRole::DepthOnly && fallback_list_held(pair.next.indirect))
+        return;
+
+    fallback_use_secondary = true;
+    FallbackBuffers* buffers = nullptr;
+    allocation_failed = !fallback_buffers_of(p, buffers);
+    if (allocation_failed || (pair.next.indirect && !mesh_indirect_convert(cmd, pair.next))) {
+        fallback_use_secondary = false;
+        return;
+    }
+
+    const uint64_t records_address = fallback_records_address, payload_address = fallback_payload_address;
+    const uint64_t indirect_input = fallback_indirect_input;
+    const VkBuffer records = fallback_draw_records;
+    const bool changed = pair.state.bind_gen != s.bind_gen;
+    if (changed) {
+        // The saved writer owns the vectors to which its VkWriteDescriptorSet entries point.
+        static thread_local DescWriter second_writer;
+        std::swap(dw(), second_writer);
+        const bool fp_on = desc_fp_on, fp_dummy = desc_fp_dummy;
+        const uint64_t samp = desc_samp_seen, destroy = desc_destroy_seen;
+        auto fp = std::move(desc_fp());
+        ub_prog_key = p.key;
+        build_descriptors(pair.state, p);
+        ub_prog_key = 0;
+        const bool ok = fallback_record(cmd, p, pair.next);
+        std::swap(dw(), second_writer);
+        desc_fp() = std::move(fp);
+        desc_fp_on = fp_on, desc_fp_dummy = fp_dummy, desc_samp_seen = samp, desc_destroy_seen = destroy;
+        if (ok) pair.program = &p;
+    } else if (fallback_record(cmd, p, pair.next)) {
+        pair.program = &p;
+    }
+    fallback_use_secondary = false;
+    if (pair.program) {
+        pair.cmd = cmd, pair.records = fallback_draw_records;
+        pair.records_address = fallback_records_address, pair.payload_address = fallback_payload_address;
+        pair.indirect_input = fallback_indirect_input;
+        fallback_pairs_prepared.fetch_add(1, std::memory_order_relaxed);
+    }
+    fallback_draw_records = records;
+    fallback_records_address = records_address, fallback_payload_address = payload_address;
+    fallback_indirect_input = indirect_input;
+}
 static std::mutex fallback_held_mu;
 // Indirect-argument address -> frame its colour draw was last left out; an address is assumed to stay with one list for the hold.
 static std::unordered_map<uint64_t, uint64_t> fallback_held;
@@ -9640,7 +9723,10 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     PROF_HOT(PROF_DRAW);
     FINE_N(FC_DRAWS, 1);
     stats_tick();
-    mesh_indirect_convert(cmd, d);   // (EvilOOT: before the pass opens; sets mesh_conv_buf for the mesh draw below)
+    const FallbackPair* prepared_fallback = d.prepared_fallback;
+    if (prepared_fallback && (prepared_fallback->cmd != cmd || prepared_fallback->state.bind_gen != s.bind_gen))
+        prepared_fallback = nullptr;
+    if (!prepared_fallback) mesh_indirect_convert(cmd, d);   // (sets mesh_conv_buf before the pass opens)
     VkPrimitiveTopology topo = kMeshDrawTopology;
     if (!d.mesh && !topology(d.prim, topo)) {
         static int logged[32];
@@ -9826,11 +9912,17 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (exposure_log_on() && cp) exposure_note(s, *cp);
     if (cp->failed) SKIP_HERE();
     Program& p = const_cast<Program&>(*cp);
+    if (prepared_fallback && prepared_fallback->program != &p) {
+        prepared_fallback = nullptr;
+        mesh_indirect_convert(cmd, d);
+    }
     if (p.fallback_task && !d.indirect) {
         const int batch_size = (int)fallback_task_groups(p);
         if (!batch_size) SKIP_HERE();
         if (d.groups[0] > batch_size) {
             DrawArgs batch = d;
+            batch.next_fallback = nullptr;
+            batch.prepared_fallback = nullptr;
             // (longshot) one draw of the game's in several: one query cannot be begun in each (and a count of the last batch
             // alone could be 0 while an earlier one drew). Not counted: its report stays "visible"
             if (batch.occ_pool) OccGuard(cmd, batch).drop(kOccTaskBatches), batch.occ_pool = VK_NULL_HANDLE;
@@ -10087,12 +10179,19 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (mesh_batch.live() && writes_memory(p)) mesh_batch_drop();
     const FallbackRole fallback_role = p.fallback && d.mesh ? fallback_role_of(p, s, at, d) : FallbackRole::None;
     if (fallback_role == FallbackRole::DepthOnly && fallback_list_held(d.indirect)) SKIP_HERE();
-    if (p.fallback && d.mesh && !fallback_record(cmd, p, d)) {
+    if (p.fallback && d.mesh && !prepared_fallback && !fallback_record(cmd, p, d)) {
         if (fallback_role == FallbackRole::Colour && p.compute_state.load(std::memory_order_acquire) == 1)
             fallback_list_hold(d.indirect, true);
         SKIP_HERE();
     }
     if (fallback_role == FallbackRole::Colour) fallback_list_hold(d.indirect, false);
+    if (p.fallback && d.mesh && d.next_fallback) prepare_fallback_pair(cmd, p, s, at, types, *d.next_fallback);
+    if (prepared_fallback) {
+        fallback_draw_records = prepared_fallback->records;
+        fallback_records_address = prepared_fallback->records_address;
+        fallback_payload_address = prepared_fallback->payload_address;
+        fallback_indirect_input = prepared_fallback->indirect_input;
+    }
     {
         FINE_SCOPE(FT_HAZARD);
         // A shader that writes memory could use a second binding of the colour image.
@@ -10216,6 +10315,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         if (p.fallback) {   // (longshot: the generated vertex stage reads the records; one vertex a corner)
             occ.issue();
             vkCmdDrawIndirect(cmd, fallback_draw_records, 0, 1, sizeof(VkDrawIndirectCommand));   // (its count: the records taken)
+            if (prepared_fallback && ps.draws) fallback_pairs_merged.fetch_add(1, std::memory_order_relaxed);
             ps.has_fallback_draw = true;
             st_mesh++;
             st_draws++, ps.draws++;

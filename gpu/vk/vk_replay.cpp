@@ -1688,6 +1688,67 @@ bool buf_unchanged(int32_t stage, int32_t index, uint64_t addr, uint64_t size, i
     return stage == nstage && index == nindex && addr == naddr && size == nsize;
 }
 
+void replay_buffer_bind(NvnState& s, const nvn_p_bind_buf& b, bool ssbo) {
+    if (b.stage < 0 || b.stage >= kNvnStages || b.index < 0 || b.index >= 16) return;
+    nvn_p_bind_buf& u = (ssbo ? s.ssbo : s.ubo)[b.stage][b.index];
+    if (!buf_unchanged(u.stage, u.index, u.addr, u.size, b.stage, b.index, b.addr, b.size)) {
+        s.bind_gen++;
+        if (ssbo) s.ssbo_gen[b.stage] = s.bind_gen;
+    }
+    u = b;
+}
+
+DrawArgs mesh_draw_args(const nvn_p_draw_mesh& d, const uint8_t* op) {
+    DrawArgs args;
+    args.mesh = true;
+    args.groups[0] = d.y;
+    if (d.kind == 0) args.first_task = d.x;
+    args.indirect = d.indirect, args.count_addr = d.count_addr, args.max = d.max, args.stride = d.stride;
+    args.op = op;
+    return args;
+}
+
+// Only captured buffer binds can change before the second draw. Every command that could
+// change attachments, write memory, or observe GPU work ends the search.
+bool find_next_fallback(const NvnState& state, const uint8_t* next, const uint8_t* end, FallbackPair& pair) {
+    pair.program = nullptr;
+    pair.state = state;
+    for (int i = 0; i < 48; i++) {
+        if (end && end - next < (ptrdiff_t)sizeof(nvn_op_hdr)) return false;
+        nvn_op_hdr h;
+        std::memcpy(&h, next, sizeof h);
+        if (h.size < sizeof h || (end && end - next < (ptrdiff_t)h.size)) return false;
+        const uint8_t* data = next + sizeof h;
+        const uint32_t bytes = h.size - sizeof h;
+        if (h.op == NOP_DRAW_MESH) {
+            if (bytes < sizeof(nvn_p_draw_mesh)) return false;
+            const auto d = payload<nvn_p_draw_mesh>(data, bytes);
+            if (d.count_addr || (d.kind != 0 && d.kind != 1)) return false;
+            pair.next = mesh_draw_args(d, next);
+            return true;
+        }
+        if (h.op == NOP_BIND_UBO || h.op == NOP_BIND_SSBO) {
+            if (bytes < sizeof(nvn_p_bind_buf)) return false;
+            replay_buffer_bind(pair.state, payload<nvn_p_bind_buf>(data, bytes), h.op == NOP_BIND_SSBO);
+        } else if (h.op == NOP_BIND_BUFS) {
+            constexpr size_t header = offsetof(nvn_p_bind_bufs, r);
+            if (bytes < header) return false;
+            const auto b = payload<nvn_p_bind_bufs>(data, bytes);
+            if (b.first < 0 || b.first >= 16 || b.n < 0 || b.n > 16 || bytes < header + b.n * sizeof(b.r[0])) return false;
+            for (int k = 0; k < b.n; k++)
+                replay_buffer_bind(pair.state, {b.stage, b.first + k, b.r[k].address, b.r[k].size}, b.ssbo != 0);
+        } else if (h.op == NOP_BIND_PROGRAM) {
+            if (bytes < sizeof(nvn_p_bind_program)) return false;
+            const auto b = payload<nvn_p_bind_program>(data, bytes);
+            if (!state.has_prog || !b.prog || std::memcmp(&state.prog, b.prog, sizeof state.prog) != 0) return false;
+        } else if (h.op != NOP_BEGIN && h.op != NOP_JUMP && h.op != NOP_CALL) {
+            return false;
+        }
+        next += h.size;
+    }
+    return false;
+}
+
 // (longshot) RX_VK_MESH_CONV=2: the scans after the game's barriers, by why each ended (mesh_conv.h Stop), and the ops that ended
 // them (kStopOp), for the log's line every 120 frames
 std::atomic<int64_t> st_mc_stops[mesh_conv::kStops];
@@ -1762,6 +1823,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
     float clear_value = 0;
     // (RX_VK_LOG_RB_WRITERS, RX_VK_READBACK_EARLY: each op said, as the writer of what it writes)
     static const bool rb_writers = rb_writers_on(), early = readback_early_on(), note_ops = rb_writers || early;
+    std::unique_ptr<FallbackPair> fallback_pair;
     for (;;) {
         if (p == end) return;
         nvn_op_hdr h;
@@ -2061,12 +2123,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
                         logf("vk: bind (many) %s stage %d index %d addr %#llx size %#llx", b.ssbo ? "ssbo" : "ubo", b.stage, index,
                              (unsigned long long)b.r[i].address, (unsigned long long)b.r[i].size);
                 }
-                nvn_p_bind_buf& u = (b.ssbo ? s.ssbo : s.ubo)[b.stage][index];
-                if (!buf_unchanged(u.stage, u.index, u.addr, u.size, b.stage, index, b.r[i].address, b.r[i].size)) {
-                    s.bind_gen++;
-                    if (b.ssbo) s.ssbo_gen[b.stage] = s.bind_gen;
-                }
-                u.stage = b.stage, u.index = index, u.addr = b.r[i].address, u.size = b.r[i].size;
+                replay_buffer_bind(s, {b.stage, index, b.r[i].address, b.r[i].size}, b.ssbo != 0);
             }
             break;
         }
@@ -2080,14 +2137,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
                     logf("vk: bind %s stage %d index %d addr %#llx size %#llx", h.op == NOP_BIND_UBO ? "ubo" : "ssbo", b.stage, b.index,
                          (unsigned long long)b.addr, (unsigned long long)b.size);
             }
-            if (b.stage >= 0 && b.stage < kNvnStages && b.index >= 0 && b.index < 16) {
-                nvn_p_bind_buf& u = (h.op == NOP_BIND_UBO ? s.ubo : s.ssbo)[b.stage][b.index];
-                if (!buf_unchanged(u.stage, u.index, u.addr, u.size, b.stage, b.index, b.addr, b.size)) {
-                    s.bind_gen++;
-                    if (h.op == NOP_BIND_SSBO) s.ssbo_gen[b.stage] = s.bind_gen;
-                }
-                u = b;
-            }
+            replay_buffer_bind(s, b, h.op == NOP_BIND_SSBO);
             break;
         }
         case NOP_BIND_TEX: case NOP_BIND_SAMP: case NOP_BIND_IMG: {
@@ -2298,17 +2348,18 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
             if (logged_mesh++ < 8)
                 logf("vk: mesh draw kind %d: %d %d %d, indirect %#llx count %#llx max %d stride %d", d.kind, d.x, d.y,
                      d.z, (unsigned long long)d.indirect, (unsigned long long)d.count_addr, d.max, d.stride);
-            DrawArgs da;
+            DrawArgs da = mesh_draw_args(d, p);
             occ_take(s, da);   // (longshot: RX_VK_OCC_QUERIES)
             if (s.render_enabled && !s.raster_discard) {
-                da.mesh = true;
-                // (DrawMeshTasks(first, count): the count of task workgroups, as Eden draws NVN2's mesh draws; a
-                // first task other than 0 has no Vulkan counterpart)
-                da.groups[0] = d.y, da.groups[1] = 1, da.groups[2] = 1;
-                if (d.kind == 0) da.first_task = d.x;   // (longshot: the task programs add it, vk_draw.cpp's mesh_args)
-                da.indirect = d.indirect, da.count_addr = d.count_addr, da.max = d.max, da.stride = d.stride;
-                da.op = p;   // (RX_VK_MESH_CONV=2: mesh_conv_at_barrier's scan named it by this)
+                if (fallback_pair && fallback_pair->program && fallback_pair->next.op == p) {
+                    da.prepared_fallback = fallback_pair.get();
+                } else if (fallback_pairing_on() && !dump_on() && !early_split_pending && !d.count_addr &&
+                           (d.kind == 0 || d.kind == 1)) {
+                    if (!fallback_pair) fallback_pair = std::make_unique<FallbackPair>();
+                    if (find_next_fallback(s, p + h.size, end, *fallback_pair)) da.next_fallback = fallback_pair.get();
+                }
                 draw(cmd, s, da);
+                if (da.prepared_fallback) fallback_pair->program = nullptr;
             }
             s.samples_passed += 16;
             break;
@@ -4894,6 +4945,7 @@ void log_frame_stats() {
         draw_skip_report(120.0);
         color_store_report(120.0);
         pass_break_report(120.0);
+        fallback_pair_report(120.0);
         {   // (longshot: the full barriers recorded and the ones left out as the second of two in a row, RX_VK_BARRIER_DEDUPE_OFF=1)
             static int64_t l_made, l_left;
             int64_t made = 0, left = 0;

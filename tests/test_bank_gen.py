@@ -40,8 +40,8 @@ def main():
         at = replay.index(marker)
         if field not in replay[at: at + 1400]:
             raise SystemExit(f"{marker} does not set {field}")
-    if replay.count("ssbo_gen[b.stage] = s.bind_gen") != 2:
-        raise SystemExit("a storage buffer bind does not set ssbo_gen (NOP_BIND_BUFS and NOP_BIND_SSBO)")
+    if "ssbo_gen[b.stage] = s.bind_gen" not in block(replay, "void replay_buffer_bind("):
+        raise SystemExit("the shared storage buffer bind does not set ssbo_gen")
     if "s->tex_gen[k] = gen_base, s->ssbo_gen[k] = gen_base" not in block(replay, "void use_queue_state("):
         raise SystemExit("another state's generations are not made afresh with bind_gen")
     for name in ("s.tex[", "s.samp[", "s.img[", "s.ssbo["):

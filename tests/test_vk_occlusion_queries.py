@@ -121,6 +121,8 @@ struct DrawArgs {
     uint32_t first_task = 0;
     VkQueryPool occ_pool = VK_NULL_HANDLE;
     uint32_t occ_query = 0;
+    void* next_fallback = nullptr;
+    const void* prepared_fallback = nullptr;
 };
 // the GPU: each query's count and whether it is done; the guest's memory: 8-byte words
 struct Q { uint64_t count = 0; bool avail = false; };

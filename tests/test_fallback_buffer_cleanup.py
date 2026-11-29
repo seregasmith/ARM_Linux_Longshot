@@ -46,8 +46,13 @@ def main():
     tls_start = source.index("struct TlsOwned {")
     tls_macro = source.index("#define TLS_OBJECT(", tls_start)
     tls_end = source.index("\n\n", tls_macro)
+    storage = "\n".join(line for line in source.splitlines() if line.startswith((
+        "TLS_OBJECT(fallback_buffers,", "TLS_OBJECT(fallback_primary_buffers,",
+        "TLS_OBJECT(fallback_secondary_buffers,", "thread_local bool fallback_use_secondary")))
+    if "auto& fallback_buffers() {" in source:
+        storage += "\n" + block(source, "auto& fallback_buffers() {")
     actual = "\n\n".join((source[tls_start:tls_end], block(source, "struct FallbackBuffers {", True),
-        next(line for line in source.splitlines() if line.startswith("TLS_OBJECT(fallback_buffers,")),
+        storage,
         block(source, "uint64_t fallback_buffer_address("), block(source, "bool fallback_buffers_of(")))
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     env = dict(os.environ)

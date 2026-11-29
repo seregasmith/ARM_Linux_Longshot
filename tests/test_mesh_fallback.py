@@ -175,7 +175,7 @@ def main():
             "push_constants(cmd, p, nullptr, d.first_task);" not in draw or \
             "LoadWord(ctx, BufferWordAt(ctx, base, ctx.Const(1U)))" not in isbe:
         raise SystemExit("a task draw loses its direct or GPU-provided starting workgroup")
-    if "if (p.fallback && d.mesh && !fallback_record(cmd, p, d)) {" not in draw:
+    if "if (p.fallback && d.mesh && !prepared_fallback && !fallback_record(cmd, p, d)) {" not in draw:
         raise SystemExit("the fallback dispatches do not run before the pass")
     if "vkCmdDrawIndirect(cmd, fallback_draw_records, 0, 1, sizeof(VkDrawIndirectCommand));" not in draw:
         raise SystemExit("the fallback is not drawn from the records' header as an indirect draw")
@@ -204,9 +204,11 @@ def main():
         raise SystemExit("the draw's instance count is not set to one")
     if "VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT" not in block(draw, "bool fallback_buffers_of(const Program& p, FallbackBuffers*& out) {"):
         raise SystemExit("the records buffer cannot be read as indirect arguments")
-    # (every fallback program a recording thread draws shares one pair of buffers: per-program pairs were ~2.2 GB of VRAM
-    # on an RX 5500M and the cause of the fallback's lock-up without enough of it)
-    if "TLS_OBJECT(fallback_buffers, std::vector<FallbackBuffers>)" not in draw:
+    # The primary and optional secondary allocations are shared by every program on a recording thread.
+    for pool in ("fallback_primary_buffers", "fallback_secondary_buffers"):
+        if f"TLS_OBJECT({pool}, std::vector<FallbackBuffers>)" not in draw:
+            raise SystemExit("the fallback must share " + pool + " across programs")
+    if "return fallback_use_secondary ? fallback_secondary_buffers() : fallback_primary_buffers();" not in draw:
         raise SystemExit("the fallback still makes a record and payload pair for every program")
     if "fallback_buffers()[&p]" in draw:
         raise SystemExit("the fallback buffers are still keyed by the program")

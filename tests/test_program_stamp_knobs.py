@@ -46,7 +46,7 @@ def main():
     if "EDEN_" not in prefixes:
         raise SystemExit("translator_stamp: the list of prefixes was not found")
     for name in ("LONGSHOT_REPLAY_MESH_CONV", "RX_VK_PAGE_TABLE_COVER", "RX_VK_DRAW_COMPARE", "RX_VK_GPU_CLOCK_LOG",
-                 "RX_VK_READ_ONLY_COLOR", "RX_VK_PASS_BREAK_LOG"):
+                 "RX_VK_READ_ONLY_COLOR", "RX_VK_PASS_BREAK_LOG", "RX_VK_BATCH_FALLBACK"):
         if any(name.startswith(p) for p in prefixes):
             raise SystemExit(f"translator_stamp hashes {name}, which changes no translated shader")
 

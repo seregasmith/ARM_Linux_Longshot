@@ -34,8 +34,13 @@ def cut(source):
     tls_macro = between(source, "#define TLS_OBJECT(", "\n\n")
     if tls_macro not in tls:
         tls += "\n" + tls_macro
+    storage = "\n".join(line for line in source.splitlines() if line.startswith((
+        "TLS_OBJECT(fallback_buffers,", "TLS_OBJECT(fallback_primary_buffers,",
+        "TLS_OBJECT(fallback_secondary_buffers,", "thread_local bool fallback_use_secondary")))
+    if "auto& fallback_buffers() {" in source:
+        storage += "\n" + block(source, "auto& fallback_buffers() {")
     return "\n\n".join((tls, block(source, "struct FallbackBuffers {") + ";",
-                        next(line for line in source.splitlines() if line.startswith("TLS_OBJECT(fallback_buffers,")),
+                        storage,
                         block(source, "uint64_t fallback_buffer_address("), block(source, "bool fallback_buffers_of("))) + "\n"
 
 
