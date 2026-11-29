@@ -2,12 +2,12 @@
 
 ## Result
 
-In the slow Market scene, Longshot reached **about 9.5 FPS** with all draws enabled and the restored shader cache. The median GPU time was **90.0 ms per frame**. The minimum goal is **20 FPS**, and the target is **30 FPS**. The minimum goal requires a GPU saving of at least **40 ms per frame**, with enough time left for the rest of the frame. [Settled gameplay log][queries-on]
+In the slow Market scene, the latest baseline reached **9.9 FPS** with all draws enabled and the restored shader cache. The median GPU time was **95.4 ms per frame**, compared with **90.0 ms** in the earlier occlusion test. The minimum goal is **20 FPS**, and the target is **30 FPS**. The latest baseline needs a GPU saving of at least **45 ms per frame** to reach the minimum goal. [Latest baseline][color-store-off] [Earlier baseline][queries-on]
 
 ```text
 GPU time per frame                     Each block is approximately 5 ms
 
-Slow scene        90.0 ms  ██████████████████
+Slow scene        95.4 ms  ███████████████████
 20 FPS budget     50.0 ms  ██████████
 30 FPS budget     33.3 ms  ███████
 ```
@@ -31,6 +31,7 @@ Slow scene        90.0 ms  █████████████████�
 | `2911_1830` | Increase `RX_VK_PART_MAX` from 512 to 2048 | 8.4–8.7 FPS in steady gameplay, with 96.9–99.7 ms of GPU time. The longest GPU submission rose from about 44 ms in the 512 run to about 82 ms. | The larger parts made the scene slower. Use 512 for this setup. [Split limit][split-limit] [512 baseline][restore] |
 | `2911_1850` | Restore the 512 split limit and log the GPU clock | 9.5 FPS and 90.0 ms of GPU time per frame at the median. All 75 clock samples in the five settled windows were at the reported 1050 MHz limit. Linux listed 1100 MHz as the highest available clock. | In an ideal estimate where GPU time falls in direct proportion to clock speed, the extra 50 MHz would save about 4 ms per frame. [Clock limit][clock-limit] [Gameplay samples][queries-on] |
 | `2911_1858` | Set `RX_VK_OCC_QUERIES=0` | At the same 1050 MHz clock, median FPS fell from 9.5 to 8.3. Draws rose from 2,831 to 3,181 per frame. GPU time rose from 90.0 to 100.7 ms. | The queries removed enough hidden draws to save 10.7 ms of GPU time per frame in this comparison. Keep the queries on. [Queries on][queries-on] [Queries off][queries-off] |
+| `2911_1923` | Set `RX_VK_READ_ONLY_COLOR=0`, then `1` in a second run of the same renderer | Both runs gave a median of 9.9 FPS across five settled 120-frame windows per setting. Median GPU time rose from 95.4 to 96.3 ms. With the test on, the renderer skipped 18.7 color stores and started 1.3 extra passes per frame at the median. | This test showed no speed gain. The runs used the same restored shader cache. Median draw counts were 2,973 and 2,989 per frame. [Stores on][color-store-off] [Test on][color-store-on] |
 
 ## Where the GPU spends time
 
@@ -65,9 +66,9 @@ Other GPU work         1.4%                       1.37 ms
 
 ## Settings and next engineering work
 
-Use the restored cache and the normal handheld settings. Use `RX_VK_PART_MAX=512` or leave it at its default. Remove `RX_VK_OCC_QUERIES=0` to restore occlusion queries. Leave the draw test and both GPU page-table flags unset for normal play. `HOS_FILE_LOG=1` is available when a run needs a text log.
+Use the restored cache and the normal handheld settings. Use `RX_VK_PART_MAX=512` or leave it at its default. Remove `RX_VK_OCC_QUERIES=0` to restore occlusion queries. Leave the draw test, `RX_VK_READ_ONLY_COLOR`, and both GPU page-table flags unset for normal play. `HOS_FILE_LOG=1` is available when a run needs a text log.
 
-The measurements point to reducing the work in the main graphics passes while keeping occlusion culling. A shader experiment should build only the modified shader variants and preserve the restored cache for the other shaders. The tests have yet to identify a change that meets the 20 FPS minimum in this scene.
+The next test should measure the cost of global-memory loads in a high-cost vertex shader. Compare an optimized variant with the original shader and check that they give the same results. Build only the modified shader variants and use the restored cache for the other shaders.
 
 The links below resolve to local files in the build directory. Run IDs identify the log folders. The raw logs, frame traces, and shader caches stay with the local runs.
 
@@ -94,3 +95,5 @@ The links below resolve to local files in the build directory. Run IDs identify 
 [clock-limit]: ../build-linux/install-aarch64/2911_1850/longshot_log.txt#L66
 [queries-on]: ../build-linux/install-aarch64/2911_1850/longshot_log.txt#L2370
 [queries-off]: ../build-linux/install-aarch64/2911_1858/longshot_log.txt#L2315
+[color-store-off]: ../build-linux/install-aarch64/2911_1923/longshot_log.1.txt#L1916
+[color-store-on]: ../build-linux/install-aarch64/2911_1923/longshot_log.txt#L1801
