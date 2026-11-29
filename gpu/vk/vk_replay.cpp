@@ -4892,6 +4892,7 @@ void log_frame_stats() {
                  waits[gpu_wait_stats::kIdle] * scale, waits[gpu_wait_stats::kQuery] * scale);
         }
         draw_skip_report(120.0);
+        color_store_report(120.0);
         {   // (longshot: the full barriers recorded and the ones left out as the second of two in a row, RX_VK_BARRIER_DEDUPE_OFF=1)
             static int64_t l_made, l_left;
             int64_t made = 0, left = 0;

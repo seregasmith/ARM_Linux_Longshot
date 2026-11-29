@@ -820,7 +820,7 @@ def check_wiring(replay, draw):
     fn = block(draw, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {")
     guard = fn.index("OccGuard occ(cmd, d);")
     assert fn.index("StatsQuery stats_query(cmd, p, d);") < guard
-    assert fn.index("begin_pass(cmd, at);") < guard
+    assert fn.index("begin_pass(cmd, at,") < guard
     assert "vkCmdBeginQuery" not in fn and "d.occ_pool" not in fn[:guard].replace("batch.occ_pool", "")
     body = fn[guard:]
     calls = [m.start() for m in re.finditer(r"\bvkCmdDraw\w*\(", body)]

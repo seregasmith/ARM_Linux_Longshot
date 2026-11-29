@@ -6128,6 +6128,7 @@ namespace {
 struct Pass {
     bool open = false;
     bool depth_load_clear = false;
+    bool no_color_store = false;
     VkImageView color[8]{};
     VkImage block_image[8]{};
     bool has_block_images = false;
@@ -6268,13 +6269,22 @@ void mark_depth_target(Texture* depth) {
     texture_rendered(depth);
 }
 
-void begin_pass(VkCommandBuffer cmd, const Targets& at, const VkClearDepthStencilValue* depth_clear = nullptr) {
+std::atomic<uint64_t> color_stores_omitted{0}, color_store_splits{0};
+
+bool omit_color_store_on() {
+    static const bool on = dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && env_on("RX_VK_READ_ONLY_COLOR");
+    return on;
+}
+
+void begin_pass(VkCommandBuffer cmd, const Targets& at, const VkClearDepthStencilValue* depth_clear = nullptr,
+                bool writes_color = true) {
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
     bool same = ps.open && ps.depth == at.depth_view && ps.n == at.n && ps.width == at.width &&
                 ps.height == at.height;
     for (int i = 0; i < at.n && same; i++) same = ps.color[i] == at.color_view[i];
-    if (same) return;
-    end_pass(cmd, "attachments changed");
+    if (same && (!ps.no_color_store || !writes_color)) return;
+    if (same) color_store_splits.fetch_add(1, std::memory_order_relaxed);
+    end_pass(cmd, same ? "first colour write" : "attachments changed");
     if (at.has_block_images) {
         full_barrier(cmd, "barrier (before BC slice loads)");
         for (int i = 0; i < at.n; i++)
@@ -6285,13 +6295,17 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at, const VkClearDepthStenci
         pass_start_barrier(cmd);   // (what the pass before wrote, and the transfers before it: vk_texture.cpp)
     }
     work_since_barrier = true;
+    // STORE_OP_NONE preserves the old contents only if this pass never writes the attachment.
+    // Keep the bound view and load op, and restart the pass before the first colour write.
+    ps.no_color_store = omit_color_store_on() && !writes_color && at.n == 1 && at.color_view[0] &&
+                        at.depth_view && !at.has_block_images;
     VkRenderingAttachmentInfo ca[8]{};
     for (int i = 0; i < at.n; i++) {
         ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         ca[i].imageView = at.color_view[i];
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca[i].storeOp = ps.no_color_store ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
         ps.color[i] = at.color_view[i];
         ps.block_image[i] = at.block_image[i];
         ps.tex[i] = at.color[i], ps.level[i] = at.color_level[i], ps.layer[i] = at.color_layer[i];
@@ -6328,6 +6342,7 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at, const VkClearDepthStenci
     ps.sampled.clear(), ps.sampled_targets = 0, ps.written = 0;
     vkCmdBeginRendering(cmd, &ri);
     ps.open = true;
+    if (ps.no_color_store) color_stores_omitted.fetch_add(1, std::memory_order_relaxed);
     st_passes++;
 }
 
@@ -7039,7 +7054,7 @@ void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool dep
                                !has_stencil(at.depth_format) && !rect.offset.x && !rect.offset.y &&
                                rect.extent.width && rect.extent.height &&
                                rect.extent.width == at.width && rect.extent.height == at.height;
-    begin_pass(cmd, at, clear_on_load ? &value : nullptr);
+    begin_pass(cmd, at, clear_on_load ? &value : nullptr, false);
     if (!rect.extent.width || !rect.extent.height) return;
     if (!clear_on_load) {
         VkClearAttachment ca{};
@@ -7054,6 +7069,14 @@ void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool dep
 
 void clear_stats(int64_t* clears, int64_t* masked) {
     *clears = st_clears, *masked = st_masked_clears;
+}
+
+void color_store_report(double frames) {
+    if (!omit_color_store_on()) return;
+    const uint64_t omitted = color_stores_omitted.exchange(0, std::memory_order_relaxed);
+    const uint64_t splits = color_store_splits.exchange(0, std::memory_order_relaxed);
+    logf("vk: a frame: read-only colour (RX_VK_READ_ONLY_COLOR=1): %.1f stores omitted, %.1f extra passes before a write",
+         omitted / frames, splits / frames);
 }
 
 namespace {
@@ -10010,7 +10033,9 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (fallback_role == FallbackRole::Colour) fallback_list_hold(d.indirect, false);
     {
         FINE_SCOPE(FT_HAZARD);
-        begin_pass(cmd, at);
+        // A shader that writes memory could use a second binding of the colour image.
+        const bool writes_color = (writes & 0xFFu) != 0 || (omit_color_store_on() && writes_memory(p));
+        begin_pass(cmd, at, nullptr, writes_color);
     }
     probe_draw(s, p, ps.draws);   // (longshot: RX_VK_PROBE)
     gprof_run(cmd, p.key);   // (RX_VK_PASS_TIMING=2)
