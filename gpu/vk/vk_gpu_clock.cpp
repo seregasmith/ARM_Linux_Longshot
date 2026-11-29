@@ -10,6 +10,7 @@
 // opened or read.
 #include "vk_gpu_clock.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <cstring>
 
 #ifdef __linux__
+#include <filesystem>
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -70,7 +72,69 @@ bool read_line(const char* path, char* out, size_t n) {
     return ok;
 }
 
+namespace fs = std::filesystem;
+fs::path turnip_devfreq;
+
+// The MSM DRM render node can belong to the display device. Its GPU devfreq entry then lives under its own platform device.
+fs::path find_gpu_devfreq(const fs::path& render_device, const fs::path& devfreq_class) {
+    std::error_code ec;
+    if (!render_device.empty()) {
+        for (fs::directory_iterator it(render_device / "devfreq", ec), end; !ec && it != end; it.increment(ec))
+            if (fs::exists(it->path() / "cur_freq", ec)) return it->path();
+    }
+    fs::path gpu;
+    for (fs::directory_iterator it(devfreq_class, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path at = it->path();
+        std::error_code link_error;
+        const auto driver = fs::read_symlink(at / "device/driver", link_error).filename();
+        char compatible[256] = "";
+        const bool adreno = read_line((at / "device/of_node/compatible").c_str(), compatible, sizeof compatible) &&
+                            !std::strncmp(compatible, "qcom,adreno", 11);
+        if (driver != "adreno" && driver != "kgsl-3d0" && !adreno) continue;
+        if (!fs::exists(at / "cur_freq", link_error)) continue;
+        if (!gpu.empty()) return {};   // More than one GPU candidate. The render node did not identify one.
+        gpu = at;
+    }
+    return gpu;
+}
+
+unsigned long long read_frequency(const fs::path& path, bool table = false) {
+    FILE* f = fopen(path.c_str(), "r");
+    if (!f) return 0;
+    unsigned long long hz = 0, value;
+    while (fscanf(f, "%llu", &value) == 1) {
+        hz = std::max(hz, value);
+        if (!table) break;
+    }
+    fclose(f);
+    return hz;
+}
+
 } // namespace
+
+void gpu_clock_sample(int64_t presents) {
+    if (turnip_devfreq.empty() || presents % 8) return;
+    static unsigned samples = 0;
+    static unsigned long long low = 0, high = 0, sum = 0;
+    if (const auto hz = read_frequency(turnip_devfreq / "cur_freq")) {
+        low = samples ? std::min(low, hz) : hz;
+        high = std::max(high, hz);
+        sum += hz;
+        samples++;
+    }
+    if (presents % 120) return;
+    if (samples) {
+        char limit_text[32] = "unavailable";
+        if (const auto limit = read_frequency(turnip_devfreq / "max_freq"))
+            snprintf(limit_text, sizeof limit_text, "%.0f MHz", limit / 1e6);
+        logf("vk: GPU clock log: present %lld: %.0f-%.0f MHz, mean %.0f MHz (%u samples), current limit %s",
+             (long long)presents, low / 1e6, high / 1e6, sum / (1e6 * samples), samples, limit_text);
+    } else {
+        logf("vk: GPU clock log: present %lld: no readable frequency samples", (long long)presents);
+    }
+    samples = 0;
+    low = high = sum = 0;
+}
 
 void gpu_clock_device_created(bool drm) {
     const VkPhysicalDeviceProperties& p = dev.props;
@@ -79,12 +143,30 @@ void gpu_clock_device_created(bool drm) {
     f.deck = gpu_clock::steam_deck(p.deviceName, getenv("SteamDeck"), p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     f.deck_apu = gpu_clock::deck_apu(p.deviceName);
     f.env = getenv("RX_VK_GPU_CLOCK");
-    if (!gpu_clock::looked_at(f)) return;   // (no line: not the Deck and not asked, =0, or another vendor, with no such state)
+    const bool log_turnip = dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && env_on("RX_VK_GPU_CLOCK_LOG");
+    if (!log_turnip && !gpu_clock::looked_at(f)) return;
     VkPhysicalDeviceDrmPropertiesEXT node{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
     if (drm) {
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &node;
         vkGetPhysicalDeviceProperties2(dev.physical, &p2);
+    }
+    if (log_turnip) {
+        char path[96] = "";
+        if (node.hasRender)
+            snprintf(path, sizeof path, "/sys/dev/char/%lld:%lld/device", (long long)node.renderMajor, (long long)node.renderMinor);
+        turnip_devfreq = find_gpu_devfreq(path, "/sys/class/devfreq");
+        if (turnip_devfreq.empty()) {
+            logf("vk: GPU clock log: the Turnip device has no identifiable devfreq entry");
+        } else {
+            char governor[48] = "";
+            read_line((turnip_devfreq / "governor").c_str(), governor, sizeof governor);
+            char peak_text[32] = "unavailable";
+            if (const auto peak = read_frequency(turnip_devfreq / "available_frequencies", true))
+                snprintf(peak_text, sizeof peak_text, "%.0f MHz", peak / 1e6);
+            logf("vk: GPU clock log: governor %s, highest listed clock %s", governor[0] ? governor : "unknown", peak_text);
+        }
+        return;
     }
     if (!node.hasRender) {
         logf("vk: GPU clock: the driver's own (the device's render node is not known: no VK_EXT_physical_device_drm)");
@@ -133,6 +215,7 @@ void gpu_clock_device_created(bool drm) {
 
 #else
 void gpu_clock_device_created(bool) {}
+void gpu_clock_sample(int64_t) {}
 #endif
 
 } // namespace mkwvk

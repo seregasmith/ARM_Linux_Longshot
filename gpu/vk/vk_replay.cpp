@@ -42,6 +42,7 @@
 #include "vk_dump.h"
 #include "vk_paths.h"   // (log_path: the frame trace in the game folder's logs/)
 #include "vk_gprof.h"
+#include "vk_gpu_clock.h"
 #include "vk_framegen.h"
 #include "vk_dlss.h"   // (longshot: dlss_fg_idle)
 #include "vk_fps.h"
@@ -4809,6 +4810,7 @@ void log_slow_frame() {
 uint64_t made_ring[32];
 int64_t made_ring_present = 0;
 void log_frame_stats() {
+    gpu_clock_sample(presents);
     log_slow_frame();
     made_ring[presents % 32] = texture_made();
     made_ring_present = presents;

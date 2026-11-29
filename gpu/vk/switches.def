@@ -480,6 +480,7 @@ SW(RX_VK_GM_LOOP, hw, bool, "on for Intel's Mesa driver (ANV), off elsewhere; ne
 SW(RX_VK_GPL, attempt, bool, "off (no stage libraries)", "1 turns on graphics pipeline libraries where the device has them and the dynamic state they need.")
 SW(RX_VK_GPL_NO_CACHE, kill, bool, "stage libraries go through the pipeline cache", "1 keeps graphics pipeline libraries out of the pipeline cache, as before.")
 SW(RX_VK_GPU_CLOCK, hw, enum, "peak clock held on the Steam Deck's APU (Linux, AMD); nothing done elsewhere", "0 leaves the driver's clocks; 1, peak or standard pick the GPU power state held while the game runs.")
+SW(RX_VK_GPU_CLOCK_LOG, diag, bool, "off", "On Linux with Turnip, samples the GPU frequency during playback and logs its range and limit every 120 presents.")
 SW(RX_VK_GPU_DUMP, diag, bool, "off", "In the statistics frame, also dumps the wanted programs' storage buffers as the GPU holds them after.")
 SW(RX_VK_GPU_HANG_SEC, tune, int, "30 seconds", "Seconds of no GPU progress taken as a hang that ends the game; 0 only logs the stall.")
 SW(RX_VK_GPU_PAGES, diag, bool, "off", "Notes the pages the GPU writes and counts mirror syncs that copy the CPU's version over them.")
