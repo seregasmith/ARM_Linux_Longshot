@@ -6125,6 +6125,16 @@ void checkpoints_report() {
 namespace {
 
 // ---- the open render pass ----
+enum class PassBreak : uint8_t { Guest11, Guest12, MeshFallback, None };
+enum class PassResume : uint8_t { Same, WithWork, OtherTargets, RecordingEnd, Count };
+std::atomic<uint64_t> pass_breaks[(size_t)PassBreak::None][(size_t)PassResume::Count];
+std::atomic<uint64_t> repeat_mesh_passes{0};
+
+bool pass_break_log_on() {
+    static const bool on = env_on("RX_VK_PASS_BREAK_LOG");
+    return on;
+}
+
 struct Pass {
     bool open = false;
     bool depth_load_clear = false;
@@ -6149,8 +6159,19 @@ struct Pass {
     std::vector<std::string> clear_interval;   // Ordered guest packets following a depth clear, in printable chunks.
     uint16_t sampled_targets = 0;          // (colour i bit i, depth bit 8: targets earlier draws sampled)
     uint16_t written = 0;                  // (its targets written so far: colour i bit i, depth bit 8)
+    PassBreak ended_by = PassBreak::None;
+    VkCommandBuffer ended_cmd = VK_NULL_HANDLE;
+    uint64_t end_work_epoch = 0;
+    bool has_fallback_draw = false;
 };
 TLS_OBJECT(pass, Pass)
+
+void count_pass_resume(Pass& ps, PassResume resume) {
+    if (ps.ended_by == PassBreak::None) return;
+    pass_breaks[(size_t)ps.ended_by][(size_t)resume].fetch_add(1, std::memory_order_relaxed);
+    ps.ended_by = PassBreak::None;
+}
+
 /// (vk_replay.cpp maybe_split) whether this thread's command buffer is inside a render pass: a part that ends with none open
 /// ends no pass of the game's early (nothing written out and read back in)
 }   // namespace
@@ -6279,9 +6300,13 @@ bool omit_color_store_on() {
 void begin_pass(VkCommandBuffer cmd, const Targets& at, const VkClearDepthStencilValue* depth_clear = nullptr,
                 bool writes_color = true) {
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
-    bool same = ps.open && ps.depth == at.depth_view && ps.n == at.n && ps.width == at.width &&
-                ps.height == at.height;
-    for (int i = 0; i < at.n && same; i++) same = ps.color[i] == at.color_view[i];
+    const auto same_targets = [&] {
+        if (ps.depth != at.depth_view || ps.n != at.n || ps.width != at.width || ps.height != at.height) return false;
+        for (int i = 0; i < at.n; i++)
+            if (ps.color[i] != at.color_view[i]) return false;
+        return true;
+    };
+    const bool same = ps.open && same_targets();
     if (same && (!ps.no_color_store || !writes_color)) return;
     if (same) color_store_splits.fetch_add(1, std::memory_order_relaxed);
     end_pass(cmd, same ? "first colour write" : "attachments changed");
@@ -6293,6 +6318,17 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at, const VkClearDepthStenci
         full_barrier(cmd, "barrier (after BC slice loads)");
     } else {
         pass_start_barrier(cmd);   // (what the pass before wrote, and the transfers before it: vk_texture.cpp)
+    }
+    if (ps.ended_by != PassBreak::None) {
+        PassResume resume = PassResume::RecordingEnd;
+        if (ps.ended_cmd == cmd) {
+            if (!same_targets()) resume = PassResume::OtherTargets;
+            else resume = ps.end_work_epoch != other_work_epoch ? PassResume::WithWork : PassResume::Same;
+        }
+        if (ps.ended_by == PassBreak::MeshFallback && resume == PassResume::WithWork &&
+            ps.has_fallback_draw && ps.draws == 1 && ps.clears == 0)
+            repeat_mesh_passes.fetch_add(1, std::memory_order_relaxed);
+        count_pass_resume(ps, resume);
     }
     work_since_barrier = true;
     // STORE_OP_NONE preserves the old contents only if this pass never writes the attachment.
@@ -6336,6 +6372,7 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at, const VkClearDepthStenci
     if (at.depth && has_stencil(at.depth_format)) ri.pStencilAttachment = &da;
     gprof_begin(cmd);
     ps.draws = 0, ps.format0 = at.n ? at.color_format[0] : at.depth_format;
+    ps.has_fallback_draw = false;
     ps.wm_or = 0, ps.wm_n = 0;
     ps.clears = 0, ps.first_prog = 0;
     ps.clear_interval.clear();
@@ -7079,6 +7116,20 @@ void color_store_report(double frames) {
          omitted / frames, splits / frames);
 }
 
+void pass_break_report(double frames) {
+    if (!pass_break_log_on()) return;
+    constexpr const char* reasons[] = {"guest 0x11", "guest 0x12", "mesh fallback"};
+    for (size_t i = 0; i < (size_t)PassBreak::None; i++) {
+        double counts[(size_t)PassResume::Count];
+        for (size_t j = 0; j < (size_t)PassResume::Count; j++)
+            counts[j] = pass_breaks[i][j].exchange(0, std::memory_order_relaxed) / frames;
+        logf("vk: a frame: pass breaks (%s): %.1f same targets without other work, %.1f same targets with other work, "
+             "%.1f different targets, %.1f no next pass in this recording", reasons[i], counts[0], counts[1], counts[2], counts[3]);
+    }
+    const uint64_t repeat = repeat_mesh_passes.exchange(0, std::memory_order_relaxed);
+    logf("vk: a frame: %.1f mesh fallback breaks return to the same targets after a pass with only one fallback draw", repeat / frames);
+}
+
 namespace {
 } // namespace
 
@@ -7188,6 +7239,7 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
     static std::atomic<uint64_t> ub_snap_epochs{0};   // (every recording a number of its own: ub_snap_slot gives out only its copies)
     r.ub_snap_epoch = ++ub_snap_epochs;   // (the uniform copies of the slot's last recording are no longer given out)
     cur = &r;
+    count_pass_resume(pass(), PassResume::RecordingEnd);
     pass() = Pass{};
     work_since_barrier = false;
     bound().reset();
@@ -7480,6 +7532,16 @@ TLS_OBJECT(dump_mesh_indirect, std::vector<std::pair<uint64_t, uint64_t>>)   // 
 void end_pass(VkCommandBuffer cmd, const char* reason, int64_t guest_barrier_flags) {
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
     if (!ps.open) return;
+    if (pass_break_log_on()) {
+        if (guest_barrier_flags == (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT))
+            ps.ended_by = PassBreak::Guest11;
+        else if (guest_barrier_flags == (NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT))
+            ps.ended_by = PassBreak::Guest12;
+        else if (std::strcmp(reason, "mesh fallback compute") == 0)
+            ps.ended_by = PassBreak::MeshFallback;
+        ps.ended_cmd = cmd;
+        ps.end_work_epoch = other_work_epoch;
+    }
     vkCmdEndRendering(cmd);
     ps.open = false;
     if (ps.has_block_images) {
@@ -10154,6 +10216,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         if (p.fallback) {   // (longshot: the generated vertex stage reads the records; one vertex a corner)
             occ.issue();
             vkCmdDrawIndirect(cmd, fallback_draw_records, 0, 1, sizeof(VkDrawIndirectCommand));   // (its count: the records taken)
+            ps.has_fallback_draw = true;
             st_mesh++;
             st_draws++, ps.draws++;
             return;

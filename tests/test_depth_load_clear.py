@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from srccut import block
+from srccut import between, block
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
 DRAW = Path(__file__).resolve().parents[1] / "gpu/vk/vk_draw.cpp"
@@ -22,6 +22,7 @@ def main():
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -33,8 +34,10 @@ struct Texture {};
 struct { VkDriverId driver_id = VK_DRIVER_ID_MESA_RADV; } dev;
 struct ParLock { ParLock(bool = true) {} };
 struct NvnState { int scissor[4]{}; };
+bool env_on(const char*) { return false; }
 """
     fixture += block(source, "struct Targets {") + ";\n"
+    fixture += between(source, "enum class PassBreak", "struct Pass {")
     fixture += block(source, "struct Pass {", unique=False) + ";\n"
     fixture += """
 Pass ps;
@@ -46,6 +49,7 @@ VkClearDepthStencilValue value;
 VkImageAspectFlags aspects;
 VkRect2D area;
 int st_passes, st_clears;
+uint64_t other_work_epoch;
 bool work_since_barrier;
 bool depth_aspect(VkFormat f) { return f != VK_FORMAT_S8_UINT; }
 bool has_stencil(VkFormat f) { return f != VK_FORMAT_D32_SFLOAT; }
@@ -72,7 +76,10 @@ void vkCmdClearAttachments(VkCommandBuffer, uint32_t, const VkClearAttachment* a
     area = r->rect;
 }
 """
-    for marker in ["void trace_depth_clear_packet(", "void mark_depth_target(", "void begin_pass(", "VkRect2D clear_rect(", "void clear_after_draws(", "void clear_depth_stencil("]:
+    for marker in ["void mark_depth_target(", "void count_pass_resume("]:
+        fixture += block(source, marker) + "\n"
+    fixture += between(source, "std::atomic<uint64_t> color_stores_omitted", "/// The dynamic state a draw sets")
+    for marker in ["void trace_depth_clear_packet(", "VkRect2D clear_rect(", "void clear_after_draws(", "void clear_depth_stencil("]:
         fixture += block(source, marker) + "\n"
     fixture += """
 int main() {
@@ -150,6 +157,33 @@ int main() {
     events += 'X';
     begin_pass({}, at);
     assert(events == "LAEXL");
+
+    auto break_pass = [](PassBreak reason) {
+        end_pass({}, "test");
+        ps.ended_by = reason;
+        ps.ended_cmd = VK_NULL_HANDLE;
+        ps.end_work_epoch = other_work_epoch;
+    };
+    auto count = [](PassBreak reason, PassResume resume) {
+        return pass_breaks[(size_t)reason][(size_t)resume].load();
+    };
+    break_pass(PassBreak::Guest11);
+    begin_pass({}, at);
+    begin_pass({}, at);
+    assert(count(PassBreak::Guest11, PassResume::Same) == 1);
+    break_pass(PassBreak::Guest12);
+    at.depth_view = (VkImageView)2;
+    begin_pass({}, at);
+    assert(count(PassBreak::Guest12, PassResume::OtherTargets) == 1);
+    ps.has_fallback_draw = true;
+    ps.draws = 1;
+    break_pass(PassBreak::MeshFallback);
+    other_work_epoch++;
+    begin_pass({}, at);
+    assert(count(PassBreak::MeshFallback, PassResume::WithWork) == 1 && repeat_mesh_passes.load() == 1);
+    break_pass(PassBreak::Guest11);
+    begin_pass((VkCommandBuffer)1, at);
+    assert(count(PassBreak::Guest11, PassResume::RecordingEnd) == 1);
 }
 """
     with tempfile.TemporaryDirectory(prefix="depth-load-clear-") as tmp:

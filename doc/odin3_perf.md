@@ -51,6 +51,12 @@ Other GPU work         1.4%                       1.37 ms
 - A check of older local shader metadata found that the vertex stages of **19 of the top 20 programs** use global memory. Their draw runs totaled about **56 ms** in the detailed profile. That time includes the complete draw runs. The cost of global-memory loads alone remains unknown.
 - In a settled run, renderer replay took **15.78 ms per frame**, including **0.77 ms** for memory synchronization. GPU time was **96.4 ms** in the same window. The CPU and GPU can work at the same time. These durations do not add directly. [Replay and GPU timing][coverage-first]
 
+### Render-pass breaks
+
+The baseline in `2911_1923` recorded about **154 guest barriers per frame** with flags `0x11` or `0x12`. That count includes barriers issued outside a render pass. In the older `2211_0745` pass trace, 514 breaks with these flags had a following trace entry. The next entry had different target details in 482 cases, and showed a dispatch or other work in 32 cases. The same trace showed 192 mesh fallback breaks followed by a pass with the same recorded main-scene target details. These are trace entry counts. [Current barrier counts][guest-barrier-counts] [Earlier pass trace][pass-break-trace]
+
+`RX_VK_PASS_BREAK_LOG=1` measures the current build in the regular file log. It checks all attachment views, the render area, and the command buffer. It counts breaks with the same targets and intervening GPU work, breaks with the same targets without other work, breaks that change targets, and breaks that reach the end of a recording. The count can identify places to check for dependencies before a merge. It does not change the pass order or the shader cache.
+
 ## Shader cache and diagnostic results
 
 | Run or change | Result |
@@ -97,3 +103,5 @@ The links below resolve to local files in the build directory. Run IDs identify 
 [queries-off]: ../build-linux/install-aarch64/2911_1858/longshot_log.txt#L2315
 [color-store-off]: ../build-linux/install-aarch64/2911_1923/longshot_log.1.txt#L1916
 [color-store-on]: ../build-linux/install-aarch64/2911_1923/longshot_log.txt#L1801
+[guest-barrier-counts]: ../build-linux/install-aarch64/2911_1923/longshot_log.1.txt#L2063
+[pass-break-trace]: ../build-linux/install-aarch64/archive/2211_0745/longshot_log.txt#L1677

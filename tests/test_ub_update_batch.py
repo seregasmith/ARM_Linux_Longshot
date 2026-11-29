@@ -269,7 +269,7 @@ def main():
                  "inline void note_work()", "inline void note_other_work()"):
         if want not in note:
             raise SystemExit("FAIL: vk_work.h: not found: " + want)
-    note += "thread_local uint64_t work_epoch = 0;\nthread_local bool other_work_since_barrier = true;\n"
+    note += "thread_local uint64_t work_epoch = 0, other_work_epoch = 0;\nthread_local bool other_work_since_barrier = true;\n"
     # (the wrappers' glue span of the GPU profile, vk_gprof.cpp: off, as when RX_VK_PASS_TIMING is under 3)
     note += ("bool gprof_glue_on() { return false; }\nGprofGlue::GprofGlue(VkCommandBuffer c, const char* l) : cmd(c), label(l) {}\n"
              "GprofGlue::~GprofGlue() {}\n")

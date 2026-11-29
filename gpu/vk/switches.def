@@ -649,6 +649,7 @@ SW(RX_VK_PART_FIRST, tune, int, "32 draws and dispatches", "The fewest draws and
 SW(RX_VK_PART_MAX, tune, int, "512 draws and dispatches", "The most draws and dispatches in a submission's part: it ends there even inside a render pass.")
 SW(RX_VK_PART_MIN, tune, int, "120 draws and dispatches", "The fewest draws and dispatches before a submission's part ends, at the next place the game has ended its render pass.")
 SW(RX_VK_PASS_BARRIER, attempt, enum, "a draw pass after only draw passes since the last full barrier waits in its fragment stages; otherwise a full barrier", "=full starts every draw pass with a full barrier (a test).")
+SW(RX_VK_PASS_BREAK_LOG, diag, bool, "off", "Logs how often the next pass uses the same targets after guest barriers 0x11 and 0x12 or mesh fallback compute. Counts intervening GPU work and recording boundaries.")
 SW(RX_VK_PASS_TIMING, diag, int, "off: no GPU timestamps", "Times each pass on the GPU with timestamps and logs it every 600 presents; the value is the detail level (2: runs of one program; 3: each command outside a named span, as glue).")
 SW(RX_VK_PASS_TRACE, diag, bool, "off", "Records the passes and dispatches of the last frames and logs them around a flash or dark frame.")
 SW(RX_VK_PASS_TRACE_AT, diag, int, "0: off", "<n> logs the passes of the frame at every nth present.")

@@ -136,9 +136,10 @@ def check_sources():
                              r"(?:MKWVK_GLUE\(\"%s\", __VA_ARGS__\), )?::mkwvk::rec::rx_%s\(__VA_ARGS__\)\)" % (f, f), body.strip())
         if not shape or shape.group(1) != count:
             bad.append("vk_work.h: %s is not counted as %s, then the driver's call: %s" % (f, count or "nothing", body))
-    for want in ("extern thread_local uint64_t work_epoch;", "extern thread_local bool other_work_since_barrier;",
+    for want in ("extern thread_local uint64_t work_epoch;", "extern thread_local uint64_t other_work_epoch;",
+                 "extern thread_local bool other_work_since_barrier;",
                  "inline void note_work() { work_epoch++; }",
-                 "inline void note_other_work() { work_epoch++, other_work_since_barrier = true; }"):
+                 "inline void note_other_work() { work_epoch++, other_work_epoch++, other_work_since_barrier = true; }"):
         if want not in work:
             bad.append("vk_work.h: not found: " + want)
     texture = (VK / "vk_texture.cpp").read_text(encoding="utf-8")
@@ -310,9 +311,11 @@ int main(int argc, char** argv) {
     expect(A, false, f, "and after that one");
     expect(A, true, f, "a pass whose query and attachment clear are its own");
     expect(A, false, f, "after it");
+    const uint64_t other_before = other_work_epoch;
     vkCmdDispatch(A, 1, 1, 1);
     expect(A, false, F, "a dispatch between");
     expect(A, false, f, "passes after it again");
+    if (other_work_epoch != other_before + 1) std::printf("FAIL: a dispatch advances the other work count across barriers\n"), fails++;
     vkCmdCopyBuffer(A, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, nullptr);
     expect(A, false, F, "a copy between");
     vkCmdFillBuffer(A, VK_NULL_HANDLE, 0, 4, 0);

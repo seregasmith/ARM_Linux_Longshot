@@ -3229,6 +3229,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
 } // namespace
 
 thread_local uint64_t work_epoch = 0;   // (vk_work.h: the recording thread's own)
+thread_local uint64_t other_work_epoch = 0;
 thread_local bool other_work_since_barrier = true;   // (vk_work.h; true at the start: nothing known)
 namespace {
 thread_local uint64_t last_barrier_epoch = 0;

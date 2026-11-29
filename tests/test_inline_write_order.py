@@ -164,7 +164,7 @@ def main():
                  "inline void note_work()", "inline void note_other_work()"):
         if want not in note:
             raise SystemExit("vk_work.h: not found: " + want)
-    note += "thread_local uint64_t work_epoch = 0;\nthread_local bool other_work_since_barrier = true;\n"
+    note += "thread_local uint64_t work_epoch = 0, other_work_epoch = 0;\nthread_local bool other_work_since_barrier = true;\n"
     note += ("bool gprof_glue_on() { return false; }\nGprofGlue::GprofGlue(VkCommandBuffer c, const char* l) : cmd(c), label(l) {}\n"
              "GprofGlue::~GprofGlue() {}\n")
     wrappers = []
