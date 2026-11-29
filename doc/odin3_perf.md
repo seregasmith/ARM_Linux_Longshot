@@ -57,6 +57,16 @@ The baseline in `2911_1923` recorded about **154 guest barriers per frame** with
 
 `RX_VK_PASS_BREAK_LOG=1` measures the current build in the regular file log. It checks all attachment views, the render area, and the command buffer. It counts breaks with the same targets and intervening GPU work, breaks with the same targets without other work, breaks that change targets, and breaks that reach the end of a recording. The count can identify places to check for dependencies before a merge. It does not change the pass order or the shader cache.
 
+Run `2911_1948` used the restored cache and gave **9.9 FPS**, **95.9 ms of GPU time**, and **158 passes per frame** at the median. The comparison uses the four settled 120-frame windows that end at presents 2040 through 2400. It excludes loading and menu frames. [Gameplay log][pass-break-run]
+
+| Pass end | Same targets without other work | Same targets with other work | Different targets | Recording ends |
+|---|---:|---:|---:|---:|
+| Guest barrier `0x11` | 0.0 | 0.9 | 1.0 | 0.1 |
+| Guest barrier `0x12` | 0.0 | 0.0 | 68.1 | 0.7 |
+| Mesh fallback compute | 0.0 | 27.9 | 0.0 | 0.0 |
+
+The table shows medians of breaks per frame. Of the mesh breaks, **20.6 per frame** followed a pass with a single fallback draw and no clear. A batching test can start with two such draws on the same targets. Each draw needs its own geometry output while both sets of records are in use. The compute work must use only data that is ready before the first draw. Keep the original draw and occlusion query order. The count gives the number of occasions to check these conditions. [Gameplay log][pass-break-run]
+
 ## Shader cache and diagnostic results
 
 | Run or change | Result |
@@ -105,3 +115,4 @@ The links below resolve to local files in the build directory. Run IDs identify 
 [color-store-on]: ../build-linux/install-aarch64/2911_1923/longshot_log.txt#L1801
 [guest-barrier-counts]: ../build-linux/install-aarch64/2911_1923/longshot_log.1.txt#L2063
 [pass-break-trace]: ../build-linux/install-aarch64/archive/2211_0745/longshot_log.txt#L1677
+[pass-break-run]: ../build-linux/install-aarch64/2911_1948/longshot_log.txt#L2008
