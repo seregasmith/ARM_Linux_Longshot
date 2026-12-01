@@ -62,21 +62,21 @@
   },
   {
    "name": "libasound2-data",
-   "version": "1.2.11-1ubuntu0.3",
-   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/a/alsa-lib/libasound2-data_1.2.11-1ubuntu0.3_all.deb",
-   "sha256": "0c26896193480d9dbb055e85e8ddfb9c9f34cf19afee340987cd6311e2886fc1"
+   "version": "1.2.11-1ubuntu0.5",
+   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/a/alsa-lib/libasound2-data_1.2.11-1ubuntu0.5_all.deb",
+   "sha256": "32956095e69e419dac4ac2c2da81effbdc8e37f8bbc32fafb4459d857324ee20"
   },
   {
    "name": "libasound2-dev",
-   "version": "1.2.11-1ubuntu0.3",
-   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/a/alsa-lib/libasound2-dev_1.2.11-1ubuntu0.3_arm64.deb",
-   "sha256": "21a6f4948138f88652b33de0986ddcfdb27e9d37a9c12ada4f1b01fbcf1618ea"
+   "version": "1.2.11-1ubuntu0.5",
+   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/a/alsa-lib/libasound2-dev_1.2.11-1ubuntu0.5_arm64.deb",
+   "sha256": "ebca4418c4d93a827400b8c143dd1544b566a197a11be36718a68086c46045e0"
   },
   {
    "name": "libasound2t64",
-   "version": "1.2.11-1ubuntu0.3",
-   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/a/alsa-lib/libasound2t64_1.2.11-1ubuntu0.3_arm64.deb",
-   "sha256": "de49425b8480c651eae0ffbe24a1f1d88b2ea578f95a291b95f78fae10662ec6"
+   "version": "1.2.11-1ubuntu0.5",
+   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/a/alsa-lib/libasound2t64_1.2.11-1ubuntu0.5_arm64.deb",
+   "sha256": "38930b7ccc4f498294a4c8cd2962d6e3179b4376108f0978b08dffd64839c477"
   },
   {
    "name": "libasyncns0",
@@ -836,15 +836,15 @@
   },
   {
    "name": "libxi-dev",
-   "version": "2:1.8.1-1build1",
-   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxi/libxi-dev_1.8.1-1build1_arm64.deb",
-   "sha256": "f7596e9d21f81ebef7149f07ca7014c0544fb732e234f5ce0ab19a6586a5b0c9"
+   "version": "2:1.8.1-1ubuntu0.1",
+   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxi/libxi-dev_1.8.1-1ubuntu0.1_arm64.deb",
+   "sha256": "fb9563568450a208771676853a7799f944034f680e5b4bec8bf463ea61986574"
   },
   {
    "name": "libxi6",
-   "version": "2:1.8.1-1build1",
-   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxi/libxi6_1.8.1-1build1_arm64.deb",
-   "sha256": "aeeb74a6ff6ea16312fd8eb1988b1ddf32afbb4503ab7121763530ee700058e3"
+   "version": "2:1.8.1-1ubuntu0.1",
+   "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/libx/libxi/libxi6_1.8.1-1ubuntu0.1_arm64.deb",
+   "sha256": "0ee6dd06dab78055caf0d8d1dab1ada11ef1eb372a49e8cd0c6d99db172a4815"
   },
   {
    "name": "libxinerama-dev",
