@@ -131,8 +131,8 @@ class LaunchTests(unittest.TestCase):
             ran = self.run_launch(str(folder), "game argument", home=tmp, LONGSHOT_SETUP_PLAY_BUILDER=str(builder))
             self.assertEqual(ran.returncode, 0, ran.stderr)
             profile, command, flag, executable, arg = ran.stdout.splitlines()
-            self.assertEqual((command, flag, arg), ("game", "--log", "game argument"))
-            self.assertEqual(Path(profile).resolve(), folder.resolve() / "profile")
+            self.assertEqual((command, flag, arg), ("game", "--setup", "game argument"))
+            self.assertEqual(profile, "")
             self.assertEqual(Path(executable).resolve(), folder.resolve() / "longshot-game")
 
     def test_no_game_is_an_error(self):
