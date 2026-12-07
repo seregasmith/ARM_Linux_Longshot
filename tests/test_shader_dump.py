@@ -69,6 +69,34 @@ class ShaderDumpTest(unittest.TestCase):
                 self.assertEqual(item["size"], len(data))
                 self.assertFalse(name.endswith(".lock"))
 
+    def compressed_store(self, *, index_revision=3):
+        (self.cache / "longshot_programs.bin").write_bytes(struct.pack("<4sIQ", b"HSP1", 43, 23))
+        (self.store / "spirv.zpack").write_bytes(struct.pack("<4sIII", b"LSPK", 2, 43, 3))
+        (self.store / "spirv.zidx").write_bytes(struct.pack("<4sIII", b"LSPI", 2, 43, index_revision))
+
+    def test_compressed_store_export_restore_and_reexport(self):
+        self.compressed_store()
+        dump = self.export()
+        manifest = shader_dump.inspect_dump(dump)
+        self.assertEqual(manifest["program_cache"], {"format": "HSP1", "store_id": 43})
+        entries = {item["path"] for item in manifest["files"] if item["path"].startswith("spirv/")}
+        self.assertEqual(entries, {"spirv/spirv.zpack", "spirv/spirv.zidx"})
+
+        target = self.restore_target()
+        shader_dump.restore(target, dump)
+        restored = shader_dump.active_cache(target / "cache")
+        with zipfile.ZipFile(shader_dump.export(target, self.root, self.now)) as exported:
+            for entry in entries:
+                original = self.store / Path(entry).name
+                self.assertEqual((restored / entry).read_bytes(), original.read_bytes())
+                self.assertEqual(exported.read(entry), original.read_bytes())
+
+    def test_refuses_compressed_store_with_mismatched_revisions(self):
+        self.compressed_store(index_revision=4)
+        with self.assertRaisesRegex(shader_dump.DumpError, "different SPIR-V store"):
+            self.export()
+        self.assertFalse(list(self.root.glob("*.zip")))
+
     def test_suffix_limit(self):
         (self.root / f"{self.stem}.zip").touch()
         for n in range(1, 255):
