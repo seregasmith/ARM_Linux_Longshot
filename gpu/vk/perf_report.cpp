@@ -123,9 +123,9 @@ const char* upscaler_name(int v) {
     return v >= 0 && v < upscaler_rows::kUpscalers ? t[v] : "other";
 }
 const char* preset_name(int v) {
-    if (v == Options::kHandheldPreset) return "Handheld";
-    static const char* const t[] = {"Custom", "Minimum", "Low", "Balanced", "High", "Ultra"};
-    return v >= 0 && v < 6 ? t[v] : "Auto";
+    // (the short names, in system/graphics' quality_preset order)
+    static const char* const t[] = {"Custom", "Minimum", "Low", "Balanced", "High", "Ultra", "Auto", "Handheld"};
+    return v >= 0 && v < (int)std::size(t) ? t[v] : "Auto";
 }
 
 /// The machine, once: the GPU and its driver from Vulkan, the rest from the Bug report's system line (vk_bug_report.cpp
