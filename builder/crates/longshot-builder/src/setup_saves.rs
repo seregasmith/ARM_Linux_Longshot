@@ -59,7 +59,7 @@ fn check_location(game: &Path, root: &Path) -> io::Result<()> {
 fn migrate(game: &Path, profile: &Path, root: &Path) -> io::Result<()> {
     let pending = root.join(PENDING);
     if pending.exists() {
-        let _owner = save_owner(root)?;
+        let _owners = save_owners(root)?;
         finish_import(root, &pending)?;
     }
 
@@ -85,11 +85,11 @@ fn migrate(game: &Path, profile: &Path, root: &Path) -> io::Result<()> {
     }
 
     let destination = root.join("save");
-    if !has_progress(root)? && !destination.is_symlink() && !root.join("modstore").is_symlink() {
+    if !has_progress(root)? && !destination.is_symlink() && !root.join("modstore").is_symlink() && !root.join("modstore/save").is_symlink() {
         let portable = game.join("user");
         let from = if has_progress(&backup)? { &backup } else { &portable };
         if has_progress(from)? {
-            let _shared_owner = save_owner(root)?;
+            let _shared_owners = save_owners(root)?;
             let _source_owners = (from == &portable).then(|| save_owners(from)).transpose()?;
             if !has_progress(root)? {
                 // A restart completes this same import before it considers a different install's files.
@@ -97,8 +97,9 @@ fn migrate(game: &Path, profile: &Path, root: &Path) -> io::Result<()> {
                     let before = stage.join("before");
                     fs::create_dir(&before)?;
                     copy_entry(&from.join("save"), &stage.join("save"), true)?;
-                    let mods = stage.join("modstore");
-                    copy_entry(&from.join("modstore"), &mods, false)?;
+                    fs::create_dir(stage.join("modstore"))?;
+                    let mods = stage.join("modstore/save");
+                    copy_entry(&from.join("modstore/save"), &mods, false)?;
                     fs::create_dir_all(mods)?;
                     Ok(())
                 })?;
@@ -127,8 +128,12 @@ fn has_progress(root: &Path) -> io::Result<bool> {
 
 /// Publish the saved snapshot in order. A pre-existing shared file is kept in before/.
 fn finish_import(root: &Path, pending: &Path) -> io::Result<()> {
+    // An older build or a save tool can have added progress between attempts.
+    if pending.join("save").try_exists()? && has_progress(root)? {
+        return archive_import(root, pending);
+    }
     let before = pending.join("before");
-    for name in ["save", "modstore"] {
+    for name in ["save", "modstore/save"] {
         let staged = pending.join(name);
         if !staged.try_exists()? {
             continue;
@@ -139,13 +144,19 @@ fn finish_import(root: &Path, pending: &Path) -> io::Result<()> {
             if previous.exists() || current.is_symlink() {
                 return Err(io::Error::other(format!("{} changed during the save import", current.display())));
             }
+            fs::create_dir_all(previous.parent().expect("a save folder has a parent"))?;
             move_synced(&current, &previous)?;
         }
+        fs::create_dir_all(current.parent().expect("a save folder has a parent"))?;
         move_synced(&staged, &current)?;
     }
+    archive_import(root, pending)
+}
+
+fn archive_import(root: &Path, pending: &Path) -> io::Result<()> {
     let backups = root.join("setup-save-backups");
     fs::create_dir_all(&backups)?;
-    move_synced(pending, &fsx::temporary(&backups.join("before-import")))
+    move_synced(pending, &fsx::temporary(&backups.join("before-import")).with_extension(""))
 }
 
 fn move_synced(from: &Path, to: &Path) -> io::Result<()> {
@@ -311,12 +322,16 @@ mod tests {
         let local = t.0.join("game/profile/saves/save");
         fs::create_dir_all(&local).unwrap();
         std::os::unix::fs::symlink(t.0.join("external"), local.join(USER_ID)).unwrap();
-        t.put("game/profile/saves/modstore/mod-data", "saved mod data");
+        t.put("game/profile/saves/modstore/save/mod-data", "saved mod data");
         t.put(&format!("data/save/{USER_ID}/account.sav"), "old account with no progress");
+        t.put("data/modstore/global/settings", "global mod data");
+        t.put("data/modstore/profile/settings", "profile mod data");
         t.put(&Install::progress("game/user"), "older portable progress");
         let opened = t.open("game").unwrap();
         t.check(&Install::progress("data"), "recent progress");
-        t.check("data/modstore/mod-data", "saved mod data");
+        t.check("data/modstore/save/mod-data", "saved mod data");
+        t.check("data/modstore/global/settings", "global mod data");
+        t.check("data/modstore/profile/settings", "profile mod data");
         assert!(!t.0.join("data").join("save").join(USER_ID).is_symlink());
         assert!(SaveLock::take(&opened.root).unwrap().is_none());
 
@@ -339,12 +354,35 @@ mod tests {
     fn resumes_the_same_import_from_another_install() {
         let t = Install::new();
         t.put(&Install::progress("data"), "original snapshot");
-        t.put(&format!("data/{PENDING}/modstore/mod-data"), "matched mod data");
+        t.put(&format!("data/{PENDING}/modstore/save/mod-data"), "matched mod data");
         fs::create_dir_all(t.0.join("data").join(PENDING).join("before")).unwrap();
         t.put(&Install::progress("another/profile/saves"), "another install");
         let _opened = t.open("another").unwrap();
         t.check(&Install::progress("data"), "original snapshot");
-        t.check("data/modstore/mod-data", "matched mod data");
+        t.check("data/modstore/save/mod-data", "matched mod data");
+        assert!(!t.0.join("data").join(PENDING).exists());
+    }
+
+    #[test]
+    fn keeps_shared_progress_created_after_an_interrupted_import() {
+        let t = Install::new();
+        t.put(&Install::progress("data"), "new shared progress");
+        t.put(&Install::progress(&format!("data/{PENDING}")), "pending snapshot");
+        t.put(&format!("data/{PENDING}/modstore/save/mod-data"), "pending mod data");
+        let _opened = t.open("game").unwrap();
+        t.check(&Install::progress("data"), "new shared progress");
+        assert!(!t.0.join("data/modstore/save/mod-data").exists());
+        assert!(!t.0.join("data").join(PENDING).exists());
+    }
+
+    #[test]
+    fn does_not_replace_a_shared_mod_save_held_by_an_older_game() {
+        let t = Install::new();
+        t.put(&Install::progress("game/profile/saves"), "recent progress");
+        let special = t.0.join("data/save/.profiles/separate");
+        let _owner = save_owner(&special).unwrap();
+        let Some(error) = t.open("game").err() else { panic!("opened a save tree in use") };
+        assert!(error.contains("Close the Longshot game"), "{error}");
         assert!(!t.0.join("data").join(PENDING).exists());
     }
 
