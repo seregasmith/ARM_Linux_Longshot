@@ -11,7 +11,8 @@ src/perf.rs, its tests there):
     one sample past that and it refuses the whole summary) and it files it under the cell and view it files the exact
     place under, so the game's rounding costs the relay's totals nothing;
   - the host's pose code is run by tests/test_perf_pose.py, not read here;
-  - the summary's map before the first one: "Preparing shaders", then "Title and intro".
+  - the summary's map before the first one: "Preparing shaders", then "Title and intro";
+  - the short Quality preset names in the summary, in the order of the Graphics setting.
 
 python -I -B tests/test_perf_report.py [--cxx g++]
 """
@@ -22,11 +23,16 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+from srccut import block  # noqa: E402
+
 # (the sender is longshot-builder's: builder/crates/build-driver/src/perf.rs, whose tests cover it; its limit, read here)
 SENDER = (ROOT / "builder" / "crates" / "build-driver" / "src" / "perf.rs").read_text(encoding="utf-8")
 _m = re.search(r"pub const MAX_BODY: usize = (\d+) \* (\d+);", SENDER)
@@ -184,6 +190,30 @@ def unit(cxx, tmp, written):
     check(m is not None and float(m.group(1)) < 200, "a frame costs well under a microsecond to add")
 
 
+
+def preset_names(cxx, tmp):
+    with (ROOT / "game/mods/graphics/mod.toml").open("rb") as f:
+        settings = tomllib.load(f)["settings"]
+    choices = next(s["options"] for s in settings if s["id"] == "quality_preset")
+    # (reports use the short names, without the tier's memory or Auto's hardware label)
+    names = [name.split(" (", 1)[0] for name in choices]
+    vk = ROOT / "gpu/vk"
+    source = (vk / "perf_report.cpp").read_text(encoding="utf-8")
+    options = (vk / "settings/options.h").read_text(encoding="utf-8")
+    fixture = Path(tmp, "preset_names.cpp")
+    fixture.write_text(
+        "#include <cstdio>\n#include <iterator>\n"
+        + block(options, "struct Options {") + ";\n"
+        + block(source, "const char* preset_name(int v)") + "\n"
+        + f"int main() {{ for (int v = -1; v <= {len(names)}; ++v) std::puts(preset_name(v)); }}\n",
+        encoding="utf-8",
+    )
+    exe = Path(tmp, "preset_names")
+    subprocess.run([cxx, "-std=c++20", str(fixture), "-o", str(exe)], check=True)
+    actual = subprocess.check_output([str(exe)], text=True).splitlines()
+    check(actual == ["Auto", *names, "Auto"], "the summary names every Quality preset and uses Auto for unknown values")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cxx", default="g++")
@@ -191,6 +221,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         written = Path(tmp, "written")
         written.mkdir()
+        preset_names(a.cxx, tmp)
         unit(a.cxx, tmp, written)
         relay_rules(written)
         sizes(tmp, written)
