@@ -31,6 +31,7 @@ LAYOUT = "mesa_shader_cache_sf"
 CHUNK = 1 << 20
 PROGRAMS = {b"HSP1": ("longshot_programs.bin", "longshot_programs.idx"),
             b"HSP2": ("longshot_programs.zst.bin", "longshot_programs.zst.idx")}
+SPIRV_FILES = {2: ("spirv.zpack", "spirv.zidx"), 1: ("spirv.pack", "spirv.idx")}
 MESA_VERSION = r"[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*"
 OPTIONAL = (
     "longshot_module_ids.bin", "longshot_compute_variants.bin", "longshot_computes.bin",
@@ -267,6 +268,22 @@ def mesa_files(root):
     return files
 
 
+def spirv_files(store, store_id):
+    # Both formats can be present in one folder. Match the ID in the program cache header.
+    for version, names in SPIRV_FILES.items():
+        pack, index = (store / name for name in names)
+        layout = "<4sIII" if version == 2 else "<4sII"
+        try:
+            pack_header = read_header(pack, layout)
+            index_header = read_header(index, layout)
+        except (FileNotFoundError, DumpError):
+            continue
+        # Version 2 also records the compaction revision. The index must describe this pack.
+        if pack_header[:3] == (b"LSPK", version, store_id) and index_header == (b"LSPI", *pack_header[1:]):
+            return pack, index
+    raise DumpError("The program cache needs a different SPIR-V store. No matching pack and index were found.")
+
+
 def sources(game, cache, record, stack, *, seed_checked=False):
     if not seed_checked and shader_seed_hash(game) != record["shader_seed_sha256"]:
         raise DumpError("The game shader seed changed since preparation.")
@@ -295,11 +312,7 @@ def sources(game, cache, record, stack, *, seed_checked=False):
             raise DumpError("The program cache needs its matching SPIR-V store.")
         store = Path(store_dir)
         stack.enter_context(cache_lock(store / "spirv.lock", exclusive=True))
-        for name, tag in (("spirv.pack", b"LSPK"), ("spirv.idx", b"LSPI")):
-            path = store / name
-            if read_header(path, "<4sII") != (tag, 1, store_id):
-                raise DumpError(f"The program cache needs a different SPIR-V store: {name}.")
-            payload.append((path, f"spirv/{name}"))
+        payload.extend((path, f"spirv/{path.name}") for path in spirv_files(store, store_id))
     record["program_cache"] = {"format": magic.decode("ascii"), "store_id": store_id}
     return payload
 
@@ -477,7 +490,7 @@ def member_target(name):
                     *(file for files in PROGRAMS.values() for file in files)) or re.fullmatch(
                         r"longshot_vk_pipelines_play_[0-9]+\.bin", leaf):
             return leaf
-    if parts in (["spirv", "spirv.pack"], ["spirv", "spirv.idx"]):
+    if len(parts) == 2 and parts[0] == "spirv" and any(parts[1] in pair for pair in SPIRV_FILES.values()):
         return name
     if (len(parts) == 5 and parts[:2] == ["driver", LAYOUT] and re.fullmatch(r"[0-9a-f]{32}(?:[0-9a-f]{32})?", parts[2])
             and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,127}", parts[3])
@@ -529,11 +542,13 @@ def read_dump(archive):
             raise DumpError(f"Invalid inventory entry: {name}.")
         inventory[name] = item
     required = {f"longshot/{name}" for name in (*PROGRAMS[cache_format], "longshot_prepared.bin", "longshot_pipelines.bin")}
+    store_files = {name for name in inventory if name.startswith("spirv/")}
     if program["store_id"]:
         if cache_format != b"HSP1":
             raise DumpError("This program cache format cannot use an external SPIR-V store.")
-        required.update(("spirv/spirv.pack", "spirv/spirv.idx"))
-    elif any(name.startswith("spirv/") for name in inventory):
+        if store_files not in ({f"spirv/{name}" for name in pair} for pair in SPIRV_FILES.values()):
+            raise DumpError("The shader dump must contain one complete SPIR-V pack and index.")
+    elif store_files:
         raise DumpError("The shader dump contains an unused SPIR-V store.")
     databases = [name.rsplit("/", 1)[0] for name in files if name.endswith("/foz_cache.foz")]
     for folder in databases:
