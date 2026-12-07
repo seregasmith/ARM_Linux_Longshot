@@ -1031,7 +1031,7 @@ void draw_browse(App& app) {
     ImGui::PushFont(nullptr, em(app, 0.9f));
     dim_text(app.browse_dump_zip ? "Select a ZIP created with Dump Shaders."
              : app.browse_files ? "The .nup file of your copy of Ocarina of Time. Only .nup files and folders are shown."
-                              : "The built game goes here: the program, the game's data and its saves.");
+                              : "The program and game data go here. Saves stay in your Longshot data folder.");
     ImGui::PopFont();
     ImGui::PushFont(app.bold, em(app, 1.0f));
     ImGui::TextWrapped("%s", app.browse_dir.c_str());

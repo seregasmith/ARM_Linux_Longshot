@@ -54,6 +54,8 @@ mod output;
 mod play;
 mod progress;
 mod romfs;
+#[cfg(target_os = "linux")]
+mod setup_saves;
 mod single;
 
 const USAGE: &str =
@@ -1180,7 +1182,7 @@ fn version_line(pack: &[u8]) -> String {
     }
 }
 
-/// `game [--log | --wait-for-debugger] <game process> [<its arguments>...]`: a built game process started as the builder starts
+/// `game [--setup | --log | --wait-for-debugger] <game process> [<its arguments>...]`: a built game process started as the builder starts
 /// it, for tools and tests that run a game folder's program with arguments of their own (dev.py, the checks): the game
 /// refuses any other start. Its channel is a play's, every op served ([`game_channel`]) for the profile
 /// `LONGSHOT_PROFILE` names, which it needs; any builder's game is taken. Ended with the builder; its status is this
@@ -1188,7 +1190,7 @@ fn version_line(pack: &[u8]) -> String {
 /// arguments once it has exited normally; it builds nothing, so a restart asking for a build starts it again as it is
 /// (start it with `play` to apply a change that needs a build). `--wait-for-debugger`: the game waits at its first line
 /// for a debugger (LONGSHOT_WAIT_FOR_DEBUGGER), its process id said on stderr, at each start. `--log` saves the
-/// game's redacted log as Play does, for the Linux Setup app's starts of an existing game folder.
+/// game's redacted log as Play does. `--setup` does the same and keeps saves in the Linux data folder.
 ///
 /// A crash is recorded as a play's is (the crash block, build_core::crash_block; the record in the game folder's
 /// `bug-reports/pending/`, [`game_record`]), with no window: a line on stderr says where the record is. A crash ends the
@@ -1196,18 +1198,53 @@ fn version_line(pack: &[u8]) -> String {
 /// stops (a crash stops it in the debugger, which a builder's SIGSTOP and SIGCONT would only get in the way of).
 fn game_cmd(args: &[String]) -> ExitCode {
     let wait = args.first().is_some_and(|a| a == "--wait-for-debugger");
-    let keep_log = args.first().is_some_and(|a| a == "--log");
+    let setup = cfg!(target_os = "linux") && args.first().is_some_and(|a| a == "--setup");
+    let keep_log = setup || args.first().is_some_and(|a| a == "--log");
     let args = &args[usize::from(wait || keep_log)..];
     let Some((program, rest)) = args.split_first() else {
-        eprintln!("usage: longshot-builder game [--log | --wait-for-debugger] <game process> [<its arguments>...]");
+        eprintln!("usage: longshot-builder game [--setup | --log | --wait-for-debugger] <game process> [<its arguments>...]");
         return ExitCode::from(2);
     };
+    #[cfg(target_os = "linux")]
+    let setup_saves = if setup {
+        match setup_saves::Saves::open(Path::new(program)) {
+            Ok(saves) => Some(saves),
+            Err(error) => {
+                let folder = after::folder_of(&resolved(program));
+                let dir = build_core::game_layout::diagnostics(&folder).join("logs");
+                let log = build_core::game_log::open(&dir, &dir).map(|(_, file)| file);
+                let _tee = crate::play::redacting_tee(log, &dir, false);
+                eprintln!("Longshot Setup: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let save_folder = setup_saves.as_ref().map(|saves| saves.root.as_path());
+    #[cfg(not(target_os = "linux"))]
+    let save_folder = None;
     // (the file of switches is the builder's too: its own switches answer from it as the game's, build_driver::env)
     let cwd = std::env::current_dir().unwrap_or_default();
-    build_driver::use_switches_file(&|k| std::env::var_os(k), &cwd, Path::new(program).parent());
+    build_driver::use_switches_file(
+        &|k| {
+            #[cfg(target_os = "linux")]
+            if k == launcher_profile::SWITCH && let Some(saves) = &setup_saves {
+                return Some(saves.profile.clone().into_os_string());
+            }
+            std::env::var_os(k)
+        },
+        &cwd,
+        Path::new(program).parent(),
+    );
     loop {
         let mut cmd = std::process::Command::new(program);
         cmd.args(rest);
+        #[cfg(target_os = "linux")]
+        if let Some(saves) = &setup_saves {
+            cmd.env(launcher_profile::SWITCH, &saves.profile);
+        }
         if wait {
             cmd.env(build_driver::play::WAIT_FOR_DEBUGGER_VAR, "1");
         }
@@ -1229,7 +1266,7 @@ fn game_cmd(args: &[String]) -> ExitCode {
         }
         let _stderr_tee =
             crate::play::redacting_tee(log.map(|(_, file)| file), &tails, build_core::game_log::nowhere());
-        let mut channel = match game_channel(&mut cmd) {
+        let mut channel = match game_channel(&mut cmd, save_folder) {
             Ok(c) => c,
             Err(why) => {
                 eprintln!("longshot-builder: {why}");
@@ -1367,13 +1404,13 @@ fn game_record(
 /// `game`'s channel for the game `cmd` starts: a play's ([`play::open_channel`], every op), for the profile its
 /// `LONGSHOT_PROFILE` names (its environment's, else this process's), this program's folder its version folder, any
 /// builder's game taken. Why not, when there is no profile or no channel.
-fn game_channel(cmd: &mut std::process::Command) -> Result<play::GameChannel, String> {
+fn game_channel(cmd: &mut std::process::Command, save_folder: Option<&Path>) -> Result<play::GameChannel, String> {
     let profile = game_profile(cmd)
         .ok_or("game: LONGSHOT_PROFILE must name the profile the game plays (its channel serves that profile)")?;
     let exe = std::env::current_exe().unwrap_or_default();
     let version = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let builder = builder_stamp(&exe, build_driver::sources::embedded());
-    play::open_channel(cmd, &profile, &version, &builder, true).ok_or_else(|| "no channel for the game".to_owned())
+    play::open_channel(cmd, &profile, &version, &builder, true, save_folder).ok_or_else(|| "no channel for the game".to_owned())
 }
 
 fn main() -> ExitCode {
@@ -1619,11 +1656,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut game = std::process::Command::new("true");
         game.env("LONGSHOT_PROFILE", &dir).env_remove("HOS_CONTROL");
-        let mut g = game_channel(&mut game).unwrap();
+        let mut g = game_channel(&mut game, None).unwrap();
         let game_ops = hello_ops(&mut g, "another builder's game").unwrap();
         let mut player = std::process::Command::new("true");
         player.env_remove("HOS_CONTROL");
-        let mut p = play::open_channel(&mut player, &dir, &dir, "this-builder", false).unwrap();
+        let mut p = play::open_channel(&mut player, &dir, &dir, "this-builder", false, None).unwrap();
         let play_ops = hello_ops(&mut p, "this-builder").unwrap();
         assert_eq!(game_ops, play_ops);
         for op in ["settings_write", "open", "trust", "set_mods", "mods_watch", "net_channel", "message_box"] {
@@ -1631,12 +1668,12 @@ mod tests {
         }
         // (a play still takes only its own builder's game)
         let mut other = std::process::Command::new("true");
-        let mut q = play::open_channel(&mut other, &dir, &dir, "this-builder", false).unwrap();
+        let mut q = play::open_channel(&mut other, &dir, &dir, "this-builder", false, None).unwrap();
         assert!(hello_ops(&mut q, "another").is_err());
         // (and `game` needs the profile it serves)
         let mut none = std::process::Command::new("true");
         none.env("LONGSHOT_PROFILE", "");
-        assert!(game_channel(&mut none).is_err());
+        assert!(game_channel(&mut none, None).is_err());
         for ch in [g, p, q] {
             let _ = ch.end();
         }

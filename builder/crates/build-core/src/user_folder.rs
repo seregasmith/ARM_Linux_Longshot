@@ -86,7 +86,8 @@ fn whole(p: &OsStr, base: &Path) -> PathBuf {
 
 /// The place the saves of a game started with nothing are kept: `<data>/longshot` (Linux: `$XDG_DATA_HOME` when a whole
 /// path, else `~/.local/share`) or `%APPDATA%\Longshot` (a drive's or a share's path); `None` when there is none.
-fn new_place(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+#[must_use]
+pub fn shared_folder(get: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let set = |k: &str| get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(windows) {
         let a = set("APPDATA")?;
@@ -128,7 +129,7 @@ pub fn user_of(
         return Some(whole(OsStr::new("user"), if a.image { cwd } else { &game }));
     }
     let old = game.join("user");
-    let shared = new_place(get);
+    let shared = shared_folder(get);
     // (a portable launcher's: the profile's user/, else the data folder's own)
     let portable = crate::portable::data_of(get, &exe).map(|data| {
         let profile = get("LONGSHOT_PROFILE").filter(|p| !p.is_empty());
@@ -184,7 +185,8 @@ fn carry_shared(from: &Path, to: &Path, notes: &mut Vec<String>) {
 }
 
 /// Whether a save's journal is not finished in `user` (its `save-work/` has a `.journal`, or cannot be read).
-fn journal_pending(user: &Path) -> bool {
+#[must_use]
+pub fn journal_pending(user: &Path) -> bool {
     match std::fs::read_dir(user.join("save-work")) {
         Ok(rd) => rd.flatten().any(|e| e.file_name().as_encoded_bytes().ends_with(b".journal")),
         Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound),
@@ -526,6 +528,11 @@ pub fn saves_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Option<PathBuf
         b.pop();
     }
     let saves = PathBuf::from(os_of(&b)).join("saves");
+    check_saves(saves, label).map(Some)
+}
+
+/// Make and test the save folder the builder selected, before the game starts.
+pub fn check_saves(saves: PathBuf, label: &str) -> Result<PathBuf, String> {
     let b = saves.as_os_str().as_encoded_bytes();
     let absolute = if cfg!(windows) {
         (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
@@ -556,7 +563,7 @@ pub fn saves_of(get: &dyn Fn(&str) -> Option<OsString>) -> Result<Option<PathBuf
     if !wrote {
         return Err(format!("{label} {}: the game cannot write there", saves.display()));
     }
-    Ok(Some(saves))
+    Ok(saves)
 }
 
 #[cfg(test)]

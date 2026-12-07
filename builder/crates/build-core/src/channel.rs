@@ -119,6 +119,12 @@ impl Start {
     /// build's moved in) and its save folder (crate::user_folder).
     #[must_use]
     pub fn of(cmd: &std::process::Command) -> Start {
+        Self::with_save_folder(cmd, None)
+    }
+
+    /// The start with a save folder chosen by Linux Setup. The profile still provides settings and mods.
+    #[must_use]
+    pub fn with_save_folder(cmd: &std::process::Command, save_folder: Option<&std::path::Path>) -> Start {
         let builder_cwd = std::env::current_dir().unwrap_or_default();
         let cwd = cmd.get_current_dir().map_or_else(|| builder_cwd.clone(), |d| builder_cwd.join(d));
         let get = |k: &str| match cmd.get_envs().find(|(n, _)| *n == k) {
@@ -129,9 +135,12 @@ impl Start {
         let mut said = Vec::new();
         let user =
             crate::user_folder::user_of(std::path::Path::new(cmd.get_program()), &args, &cwd, &get, true, &mut said);
-        let prepare = user.is_none();
-        let (saves, saves_refused) = match crate::user_folder::saves_of(&get) {
-            _ if prepare => (None, None),
+        let chosen = match (user.is_some(), save_folder) {
+            (false, _) => Ok(None),
+            (true, Some(path)) => crate::user_folder::check_saves(path.to_path_buf(), "the Setup save folder").map(Some),
+            (true, None) => crate::user_folder::saves_of(&get),
+        };
+        let (saves, saves_refused) = match chosen {
             Ok(s) => (s, None),
             Err(e) => (None, Some(e)),
         };

@@ -1383,6 +1383,7 @@ pub fn gather(
     args: &[OsString],
     cwd: &Path,
     settings: Option<&Path>,
+    saves: Option<&Path>,
 ) -> (Input, Vec<String>) {
     let mut notes = Vec::new();
     let mut i = Input::default();
@@ -1425,7 +1426,7 @@ pub fn gather(
             let _ = std::fs::create_dir_all(u.join(sub));
         }
     }
-    if let Some(saves) = part("saves") {
+    if let Some(saves) = saves.map(Path::to_path_buf).or_else(|| part("saves")) {
         for sub in ["save", "save-work", "modstore"] {
             let _ = std::fs::create_dir_all(saves.join(sub));
         }
@@ -1662,7 +1663,11 @@ pub fn landlock_abi() -> i32 {
 /// exec `cmd`'s child makes the private folders (below ABI 9), sets no_new_privs and restricts itself. `None`: not
 /// confined (off, no Landlock, or a failure), the reason in the log; the game then adds only its seccomp filter.
 #[must_use]
-pub fn confine(cmd: &mut std::process::Command, settings: Option<&Path>) -> Option<Confinement> {
+pub fn confine(
+    cmd: &mut std::process::Command,
+    settings: Option<&Path>,
+    saves: Option<&Path>,
+) -> Option<Confinement> {
     // (the environment as the game will have it, finished by crate::game_env: the file of switches' lines in it)
     let env = env_of(cmd);
     if mode_of(var(&env, "HOS_SANDBOX")) == Mode::Off {
@@ -1679,7 +1684,7 @@ pub fn confine(cmd: &mut std::process::Command, settings: Option<&Path>) -> Opti
         );
         return None;
     }
-    match prepare(cmd, &env, &args, abi, settings) {
+    match prepare(cmd, &env, &args, abi, settings, saves) {
         Ok(c) => Some(c),
         Err(e) => {
             tracing::warn!(
@@ -1697,6 +1702,7 @@ fn prepare(
     args: &[OsString],
     abi: i32,
     settings: Option<&Path>,
+    saves: Option<&Path>,
 ) -> Result<Confinement, String> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
@@ -1704,7 +1710,7 @@ fn prepare(
     let program = PathBuf::from(cmd.get_program());
     let cwd = cmd.get_current_dir().map_or_else(|| std::env::current_dir().unwrap_or_default(), Path::to_path_buf);
     let mut notes = Vec::new();
-    let (mut input, more) = gather(env, &program, args, &cwd, settings);
+    let (mut input, more) = gather(env, &program, args, &cwd, settings, saves);
     notes.extend(more);
     let tmp = private_tmp();
     input.tmp.clone_from(&tmp);
@@ -1977,7 +1983,7 @@ mod tests {
         let organized = crate::game_layout::organized(&game);
         let file = crate::settings_folder::choose(profile.as_deref(), &game, organized, cwd);
         crate::settings_folder::carry(&file, profile.is_some(), &game, organized);
-        super::gather(env, program, args, cwd, Some(&file))
+        super::gather(env, program, args, cwd, Some(&file), None)
     }
 
     #[test]
@@ -2357,6 +2363,18 @@ mod tests {
         ];
         want.sort();
         assert_eq!(mine, want, "the profile's roots");
+
+        std::fs::remove_dir_all(profile.join("saves")).unwrap();
+        let shared_saves = home.join(".local/share/longshot");
+        let (setup, _) = gather(
+            &env, &game.join("longshot-game-process"), &[], &game,
+            Some(&profile.join("settings/settings.toml")), Some(&shared_saves),
+        );
+        assert_eq!(setup.save_dir.as_deref(), Some(shared_saves.as_path()));
+        assert!(!profile.join("saves").exists());
+        assert!(served_roots(&setup).iter().any(|(access, p, _)| {
+            *access == Access::Write && *p == shared_saves.join("modstore")
+        }));
         let _ = std::fs::remove_dir_all(&root);
     }
 

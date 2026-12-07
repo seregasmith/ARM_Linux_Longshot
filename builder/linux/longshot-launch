@@ -63,8 +63,7 @@ if [ "$game" = ./longshot-game ]; then
         echo "Longshot: start this game folder with the Setup AppImage that built it." >&2
         exit 1
     fi
-    export LONGSHOT_PROFILE="$PWD/profile"
-    exec "$builder" game --log "$PWD/longshot-game" "$@"
+    exec "$builder" game --setup "$PWD/longshot-game" "$@"
 fi
 # (--play already chose Play. The game's own update question stays for a bin/longshot the player started themselves)
 export LONGSHOT_NO_UPDATE_CHECK=1

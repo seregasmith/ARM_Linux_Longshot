@@ -690,7 +690,7 @@ impl GameChannel {
 impl Player<'_> {
     /// [`open_channel`] for the game this play starts: only this builder's game's `hello` taken.
     fn open_channel(&self, cmd: &mut std::process::Command, profile: &Path) -> Option<GameChannel> {
-        open_channel(cmd, profile, self.version, self.builder, false)
+        open_channel(cmd, profile, self.version, self.builder, false, None)
     }
 }
 
@@ -705,6 +705,7 @@ pub(crate) fn open_channel(
     version: &Path,
     builder: &str,
     any_stamp: bool,
+    save_folder: Option<&Path>,
 ) -> Option<GameChannel> {
     use std::sync::{Arc, atomic::AtomicBool};
     let (server, child) = match build_core::channel::open() {
@@ -742,7 +743,7 @@ pub(crate) fn open_channel(
     };
     // (what the builder decides before the sandbox, said in hello: the settings file; the sandbox adds its part when
     // it starts the game, build_core::run_game_with)
-    *cfg.passed.start.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = build_core::channel::Start::of(cmd);
+    *cfg.passed.start.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = build_core::channel::Start::with_save_folder(cmd, save_folder);
     let restart = cfg.restart.clone();
     let passed = cfg.passed.clone();
     let stop = Arc::new(AtomicBool::new(false));
