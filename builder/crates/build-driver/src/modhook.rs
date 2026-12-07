@@ -1,13 +1,12 @@
 //! The `mod` command's one dispatch point: `longshot-builder mod <anything...>` (and `Longshot.exe mod ...`) calls
-//! [`run`] with the arguments after `mod` and a [`BuilderCx`], what the builder already knows. Here [`run`] is a stub
-//! that says the tools are not built in ([`MISSING_EXIT`], the `mod_tooling_missing` error); the Mod API's `modtool`
-//! crate fills it (the same extension pattern as [`crate::play::mods_stamp`]).
+//! [`run`] with the arguments after `mod` and a [`BuilderCx`], what the builder already knows, and the game's channel
+//! calls [`serve`] for every op the builder does not answer itself. Both are the Mod API's `modtool` crate
+//! (`modtool::run`, `modtool::modhook::serve`), given its own context made of this one ([`with_modtool`]).
 //!
 //! The builder takes its own flags before the subcommand (`--profile`, `--output`, `--cache`), and passes the rest
 //! untouched: `longshot-builder mod --output json check ./my-mod --types`.
 
-use build_core::Error;
-use build_core::report::{Format, Reporter};
+use build_core::report::Format;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -60,6 +59,29 @@ impl Output {
     pub fn windows(self) -> bool {
         self == Output::User
     }
+}
+
+/// `--output <value>` (or `--output=<value>`) taken out of `args` before a `--`: the output asked, or the error's
+/// text. The others left as they were.
+pub fn take_output(args: &mut Vec<String>) -> Result<Option<Output>, String> {
+    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let Some(i) = args[..end].iter().position(|a| a == "--output" || a.starts_with("--output=")) else {
+        return Ok(None);
+    };
+    let value = match args[i].strip_prefix("--output=") {
+        Some(v) => {
+            let v = v.to_string();
+            args.remove(i);
+            v
+        }
+        None if i + 1 < end => {
+            let v = args.remove(i + 1);
+            args.remove(i);
+            v
+        }
+        None => return Err("--output needs a value".into()),
+    };
+    Output::parse(&value).map(Some)
 }
 
 /// Environment variables as pairs, name and value.
@@ -147,39 +169,109 @@ impl<'a> BuilderCx<'a> {
 }
 
 /// The folders `dirs` as [`crate::play::DEV_MODS_VAR`]'s value (the OS's path separator), or the reason one cannot be.
+/// A folder with the separator in its name is refused on every OS: the game splits the value at each separator
+/// (std's `join_paths` refuses it on Unix, but on Windows puts it in quotes, which the game does not read).
 pub fn dev_mods_value(dirs: &[PathBuf]) -> Result<OsString, String> {
-    std::env::join_paths(dirs).map_err(|e| format!("a mod folder has the path separator in its name: {e}"))
+    let sep = if cfg!(windows) { b';' } else { b':' };
+    if let Some(d) = dirs.iter().find(|d| d.as_os_str().as_encoded_bytes().contains(&sep)) {
+        return Err(format!("a mod folder has the path separator ({}) in its name: {}", char::from(sep), d.display()));
+    }
+    std::env::join_paths(dirs).map_err(|e| format!("a mod folder's name cannot be in the list: {e}"))
 }
 
-/// `mod`'s arguments (after `mod` and the builder's flags): this builder has no mod tooling, so it says so and ends
-/// with [`MISSING_EXIT`]. The Mod API replaces the body.
-pub fn run(_args: &[OsString], cx: &BuilderCx) -> ExitCode {
-    ExitCode::from(missing(cx))
+/// `mod`'s arguments (after `mod` and the builder's flags): the Mod API's command line (`modtool::run`). Its exit
+/// status.
+pub fn run(args: &[OsString], cx: &BuilderCx) -> ExitCode {
+    with_modtool(cx, |m| modtool::run(args, m))
 }
 
 /// The ops this builder serves on the game's channel beyond its built-in ones ([`crate::channel`]): what `hello` lists.
-/// None here: the Mod API's crate names its own and answers them in [`serve`].
 pub fn ops() -> &'static [&'static str] {
-    &[]
+    modtool::ops::HOOK_OPS
 }
 
-/// A request that is not a built-in op, from the game's channel ([`crate::channel`]) or the command line: its result, or
-/// why not. `events` says progress as it goes (every event carries the request's id). The stub refuses every op with
-/// `mod_tooling_missing`, as [`run`] does; the Mod API's crate answers its own ops and says `unknown_op` to others.
-/// Everything the game sends may be forged, so an op does only what its name says, checks its arguments itself, and
-/// never grants trust (`cx.confirm` asks the player in a window).
+/// A request that is not a built-in op, from the game's channel ([`crate::channel`]): its result, or why not, answered
+/// by the Mod API's dispatcher for an untrusted caller (`modtool::modhook::serve`). `events` says progress as it goes
+/// (every event carries the request's id). Everything the game sends may be forged, so an op does only what its name
+/// says, checks its arguments itself, and never grants trust (`cx.confirm` asks the player in a window).
 pub fn serve(
-    _req: &crate::channel::Request,
-    _cx: &BuilderCx,
-    _events: &dyn Fn(crate::channel::Event),
+    req: &crate::channel::Request,
+    cx: &BuilderCx,
+    events: &dyn Fn(crate::channel::Event),
 ) -> Result<serde_json::Value, crate::channel::OpError> {
-    Err(crate::channel::OpError::new(MISSING_CODE, MISSING_TEXT))
+    let request = modtool::modhook::Request {
+        id: req.id,
+        op: req.op.clone(),
+        args: req.args.clone(),
+        cancelled: req.cancelled.clone(),
+    };
+    let events = |e: modtool::ops::Event| {
+        events(match e {
+            modtool::ops::Event::Progress { id, text, done, total } => {
+                #[allow(clippy::cast_precision_loss)]
+                let fraction = if total == 0 { 0.0 } else { (done as f64 / total as f64).clamp(0.0, 1.0) };
+                crate::channel::Event::Progress { id, fraction, text }
+            }
+            modtool::ops::Event::Done { id } => crate::channel::Event::Done { id },
+            modtool::ops::Event::ProfileChanged { code_changed } => {
+                crate::channel::Event::ProfileChanged { code_changed: Some(code_changed) }
+            }
+        });
+    };
+    with_modtool(cx, |m| modtool::modhook::serve(&request, m, &events))
+        .map_err(|e| crate::channel::OpError::new(&e.code, e.text))
 }
 
-/// [`run`]'s stub: said as an event, the status it ends with.
-fn missing(cx: &BuilderCx) -> u8 {
-    Reporter::stdout(cx.format()).error(&Error::player("mod_tooling_missing", MISSING_TEXT));
-    MISSING_EXIT
+/// The profiles this run of the builder has built, played or run `mod` for ([`note_profile`]): what the storage
+/// budget's mod store keeps the pins of, beside the profile next to the program (a launcher's `--profile` and
+/// `--cache` are never the default layout's).
+static PROFILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// `profile` noted as one this run uses ([`profiles_in_use`]).
+pub fn note_profile(profile: &Path) {
+    let mut p = PROFILES.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.iter().any(|q| q == profile) {
+        p.push(profile.to_path_buf());
+    }
+}
+
+/// The profiles noted ([`note_profile`]) and the one beside the program.
+pub fn profiles_in_use() -> Vec<PathBuf> {
+    let mut out = PROFILES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(v) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        let own = crate::play::default_profile(v);
+        if !out.contains(&own) {
+            out.push(own);
+        }
+    }
+    out
+}
+
+/// `f` with the Mod API's context of `cx`: the same profile, game, version, cache and windows, its play and its
+/// questions handed to the builder's own.
+pub fn with_modtool<T>(cx: &BuilderCx, f: impl FnOnce(&modtool::BuilderCx<'_>) -> T) -> T {
+    note_profile(&cx.profile_dir);
+    let play = |r: modtool::PlayRequest| {
+        (cx.play)(PlayRequest {
+            profile: r.profile.unwrap_or_else(|| cx.profile_dir.clone()),
+            extra_mod_dirs: r.extra_mod_dirs,
+            game_args: r.game_args,
+            env: r.env,
+        })
+    };
+    let confirm = |c: &modtool::Confirmation| {
+        (cx.confirm)(&Confirmation { title: c.title.clone(), body: c.body.clone(), facts: c.facts.clone() })
+    };
+    let m = modtool::BuilderCx {
+        profile_dir: Some(cx.profile_dir.clone()),
+        game_input: cx.game_input.clone(),
+        version_dir: Some(cx.version_dir.clone()),
+        cache_dir: cx.cache_dir.clone(),
+        output: if cx.output == Output::Json { modtool::OutputMode::Json } else { modtool::OutputMode::Text },
+        play: &play,
+        confirm: &confirm,
+    };
+    f(&m)
 }
 
 #[cfg(test)]
@@ -195,28 +287,23 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../target/test-scratch")
-            .join(format!("modhook-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        crate::scratch(&format!("modhook-{name}"))
     }
 
     #[test]
-    fn the_stub_says_the_tooling_is_missing_with_its_own_status() {
+    fn mod_is_the_mod_apis_and_its_ops_are_listed() {
         let cx = BuilderCx::resolve(Path::new("/v"), None, "/c".into(), Output::Json, &no_play, &no_confirm);
-        assert_eq!(missing(&cx), MISSING_EXIT);
+        assert_eq!(run(&[OsString::from("help")], &cx), ExitCode::SUCCESS);
+        assert!(ops().contains(&"install") && !ops().contains(&"set_mods"), "set_mods is the builder's own");
         assert_eq!(MISSING_EXIT, 125);
         assert!(![120, 121, 122, 123, 124].contains(&MISSING_EXIT));
-        assert_eq!(MISSING_TEXT, "mod tooling not built in to this builder");
-        let _ = run(&[], &cx);
     }
 
     #[test]
     fn a_context_resolves_the_profile_and_its_game() {
         let d = scratch("resolve");
         let version = d.join("v");
+        std::fs::create_dir_all(version.join("profile/saves")).unwrap();
         let none = BuilderCx::resolve(&version, None, d.join("cache"), Output::Text, &no_play, &no_confirm);
         assert_eq!(none.profile_dir, version.join("profile"), "beside the program");
         assert_eq!((none.game_input, none.version_dir.as_path()), (None, version.as_path()));

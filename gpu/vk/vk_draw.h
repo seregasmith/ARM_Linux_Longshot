@@ -10,6 +10,9 @@
 namespace mkwvk {
 /// Something other than the draw path pushed or bound descriptors in the recording (its next push is whole)
 void descriptors_disturbed();
+/// Something other than the draw path bound its own pipeline, layout and descriptors in the recording (a screen effect):
+/// what this thread remembers as bound is forgotten, so the next draw binds and pushes all of its own again
+void draw_state_disturbed();
 
 /// A graphics pipeline as longshot_pipelines.bin keeps it (the precompile's notes): what built it
 struct PipeNote {
@@ -88,7 +91,7 @@ void draw_flush_recording(int slot);
 /// The recording's stream still holds [at, at + n) in the mapping at base (a reset starts used over)
 bool stream_holds(const uint8_t* base, uint64_t at, uint64_t n);
 /// Ends the open render pass. The reason and any guest barrier flags are printed in the pass trace.
-void end_pass(VkCommandBuffer cmd, const char* reason, int64_t guest_barrier_flags = -1);
+void end_pass(VkCommandBuffer cmd, const char* reason = "renderer work", int64_t guest_barrier_flags = -1);
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d);
 /// (longshot) the occlusion queries draw() left unbegun since the last call, by why: the draw returned before drawing, its
 /// vertex input was not all bound, a mesh fallback's task batches (vk_replay.cpp's RX_VK_OCC_LOG line)
@@ -107,9 +110,16 @@ bool mesh_conv_batching();
 int mesh_conv_mode();
 void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n);
 void mesh_conv_stats(int64_t out[7]);
+struct TurfActorSnapshot {
+    float position[3]{};
+    bool valid = false;
+    bool actor_turf = false;
+};
 /// indirect: the workgroup counts' GPU address (x, y, z unused)
-void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect);
+void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect,
+              const TurfActorSnapshot& turf_actor);
 void draw_stats(int64_t* draws, int64_t* skipped, int64_t* dispatches, int64_t* pipelines);
+int turf_stats(MkwVkTurfStats* out);
 void draw_stats2(int64_t* passes, int64_t* mesh, double* pipeline_ms);
 void draw_stats3(int64_t* pending_skips, int64_t* waits, double* wait_ms);
 /// (longshot) pipelines linked from stage libraries in the draw, and the libraries asked of the driver for them: had, and cold;
@@ -118,6 +128,7 @@ bool draw_stats4(int64_t* links, double* link_ms, int64_t* lib_hits, int64_t* li
 void draw_skip_report(double frames);   // (longshot) skips by the line that made them
 void color_store_report(double frames); // (RX_VK_READ_ONLY_COLOR) skipped colour stores and late write splits
 void pass_break_report(double frames);  // (RX_VK_PASS_BREAK_LOG) how the next pass starts after selected pass breaks
+void pipe_fast_close();   // (longshot, RX_VK_PIPE_FAST: summary/check counts at shutdown)
 int64_t draw_desc_reused();
 /// (Descriptor reuse) Of those, the reuses the global registrations' generation check would have rebuilt for
 int64_t draw_slotgen_saves();
@@ -139,13 +150,13 @@ void pipeline_cache_save(bool force);
 /// (longshot) the serial builds' thread between two builds: a save put off for builds under way, run there (vk_jobs.cpp)
 void pipeline_cache_between_builds();
 /// (longshot) the Debug tab's Descriptor reuse and Sampler cache rows as the menu has them: they apply in play
-void menu_debug_rows(int descriptor_reuse, int sampler_cache);
+void debug_rows_apply(int descriptor_reuse, int sampler_cache);
 void pipeline_cache_save_play();   // what play made since the last save, into a play file now
 // (the window closed: what play made since the last save, a few ms; the start's cache is not written there, as before)
 void pipeline_cache_close();
 void pipeline_cache_play();   // (the start-up done: what play makes goes into play files of its own)
-/// (longshot) longshot_pipeline_states.bin's bytes now, no record half written (the menu's Save my pipeline list); *present: it is there
-std::string state_list_snapshot(bool* present);
+/// (longshot) longshot_pipeline_states.bin written out, no record half written, and its path (Save my pipeline list)
+std::string state_list_flush();
 
 /// The stream's uniform updates (UPDATE_UB, vk_replay.cpp) that overlap [addr, addr + n) and may not be in guest
 /// memory yet when the GPU reads it: a copy of the range with them applied, at the offset alloc(n, align) returns in

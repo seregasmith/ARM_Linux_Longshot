@@ -23,9 +23,9 @@ def main():
     p.add_argument("--cxx", default="g++")
     a = p.parse_args()
     text = (a.source / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
-    entry = re.search(r"^void present_image_with_trial\([^\n]*?\) \{$", text, re.M)
+    entry = re.search(r"^void present_image_with_trial\([^;{}]*\) \{$", text, re.M)
     if not entry:
-        entry = re.search(r"^void present_image\([^\n]*?\) \{$", text, re.M)
+        entry = re.search(r"^void present_image\([^;{}]*\) \{$", text, re.M)
     if not entry:
         raise SystemExit("FAIL: native present routine is missing")
     present = text[entry.start():]
@@ -35,7 +35,7 @@ def main():
     # refuses it for want of memory (submit_retry.h), and the result returned as it came)
     calls = CALLS
     if not re.search(r"\bvkQueueSubmit2\(", present) and re.search(r"\bsubmit_or_retry\(", present):
-        retry = re.search(r"^VkResult submit_or_retry\(const VkSubmitInfo2& si, VkFence fence\) \{$.*?^\}$", text, re.M | re.S)
+        retry = re.search(r"^VkResult submit_or_retry\(const VkSubmitInfo2& si(?:_in)?, VkFence fence\) \{$.*?^\}$", text, re.M | re.S)
         if not retry or not re.search(r"\bvkQueueSubmit2\(dev\.queue, 1, &si, fence\)", retry.group(0)) \
                 or "    return res;\n}" not in retry.group(0):
             raise SystemExit("FAIL: submit_or_retry does not return its vkQueueSubmit2's result")
@@ -73,21 +73,24 @@ bool was_held=false; int acquire_fence=6, acquire_semaphore=0;
 int bi=0, si=0, pi=0, index=0;
 uint64_t acquire_timeout=UINT64_MAX;
 int result=VK_SUCCESS, calls=0, reports=0, continued=0;
+bool probed=false; uint64_t reflex_present_frame=0;   // (RX_VK_PRESENT_PROBE: the present made by probe_present)
 struct Lost {};
 [[noreturn]] void device_lost() { ++reports; throw Lost{}; }
+struct FpsRtWait { explicit FpsRtWait(int) {} };   // (the render thread's own wait for RX_VK_RT_HOME=1's guard: nothing here)
 '''
-    for call in calls:
+    for call in calls + ("probe_present",):
         fixture +="template<class... A> VkResult " + call + "(A...) { ++calls; return result; }\n"
     for i, (_, snippet) in enumerate(sites):
         fixture += "void site_%d() {\n%s\n(void)res; ++continued;\n}\n" % (i, snippet)
-    fixture += "int main() {\nint failed=0;\n"
+    fixture += "int main() {\nint failed=0;\nfor (int p=0; p<2; ++p) { probed = p != 0;\n"
     for i, (name, _) in enumerate(sites):
         for result in (0, -4, -1, 2, 1000001003, -1000001004):
             fixture += ("result=%d; calls=reports=continued=0; try { site_%d(); } catch (const Lost&) {}\n"
                         "if (calls!=1 || reports!=%d || continued!=%d) { "
-                        "std::printf(\"FAIL: %s site%d result%%d reports%%d continued%%d\\n\",result,reports,continued); ++failed; }\n"
+                        "std::printf(\"FAIL: %s site%d probed%%d result%%d reports%%d continued%%d\\n\",p,result,reports,continued); ++failed; }\n"
                         % (result, i, int(result == -4), int(result != -4), name, i))
-    fixture += 'if (!failed) { std::puts("PASS: all ten native WSI sites route device loss before continuing; other results preserved"); }\nreturn failed ? 1 : 0;\n}\n'
+    fixture += "}\n"
+    fixture += 'if (!failed) { std::puts("PASS: all ten native WSI sites route device loss before continuing, with and without the present probe; other results preserved"); }\nreturn failed ? 1 : 0;\n}\n'
     with tempfile.TemporaryDirectory(prefix="present-device-loss-") as temp:
         cpp, exe = Path(temp) / "fixture.cpp", Path(temp) / "fixture.exe"
         cpp.write_text(fixture, encoding="utf-8")

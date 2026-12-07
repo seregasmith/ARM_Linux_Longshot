@@ -6,15 +6,15 @@
 #            host-windows), and a local `tests/run_all.py --container`
 #   lite     lint and the website (ci.yml's lint, website): Python, pre-commit and its hooks, Node, the linters
 #
-# One list, three users: the Dockerfile runs it, a stage a part; ci-image.yml runs it in ubuntu:24.04 and pushes each
-# part as a layer, from main only; a ci.yml job whose image is not in the registry yet (a pull request that changes
+# One list, three users: the Dockerfile runs it, a stage a part; MagicBeanAdmin/Release's longshot-ci-image.yml runs it
+# in the Dockerfile's base and pushes each part as a layer, from main only; a ci.yml job whose image is not in the registry yet (a pull request that changes
 # scripts/linux/ci_image.sh's inputs) runs its image's parts first, with --github-env, which also hands the image's
 # environment to the job's later steps.
 #
 #   scripts/linux/ci_setup.sh [--github-env] PART...        PARTs: system system-lite python headers node tools rust hooks
 #   scripts/linux/ci_setup.sh --image NAME [--github-env]   NAME's parts, in order
 #   scripts/linux/ci_setup.sh parts NAME                    NAME's parts, one a line
-#   scripts/linux/ci_setup.sh paths PART                    the folders PART installs into (ci-image.yml's layers)
+#   scripts/linux/ci_setup.sh paths PART                    the folders PART installs into (the pushed images' layers)
 #   scripts/linux/ci_setup.sh env                           the images' environment, KEY=VALUE a line (the Dockerfile's ENV)
 #
 # Every download is pinned: the apt packages come from the distribution's signed lists, the rest is checked by its
@@ -38,13 +38,13 @@ LONGSHOT_SPIRV_HEADERS=/opt/spirv-headers/include
 EOF
 }
 # (prepended to PATH, in this order)
-PATHS=(/opt/python/bin /opt/cargo/bin /opt/node/bin /opt/glslang/bin)
+PATHS=(/opt/python/bin /opt/cargo/bin /opt/node/bin)
 
 paths() {
   case $1 in
     system|system-lite) echo "./usr ./etc ./var/lib" ;;   # (but /usr/local/bin: tools)
     python) echo ./opt/python ;;
-    headers) echo "./opt/glslang ./opt/spirv-headers ./opt/vulkan-headers" ;;
+    headers) echo "./opt/spirv-headers ./opt/vulkan-headers" ;;
     node) echo ./opt/node ;;
     tools) echo ./usr/local/bin ;;
     rust) echo "./opt/rustup ./opt/cargo" ;;
@@ -89,6 +89,7 @@ apt_install() {
   for try in 1 2 3 4; do
     apt-get update -q && break
     [[ $try == 4 ]] && return 1
+    echo "ci_setup: apt-get update failed (a mirror mid-sync?): trying again in 30 s ($try of 4)"
     sleep 30
   done
   apt-get install -y -q --no-install-recommends "$@"
@@ -133,13 +134,6 @@ part_python() {   # (Ubuntu's 3.12, with the tests' packages and pre-commit: mis
   rm -rf /root/.cache
 }
 part_headers() {
-  # glslang 16.6.0: the checked-in shader headers are generated with it (a distribution's older one can lower discard
-  # differently even for unchanged GLSL)
-  mkdir -p /opt/glslang
-  fetch https://github.com/KhronosGroup/glslang/releases/download/16.6.0/glslang-16.6.0-linux-x86_64-release.tar.gz \
-    2c34071f56ecf39d16233294d3739cf43f981fd39080f2fd9dccb782101191ce /opt/glslang.tar.gz
-  tar -xzf /opt/glslang.tar.gz -C /opt/glslang
-  rm /opt/glslang.tar.gz
   # (the game-free checks' and the SPIR-V fixtures')
   scripts/fetch_commit.sh https://github.com/KhronosGroup/SPIRV-Headers 04f10f650d514df88b76d25e83db360142c7b174 /opt/spirv-headers
   scripts/fetch_commit.sh https://github.com/KhronosGroup/Vulkan-Headers 74d8a6cb930c68ef617b202c3ff3c59d919e086b /opt/vulkan-headers

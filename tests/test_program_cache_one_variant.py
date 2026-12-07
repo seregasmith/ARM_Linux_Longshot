@@ -47,6 +47,8 @@ def main():
     header = (ROOT / "gpu/vk/vk_shader.h").read_text(encoding="utf-8")
     draw = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
     structs = "\n".join(block(header, m) + ";" for m in ("struct Stage {", "struct Program {"))
+    # (Program holds a mod's curve hook by pointer: vk_shader.h's program_hooks::Curve, declared only)
+    structs = "namespace program_hooks { struct Curve; }\n" + structs
     structs += "\n" + block(cache_h, "struct DiskRecord {") + ";"
     functions = "\n".join(block(shader, m) for m in ("VkShaderModule make_module(", "uint64_t answers_hash(", "bool answers_fit("))
     functions += "\n" + block(cache, "void idx_put(")
@@ -57,7 +59,7 @@ def main():
     functions += cache[cache.index("namespace {\nstd::mutex light_mu;"):cache.index("/// (shader_mu held) the kept variants of key go to its list")]
     functions += block(cache, "void program_cache_load(").replace("bool keep) {", "bool keep = false) {")
     # the dispatch: a program is made whole before its module is used, in both places
-    d = draw[draw.index("void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {"):]
+    d = draw[draw.index("void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect,"):]
     d = d[:d.index("\n}\n")]
     first = "const bool fresh = p.compute_state.compare_exchange_strong(none, 1) &&\n" \
             "                           (program_cache_complete_ask(p, &on_worker) || on_worker ||\n" \

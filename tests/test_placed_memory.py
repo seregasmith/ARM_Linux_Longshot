@@ -136,6 +136,14 @@ typedef struct MkwVkRenderer {
 static void hos_log(const char *f, ...) { (void)f; }
 static void flush_early(void) {}
 static int wgr_start(void *hwnd) { (void)hwnd; return 0; }
+typedef void *PVOID;
+static PVOID startup_renderer;
+static PVOID InterlockedExchangePointer(PVOID *p, PVOID next) { PVOID old = *p; *p = next; return old; }
+static PVOID InterlockedCompareExchangePointer(PVOID *p, PVOID next, PVOID expected) {
+    PVOID old = *p;
+    if (old == expected) *p = next;
+    return old;
+}
 static int made, gone;
 static void created(uint64_t gpu, uint64_t size) { (void)gpu, (void)size; made++; }
 static void finalized(uint64_t gpu, uint64_t size) { (void)gpu, (void)size; gone++; }
@@ -154,7 +162,7 @@ static const MkwVkRenderer *load_vulkan(const char *dll) { (void)dll; return &re
 int main(void) {
     rx_nvn_pool_created(1, 1);
     if (made) return puts("FAIL: a pool told to a renderer before there was one"), 1;
-    if (!rx_start(NULL)) return puts("FAIL: the renderer did not start"), 1;
+    if (!rx_start(NULL) || !vk) return puts("FAIL: the renderer did not start"), 1;
     if (made != 1 || gone != 1) {
         printf("FAIL: the pool the game made and let go while the renderer started: told %d and %d times, not 1 and 1\n", made, gone);
         return 1;

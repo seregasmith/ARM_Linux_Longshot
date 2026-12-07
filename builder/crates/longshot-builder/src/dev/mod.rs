@@ -7,23 +7,20 @@
 //! - `site-hooks`: hook sites as the lift lowers them, each a function a C test calls (site_hooks.rs);
 //! - `words`: single instructions as functions, for the semantics check (words.rs);
 //! - `decode <hex word> ...`: each instruction word as the decoder sees it;
-//! - `tools`: tools.lock, the build tools the builder carries: check, install, add, missing, publish, make (tools_cmd.rs);
-//! - `release`: a release's packaging: the pack it carries (sources, unpack), its dry run, the earlier releases' files,
-//!   the deltas and the manifest (fetch-bases, deltas, files), RecompLauncher's zip (release_cmd.rs, release_deltas.rs);
-//! - `rust-key [--root <dir>]`: the key of the tree's Rust sources, which the release writes beside the prebuilt
-//!   `liblongshot_rs.a` it built (build-compile's `rust`).
+//! - `facts`, `disasm`: what discovery knows of each function, as files for the reverse-engineering index, and the
+//!   instructions of a range (facts.rs; docs/dev/reference/reverse-engineering.md);
+//! - `tools`: tools.lock, the build tools the builder carries: check, install, add, make (build-driver's `tools::cli`).
+//!
+//! A release's packaging is not here: it is longshot-packager's (builder/crates/longshot-packager).
 
 use std::process::ExitCode;
 
 mod discover;
+mod facts;
 mod lift_cmd;
 mod profile_cmd;
-pub(crate) mod release_cmd;
-mod release_deltas;
-mod release_objects;
 mod site_hooks;
 mod sites_cmd;
-mod tools_cmd;
 mod words;
 
 const USAGE: &str = "usage: longshot-builder dev discover --image <dir>
@@ -31,7 +28,7 @@ const USAGE: &str = "usage: longshot-builder dev discover --image <dir>
        longshot-builder dev lift (--work <dir> | --image <dir> --gen <dir>) [--repo <dir> | --host <dir> --tables <dir>]
                                  [--exefs <dir> | --npdm <file>] [--entries <file>] [--devirt <file>]
                                  [--profile-generate | --profile <file> [--hot-share F] [--hot-max N]]
-                                 [--no-polls] [--no-mark-bitmap] [--sync-all-at-calls] [--mark-each]
+                                 [--sync-all-at-calls] [--mark-each] [--watch-stores]
                                  [--no-simplify] [--split-over N] [--split-piece N] [--unit-cost N] [--hot-unit-cost N]
                                  [--cold-unit-cost N] [--jobs N] [--store <dir>] [--force]
                                  [--output json|text]
@@ -40,50 +37,37 @@ const USAGE: &str = "usage: longshot-builder dev discover --image <dir>
                                        <name>=<site>[@<pc>[:<callee>]][/<ident>] ...
        longshot-builder dev words --in <file> --pc <hex> --out <file.ll> --list <file> [--seq <file>] [--count-checks]
        longshot-builder dev decode <hex word> ...
-       longshot-builder dev tools [--lock <file>] check|install|add|missing|publish|make ... (dev tools --help)
-       longshot-builder dev release sources|unpack|dry-run|fetch-bases|deltas|files|recomplauncher ... (dev release --help)
-       longshot-builder dev rust-key [--root <dir>]";
+       longshot-builder dev facts --image <dir> --out <dir>
+       longshot-builder dev disasm --image <dir> <from>[-<to> | :<count>] ...
+       longshot-builder dev tools [--lock <file>] check|install|add|make ...";
 
 fn decode(words: &[String]) -> ExitCode {
     let mut ok = true;
     for a in words {
         let Ok(w) = u32::from_str_radix(a.trim_start_matches("0x"), 16) else {
-            eprintln!("longshot-builder dev decode: not a hex word: {a}");
+            crate::output::error(format_args!("longshot-builder dev decode: not a hex word: {a}"));
             ok = false;
             continue;
         };
         match a64::decode(w) {
-            Some(insn) => println!("{w:08x}  {insn}  {:?}", insn.flow()),
-            None => println!("{w:08x}  (unallocated)"),
+            Some(insn) => crate::output::stdout(format_args!("{w:08x}  {insn}  {:?}", insn.flow())),
+            None => crate::output::stdout(format_args!("{w:08x}  (unallocated)")),
         }
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-/// `rust-key [--root <dir>]`: the key of the Rust sources of the tree (default: the current folder), on stdout.
-fn rust_key(args: &[String]) -> ExitCode {
-    let root = match args {
-        [] => std::path::PathBuf::from("."),
-        [flag, dir] if flag == "--root" => std::path::PathBuf::from(dir),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    match build_compile::rust::source_key(&root) {
-        Ok(key) => {
-            println!("{key}");
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("longshot-builder dev rust-key: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 /// `longshot-builder dev <args>`: `args` are the words after `dev`.
 pub fn run(args: &[String]) -> ExitCode {
+    let mut args = args.to_vec();
+    if crate::output::json_requested(&args) {
+        match crate::output::take(&mut args) {
+            Ok(asked) => {
+                crate::output::set(asked);
+            }
+            Err(error) => return crate::usage_error(error, true),
+        }
+    }
     match args.first().map(String::as_str) {
         Some("discover") => discover::run(&args[1..]),
         Some("sites") => sites_cmd::run(&args[1..]),
@@ -92,15 +76,15 @@ pub fn run(args: &[String]) -> ExitCode {
         Some("words") => words::run(&args[1..]),
         Some("profile") => profile_cmd::run(&args[1..]),
         Some("decode") if args.len() > 1 => decode(&args[1..]),
-        Some("tools") => tools_cmd::run(&args[1..]),
-        Some("release") => release_cmd::run(&args[1..]),
-        Some("rust-key") => rust_key(&args[1..]),
+        Some("facts") => facts::run(&args[1..]),
+        Some("disasm") => facts::run_disasm(&args[1..]),
+        Some("tools") => build_driver::tools::cli::run("longshot-builder dev tools", &args[1..]),
         Some("--help" | "-h" | "help") => {
-            println!("{USAGE}");
+            crate::output::stdout(format_args!("{USAGE}"));
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("{USAGE}");
+            crate::output::error(format_args!("{USAGE}"));
             ExitCode::from(2)
         }
     }

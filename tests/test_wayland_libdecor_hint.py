@@ -41,6 +41,11 @@ static int hos_sdl_desktop_size(int* w, int* h) { *w = 2560; *h = 1440; return 1
 // reject calls before successful SDL initialization, without creating a display or reading settings.
 static void hos_monitor_load() { if (inits != 1) std::abort(); }
 static void refresh_monitors() { if (inits != 1) std::abort(); }
+static int hos_monitor_main_size(int* w, int* h) {
+    if (inits != 1) std::abort();
+    *w = 2560; *h = 1440; return 1;
+}
+float hos_screen_ratio;
 static int hos_monitor_screen_size(int* w, int* h) {
     if (inits != 1) std::abort();
     *w = 2560; *h = 1440; return 1;
@@ -87,7 +92,9 @@ def main():
         raise SystemExit("C++ compiler not found: " + args.cxx)
     display = (args.source_root / "host/posix/display_sdl.c").read_text(encoding="utf-8")
     # Initialization uses the title helper even though this fixture creates no window.
-    actual = function(display, "static const char *window_title(") + "\n\n" + function(display, "int hos_display_init(void)")
+    actual = "\n\n".join([function(display, "static int hos_env_set("),
+                            function(display, "static const char *window_title("),
+                            function(display, "int hos_display_init(void)")])
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     env = dict(os.environ)
     env["PATH"] = str(Path(cxx).parent) + os.pathsep + env.get("PATH", "")
@@ -102,7 +109,9 @@ def main():
         command = [cxx, "-std=c++20", "-O0", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                    "-D_CRT_SECURE_NO_WARNINGS", "-I" + str(tmp), str(tmp / "harness.cpp"), "-o", str(exe),
                    # (env_on, the switches' rule: gpu/vk/compat/longshot_env.h)
-                   "-include", str(args.source_root / "gpu/vk/compat/longshot_env.h")]
+                   "-include", str(args.source_root / "gpu/vk/compat/longshot_env.h"),
+                   # (the driver order the extracted init asks for: host/hos_video_order.h)
+                   "-include", str(args.source_root / "host/hos_video_order.h")]
         result = subprocess.run(command, cwd=tmp, env=env, capture_output=True, text=True, timeout=60,
                                 creationflags=flags)
         if result.returncode:

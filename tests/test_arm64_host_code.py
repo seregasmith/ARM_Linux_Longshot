@@ -4,9 +4,7 @@ the source and compiled with clang for aarch64-linux-gnu; what can run here runs
   - host/hos_setjmp.c: recomp_sj_setjmp / recomp_sj_longjmp were x86-64 assembly on every non-Windows system ("unknown token
     in expression" for ARM64). Assembled for ARM64 here, and on an ARM64 Linux PC run: setjmp returns 0, then the longjmp's
     value (1 for a 0) in the caller's own frame after a jump from deeper calls, with FPCR as setjmp saw it.
-  - host/hos_thread.c: <emmintrin.h> unguarded ("This header is only meant to be used on x86 and x64 architecture") and
-    _mm_pause in the present poll's spin; host/posix/windows.h: YieldProcessor as __builtin_ia32_pause. Compiled for ARM64
-    and for x86-64.
+  - host/posix/windows.h: YieldProcessor, compiled for ARM64 and x86-64.
   - host/posix/win32_posix.c: the signal's context as a CONTEXT from gregs[REG_RIP] and the rest ("no member named 'gregs' in
     'mcontext_t'" on ARM64), and a fault's direction from REG_ERR. Run with glibc's ARM64 mcontext_t laid out as a stand-in,
     on any PC: Rip, Rsp and Rbp are pc, sp and x29 and go back; a write is a data abort's ESR with WnR set, found among the
@@ -172,17 +170,11 @@ def main():
     p.add_argument("--cc", default="clang")
     a = p.parse_args()
     setjmp_c = read("host/hos_setjmp.c")
-    thread_c = read("host/hos_thread.c")
     windows_h = read("host/posix/windows.h")
     posix_c = read("host/posix/win32_posix.c")
     prof_c = read("host/posix/prof.c")
     # (hos_setjmp.c's assembly, every system's but Windows: the cut includes no header)
     sj = between(setjmp_c, "#ifdef _WIN32\n", "\nvoid **recomp_sj_push(", "host/hos_setjmp.c recomp_sj_setjmp")
-    # (hos_thread.c's lines between the Windows SDK's define and the Emscripten block, and the present poll's spin)
-    pause = between(thread_c, "#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002\n#endif\n", "#ifdef __EMSCRIPTEN__",
-                    "host/hos_thread.c's includes")
-    pause = pause[pause.index("#endif\n") + len("#endif\n"):]
-    spin = between(thread_c, "        for (int i = 0; i < 64; i++) ", "\n", "host/hos_thread.c's present poll spin")
     yp = between(windows_h, "#define _ReadWriteBarrier()", "\n\n/* ---- locks", "host/posix/windows.h YieldProcessor")
     yp = yp[yp.index("\n") + 1:]
     context = between(windows_h, "typedef struct {\n    DWORD64 Rax", "#define CONTEXT_DEBUG_REGISTERS", "host/posix/windows.h CONTEXT")
@@ -198,9 +190,6 @@ def main():
     with tempfile.TemporaryDirectory(prefix="arm64-host-") as tmp:
         compile_c(a.cc, tmp, "setjmp_arm64", sj, [ARM64, "-ffreestanding", "-O2"], "host/hos_setjmp.c for ARM64")
         compile_c(a.cc, tmp, "setjmp_x86_64", sj, [X86_64, "-ffreestanding", "-O2"], "host/hos_setjmp.c for x86-64")
-        spin_c = pause + "void spin(void) {\n" + spin + "\n}\n"
-        compile_c(a.cc, tmp, "pause_arm64", spin_c, [ARM64, "-ffreestanding"], "host/hos_thread.c's pause for ARM64")
-        compile_c(a.cc, tmp, "pause_x86_64", spin_c, [X86_64, "-ffreestanding"], "host/hos_thread.c's pause for x86-64")
         yield_c = yp + "\nvoid yield(void) { YieldProcessor(); }\n"
         compile_c(a.cc, tmp, "yield_arm64", yield_c, [ARM64, "-ffreestanding"], "host/posix/windows.h YieldProcessor for ARM64")
         compile_c(a.cc, tmp, "yield_x86_64", yield_c, [X86_64, "-ffreestanding"],

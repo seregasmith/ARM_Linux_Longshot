@@ -3,6 +3,8 @@
 A Windows build's symbols are its linker maps (longshot.map, longshot_vk.map; lld-link's format), a Linux build's are the
 binaries' own (longshot, longshot_vk.so; binutils' nm). A folder of either is the "maps" every subcommand of
 scripts/perf.py takes (--maps; by default RX_MAPS, else build-linux/dev-work/build: `dev.py game`'s work folder).
+A profile folder (HOS_PROFILE=1) also holds `symbols`, the renderer module's own symbols (host/profiling.c: never the game
+module's), so a tester's folder names the renderer's frames anywhere; the game's frames stay module+offset without the build.
 """
 import bisect, glob, os, re, shutil, subprocess
 
@@ -10,10 +12,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 BUILD = os.path.join(ROOT, "build-windows" if os.name == "nt" else "build-linux", "dev-work", "build")   # (dev.py game's)
 
 # The modules whose frames are Longshot's own code (the game and the runtime, the renderer): Windows, then Linux
-GAME_MODS = ("longshot.exe", "longshot")
+# (longshot-game: build_core::game_layout::program_name; longshot: an older build's, in its captures)
+GAME_MODS = ("longshot-game.exe", "longshot-game", "longshot.exe", "longshot")
 VK_MODS = ("longshot_vk.dll", "longshot_vk.so")
 RUN_MODS = GAME_MODS + VK_MODS
-OURS = ("longshot:", "longshot_vk:", "longshot.exe:", "longshot_vk.dll:")   # (a frame of ours, named)
+# (a frame of ours, named: by a module, or by the renderer's name without its extension, as Linux samples name it)
+OURS = tuple(m + ":" for m in RUN_MODS + ("longshot_vk",))
 # A sample whose leaf is outside Longshot is a wait only when a wait is on its stack: libc's memcpy and the driver's own
 # vkCmd* work are CPU time of the thread. These names (as the samples are named: Longshot's frames, leaf first) wait.
 WAIT_FRAMES = ("SleepConditionVariableSRW", "WaitForSingleObject", "hos_cv_sleep", "condition_variable::wait",
@@ -22,7 +26,10 @@ WAIT_FRAMES = ("SleepConditionVariableSRW", "WaitForSingleObject", "hos_cv_sleep
                "WaitForMultipleObjects", "WaitOnAddress",
                # (host/hos_thread.c's sleep_away, which hos_sleep_ns and the guest's sleeps call; libc++'s waits, below
                # std::condition_variable's; the renderer's wait for a GPU fence value, vk_replay.cpp)
-               "sleep_away", "__libcpp_condvar_wait", "__libcpp_condvar_timedwait", "mkwvk::(anonymous namespace)::wait")
+               "sleep_away", "__libcpp_condvar_wait", "__libcpp_condvar_timedwait", "mkwvk::(anonymous namespace)::wait",
+               # (host/posix's futex wait on a word, under host/hos_thread.c's wait_word: game-core's job barriers'
+               # (fixes::barrier) and the guest's sync words'; main's barriers waited through WaitOnAddress, above)
+               "hos_posix_wait_atomic32")
 
 MAP_LINE = re.compile(r"^\s*([0-9a-f]{4}):[0-9a-f]+\s+(\S+)\s+([0-9a-f]{16})\s+(?:f\s+)?(?:i\s+)?(\S*)", re.I)
 
@@ -131,22 +138,62 @@ def load_elf(path):
     return [a for a, _ in syms], [n for _, n in syms]
 
 
+SYMBOLS_FILE = "symbols"   # (a profile folder's: host/profiling.c)
+
+
+def has_symbols_file(path):
+    """whether a `symbols` file is there with symbols in it (not the one-line "# no symbols: <why>" note)"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return any(not l.startswith("#") for l in f)
+    except OSError:
+        return False
+
+
+def load_symbols_file(path):
+    """(module, (addresses, names)) from a profile folder's `symbols` file: "# module <name>" then "<hex offset> <name>"
+    lines, names demangled here. None: no such file, or one that holds none ("# no symbols: <why>")"""
+    mod, syms = None, []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("#"):
+                    if line.startswith("# module "):
+                        mod = line[9:].strip()
+                    continue
+                off, _, name = line.rstrip("\n").partition(" ")
+                try:
+                    syms.append((int(off, 16), name))
+                except ValueError:
+                    continue   # (a line cut by a run that ended abruptly)
+    except OSError:
+        return None
+    if mod not in VK_MODS or not syms:
+        return None
+    syms.sort()
+    return mod, ([a for a, _ in syms], demangle_all([n for _, n in syms]))
+
+
 def load_symbols(folder=None):
     """{module: (addresses, names)} for the modules found in folder (when None: RX_MAPS, else the build's): the linker maps
     of the Windows build, the binaries of the Linux one"""
     folder = folder or os.environ.get("RX_MAPS", BUILD)
     maps = {}
-    for mod in ("longshot_vk.dll", "longshot.exe"):
+    for mod in ("longshot_vk.dll", "longshot-game.exe", "longshot.exe"):
         mp = os.path.join(folder, mod[:-4] + ".map")
         if os.path.exists(mp):
             maps[mod] = load_map(mp, 0x180000000 if mod.endswith(".dll") else 0x140000000)
-    for mod in ("longshot_vk.so", "longshot"):
+    for mod in ("longshot_vk.so", "longshot-game", "longshot"):
         b = os.path.join(folder, mod)
         if os.path.isfile(b):
             try:
                 maps[mod] = load_elf(b)
             except OSError:   # (no nm: frames stay module+offset)
                 pass
+    if not any(m in maps for m in VK_MODS):   # (a profile folder's own: the renderer's symbols)
+        got = load_symbols_file(os.path.join(folder, SYMBOLS_FILE))
+        if got:
+            maps[got[0]] = got[1]
     return maps
 
 

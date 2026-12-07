@@ -103,6 +103,7 @@ def main():
     assert offsets == sorted(offsets), "paired compute must finish before the draws and their queries"
     code = FIXTURE + "constexpr int kNvnStages = 8;\n"
     code += block(state, "struct NvnState {") + ";\nstruct FallbackPair;\n"
+    code += "static uint64_t generations[8]; uint64_t* ubo_gen_for(const NvnState&) { return generations; }\n"
     for marker in ("struct DrawArgs {", "struct FallbackPair {"):
         code += block(draw, marker) + ";\n"
     for marker in ("void payload_short(", "template <class T>\nT payload(", "bool buf_unchanged(", "void replay_buffer_bind(",

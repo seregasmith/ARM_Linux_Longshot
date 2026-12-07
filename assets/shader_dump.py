@@ -59,8 +59,13 @@ def cache_lock(path, *, exclusive):
         os.close(fd)
 
 
+def shader_seed(game):
+    data = game / "data"
+    return (data if (data / "image.bin").is_file() else game) / "longshot_shaders.bin"
+
+
 def shader_seed_hash(game):
-    with (game / "longshot_shaders.bin").open("rb") as source:
+    with shader_seed(game).open("rb") as source:
         digest = hashlib.sha256()
         for chunk in iter(lambda: source.read(CHUNK), b""):
             digest.update(chunk)
@@ -155,7 +160,7 @@ def recover_preparation(game, stack):
         raise DumpError("This install has no Mesa single-file shader cache to export.")
     uuids = mesa_cache_uuids(layout)
     for name in ("longshot_log.txt", *(f"longshot_log.{i}.txt" for i in range(1, 5))):
-        for folder in (game / "logs", game):
+        for folder in (game / "diagnostics/logs", game / "logs", game):
             run = turnip_log(folder / name)
             if not {"version", "facts", "programs", "layout"} <= run.keys():
                 continue
@@ -168,7 +173,7 @@ def recover_preparation(game, stack):
             programs = cache / run["programs"]
             stack.enter_context(cache_lock(programs.with_name(programs.name + ".lock"), exclusive=True))
             magic, _, _ = read_header(programs, "<4sIQ")
-            digest, actual_hash, size = legacy_seed_hash(game / "longshot_shaders.bin")
+            digest, actual_hash, size = legacy_seed_hash(shader_seed(game))
             if (actual_hash, size) != (seed_hash, seed_size):
                 raise DumpError("The game shader seed changed since preparation.")
             return {
@@ -572,9 +577,10 @@ def restore(game, dump, *, on_progress=None, already_locked=False, built_by_setu
         expected_translator = manifest.get("shader_translator")
         # The Builder already knows the new runtime supports restore. Check the translator if the ZIP records it.
         if not built_by_setup or expected_translator is not None:
-            binary_dir = game if (game / "longshot").is_file() else game / "bin"
-            supported, translator = shader_restore_support(binary_dir / "longshot", expected_translator is not None)
-            renderer = binary_dir / "longshot_vk.so"
+            executable = next((p for p in (game / "longshot-game", game / "longshot", game / "bin/longshot")
+                               if p.is_file()), game / "longshot-game")
+            supported, translator = shader_restore_support(executable, expected_translator is not None)
+            renderer = executable.with_name("longshot_vk.so")
             if expected_translator is not None and renderer.is_file():
                 _, renderer_translator = shader_restore_support(renderer, True)
                 translator = renderer_translator or translator

@@ -38,14 +38,14 @@ def check_cache_source():
     init = cache[cache.index("void disk_init("):cache.index("void put_bytes(")]
     if "if (read_head && (!head[1] || head[1] == store_id)) {" not in init or "const uint32_t h[2] = {magic, store_id};" not in init:
         raise SystemExit("FAIL: the program cache's head does not name its shader store, or a file of another store is read")
-    keep = "if (read_head && head[1] && !store_on && !disk_zstd && !spirv_pack::default_dir().empty()) {"
+    keep = "if (read_head && head[1] && !store_on && !disk_zstd && !default_store.empty() && !fallback) {"
     if keep not in init or init.index(keep) > init.index("if (read_head && (!head[1]"):
         raise SystemExit("FAIL: a cache naming a store that did not open this run is not kept for the next")
     if "if (!file_store && store_id) {" not in init:
         raise SystemExit("FAIL: a cache of no store does not name the store before its first record that does")
     # (every place a stage's code is read: the whole read, the light read, the code by its place, the prediction)
     save = cache[cache.index("void program_cache_save(const Program& p"):cache.index("bool program_cache_payload(")]
-    if "store.put(" not in save or "kStoreWords" not in save:
+    if "store->put(" not in save or "kStoreWords" not in save:
         raise SystemExit("FAIL: program_cache_save does not put the SPIR-V in the store")
     read = cache[cache.index("void program_cache_read(FILE* in"):cache.index("// ---- (longshot) A compute program's kept variants")]
     each = cache[cache.index("void program_cache_each("):cache.index("unsigned usable_cpus()")]
@@ -73,8 +73,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="spirv-pack-") as tmp:
         folder = Path(tmp)
         exe = folder / "check.exe"
+        # (the renderer's zstd, third_party/zbic's single file, compiled as C)
+        zbic = ROOT / "third_party/zbic"
+        zstd = folder / "zstd.o"
+        subprocess.run([args.cxx, "-x", "c", "-O1", "-I" + str(zbic), "-c", str(zbic / "zstd.c"), "-o", str(zstd)], check=True, cwd=folder)
         subprocess.run([args.cxx, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
-                        "-I" + str(ROOT / "gpu/vk"), str(ROOT / "tests/spirv_pack_test.cpp"), "-o", str(exe)], check=True, cwd=folder)
+                        "-I" + str(ROOT / "gpu/vk"), "-I" + str(zbic), str(ROOT / "tests/spirv_pack_test.cpp"), str(zstd),
+                        "-o", str(exe)], check=True, cwd=folder)
         ran = subprocess.run([str(exe), str(folder / "store")], capture_output=True, text=True, timeout=60)
         if ran.returncode != 0 or "ok" not in ran.stdout:
             raise SystemExit("FAIL: the shader store's checks:\n" + ran.stdout + ran.stderr)

@@ -242,12 +242,16 @@ pub struct BuildOptions {
     /// The vendors whose licenses the player accepted (`--accept-licenses`): their files may be downloaded
     /// (crate::runtimes).
     pub licenses: Vec<crate::runtimes::Vendor>,
+    /// NVIDIA Streamline's runtime beside the game (crate::runtimes::takes_streamline): the profile chose it and
+    /// the profile accepted NVIDIA's licenses for it (crate::play::Profile::streamline_wanted). Never on the command
+    /// line.
+    pub streamline: bool,
     /// What the shader preparation builds (`None`: the folder's choice, else most).
     pub compile_shaders: Option<CompileShaders>,
     /// Prepare the shaders after the build (the built game, `--prepare-shaders`).
     pub prepare_shaders: bool,
-    /// The profile whose mods the build takes (crate::play::options: play's, `build --profile`'s): its manifest mods,
-    /// the Mod API's layer's to read, and the mods in the emulators' layout in its `mods/`, said (`mod_needs_import`).
+    /// The profile whose mods the build takes (crate::play::options: play's, `build --profile`'s): its code mods,
+    /// the Mod API's layer's to read.
     /// Not kept in the record: an update names it again.
     pub profile: Option<PathBuf>,
     /// A second log file, besides the work folder's.
@@ -260,6 +264,12 @@ pub struct BuildOptions {
     /// The stamp the record keeps for play's fast check (crate::play; `None`: a build for no profile, which the next
     /// play updates again).
     pub stamp: Option<crate::folder::Stamp>,
+    /// Only the shaders prepared again in the built folder (crate::play::ensure_built for
+    /// crate::play::RebuildReason::Shaders): no read, lift, compile or swap.
+    pub shaders_only: bool,
+    /// `dev runtime`'s build (crate::dev_runtime): the base's files linked where they are the same, the caches seeded
+    /// before and published after a preparation. `None`: an ordinary build.
+    pub runtime: Option<crate::dev_runtime::Runtime>,
 }
 
 impl BuildOptions {
@@ -275,6 +285,7 @@ impl BuildOptions {
             language: None,
             upscalers: Vec::new(),
             licenses: Vec::new(),
+            streamline: false,
             compile_shaders: None,
             prepare_shaders: true,
             profile: None,
@@ -282,6 +293,8 @@ impl BuildOptions {
             update: false,
             guest_profile: GuestProfile::Shipped,
             stamp: None,
+            shaders_only: false,
+            runtime: None,
         }
     }
 }

@@ -32,7 +32,7 @@ class DockerSetupTests(unittest.TestCase):
                 'set -eu\n'
                 'test -x "$LONGSHOT_SETUP_BUILDER" || { echo "missing setup builder" >&2; exit 1; }\n'
                 'test -f "$LONGSHOT_RUST_TARGET/liblongshot_rs.a"\n'
-                'test "$(cat "$LONGSHOT_RUST_TARGET/sources.key")" = "$PWD"\n'
+                'test -f gen/shaders/STAMP\n'
                 'mkdir -p build-linux\n'
                 'touch build-linux/Longshot-fixture-aarch64.AppImage\n',
                 encoding="utf-8",
@@ -60,6 +60,7 @@ cargo() {
     local dir="$target_dir/$target/$profile"
     mkdir -p "$dir"
     case "$package" in
+        gen-shaders) mkdir -p gen/shaders; touch gen/shaders/STAMP ;;
         longshot-builder)
             printf '#!/bin/sh\npwd\n' > "$dir/longshot-builder"
             chmod +x "$dir/longshot-builder" ;;

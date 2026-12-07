@@ -11,7 +11,7 @@ Builds tests/cxx_escape_test.cpp with the real headers and the real MkwVkRendere
 in its own process, the hooks printing what the game would say:
 
 - pass: a call that throws nothing gets its arguments and result through, nothing said, a null member left null, no double wrap;
-- entry-*: std::bad_alloc out of option or nvn_submit: out of memory naming the function; std::length_error (a vector's reserve
+- entry-*: std::bad_alloc out of guest_imported or nvn_submit: out of memory naming the function; std::length_error (a vector's reserve
   past any PC's memory) and std::bad_array_new_length: FATAL, a size gone wrong; std::out_of_range (.at): FATAL with its what();
   a std::system_error of no resources: out of memory; another std::system_error: FATAL;
 - thread, thread-memory: an exception out of a spawn_needed thread's body (the replay, the presenter) stops the game from there;
@@ -49,15 +49,15 @@ VK = ROOT / "gpu/vk"
 # (case: exit code, lines the output must have)
 CASES = {
     "pass": (0, ["PASS"]),
-    "entry-bad-alloc": (4, ["LOG vk: a C++ exception came out of option: std::bad_alloc: ",
-                            "OOM the renderer's C++ allocations (std::bad_alloc out of option)"]),
+    "entry-bad-alloc": (4, ["LOG vk: a C++ exception came out of guest_imported: std::bad_alloc: ",
+                            "OOM the renderer's C++ allocations (std::bad_alloc out of guest_imported)"]),
     "entry-submit": (4, ["OOM the renderer's C++ allocations (std::bad_alloc out of nvn_submit)"]),
-    "entry-length": (3, ["LOG vk: a C++ exception came out of option: std::length_error: ",
-                         "FATAL std::length_error came out of option: ", "(a size past any PC's memory: one gone wrong)"]),
+    "entry-length": (3, ["LOG vk: a C++ exception came out of guest_imported: std::length_error: ",
+                         "FATAL std::length_error came out of guest_imported: ", "(a size past any PC's memory: one gone wrong)"]),
     "entry-array-length": (3, ["FATAL std::bad_array_new_length came out of nvn_submit: "]),
-    "entry-range": (3, ["FATAL std::out_of_range came out of option: "]),
-    "entry-system-memory": (4, ["OOM the renderer's C++ allocations (std::system_error out of option)"]),
-    "entry-system-other": (3, ["FATAL std::system_error came out of option: a lock"]),
+    "entry-range": (3, ["FATAL std::out_of_range came out of guest_imported: "]),
+    "entry-system-memory": (4, ["OOM the renderer's C++ allocations (std::system_error out of guest_imported)"]),
+    "entry-system-other": (3, ["FATAL std::system_error came out of guest_imported: a lock"]),
     "thread": (3, ["LOG vk: a C++ exception came out of replay: std::out_of_range: ", "FATAL std::out_of_range came out of replay"]),
     "thread-memory": (4, ["OOM the renderer's C++ allocations (std::bad_alloc out of presenter)"]),
     "fork-join": (0, ["PASS"]),
@@ -108,10 +108,18 @@ def check_sites():
                      r"mkwvk::cxx_escape::escaped\(\"mkwvk_init\", e\);", init):
         problems.append("vk_main.cpp: mkwvk_init does not catch around init_body")
     body = block(main, "static const MkwVkRenderer* init_body(const MkwVkHost* h) {")
-    for needle in ("cxx_escape::g_hooks.log =", "cxx_escape::g_hooks.out_of_memory =", "cxx_escape::g_hooks.fatal =",
-                   'logf("vk: FATAL: %s", why);', "std::_Exit(3);", "guard_renderer(table);"):
+    # (the FATAL line and the exit code 3 are vk_replay.cpp's replay_fatal, through fatal_end: one end, Streamline's too)
+    for needle in ("cxx_escape::g_hooks.log =", "cxx_escape::g_hooks.out_of_memory =", "cxx_escape::g_hooks.fatal = fatal_end;",
+                   "guard_renderer(table);"):
         if needle not in body:
             problems.append("vk_main.cpp init_body: no " + needle)
+    replay = read("gpu/vk/vk_replay.cpp")
+    fatal = block(replay, "[[noreturn]] void replay_fatal(const char* why) {")
+    if "void fatal_end(const char* why) { replay_fatal(why); }" not in replay:
+        problems.append("vk_replay.cpp: fatal_end is not replay_fatal")
+    for needle in ('logf("vk: FATAL: %s", why);', "std::_Exit(3);"):
+        if needle not in fatal:
+            problems.append("vk_replay.cpp replay_fatal: no " + needle)
     if "guard_renderer(table);" in body:
         if body.index("host = &host_storage;") > body.index("cxx_escape::g_hooks.out_of_memory ="):
             problems.append("vk_main.cpp init_body: the hooks are set before the host is kept")
@@ -119,7 +127,6 @@ def check_sites():
             problems.append("vk_main.cpp init_body: the table is guarded before it is filled")
     if "host->out_of_memory(what)" not in body[body.index("cxx_escape::g_hooks.out_of_memory ="):]:
         problems.append("vk_main.cpp init_body: the out-of-memory hook is not the host's out_of_memory")
-    replay = read("gpu/vk/vk_replay.cpp")
     for name, fn in (("presenter", "presenter_loop"), ("replay", "replay_thread_main"), ("order", "sync_watch")):
         if '::mkwvk::cxx_escape::spawn_needed("%s", %s);' % (name, fn) not in replay:
             problems.append("vk_replay.cpp: the %s thread (%s) is not started through spawn_needed" % (name, fn))
@@ -128,8 +135,8 @@ def check_sites():
     texture = read("gpu/vk/vk_texture.cpp")
     if re.search(r"\.emplace_back\(\[&part", texture):
         problems.append("vk_texture.cpp: a helper thread started outside fork_join (one refused at the commit limit: terminate)")
-    if texture.count("::mkwvk::cxx_escape::fork_join(") != 3:
-        problems.append("vk_texture.cpp: not three fork_joins (the gather, the check, the unswizzle)")
+    if texture.count("::mkwvk::cxx_escape::fork_join(") != 4:
+        problems.append("vk_texture.cpp: not four fork_joins (the gather, the kinds check, the check, the unswizzle)")
     escape = read("gpu/vk/cxx_escape.h")
     if re.search(r"catch\s*\(\s*\.\.\.\s*\)", re.sub(r"//[^\n]*", "", escape)):
         problems.append("cxx_escape.h has a catch (...): it would take a foreign exception from the host's crash record")

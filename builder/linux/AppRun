@@ -57,7 +57,7 @@ if [ "${1:-}" = "--cli" ]; then
     export LONGSHOT_ROOT="$LONGSHOT_TOOLS" LONGSHOT_OWN_TOOLS=1
     export EMSDK="$HERE/usr/lib/longshot/emsdk" LONGSHOT_LLVM="$HERE/usr/lib/longshot/emsdk/upstream"
     export LONGSHOT_SYSROOT="$HERE/usr/lib/longshot/sysroot" LONGSHOT_FFMPEG="$HERE/usr/lib/longshot/ffmpeg"
-    export LONGSHOT_SDL2="$HERE/usr/lib/longshot/sdl2" RX_CPM="$LONGSHOT_TOOLS/cpm"
+    export LONGSHOT_SDL2="$HERE/usr/lib/longshot/sdl2/libSDL2-2.0.so.0" LONGSHOT_HEADERS="$LONGSHOT_TOOLS/cpm"
     has_log=
     for arg in "$@"; do
         case $arg in --log|--log=*) has_log=1 ;; esac
@@ -89,16 +89,18 @@ if [ "${1:-}" = "--steam-driver" ] && [ "$#" -eq 2 ]; then
     unset LD_PRELOAD LD_LIBRARY_PATH
     exec "$PY" -I "$LONGSHOT_TOOLS/assets/shader_dump.py" --steam-driver "$2" "$HERE/usr/bin/longshot-vulkan-driver"
 fi
-# Play is the same AppImage: the start script drops this image's libraries, then runs the built game. It needs no build tool.
+# Play uses the bundled builder to start the game process and keep its control channel open.
+export LONGSHOT_SETUP_PLAY_BUILDER="$HERE/usr/bin/longshot-builder"
 if [ "${1:-}" = "--play" ]; then
     shift
     exec "$LONGSHOT_TOOLS/builder/linux/longshot-launch" "$@"
 fi
 if [ "${1:-}" = "--launch" ] && [ -n "${2:-}" ] && [ -d "$2" ]; then
-    exec "$LONGSHOT_TOOLS/builder/linux/longshot-launch" "$2"
+    shift
+    exec "$LONGSHOT_TOOLS/builder/linux/longshot-launch" "$@"
 fi
 if [ -n "${1:-}" ] && [ -d "$1" ]; then
-    exec "$LONGSHOT_TOOLS/builder/linux/longshot-launch" "$1"
+    exec "$LONGSHOT_TOOLS/builder/linux/longshot-launch" "$@"
 fi
 # (arm64 port) The setup window (builder/linux/setup_ui, in the ARM64 setup AppImage): the game file, the game folder, the build
 # with its log and progress, and Add to Steam, for Game Mode and its controller. Started with no arguments, or --setup, when

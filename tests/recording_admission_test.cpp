@@ -63,7 +63,8 @@ uint64_t rec_end_pos[64];   // (vk_replay.cpp: each slot's end in the recorder's
 void logf(const char*, ...) {}
 // (vk_draw.cpp, adaptive simulated turf: a recording's demand samples read back at the slot's next begin; none taken here)
 void invalidate_mapped(VmaAllocation, uint64_t) {}
-void sim_turf_observe(uint64_t, bool, uint32_t, uint64_t) { require(false, "a simulated-turf sample read back with none taken"); }
+struct RecordingRes;
+void sim_turf_begin_recording(RecordingRes&) {}
 bool create_buffer(uint64_t bytes, VkBufferUsageFlags, bool, VkBuffer& buffer, VmaAllocation& allocation, void** map, bool = false) {
     FakeLock lock(fake_mutex);
     ++allocation_calls; largest_request = std::max(largest_request, bytes);
@@ -136,7 +137,27 @@ int desc_reuse_level() { return 2; }   // (vk_draw.cpp: RX_VK_DESC_REUSE and the
 /* BANK_CACHE */
 std::array<std::array<BankCache, kNvnStages>, 2>& bank_cache() { static thread_local std::array<std::array<BankCache, kNvnStages>, 2> b; return b; }
 void make_dummies() {}
+void make_depth_dummies() {}
+void cmd_fast_begin_recording() {}
+void desc_span_fast_begin_recording() {}
+void pipe_fast_begin_recording() {}
+void ubo_ssbo_fast_begin_recording() {}
+void span_heat_plain_begin_recording() {}
+void draw_overhead_lean_begin_recording() {}
+void push_words_bulk_begin_recording() {}
 void mesh_conv_begin_recording() {}   // (vk_draw.cpp: RX_VK_MESH_CONV read for the recording, its last batch let go)
+void tex_desc_memo_begin_recording() {}
+bool cmd_fast_on() { return false; }
+VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSetWithTemplate(VkDevice, VkDescriptorSet, VkDescriptorUpdateTemplate, const void*) {}
+struct DescTemplate { VkDescriptorUpdateTemplate set_tpl{}; size_t data_bytes = 0; };
+template <class P> const DescTemplate* desc_template_for(const P&) { return nullptr; }
+template <class W> void pack_template_data(const W&, uint8_t*) {}
+namespace rec {
+inline bool on() { return false; }
+template <class Pack> void update_and_bind_descriptor_set(VkDevice, VkDescriptorSet, VkDescriptorUpdateTemplate, VkCommandBuffer,
+                                                          VkPipelineBindPoint, VkPipelineLayout, size_t, const Pack&) {}
+}
+enum { CK_BindDescriptorSets }; inline void call_count(int) {}
 /* BEGIN */
 #define FINE_SCOPE(...) ((void)0)
 #define FINE_N(...) ((void)0)
@@ -155,7 +176,7 @@ VkDescriptorBufferInfo cached_bank(const NvnState& s, const Stage& st) {
     /* BANK_BRANCH */
     return bi;
 }
-struct Writes { std::vector<VkWriteDescriptorSet> writes{VkWriteDescriptorSet{}}; } writes;
+struct Writes { std::vector<VkWriteDescriptorSet> writes{VkWriteDescriptorSet{}}; std::vector<uint8_t> tpl_data; } writes;
 Writes& dw() { return writes; }
 bool bind_tail() {
     VkCommandBuffer cmd{}; VkPipelineBindPoint bp = VK_PIPELINE_BIND_POINT_GRAPHICS;

@@ -1,6 +1,9 @@
-"""Compile actual Reflex consumers with deterministic swapchain-retirement interleavings. No GPU/SDK."""
-import argparse
+"""Compile actual Reflex consumers with deterministic swapchain-retirement interleavings. No GPU/SDK.
+Run with RX_VK_REFLEX_OFF_PACED unset (the row Off still makes the calls, low latency off: NVIDIA's Off) and at 0 (Off makes
+none, as before): the row Off marks, sleeps, tags a submit and makes the swapchain in latency mode in the first, none of it in
+the second. Each run is told what it expects, so the switch's default is checked, not read back."""
 import os
+import argparse
 from pathlib import Path
 import subprocess
 import tempfile
@@ -23,7 +26,7 @@ def function(marker):
     return source[start:end]
 
 functions = '\n'.join(function(marker) for marker in [
-    'bool on()', 'void mark(', 'bool reflex_swapchain_stale()',
+    'bool off_paced()', 'bool engaged()', 'bool on()', 'void mark(', 'void reflex_swapchain_info(', 'bool reflex_swapchain_stale()',
     'void reflex_swapchain_created(', 'void reflex_swapchain_destroyed()',
     'void reflex_present_begins()', 'void reflex_submit_ends()',
     'const void* reflex_present_id(', 'void reflex_presented()', 'void reflex_sleep()',
@@ -52,6 +55,9 @@ struct VkLatencySleepInfoNV {int type;uint64_t signalSemaphore=0,value=0;};
 struct VkSemaphoreWaitInfo {int type;unsigned semaphoreCount=0;const uint64_t* pSemaphores=nullptr;const uint64_t* pValues=nullptr;};
 struct VkSetLatencyMarkerInfoNV {int type;uint64_t presentID=0;int marker=0;};
 struct PresentId {const void* pNext=nullptr;unsigned swapchainCount=0;const uint64_t* pPresentIds=nullptr;};
+constexpr int VK_TRUE=1;
+struct VkSwapchainLatencyCreateInfoNV {const void* pNext=nullptr;int latencyModeEnable=0;};
+struct VkSwapchainCreateInfoKHR {const void* pNext=nullptr;};
 void (*before_lock)()=nullptr;
 struct TestMutex {
     std::mutex native;
@@ -65,12 +71,19 @@ struct Reflex {
     bool ready=true,latency=true,latency_next=true,frame_marked=true;
     uint64_t swapchain=42,swapchain_generation=0,wake=100,wake_value=0,id=1;
     int mode=1;uint32_t interval_us=0;TestMutex mu;PresentId pid;uint64_t pid_value=0,presenting=0,last_present_id=0;
+    VkSwapchainLatencyCreateInfoNV latency_info;
     void (*marker)(int,uint64_t,const VkSetLatencyMarkerInfoNV*)=marker_call;
     int (*sleep)(int,uint64_t,const VkLatencySleepInfoNV*)=sleep_call;
 } state;
 struct {int device=1;}dev;
 Reflex& rx(){return state;}
 bool framegen_on(){return fg;}
+// (NVIDIA Streamline making DLSS FG's frames, vk_dlssg.cpp: Reflex is its own then, and none of this file's calls is made)
+bool streamline=false;int sl_markers=0,sl_sleeps=0;
+enum DlssgMarker {DLSSG_SIM_START,DLSSG_SIM_END,DLSSG_SUBMIT_START,DLSSG_SUBMIT_END,DLSSG_PRESENT_START,DLSSG_PRESENT_END};
+bool dlssg_active(){return streamline;}
+void dlssg_marker(DlssgMarker){++sl_markers;}
+void dlssg_sleep(){++sl_sleeps;}
 int wanted_mode(){return wanted;}
 void apply_mode(uint32_t){if(!state.swapchain)invalid=true;++modes;}
 uint32_t fifo_min_interval_us(){return 0;}
@@ -101,10 +114,14 @@ void reset(){
     state.pid_value=state.presenting=state.last_present_id=0;marked_id=0;reflex_present_frame=kReflexThisFrame;
 }
 void retire_before_lock(){reflex_swapchain_destroyed();}
-int main(){
+int main(int argc,char** argv){
     reset();reflex_sleep();if(invalid||markers!=2||sleeps!=1||!state.frame_marked)return 1;
+    // (RX_VK_REFLEX_OFF_PACED: unset or 1 the row Off still marks and sleeps; the runner says which it expects)
+    const bool paced=argc>1&&argv[1][0]=='1';
+    if(off_paced()!=paced){std::puts("FAIL: RX_VK_REFLEX_OFF_PACED's default or value is not as expected");return 36;}
     for(auto change:{Retire,Replace,ReuseHandle,LaterSleep,Disable}){
         reset();action=change;reflex_sleep();
+        if(change==Disable&&paced){if(invalid||markers!=2)return 32;continue;}   // (Off during the wait: still marked)
         if(invalid||markers){std::puts("FAIL: a completed wait marked a retired/replaced/ineligible chain");return 2;}
         if((change==Retire||change==Replace||change==ReuseHandle)&&state.frame_marked)return 3;
     }
@@ -145,11 +162,31 @@ int main(){
     reset();state.id=3;state.last_present_id=3;
     if(reflex_submit_id(&next)!=&next)return 25;   // (frame 3 shown already: no new work for it)
     t=static_cast<const Tag*>(reflex_submit_id(&next,4));if(t==(const void*)&next||t->presentID!=4)return 26;
-    reset();wanted=0;if(reflex_submit_id(&next)!=&next)return 27;   // (Reflex off)
+    reset();wanted=0;   // (Reflex off: tagged as on with RX_VK_REFLEX_OFF_PACED, else none)
+    t=static_cast<const Tag*>(reflex_submit_id(&next));
+    if(paced?(t==(const void*)&next||t->presentID!=1):(t!=(const void*)&next))return 27;
+    // the row Off: the sleep and its markers each frame, the swapchain kept in latency mode (not stale), or none of it
+    reset();wanted=0;reflex_sleep();
+    if(invalid||(paced?(markers!=2||sleeps!=1||!state.frame_marked):(markers||sleeps)))return 33;
+    reset();wanted=0;if(reflex_swapchain_stale()==paced)return 34;   // (latency mode on: stale only without the calls)
+    reset();state.latency=false;wanted=0;if(reflex_swapchain_stale()!=paced)return 35;
+    // the swapchain made with the row Off: in latency mode (chained in front of what it had) with the calls kept, else not
+    {reset();wanted=0;int before=1;VkSwapchainCreateInfoKHR ci;ci.pNext=&before;reflex_swapchain_info(ci);
+     const bool chained=ci.pNext==&state.latency_info&&state.latency_info.pNext==&before&&state.latency_info.latencyModeEnable==VK_TRUE;
+     if(state.latency_next!=paced||chained!=paced||(!paced&&ci.pNext!=&before))return 37;}
     reset();before_lock=retire_before_lock;if(reflex_submit_id(&next)!=&next||invalid||markers)return 28;   // (retired before its lock)
+    // NVIDIA Streamline making DLSS FG's frames: the markers and the sleep are its own, and nothing of this file's is called
+    reset();streamline=true;reflex_present_begins();reflex_submit_ends();
+    if(reflex_present_id(&next)!=&next)return 29;
+    reflex_presented();reflex_sleep();
+    if(invalid||markers||sleeps||modes||sl_markers!=5||sl_sleeps!=1)return 30;
+    if(reflex_submit_id(&next)!=&next)return 31;   // (no tag of the driver's Reflex on a submit)
+    streamline=false;
+    std::printf("RX_VK_REFLEX_OFF_PACED %s: ", paced?"on":"0");
     std::puts("PASS: Reflex retirement before locks and across waits, reused handles, stable wait targets and recovery; "
               "with frame generation the game's frames paced, made frames without present ids, the game frame's own id; "
-              "queue submits tagged with their game frame, none for made frames, unmarked or shown frames, or Reflex off");
+              "queue submits tagged with their game frame, none for made frames, unmarked or shown frames, or Reflex off (without RX_VK_REFLEX_OFF_PACED); the row Off marking and sleeping as on with it; "
+              "under Streamline its own Reflex takes the markers and the sleep");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='reflex-swapchain-') as tmp:
@@ -157,4 +194,8 @@ with tempfile.TemporaryDirectory(prefix='reflex-swapchain-') as tmp:
     cpp.write_text(fixture)
     subprocess.run([a.cxx, '-std=c++20', '-O1', '-I' + str(a.source/'gpu/vk/compat'),
                     '-I' + str(Path(__file__).resolve().parents[1]/'gpu/vk'), str(cpp), '-o', str(exe)], check=True)
-    raise SystemExit(subprocess.run([str(exe)]).returncode)
+    env = {k: v for k, v in os.environ.items() if k != 'RX_VK_REFLEX_OFF_PACED'}
+    for extra, expect in (({}, '1'), ({'RX_VK_REFLEX_OFF_PACED': '0'}, '0')):   # (unset: the default, on)
+        code = subprocess.run([str(exe), expect], env={**env, **extra}).returncode
+        if code:
+            raise SystemExit(code)

@@ -19,7 +19,7 @@ a = p.parse_args()
 source = a.source.resolve()
 main = (source/'gpu/vk/vk_main.cpp').read_text()
 replay = (source/'gpu/vk/vk_replay.cpp').read_text()
-start = replay.index('void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkImageView view, bool source_srgb, bool allow_scale, OutputTrialSource trial) {')
+start = replay.index('void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkImageView view,\n                              bool source_srgb, bool allow_scale, OutputTrialSource trial, VkFormat framegen_format) {')
 # Read the complete top-level function; capture dependencies can grow its text.
 present = replay[start:replay.index('\n}', start) + 2]
 # (present ahead, #1702: the present itself is present_image's end, present_out, which present_commit also runs; its wait
@@ -59,8 +59,19 @@ guard_end = main.index('\n        }', guard_start) + len('\n        }')
 start_guard_seq = main[guard_start:guard_end]
 # (longshot) the Windows path carries the same guard (hos_win runs the renderer on its own
 # thread: the same close race exists there): pinned by its own anchor text.
-WIN_LOCKED = '        std::lock_guard pi(present_image_mu);\n        if (dev.closing.load(std::memory_order_acquire)) return 0;\n        if (!create_swapchain((uint32_t)(r.right - r.left), (uint32_t)(r.bottom - r.top))) return 0;'
-assert WIN_LOCKED in main, "start(): the Windows initial chain is not under the close's lock and flag"
+WIN_LOCKED = (
+    '            std::lock_guard pi(present_image_mu);\n'
+    '            if (dev.closing.load(std::memory_order_acquire)) return false;\n'
+    '            if (!dev.surface) {\n'
+    '                window_size(&width, &height);\n'
+    '                if (!width || !height) return false;\n'
+    '                if (!open_window_surface(true)) return false;\n'
+    '            }\n'
+    '            last_surface_caps_result = VK_SUCCESS;\n'
+    '            if (create_swapchain(width, height)) return true;'
+)
+WIN_START_CALL = '    if (!create_startup_swapchain((uint32_t)(r.right - r.left), (uint32_t)(r.bottom - r.top))) return 0;'
+assert WIN_LOCKED in main and WIN_START_CALL in main, "start(): the Windows initial chain is not under the close's lock and flag"
 assert SDL_LOCKED in main, "start(): the SDL initial chain is not under the close's lock and flag"
 # (longshot) and the create_swapchain guard: the real function answers not-made while a present is
 # in the making, instead of retiring the chain under the presenter thread (which copies the image
@@ -128,6 +139,27 @@ bool swapchain_made_ready() { return present_thread_drain(); }   // (vk_replay.c
 void fg_latency_swapchain_gone() {}   // (RX_VK_FG_LATENCY_LOG unset: no waits for presents)
 std::atomic<bool> presenter_surface_lost{false};   // (and nothing found lost by it)
 std::atomic<bool> output_preview_path{false};
+// (#3247's Fullscreen mode row, vk_main.cpp: at Auto, and a driver without VK_EXT_full_screen_exclusive: the chain is made
+// as before, and the row's part of present_image's key never remakes it)
+struct { int fullscreen_mode=0; } settings_snapshot;
+const auto& settings_now() {return settings_snapshot;}
+int fullscreen_mode_key() {return 0;}
+#ifdef _WIN32
+using HWND=void*; using HMONITOR=void*;
+constexpr int MONITOR_DEFAULTTONEAREST=2;
+HMONITOR MonitorFromWindow(HWND,int) {return nullptr;}
+HWND app_window() {return nullptr;}
+bool fse_device=false;
+bool fse_window_front() {return false;}
+constexpr int VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT=1000255000,
+    VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT=1000255001,
+    VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT=2, VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT=3;
+constexpr VkResult VK_ERROR_EXTENSION_NOT_PRESENT=-7;
+struct VkSurfaceFullScreenExclusiveInfoEXT {int sType;void* pNext=nullptr;int fullScreenExclusive=0;};
+struct VkSurfaceFullScreenExclusiveWin32InfoEXT {int sType;void* pNext=nullptr;HMONITOR hmonitor=nullptr;};
+using PFN_vkAcquireFullScreenExclusiveModeEXT=VkResult(*)(int,VkSwapchainKHR);
+void* vkGetDeviceProcAddr(int,const char*) {return nullptr;}
+#endif
 int vkCreateSwapchainKHR(int,const CreateInfo* ci,void*,uint64_t* out) {
     if (require_retired_before_create && (ci->oldSwapchain || !chains.empty() || !live.empty() || views_live || !idle))
         created_too_early=true;
@@ -156,6 +188,10 @@ void queue_flush_locked() {}
 void vkDeviceWaitIdle(int) {idle=true;}
 // (vk_replay.cpp's helper: held submits out, then the device idle; the real one also takes the present queue's own lock)
 void device_wait_idle_locked() {queue_flush_locked();vkDeviceWaitIdle(dev.device);}
+// (vk_replay.cpp's present probe, RX_VK_PRESENT_PROBE unset here: it has nothing to retire, so the close waits for no idle of its own)
+bool present_probe_has_resources() {return false;}
+bool device_idle_for_probe_locked() {queue_flush_locked();vkDeviceWaitIdle(dev.device);return true;}
+void present_probe_retire() {}
 void swap_views_drop() {views_live=false;}
 void vkDestroySurfaceKHR(int, uint64_t surface, void*) {
     if (!surface || !chains.empty() || !live.empty() || !idle) bad_destroy=true;
@@ -183,7 +219,7 @@ bool create_swapchain(unsigned width,unsigned height) {
     return recreate();
 }
 bool reflex_swapchain_stale() {return stale;}
-int menu_vsync() {return 0;}   // (vk_menu.cpp: the V-Sync row, Auto)
+int vsync_row() {return 0;}   // (vk_menu.cpp: the V-Sync row, Auto)
 int swapchain_framegen() {return 0;}   // (vk_main.cpp: frame generation's multiplier as the swapchain was made, none)
 int framegen_now() {return 0;}   // (vk_framegen.cpp: frame generation's setting as it runs, Off)
 bool swapchain_dlssg() {return false;}   // (vk_main.cpp: and DLSS-G makes its sets: no)
@@ -204,12 +240,17 @@ struct PendingPresent {
     uint64_t swapchain, swapchain_generation;
     uint64_t reflex_frame = ~0ull;   // (NVIDIA Reflex: the frame it shows; vk_reflex.h reflex_present_frame)
     uint64_t antilag_frame = ~0ull;  // (AMD Anti-Lag 2: the same; vk_antilag.h antilag_present_frame)
+    uint64_t done = 0;   // (its copy's fence)
+    bool game = false;   // (RX_VK_PRESENT_PROBE: its set's game frame)
+    uint64_t set = 0;    // (RX_VK_PRESENT_PROBE: its set)
 };
 thread_local uint64_t reflex_present_frame = ~0ull;   // (vk_reflex.cpp: the frame the present shows, kept around present_out)
 thread_local uint64_t antilag_present_frame = ~0ull;  // (vk_antilag.cpp: the same for AMD Anti-Lag 2)
 PendingPresent* present_defer_into=nullptr;
+struct { uint64_t copy_fence = 0; int game = -1; uint64_t set = 0; } probe;   // (RX_VK_PRESENT_PROBE's: the presented image's copy and frame)
 unsigned committed=0, after_acquire=0;
 bool present_out(uint32_t, std::unique_lock<std::mutex>&) {++committed; return true;}
+void dlssg_before_present(bool) {}   // (vk_dlssg.cpp: NVIDIA Streamline's own, nothing without it)
 ''' + commit + r'''
 void acquire_with_result(VkResult res) {
 ''' + acquire_loss + r'''

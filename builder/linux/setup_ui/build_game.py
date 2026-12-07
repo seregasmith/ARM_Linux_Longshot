@@ -20,7 +20,7 @@ def build(args, rest):
         shader_dump.inspect_dump(args.shader_dump)
     cache = args.out / "cache"
     cache.mkdir(parents=True, exist_ok=True)
-    cmd = [args.builder, "build", "--game", str(args.game), "--out", str(args.out), "--output", "json", *rest]
+    cmd = [args.builder, "dev", "build", "--game", str(args.game), "--out", str(args.out), "--output", "json", *rest]
     if args.shader_dump:
         cmd.append("--no-prepare-shaders")
     report = None

@@ -89,8 +89,8 @@ pub fn title_res(title: &str) -> Vec<u8> {
         &[
             ("FileDescription", title),
             ("ProductName", title),
-            ("InternalName", "longshot"),
-            ("OriginalFilename", "longshot.exe"),
+            ("InternalName", "longshot-game"),
+            ("OriginalFilename", "longshot-game.exe"),
         ],
     )
 }
@@ -122,6 +122,32 @@ mod tests {
         assert!(images_of_ico(b"\0\0\x02\0\x01\0").is_err());
         let back = decode(&images[6].1, "t").unwrap();
         assert_eq!(back.size(), (256, 256));
+    }
+
+    /// How far apart, on average per channel (0 to 255), an `.ico` image and the PNG at its size may be: resampled once
+    /// or twice from the same picture they are about 0.7 apart, the old logo's against the new about 75.
+    const LOGO_CLOSE: f64 = 4.0;
+
+    #[test]
+    fn longshots_ico_is_its_png() {
+        // (`examples/longshot_icon.rs` makes both from one picture, each .ico size resampled from it, not from the
+        // PNG: so the .ico's images are the PNG's at that size within rounding, and a different picture is far off)
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets");
+        let png = decode(&std::fs::read(root.join("longshot.png")).unwrap(), "longshot.png").unwrap();
+        assert_eq!((png.size(), png.channels), ((512, 512), 4), "the start-up screen's logo reads a 512 RGBA PNG");
+        let ico = images_of_ico(&std::fs::read(root.join("longshot.ico")).unwrap()).unwrap();
+        assert_eq!(ico.iter().map(|(s, _)| *s as usize).collect::<Vec<_>>(), SIZES);
+        for (s, data) in &ico {
+            let (got, want) = (decode(data, "longshot.ico").unwrap(), square(&png, *s as usize));
+            assert_eq!(got.size(), want.size());
+            let off = got.data.iter().zip(&want.data).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>()
+                / want.data.len() as f64;
+            assert!(
+                off < LOGO_CLOSE,
+                "longshot.ico's {s}-pixel image is not longshot.png's ({off:.2} apart on average): \
+                 cargo run -p build-assets --example longshot_icon -- <the logo's largest picture>"
+            );
+        }
     }
 
     #[test]

@@ -7,10 +7,14 @@
 set -eu
 
 folder=${1:-$HOME/Games/Longshot}
+[ "$#" -eq 0 ] || shift
+builder=${LONGSHOT_SETUP_PLAY_BUILDER:-}
 
 game=./longshot
 [ -x "$folder/longshot" ] || game=./bin/longshot
-if ! [ -f "$folder/image.bin" ] || ! [ -x "$folder/$game" ]; then
+if [ -x "$folder/longshot-game" ] && [ -f "$folder/data/image.bin" ]; then
+    game=./longshot-game
+elif ! [ -f "$folder/image.bin" ] || ! [ -x "$folder/$game" ]; then
     echo "Longshot: no built game to start in $folder. Build one with the Longshot Launcher, or pass its folder." >&2
     if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && [ ! -t 2 ]; then
         if command -v zenity >/dev/null 2>&1; then
@@ -54,10 +58,18 @@ preloads_for_this_cpu() {
 preloads_for_this_cpu
 
 cd "$folder"
+if [ "$game" = ./longshot-game ]; then
+    if [ ! -x "$builder" ]; then
+        echo "Longshot: start this game folder with the Setup AppImage that built it." >&2
+        exit 1
+    fi
+    export LONGSHOT_PROFILE="$PWD/profile"
+    exec "$builder" game --log "$PWD/longshot-game" "$@"
+fi
 # (--play already chose Play. The game's own update question stays for a bin/longshot the player started themselves)
 export LONGSHOT_NO_UPDATE_CHECK=1
 # (arm64 port) Started by Steam or a desktop launcher, not from a terminal: the game writes its own log, logs/longshot_log.txt
 # in its folder with the four runs before it, which it does when its stderr is no terminal, no pipe and no file
 # (host/hos_main.c). Steam gives it a pipe, which nobody reads in Game Mode
 [ -t 2 ] || exec 2>/dev/null
-exec "$game"
+exec "$game" "$@"

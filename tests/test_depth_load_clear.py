@@ -30,11 +30,16 @@ def main():
 #include "rx_nvn.h"
 #include <string>
 #include <vector>
-struct Texture {};
+struct Texture {
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    uint32_t levels = 1, layers = 1, width = 768, height = 432;
+};
 struct { VkDriverId driver_id = VK_DRIVER_ID_MESA_RADV; } dev;
 struct ParLock { ParLock(bool = true) {} };
 struct NvnState { int scissor[4]{}; };
 bool env_on(const char*) { return false; }
+bool cmd_fast_on() { return false; }
+void texture_transition_layout(VkCommandBuffer, Texture*, VkImageLayout, bool) {}
 """
     fixture += block(source, "struct Targets {") + ";\n"
     fixture += between(source, "enum class PassBreak", "struct Pass {")
@@ -132,21 +137,21 @@ int main() {
     s.scissor[0] = 768;
     events.clear();
     clear();
-    assert(events == "L" && ps.clears == 0 && !ps.written);
+    assert(events.empty() && !ps.open);
     s = {};
     end_pass({}, "test");
     events.clear();
     at.depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
     clear();
-    assert(events == "LA" && aspects == VK_IMAGE_ASPECT_DEPTH_BIT);
+    assert(events == "C" && ps.depth_load_clear);
     clear_depth_stencil({}, s, 0.5f, false, 7, 255);
-    assert(events == "LAA" && aspects == VK_IMAGE_ASPECT_STENCIL_BIT && value.stencil == 7);
+    assert(events == "CA" && aspects == VK_IMAGE_ASPECT_STENCIL_BIT && value.stencil == 7);
     end_pass({}, "test");
     events.clear();
     at.depth_format = VK_FORMAT_D32_SFLOAT;
     at.n = 1;
     clear();
-    assert(events == "LA");
+    assert(events == "C");
     end_pass({}, "test");
     events.clear();
     at.n = 0;

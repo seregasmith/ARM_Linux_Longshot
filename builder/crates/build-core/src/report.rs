@@ -29,6 +29,18 @@
 use serde::Serialize;
 use std::io::Write;
 use std::sync::Mutex;
+use std::time::Instant;
+
+pub mod console;
+mod diagnostics;
+mod forecast;
+pub use diagnostics::Diagnostics;
+use std::sync::{Arc, OnceLock};
+use tracing_subscriber::prelude::*;
+
+fn serialize_build_eta<S: serde::Serializer>(seconds: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(seconds.unwrap_or_default())
+}
 
 /// The events' format version: the `"v"` of every JSON line. A change that a reader of an older version would
 /// misread raises it.
@@ -52,6 +64,8 @@ pub enum Stage {
     /// The shaders prepared by the built game (`longshot --prepare-shaders`), after the build's times: the build's own
     /// bar is full, and the step's `fraction` is its own.
     Shaders,
+    /// Handing off to the game process after a play-triggered build.
+    Start,
     /// `from-source`: the commit's source, downloaded (or the archive given) and checked, unpacked into the cache. The
     /// `from-source` steps share a bar of their own (the run's `overall`), not a build's.
     Source,
@@ -61,7 +75,7 @@ pub enum Stage {
     Crates,
     /// `from-source`: the build tools the source's tools.lock names (the running builder's own when they are the same).
     SourceTools,
-    /// `from-source`: what the new builder carries made: RenHDrum's library, the third-party objects, the pack.
+    /// `from-source`: what the new builder carries made: the third-party objects, the game's Rust, the pack.
     Pack,
     /// `from-source`: the source's longshot-builder compiled, its pack attached (the release's profile), checked,
     /// and the version folder written.
@@ -78,7 +92,7 @@ impl Stage {
             Stage::Lift => (0.15, 0.26),
             Stage::Compile => (0.26, 0.87),
             Stage::Finish => (0.87, 1.0),
-            Stage::Shaders => (1.0, 1.0),
+            Stage::Shaders | Stage::Start => (1.0, 1.0),
             // (from-source's own bar: a cold run's usual shares, docs/dev/reference/build.md, "A builder from source")
             Stage::Source => (0.0, 0.02),
             Stage::Rust => (0.02, 0.08),
@@ -124,6 +138,32 @@ pub enum Event {
         /// The whole build's, 0 to 1.
         overall: f64,
     },
+    /// The work needed for a build, in execution order.
+    BuildPlan {
+        /// The stages the builder expects to perform.
+        stages: Vec<Stage>,
+        /// The builder suppresses the ETA while it is still collecting evidence.
+        eta_deferred: bool,
+        /// The existing shader preparation looks reusable, pending a check of the new build.
+        shaders_cached: bool,
+    },
+    /// The builder's estimate across the current operation, including work still to come.
+    BuildProgress {
+        /// Estimated fraction done, from 0 to 1.
+        fraction: f64,
+        /// Estimated seconds until completion. Zero on the wire until an estimate is available.
+        #[serde(serialize_with = "serialize_build_eta")]
+        seconds: Option<u64>,
+    },
+    /// The result of checking whether a play or reload requires a rebuild.
+    PlayPlan {
+        /// The reason a rebuild is required, or none when the game can start directly.
+        rebuild: Option<&'static str>,
+    },
+    /// The game will report its startup work and signal when it reveals its window.
+    GameStarting,
+    /// The game process was successfully started.
+    GameStarted,
     /// What the compile will do.
     CompilePlan {
         /// The units it compiles.
@@ -149,6 +189,20 @@ pub enum Event {
     Log {
         /// The line.
         text: String,
+        /// Tracing severity.
+        level: &'static str,
+        /// Tracing target.
+        target: String,
+        /// Origin of the diagnostic.
+        source: String,
+        /// Child process stream, if applicable.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stream: Option<String>,
+        /// Stable diagnostic identifier, when available.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// Typed diagnostic fields.
+        fields: serde_json::Map<String, serde_json::Value>,
     },
     /// Something the player may want to know or fix, that does not stop the build.
     Warning {
@@ -240,23 +294,6 @@ pub enum Event {
         /// The files put back (`--repair`).
         repaired: Vec<String>,
     },
-    /// Longshot's tile in Steam's library, after `longshot-builder steam-shortcut` added, changed or removed it.
-    SteamShortcut {
-        /// What it did: `added`, `updated`, `unchanged`, `removed` or `absent` (`--remove`, and there was none).
-        action: &'static str,
-        /// The tile's name.
-        name: String,
-        /// Its Steam id, unsigned (its art's file names start with it).
-        app_id: u32,
-        /// The library written: the account's `shortcuts.vdf`.
-        library: String,
-        /// What the tile starts: the program and its launch options.
-        command: String,
-        /// The art's files written now (the grid folder's empty slots).
-        artwork: usize,
-        /// Whether Steam runs: it shows the change once it starts again.
-        steam_running: bool,
-    },
     /// `longshot-builder doctor`'s answer: each check of this PC and the profile, with its fix.
     Doctor {
         /// Whether no check failed.
@@ -282,7 +319,7 @@ pub enum Event {
         /// Where it would go.
         address: String,
     },
-    /// How far `longshot-builder fetch` (or a self-update) is: its step (`list`, `manifest`, `delta`, `patch`,
+    /// How far `longshot-builder fetch` is: its step (`list`, `manifest`, `delta`, `patch`,
     /// `check`, `full`, `place`), the hop of a chain of `hops` (0 and 0 for the full file), and the bytes of the
     /// step's downloads so far of `total`.
     FetchProgress {
@@ -322,19 +359,6 @@ pub enum Event {
         /// The manifest's stamps (`compiler`, `translator`).
         stamps: std::collections::BTreeMap<String, String>,
     },
-    /// `longshot-builder self-update`'s answer (and play's background check's, in its log).
-    SelfUpdate {
-        /// `updated`, `up_to_date`, `declined` (the player said no, once), `not_asked` (an update, but no one to
-        /// ask: `--output user` asks), `not_a_release` (a developer's build), `checked_today` (play's background check
-        /// at most once a day).
-        action: &'static str,
-        /// This program's version.
-        version: String,
-        /// The channel followed.
-        channel: String,
-        /// The newer version, when there is one.
-        to: Option<String>,
-    },
     /// `longshot-builder info`'s answer (docs/dev/reference/build.md, "info"): its fields as they are.
     Info {
         /// The fields.
@@ -352,7 +376,7 @@ pub enum Event {
     FromSource {
         /// The version folder.
         folder: String,
-        /// The program in it, the one players start (`Longshot.exe`, `Longshot.x86_64`).
+        /// The program in it, the one players start (`Longshot.exe`, `Longshot`).
         program: String,
         /// The commit it was built from (40 hex).
         commit: String,
@@ -428,6 +452,155 @@ struct State {
     shown_eta: u64,
     /// The step's sentence ([`Format::Lines`] says it with each progress line).
     stage_text: String,
+    /// RecompLauncher's bar: where it stands and what the step has counted ([`Format::Lines`] only).
+    launcher: Launcher,
+    forecast: Option<forecast::Forecast>,
+}
+
+/// What a step has counted of what it has to do, said after the step's words: `5,000 of 65,000 programs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Counts {
+    done: u64,
+    total: u64,
+    noun: &'static str,
+}
+
+/// What the shader preparation says of where it is (the game's `@@counts` and `@@phase` lines, build-driver's shaders.rs).
+/// The counts are the real ones: shader programs finished, pipelines built, not the weighted bar's work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShaderStatus {
+    /// A phase with no total yet (reading the notes, saving the cache): its words.
+    Phase(String),
+    /// The shader programs prepared: `done` of `total`.
+    Programs {
+        /// Programs finished.
+        done: u64,
+        /// Programs to prepare.
+        total: u64,
+    },
+    /// The pipelines the notes predict, built: `done` of `total`.
+    Predicted {
+        /// Pipelines built.
+        done: u64,
+        /// Pipelines to build.
+        total: u64,
+    },
+    /// The pipelines the notes name, built: `done` of `total`.
+    Noted {
+        /// Pipelines built.
+        done: u64,
+        /// Pipelines to build.
+        total: u64,
+    },
+}
+
+impl ShaderStatus {
+    fn label(&self) -> &str {
+        match self {
+            ShaderStatus::Phase(text) => text,
+            ShaderStatus::Programs { .. } => "Preparing shaders",
+            ShaderStatus::Predicted { .. } => "Building predicted pipelines",
+            ShaderStatus::Noted { .. } => "Building noted pipelines",
+        }
+    }
+
+    fn counts(&self) -> Option<Counts> {
+        let (done, total, noun) = match *self {
+            ShaderStatus::Phase(_) => return None,
+            ShaderStatus::Programs { done, total } => (done, total, "programs"),
+            ShaderStatus::Predicted { done, total } | ShaderStatus::Noted { done, total } => (done, total, "pipelines"),
+        };
+        Some(Counts { done, total, noun })
+    }
+}
+
+/// How soon a count that only moved is said again at the same tenth of a percent of the bar: a step of thousands of
+/// units would else say a line each.
+const COUNT_GAP: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// RecompLauncher's `progress <0..1> <text>` line: the bar's place, and the text it shows, the step's words with what the
+/// step has counted ("Compiling the game · 120 of 4,000 units"). A line is said when the bar moves a tenth of a percent
+/// or the text changes, so a count that moves with the bar standing still shows too.
+#[derive(Default)]
+struct Launcher {
+    /// The bar's place at the last line, 0 to 1.
+    at: f64,
+    /// The text of the last line, and its words without the counts.
+    said: String,
+    said_base: String,
+    said_when: Option<Instant>,
+    /// The step's own words (a shader phase's) in place of the stage's, and its counts.
+    label: Option<String>,
+    counts: Option<Counts>,
+}
+
+fn commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl Launcher {
+    /// What an event does to the counts: a new step has none; the compile's are its units done of the ones this build
+    /// queued (a unit that failed first and compiled alone counts once, when it did; one that did not compile never).
+    fn observe(&mut self, event: &Event) {
+        match event {
+            Event::Stage { .. } => (self.label, self.counts) = (None, None),
+            Event::CompilePlan { changed, .. } => {
+                self.counts = Some(Counts { done: 0, total: *changed as u64, noun: "units" });
+            }
+            Event::Unit { result, .. } if *result != UnitResult::Failed => {
+                if let Some(c) = self.counts.as_mut().filter(|c| c.noun == "units") {
+                    c.done = (c.done + 1).min(c.total);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn base<'a>(&'a self, step: &'a str) -> &'a str {
+        self.label.as_deref().unwrap_or(step)
+    }
+
+    fn text(&self, step: &str) -> String {
+        match &self.counts {
+            Some(c) if c.total > 0 => {
+                format!("{} \u{b7} {} of {} {}", self.base(step), commas(c.done), commas(c.total), c.noun)
+            }
+            _ => self.base(step).to_string(),
+        }
+    }
+
+    /// The line for the bar at `at` with the step's words `step`, or `None` when it would say what the last did: the
+    /// same tenth of a percent and the same text, or only a count that moved again within [`COUNT_GAP`]. `force`: a
+    /// step's start, said whatever it was.
+    fn line(&mut self, shown: &mut i64, at: f64, step: &str, force: bool, now: Instant) -> Option<String> {
+        let permille = (at * 1000.0).floor() as i64;
+        let text = self.text(step);
+        if !force && permille == *shown {
+            if text == self.said {
+                return None;
+            }
+            let finished = self.counts.as_ref().is_some_and(|c| c.total > 0 && c.done >= c.total);
+            let only_counted = self.counts.is_some() && self.base(step) == self.said_base;
+            let recent = self.said_when.is_some_and(|t| now.saturating_duration_since(t) < COUNT_GAP);
+            if only_counted && recent && !finished {
+                return None;
+            }
+        }
+        *shown = permille;
+        self.at = at;
+        self.said_base = self.base(step).to_string();
+        self.said = text.clone();
+        self.said_when = Some(now);
+        Some(format!("progress {:.3} {text}", at.clamp(0.0, 1.0)))
+    }
 }
 
 /// The run's last event, once a reporter of this process sent it: 1 `done`, 2 `error` (0: not yet). A panic after it
@@ -445,13 +618,16 @@ pub fn ended() -> Option<bool> {
 /// The build's voice, shared by every thread.
 pub struct Reporter {
     format: Format,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    dispatch: OnceLock<tracing::Dispatch>,
     /// Told every event as it is said ([`Reporter::observed`]: play's progress window).
     observer: Option<Observer>,
 }
 
 /// What a [`Reporter`] tells every event to, beside its output.
 pub type Observer = std::sync::Arc<dyn Fn(&Event) + Send + Sync>;
+
+type ShaderProgress = Box<dyn Fn() -> Option<f64> + Send + Sync>;
 
 #[derive(Serialize)]
 struct Line<'a> {
@@ -470,21 +646,30 @@ impl Reporter {
     pub fn to(format: Format, out: Box<dyn Write + Send>) -> Reporter {
         Reporter {
             format,
-            state: Mutex::new(State {
+            dispatch: OnceLock::new(),
+            state: Arc::new(Mutex::new(State {
                 out,
                 stage: None,
                 shown_percent: -1,
                 shown_eta: u64::MAX,
                 stage_text: String::new(),
-            }),
+                launcher: Launcher::default(),
+                forecast: None,
+            })),
             observer: None,
         }
     }
 
     /// This reporter, telling `observer` every event too (play's progress window: the step and how far it is).
     pub fn observed(mut self, observer: Option<Observer>) -> Reporter {
+        self.dispatch.take();
         self.observer = observer;
         self
+    }
+
+    /// Add the build logs once the work folder has been resolved.
+    pub fn set_output(&mut self, out: Box<dyn Write + Send>) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).out = out;
     }
 
     /// How it writes.
@@ -492,8 +677,54 @@ impl Reporter {
         self.format
     }
 
+    /// Announce the stages and their initial time estimates, then use their live progress to refine them.
+    pub fn plan(&self, estimates: Vec<(Stage, f64)>, shaders_cached: bool) {
+        let plan = Event::BuildPlan {
+            stages: estimates.iter().map(|&(stage, _)| stage).collect(),
+            eta_deferred: true,
+            shaders_cached,
+        };
+        let (forecast, progress) = forecast::Forecast::new(estimates, Instant::now(), shaders_cached);
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if self.format == Format::Json {
+            json_line(&mut st.out, &plan);
+            json_line(&mut st.out, &progress);
+        }
+        st.forecast = Some(forecast);
+        drop(st);
+        self.observe(&plan);
+        self.observe(&progress);
+    }
+
+    /// Sample shader preparation that runs alongside the compile without switching the active stage.
+    pub fn parallel_shaders(&self, progress: impl Fn() -> Option<f64> + Send + Sync + 'static) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(forecast) = &mut st.forecast {
+            forecast.parallel_shaders(Box::new(progress));
+        }
+    }
+
+    /// Revise the shader estimate once the new build's preparation can be checked.
+    pub fn shaders_cached(&self, cached: bool) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(forecast) = &mut st.forecast {
+            forecast.shaders_cached(cached);
+        }
+    }
+
+    fn observe(&self, event: &Event) {
+        if let Some(o) = &self.observer {
+            o(event);
+        }
+    }
+
     /// Says `event`.
     pub fn send(&self, event: Event) {
+        self.send_at(event, Instant::now());
+    }
+
+    /// Says `event` at `now` (a test's clock for the lines that wait for each other).
+    fn send_at(&self, event: Event, now: Instant) {
         match event {
             Event::Done { .. } => ENDED.store(1, std::sync::atomic::Ordering::SeqCst),
             Event::Error { .. } => ENDED.store(2, std::sync::atomic::Ordering::SeqCst),
@@ -514,19 +745,67 @@ impl Reporter {
             }
             Format::Lines => {
                 let st = &mut *st;
-                match launcher_line(&event, &st.stage_text, &mut st.shown_percent) {
+                st.launcher.observe(&event);
+                match launcher_line(&event, &st.stage_text, &mut st.shown_percent, &mut st.launcher, now) {
                     Some(line) => line,
                     None => text_line(&event, &mut -1, &mut st.shown_eta),
                 }
             }
         };
+        let progress = st.forecast.as_mut().and_then(|f| f.observe(&event, Instant::now()));
+        if self.format == Format::Json
+            && matches!(event, Event::Done { .. })
+            && let Some(progress) = &progress
+        {
+            json_line(&mut st.out, progress);
+        }
         if let Some(line) = line {
             let _ = writeln!(st.out, "{line}");
             let _ = st.out.flush();
         }
+        if self.format == Format::Json
+            && !matches!(event, Event::Done { .. })
+            && let Some(progress) = &progress
+        {
+            json_line(&mut st.out, progress);
+        }
         drop(st);
-        if let Some(o) = &self.observer {
-            o(&event);
+        self.observe(&event);
+        if let Some(progress) = &progress {
+            self.observe(progress);
+        }
+    }
+
+    /// What the current step has done of the units it has to (the lift's files, a compile's objects), for
+    /// RecompLauncher's text: the next progress line says it after the step's words. Nothing for the other formats.
+    pub fn units(&self, done: usize, total: usize) {
+        if self.format == Format::Lines {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.launcher.counts = Some(Counts { done: done as u64, total: total as u64, noun: "units" });
+        }
+    }
+
+    /// Where the shader preparation is, in its own counts (see [`ShaderStatus`]): said at once as RecompLauncher's
+    /// line, whether or not the bar moved. Nothing for the other formats, or outside the shader step.
+    pub fn shader_status(&self, status: ShaderStatus) {
+        self.shader_status_at(status, Instant::now());
+    }
+
+    fn shader_status_at(&self, status: ShaderStatus, now: Instant) {
+        if self.format != Format::Lines {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.stage != Some(Stage::Shaders) {
+            return;
+        }
+        let State { launcher, shown_percent, stage_text, out, .. } = &mut *st;
+        launcher.label = Some(status.label().to_string());
+        launcher.counts = status.counts();
+        let at = launcher.at;
+        if let Some(line) = launcher.line(shown_percent, at, stage_text, false, now) {
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
         }
     }
 
@@ -543,9 +822,26 @@ impl Reporter {
         self.send(Event::Progress { stage, fraction, overall: lo + (hi - lo) * fraction });
     }
 
+    /// Route worker diagnostics through this build's writer and observer, including on worker threads.
+    pub fn trace(&self, emit: impl FnOnce()) {
+        let dispatch = self.dispatch.get_or_init(|| {
+            let sink = Reporter {
+                format: self.format,
+                state: Arc::clone(&self.state),
+                observer: self.observer.clone(),
+                dispatch: OnceLock::new(),
+            };
+            tracing::Dispatch::new(tracing_subscriber::registry().with(Diagnostics(move |event| sink.send(event))))
+        });
+        tracing::dispatcher::with_default(dispatch, emit);
+    }
+
     /// A line of the log.
+    #[track_caller]
     pub fn log(&self, text: impl Into<String>) {
-        self.send(Event::Log { text: text.into() });
+        let caller = std::panic::Location::caller();
+        let text = text.into();
+        self.trace(|| tracing::info!(file = caller.file(), line = caller.line(), "{text}"));
     }
 
     /// A warning.
@@ -559,25 +855,34 @@ impl Reporter {
     }
 }
 
+fn json_line(out: &mut dyn Write, event: &Event) {
+    if let Ok(line) = serde_json::to_string(&Line { v: VERSION, event }) {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
 /// An event as RecompLauncher's line: `Some(line)`, `Some(None)` for a progress it has said already (nothing), or
 /// `None` for an event it does not read (said as text, for the log). The whole run is one bar: the build to 0.9 of
-/// it, the shader preparation (whose `overall` stays at 1) the rest; a line for each tenth of a percent.
-fn launcher_line(event: &Event, stage_text: &str, shown: &mut i64) -> Option<Option<String>> {
-    let (at, text) = match event {
-        Event::Stage { stage: Stage::Shaders, text } => (0.9, text.as_str()),
-        Event::Stage { stage, text } => (stage.span().0 * 0.9, text.as_str()),
-        Event::Progress { stage: Stage::Shaders, fraction, .. } => (0.9 + 0.1 * fraction, stage_text),
-        Event::Progress { overall, .. } => (overall * 0.9, stage_text),
+/// it, the shader preparation (whose `overall` stays at 1) the rest; a line for each tenth of a percent, and for each
+/// change of the counts after the step's words (`launcher`).
+fn launcher_line(
+    event: &Event,
+    stage_text: &str,
+    shown: &mut i64,
+    launcher: &mut Launcher,
+    now: Instant,
+) -> Option<Option<String>> {
+    let at = match event {
+        Event::Stage { stage: Stage::Shaders, .. } => 0.9,
+        Event::Stage { stage, .. } => stage.span().0 * 0.9,
+        Event::Progress { stage: Stage::Shaders, fraction, .. } => 0.9 + 0.1 * fraction,
+        Event::Progress { overall, .. } => overall * 0.9,
         Event::Done { .. } => return Some(Some("progress 1.000 Done".to_string())),
         Event::Error { text, .. } => return Some(Some(format!("error {}", text.replace('\n', " ")))),
         _ => return None,
     };
-    let permille = (at * 1000.0).floor() as i64;
-    if permille == *shown && matches!(event, Event::Progress { .. }) {
-        return Some(None);
-    }
-    *shown = permille;
-    Some(Some(format!("progress {:.3} {text}", at.clamp(0.0, 1.0))))
+    Some(launcher.line(shown, at, stage_text, matches!(event, Event::Stage { .. }), now))
 }
 
 fn text_line(event: &Event, shown_percent: &mut i64, shown_eta: &mut u64) -> Option<String> {
@@ -601,7 +906,14 @@ fn text_line(event: &Event, shown_percent: &mut i64, shown_eta: &mut u64) -> Opt
             *shown_eta = min;
             format!("compile: about {min} min left")
         }
-        Event::Log { text } => text.clone(),
+        Event::BuildPlan { .. }
+        | Event::BuildProgress { .. }
+        | Event::PlayPlan { .. }
+        | Event::GameStarting
+        | Event::GameStarted => {
+            return None;
+        }
+        Event::Log { text, .. } => text.clone(),
         Event::Warning { text, .. } => format!("warning: {text}"),
         Event::Check { ok, build, text } => {
             format!("{} (build {build}): {text}", if *ok { "supported" } else { "not supported" })
@@ -652,16 +964,6 @@ fn text_line(event: &Event, shown_percent: &mut i64, shown_eta: &mut u64) -> Opt
                 "nothing let go".to_string()
             }
         }
-        Event::SteamShortcut { action, name, app_id, library, command, artwork, steam_running } => {
-            let mut line = format!("steam: {name} {action} ({library}, id {app_id}): {command}");
-            if *artwork > 0 {
-                line += &format!("; {artwork} pictures written");
-            }
-            if *steam_running {
-                line += "; Steam is running: it shows the change once it starts again";
-            }
-            line
-        }
         Event::Doctor { ok, checks } => {
             let mut text = String::new();
             for c in checks {
@@ -703,10 +1005,6 @@ fn text_line(event: &Event, shown_percent: &mut i64, shown_eta: &mut u64) -> Opt
             };
             format!("{version}: {program} ({by}, {} KB downloaded)", downloaded >> 10)
         }
-        Event::SelfUpdate { action, version, channel, to } => match to {
-            Some(t) => format!("self-update ({channel}): {action}, {version} -> {t}"),
-            None => format!("self-update ({channel}): {action}, {version}"),
-        },
         Event::Info { fields } => serde_json::to_string_pretty(fields).unwrap_or_default(),
         Event::Error { text, .. } => format!("error: {text}"),
         Event::Done { folder, seconds, .. } => format!("done in {:.0} min: {folder}", seconds / 60.0),
@@ -736,6 +1034,59 @@ mod tests {
         let r = Reporter::to(format, Box::new(buf.clone()));
         f(&r);
         String::from_utf8(buf.0.lock().unwrap().clone()).unwrap().lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn worker_diagnostics_reach_the_build_writer_with_typed_fields() {
+        let output = lines(Format::Json, |r| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    r.trace(|| {
+                        tracing::error!(
+                            code = "compile_failed",
+                            seconds = 1.25,
+                            retry = false,
+                            "bad header\nsecond line"
+                        )
+                    })
+                });
+            });
+            r.log("finished");
+        });
+        assert_eq!(output.len(), 2);
+        let row: serde_json::Value = serde_json::from_str(&output[0]).unwrap();
+        assert_eq!(row["type"], "log");
+        assert_eq!(row["level"], "ERROR");
+        assert_eq!(row["fields"], serde_json::json!({"retry": false, "seconds": 1.25}));
+        assert_eq!(row["code"], "compile_failed");
+        assert_eq!(row["text"], "bad header\nsecond line");
+        let row: serde_json::Value = serde_json::from_str(&output[1]).unwrap();
+        assert_eq!(row["source"], "builder");
+        assert_eq!(row["text"], "finished");
+    }
+
+    #[test]
+    fn json_announces_the_plan_and_reaches_one_before_the_build_done_event() {
+        let output: Vec<serde_json::Value> = lines(Format::Json, |r| {
+            r.plan(vec![(Stage::Read, 10.0), (Stage::Shaders, 90.0)], false);
+            r.stage(Stage::Read, "Read");
+            r.stage(Stage::Shaders, "Prepare the shaders");
+            r.progress(0.5);
+            r.send(Event::Done { folder: "game".into(), seconds: 1.0, compile_seconds: 0.0, previous_seconds: None });
+        })
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+        assert_eq!(
+            output[0],
+            serde_json::json!({"v":1,"type":"build_plan","stages":["read","shaders"],"eta_deferred":true,"shaders_cached":false})
+        );
+        assert_eq!(output[1], serde_json::json!({"v":1,"type":"build_progress","fraction":0.0,"seconds":0}));
+        assert_eq!(
+            output[output.len() - 2],
+            serde_json::json!({"v":1,"type":"build_progress","fraction":1.0,"seconds":0})
+        );
+        assert_eq!(output.last().unwrap()["type"], "done");
     }
 
     #[test]
@@ -782,6 +1133,154 @@ mod tests {
                 "error No room. At all."
             ]
         );
+    }
+
+    /// A reporter writing RecompLauncher's lines, and a clock for what waits on one: `at(ms, event)`.
+    fn launcher() -> (Reporter, Buf, impl Fn(&Reporter, u64, Event)) {
+        let buf = Buf::default();
+        let r = Reporter::to(Format::Lines, Box::new(buf.clone()));
+        let t0 = Instant::now();
+        (r, buf, move |r: &Reporter, ms: u64, event: Event| r.send_at(event, t0 + std::time::Duration::from_millis(ms)))
+    }
+
+    /// The progress lines said so far (the units' own lines for the log are text, not progress).
+    fn said(buf: &Buf) -> Vec<String> {
+        let all = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        all.lines().filter(|l| l.starts_with("progress")).map(str::to_string).collect()
+    }
+
+    fn progress(stage: Stage, fraction: f64) -> Event {
+        let (lo, hi) = stage.span();
+        Event::Progress { stage, fraction, overall: lo + (hi - lo) * fraction }
+    }
+
+    fn unit(result: UnitResult) -> Event {
+        Event::Unit { name: "u.ll".into(), seconds: 1.0, result }
+    }
+
+    #[test]
+    fn recomplauncher_s_text_counts_the_units_of_this_build_and_a_retried_one_once() {
+        let (r, buf, at) = launcher();
+        at(&r, 0, Event::Stage { stage: Stage::Compile, text: "Compiling the game".into() });
+        at(&r, 0, unit(UnitResult::Cached)); // (found before the plan: not one of the units queued)
+        at(&r, 0, Event::CompilePlan { changed: 3, total: 10 });
+        at(&r, 1000, progress(Stage::Compile, 0.0));
+        at(&r, 2000, unit(UnitResult::Compiled));
+        at(&r, 2000, progress(Stage::Compile, 0.0001)); // (the same tenth of a percent: the count still shows)
+        at(&r, 3000, unit(UnitResult::Failed)); // (out of memory beside the others: tried again alone at the end)
+        at(&r, 3000, unit(UnitResult::Cached));
+        at(&r, 3000, progress(Stage::Compile, 0.0002));
+        at(&r, 4000, unit(UnitResult::Retried)); // (counted now, once)
+        at(&r, 4000, progress(Stage::Compile, 0.0003));
+        assert_eq!(
+            said(&buf),
+            [
+                "progress 0.234 Compiling the game",
+                "progress 0.234 Compiling the game \u{b7} 0 of 3 units",
+                "progress 0.234 Compiling the game \u{b7} 1 of 3 units",
+                "progress 0.234 Compiling the game \u{b7} 2 of 3 units",
+                "progress 0.234 Compiling the game \u{b7} 3 of 3 units",
+            ]
+        );
+    }
+
+    #[test]
+    fn recomplauncher_s_count_that_only_moved_waits_a_moment_unless_it_is_the_last() {
+        let (r, buf, at) = launcher();
+        at(&r, 0, Event::Stage { stage: Stage::Compile, text: "Compiling the game".into() });
+        at(&r, 0, Event::CompilePlan { changed: 4, total: 4 });
+        for (ms, result) in [(1000, UnitResult::Compiled), (1050, UnitResult::Compiled), (1100, UnitResult::Compiled)] {
+            at(&r, ms, unit(result));
+            at(&r, ms, progress(Stage::Compile, 0.0));
+        }
+        at(&r, 1150, unit(UnitResult::Compiled)); // (the last one: said at once)
+        at(&r, 1150, progress(Stage::Compile, 0.0));
+        let l = said(&buf);
+        assert_eq!(l.len(), 3, "{l:?}");
+        assert!(l[1].ends_with("1 of 4 units") && l[2].ends_with("4 of 4 units"), "{l:?}");
+        // (past the gap, the next one shows)
+        let (r, buf, at) = launcher();
+        at(&r, 0, Event::Stage { stage: Stage::Compile, text: "C".into() });
+        at(&r, 0, Event::CompilePlan { changed: 9, total: 9 });
+        at(&r, 1000, unit(UnitResult::Compiled));
+        at(&r, 1000, progress(Stage::Compile, 0.0));
+        at(&r, 1100, unit(UnitResult::Compiled));
+        at(&r, 1100, progress(Stage::Compile, 0.0));
+        at(&r, 1300, unit(UnitResult::Compiled));
+        at(&r, 1300, progress(Stage::Compile, 0.0));
+        let l = said(&buf);
+        assert!(l.len() == 3 && l[2].ends_with("3 of 9 units"), "{l:?}");
+    }
+
+    #[test]
+    fn recomplauncher_s_shader_text_has_the_counts_of_programs_and_each_pipeline_phase() {
+        let (r, buf, at) = launcher();
+        at(&r, 0, Event::Stage { stage: Stage::Shaders, text: "Preparing the shaders".into() });
+        // (a game that only says its progress: the step's words alone, as before)
+        at(&r, 100, progress(Stage::Shaders, 0.1));
+        r.shader_status_at(ShaderStatus::Phase("Reading the game's shaders".into()), Instant::now());
+        let t = Instant::now();
+        r.shader_status_at(ShaderStatus::Programs { done: 5000, total: 65000 }, t);
+        // (the bar at the same tenth of a percent: the count still moves, a second later)
+        r.shader_status_at(ShaderStatus::Programs { done: 5600, total: 65000 }, t + std::time::Duration::from_secs(1));
+        at(&r, 2000, progress(Stage::Shaders, 0.14));
+        r.shader_status_at(ShaderStatus::Predicted { done: 3, total: 40 }, t + std::time::Duration::from_secs(3));
+        r.shader_status_at(ShaderStatus::Noted { done: 40, total: 40 }, t + std::time::Duration::from_secs(4));
+        r.shader_status_at(
+            ShaderStatus::Phase("Saving the pipeline cache".into()),
+            t + std::time::Duration::from_secs(5),
+        );
+        at(&r, 6000, progress(Stage::Shaders, 1.0));
+        assert_eq!(
+            said(&buf),
+            [
+                "progress 0.900 Preparing the shaders",
+                "progress 0.910 Preparing the shaders",
+                "progress 0.910 Reading the game's shaders",
+                "progress 0.910 Preparing shaders \u{b7} 5,000 of 65,000 programs",
+                "progress 0.910 Preparing shaders \u{b7} 5,600 of 65,000 programs",
+                "progress 0.914 Preparing shaders \u{b7} 5,600 of 65,000 programs",
+                "progress 0.914 Building predicted pipelines \u{b7} 3 of 40 pipelines",
+                "progress 0.914 Building noted pipelines \u{b7} 40 of 40 pipelines",
+                "progress 0.914 Saving the pipeline cache",
+                "progress 1.000 Saving the pipeline cache",
+            ]
+        );
+    }
+
+    #[test]
+    fn recomplauncher_s_new_step_has_no_counts_of_the_last() {
+        let (r, buf, at) = launcher();
+        at(&r, 0, Event::Stage { stage: Stage::Lift, text: "Translating".into() });
+        r.units(5, 10);
+        at(&r, 1000, progress(Stage::Lift, 0.5));
+        at(&r, 2000, Event::Stage { stage: Stage::Compile, text: "Compiling".into() });
+        at(&r, 3000, progress(Stage::Compile, 0.5));
+        let l = said(&buf);
+        assert!(l[1].ends_with("Translating \u{b7} 5 of 10 units"), "{l:?}");
+        assert!(l[2].ends_with("Compiling") && l[3].ends_with("Compiling"), "{l:?}");
+    }
+
+    #[test]
+    fn the_counts_are_for_recomplauncher_alone_the_json_and_the_text_stay_as_they_were() {
+        for format in [Format::Json, Format::Text] {
+            let with = lines(format, |r| {
+                r.stage(Stage::Shaders, "Preparing the shaders");
+                r.units(1, 2);
+                r.shader_status(ShaderStatus::Programs { done: 5, total: 10 });
+                r.progress(0.5);
+            });
+            let without = lines(format, |r| {
+                r.stage(Stage::Shaders, "Preparing the shaders");
+                r.progress(0.5);
+            });
+            assert_eq!(with, without);
+        }
+    }
+
+    #[test]
+    fn thousands_are_grouped() {
+        assert_eq!([0, 999, 1000, 65000, 1234567].map(commas), ["0", "999", "1,000", "65,000", "1,234,567"]);
     }
 
     #[test]

@@ -87,7 +87,7 @@ def main():
     start = src.index("static bool writes_memory")
     pairing = src.index("// The first draw can update its attachments.", start)
     storage = src.index("static std::mutex fallback_held_mu;", pairing)
-    helpers = src[start:pairing] + src[storage:draw]
+    helpers = src[start:pairing] + src[storage:src.index("\n}\n", src.index("static bool fallback_list_held(", storage)) + 3]
     at = draw
     for step in STEPS:
         at = src.index(step, at)   # (ValueError: missing, or out of order)

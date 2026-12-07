@@ -1,17 +1,22 @@
 // AMD FSR 4's passes, tuned as the library hands them to the driver (vk_fsr4.cpp): plain functions over SPIR-V, no Vulkan
 // calls, so tests/test_fsr4_tune.py builds and runs them as they are.
 //
-// Measured 2026-11-12 on an RX 6700 XT, Adrenalin 26.10.1, Windows 11 (FSR 4.1.2, 720p -> 1440p, all of its passes 8.97 ms),
-// each change checked bit for bit against AMD's own output on that driver. None of them reorders the arithmetic, but with the
-// weights constants in the code another driver (or RADV) may fold them differently: elsewhere the same maths, not
-// necessarily the same bits:
+// Measured on an RX 6700 XT, Adrenalin 26.10.1, Windows 11 (FSR 4.1.2, 720p -> 1440p, raw AMD 9.01 ms SDR / 8.11 ms HDR),
+// each change checked against AMD's own output on that driver (passes 1, 2, 4, 5, 10, 12 and HDR postpass bit-exact; SDR
+// postpass 99.99996% bit-exact, 6/14.7M half-floats within 2 ULP from an additional FMA contraction across its unrolled 2x2
+// quad). With the weights constants in the code another driver (or RADV) may fold them differently: elsewhere the same maths,
+// not necessarily the same bits:
 //  - wave64 for the network's layers (entry points "..._passN"): they ask for 32 lanes, and their loops' scalar work is then
-//    paid once per 32 pixels instead of 64: 8.97 -> 6.85 ms. The prepass and postpass stay at 32 (slower at 64).
+//    paid once per 32 pixels instead of 64: 8.97 -> 6.85 ms. The prepass and postpass stay at 32 (no gain at 64).
 //  - weights out of per-thread arrays: the postpass and the layers copy constant weight tables (2.8 KB; 576 and 128 words,
 //    again at every iteration) into Function arrays and read them at loop-dependent places, which the driver keeps in
-//    scratch memory. Read from a tail appended to the library's storage buffer instead (arrays_to_buffer): 6.85 -> 4.48 ms.
-//  - the layers with weight tables that stay small unrolled whole (spirv_unroll.h, vk_fsr4.cpp): the weights become
-//    constants in the code. Passes 1, 2 and 12, 0.45 -> 0.27 ms each: 4.04 ms in all.
+//    scratch memory. Read from a tail appended to the library's storage buffer instead (arrays_to_buffer): 6.85 -> 4.50 ms.
+//  - on FSR 4.1.2, every pass with constant weight tables unrolled and folded (spirv_unroll.h, vk_fsr4.cpp; another version
+//    keeps the previous unroller, spirv_unroll_legacy.h, for the network's layers only): the constant tables fold into
+//    immediate constants and the local Function scratch arrays forward away, shrinking every pass to 27-45k words (<60 MB;
+//    0.15-0.35 s cold compile each standalone, 0.33-0.69 s in-game). Passes 1, 2, 12 (~0.40 -> 0.27 ms), passes 4, 5, 10
+//    (~0.24 -> 0.15 ms) and the postpass (0.94 -> 0.64 ms SDR, 0.98 -> 0.50 ms HDR): 3.52 ms SDR / 3.33 ms HDR standalone
+//    (in-game Hyrule Field: 4.54 -> 3.70 ms).
 #pragma once
 
 #include <cstdint>
@@ -56,17 +61,108 @@ inline bool lane_dependent(const uint32_t* code, size_t words) {
     return false;
 }
 
-/// One of the network's layers ("..._pass<digits>", not "_post", the prepass or the postpass): built for 64 lanes
-inline bool wants_wave64(const std::string& entry) {
+/// One of the network's layers ("fsr4_*_pass<digits>", not "_post", the prepass or the postpass)
+inline bool is_layer_pass(const std::string& entry) {
     const size_t at = entry.rfind("_pass");
     if (at == std::string::npos || at + 5 >= entry.size()) return false;
     for (size_t i = at + 5; i < entry.size(); i++)
         if (entry[i] < '0' || entry[i] > '9') return false;
     return entry.compare(0, 5, "fsr4_") == 0;
 }
-/// The pass whose constant arrays move to the buffer's tail
+/// The postpass ("fsr4_*_postpass")
 inline bool is_postpass(const std::string& entry) {
     return entry.size() > 9 && entry.compare(entry.size() - 9, 9, "_postpass") == 0 && entry.compare(0, 5, "fsr4_") == 0;
+}
+/// Passes built for 64 lanes:
+/// - the network's layers ("..._pass<digits>"), except INT8 Lite's pass2 (regresses +335 us rolled at Wave64 on LLPC,
+///   and unrolled at Wave32 matches/beats Wave64);
+/// - the postpass when `postpass_wave64` is on (AMD Windows LLPC; off on RDNA 1/2 proprietary where Wave64 had no gain).
+inline bool wants_wave64(const std::string& entry, bool postpass_wave64 = false, bool lite = false) {
+    if (is_postpass(entry)) return postpass_wave64;
+    if (!is_layer_pass(entry)) return false;
+    if (lite && entry.size() > 6 && entry.compare(entry.size() - 6, 6, "_pass2") == 0) return false;
+    return true;
+}
+
+/// Whether the module has at least one Function-scope uint array that is stored only from a single constant composite of
+/// 32-bit uint constants and then only read through OpAccessChain + OpLoad (a candidate for direct constant/array folding
+/// during unrolling, without rewriting the module or needing a StorageBuffer tail)
+inline bool has_const_arrays(const uint32_t* code, size_t words) {
+    if (words < 5 || code[0] != 0x07230203u) return false;
+    struct Ins { size_t at; uint32_t op, n; };
+    std::vector<Ins> ins;
+    for (size_t i = 5; i < words;) {
+        const uint32_t n = code[i] >> 16, op = code[i] & 0xffff;
+        if (!n || i + n > words) return false;
+        ins.push_back({i, op, n});
+        i += n;
+    }
+    const auto w = [&](const Ins& x, uint32_t k) { return code[x.at + k]; };
+    uint32_t t_uint = 0;
+    std::unordered_map<uint32_t, uint32_t> uconst;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> composite;
+    std::unordered_map<uint32_t, uint32_t> arr_elem;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> ptr;
+    std::unordered_map<uint32_t, uint32_t> var_type;
+    for (const Ins& x : ins) {
+        switch (x.op) {
+        case 21: if (x.n == 4 && w(x, 2) == 32 && w(x, 3) == 0) t_uint = w(x, 1); break;
+        case 28: if (x.n >= 3) arr_elem[w(x, 1)] = w(x, 2); break;
+        case 32: if (x.n >= 4) ptr[w(x, 1)] = {w(x, 2), w(x, 3)}; break;
+        case 43: if (x.n == 4) uconst[w(x, 2)] = w(x, 3); break;
+        case 44: if (x.n >= 3) composite[w(x, 2)].assign(&code[x.at + 3], &code[x.at + x.n]); break;
+        case 59: if (x.n >= 3) var_type[w(x, 2)] = w(x, 1); break;
+        }
+    }
+    if (!t_uint) return false;
+    std::unordered_map<uint32_t, uint32_t> cand;
+    std::unordered_map<uint32_t, int> stores;
+    for (auto& [v, pt] : var_type) {
+        auto p = ptr.find(pt);
+        if (p == ptr.end() || p->second.first != 7) continue;
+        auto a = arr_elem.find(p->second.second);
+        if (a != arr_elem.end() && a->second == t_uint) cand[v] = 0;
+    }
+    if (cand.empty()) return false;
+    for (const Ins& x : ins)
+        if (x.op == 62 && x.n >= 3 && cand.count(w(x, 1))) {
+            const uint32_t v = w(x, 1), c = composite.count(w(x, 2)) ? w(x, 2) : 0;
+            cand[v] = stores[v]++ == 0 || cand[v] == c ? c : 0;
+        }
+    std::unordered_map<uint32_t, uint32_t> chain_var;
+    std::unordered_set<uint32_t> bad;
+    for (const Ins& x : ins)
+        if (x.op == 65 && x.n >= 4 && cand.count(w(x, 3))) {
+            auto p = ptr.find(w(x, 1));
+            if (x.n != 5 || p == ptr.end() || p->second.first != 7 || p->second.second != t_uint) bad.insert(w(x, 3));
+            else chain_var[w(x, 2)] = w(x, 3);
+        }
+    std::vector<uint32_t> at;
+    for (const Ins& x : ins) {
+        spirv_unroll::Ins one(&code[x.at], &code[x.at + x.n]);
+        at.clear();
+        if (!spirv_unroll::for_each_id(one, [&](uint32_t& id, bool) { at.push_back((uint32_t)(&id - one.data())); })) {
+            at.clear();
+            for (uint32_t k = 1; k < x.n; k++) at.push_back(k);
+        }
+        for (uint32_t k : at) {
+            const uint32_t id = w(x, k);
+            const bool is_var = cand.count(id), is_chain = chain_var.count(id);
+            if (!is_var && !is_chain) continue;
+            if (is_var && ((x.op == 59 && k == 2) || (x.op == 62 && k == 1) || (x.op == 65 && (k == 3 || k == 2)))) continue;
+            if (is_chain && ((x.op == 65 && k == 2) || (x.op == 61 && k == 3))) continue;
+            if (x.op == 15 && k > 2) continue;
+            if ((x.op == 5 || x.op == 71) && k == 1) continue;
+            bad.insert(is_var ? id : chain_var[id]);
+        }
+    }
+    for (auto& [v, c] : cand) {
+        if (bad.count(v) || !stores[v] || !c) continue;
+        bool all = true;
+        for (uint32_t e : composite[c]) all = all && uconst.count(e);
+        if (all) return true;
+    }
+    return false;
 }
 
 /// Function-scope uint arrays that are stored once from a constant and then only read through OpAccessChain + OpLoad become

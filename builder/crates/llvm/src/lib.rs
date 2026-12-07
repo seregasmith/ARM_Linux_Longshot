@@ -11,7 +11,9 @@
 //!
 //! **Fast paths** ([`Op::Checked`]): the fast value is computed inline, and a branch weighted unlikely goes around a
 //! call of the helper, whose value a phi takes. Each helper is written once per module, `internal`, `noinline` and
-//! `cold`, reading no memory: LLVM keeps the slow path out of the hot code and lays it apart.
+//! `cold`, reading no memory: LLVM keeps the slow path out of the hot code and lays it apart. A helper with a middle
+//! path ([`mir::Mid`]) has the slow path call its test first, then its value where the test is false and the helper
+//! where it is true; the middle path's two are `alwaysinline`, so they are code of the slow path itself.
 
 use mir::{
     BinOp, BlockId, Callee, Dest, Edge, FBinOp, FCast, FClass, FPred, FUnOp, Flag, Function, Global, HostArg, Loc, Op,
@@ -20,6 +22,8 @@ use mir::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+#[cfg(test)]
+mod hotsplit_tests;
 mod sync;
 
 /// The context's layout (builder/rt/a64.h's `GuestContext`, which asserts it): byte offsets of its fields.
@@ -48,7 +52,21 @@ pub mod ctx {
     pub const SIZE: u64 = 864;
 }
 
-/// What the build asks of the lifted code, decided when the IR is written (gen/rt/a64_config.h tells the host).
+/// The lift ABI's fixed choices (builder/rt/a64_config.h, which the runtime is built with): every lift of a game
+/// module writes its IR with these, so the module loads into any runtime of the same ABI id.
+pub mod abi {
+    /// Back edges poll for an interrupt (A64_POLLING).
+    pub const POLLS: bool = true;
+    /// A store marks its pages only where the GPU bitmap says a GPU mapping is (A64_MARK_BITMAP).
+    pub const MARK_BITMAP: bool = true;
+    /// The soft write watch's pages (A64_DIRTY_PAGES).
+    pub const DIRTY_PAGES: u64 = 1 << 27;
+    /// Where guest address 0 is in the host (A64_HOST_BASE).
+    pub const MEMORY_BASE: u64 = 0x1000_0000_0000;
+}
+
+/// What the build asks of the lifted code, decided when the IR is written. The ABI's part (polls, the bitmap, the
+/// pages, the base) is fixed for a game module ([`abi`], [`Options::abi_differs`]); a test's standalone IR may differ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Back edges poll for an interrupt (A64_POLLING).
@@ -63,21 +81,49 @@ pub struct Options {
     /// it (sync.rs).
     pub callee_saved: bool,
     /// Each fast path ([`Op::Checked`]) counts its runs into the external `i64` `lifter_fast_checks`, and those that
-    /// took the slow path into `lifter_slow_checks` (for tests/test_lifter_semantics.py: both paths run).
+    /// took the slow path into `lifter_slow_checks` (for tests/test_lifter_semantics.py: both paths run); of those, the
+    /// ones its middle path ([`mir::Mid`]) took into `lifter_mid_checks` (declared only where a middle path is).
     pub count_checks: bool,
+    /// A development build's write-watch (docs/dev/reference/reverse-engineering.md): each store to guest memory (not
+    /// through SP) that overlaps the unit's watched range (`@watch.range`, two `i64`s, the first byte and the end, set
+    /// by host/re_watch.c through `hos_watch_register`) calls `hos_watch_hit` with its function, its guest block, its
+    /// place among the block's stores, its address, size and value. Off (the default), the IR is as without it.
+    pub watch_stores: bool,
 }
 
 impl Default for Options {
     /// The native build's: polls, the GPU bitmap, 2^27 pages, the window at 16 TB, callee-saved registers kept.
     fn default() -> Options {
         Options {
-            polls: true,
-            mark_bitmap: true,
-            dirty_pages: 1 << 27,
-            memory_base: 0x1000_0000_0000,
+            polls: abi::POLLS,
+            mark_bitmap: abi::MARK_BITMAP,
+            dirty_pages: abi::DIRTY_PAGES,
+            memory_base: abi::MEMORY_BASE,
             callee_saved: true,
             count_checks: false,
+            watch_stores: false,
         }
+    }
+}
+
+impl Options {
+    /// The ABI choices these options make differently from the runtime's ([`abi`]), named: empty when the IR they
+    /// write can be linked into a game module.
+    pub fn abi_differs(&self) -> Vec<&'static str> {
+        let mut d = Vec::new();
+        if self.polls != abi::POLLS {
+            d.push("polls");
+        }
+        if self.mark_bitmap != abi::MARK_BITMAP {
+            d.push("the GPU page bitmap");
+        }
+        if self.dirty_pages != abi::DIRTY_PAGES {
+            d.push("the page marks' size");
+        }
+        if self.memory_base != abi::MEMORY_BASE {
+            d.push("the guest window's base");
+        }
+        d
     }
 }
 
@@ -98,8 +144,11 @@ pub struct Module {
     counters: u32,
     /// Metadata nodes after `!0` (branch weights, entry counts), `!1` on.
     meta: Vec<String>,
-    /// The helpers written so far, by name.
-    helpers: BTreeSet<String>,
+    /// The helpers written so far, by name; in a debug build with what each computes (its parameters, body and result:
+    /// a name is written once, so two helpers of one name, from two functions, must compute the same).
+    helpers: BTreeMap<String, Option<Box<mir::Helper>>>,
+    /// Whether a middle path's helpers were written (their attributes, their counter).
+    mid: bool,
     /// The node of an unlikely branch's weights (`!{1, 2000}`), once one is needed.
     unlikely: Option<String>,
     /// Every symbol a function of the module is defined as (`f_<entry>`, or a body's own).
@@ -110,6 +159,8 @@ pub struct Module {
     host_globals: BTreeMap<String, String>,
     /// The module's `source_filename`, when given.
     source_filename: Option<String>,
+    /// A hot unit made for hot-cold splitting, and the functions it leaves out ([`Module::split_cold`]).
+    split: Option<BTreeSet<u64>>,
 }
 
 /// What the writer knows of a function's runs: its code's hash (the profile's key), its counts from a profile, and
@@ -164,13 +215,30 @@ impl Module {
             counted: Vec::new(),
             counters: 0,
             meta: Vec::new(),
-            helpers: BTreeSet::new(),
+            helpers: BTreeMap::new(),
+            mid: false,
             unlikely: None,
             symbols: BTreeSet::new(),
             host_functions: BTreeMap::new(),
             host_globals: BTreeMap::new(),
             source_filename: None,
+            split: None,
         }
+    }
+
+    /// The module made for LLVM's hot-cold splitting (a hot unit's, unless `LONGSHOT_HOT_SPLIT=0`; the compile's
+    /// `-hot-cold-split`): a
+    /// branch whose block ran but that the profile never saw taken is weighted 0 to its block's count (else it has no
+    /// weights), so that LLVM moves the region behind it, which never ran, out of the hot code; one into a block that ran
+    /// through another edge (a join) is weighted 1, so that the join is not taken for cold. The functions at the entries
+    /// of `skip` get no new zero weights; in every function a side that ran is kept from a probability LLVM takes for
+    /// cold, and the first branch of a split function's later piece (that block is made at the function's entry address,
+    /// so the counts there are not its own) has no weights. A function that calls the host's setjmp
+    /// (`Op::SetjmpCall`) is written noinline, which hot-cold splitting leaves whole: an outlined region must never
+    /// hold the setjmp, whose frame would be gone when a longjmp comes back to it (LLVM never inlines such a function
+    /// anyway: it calls a returns_twice function).
+    pub fn split_cold(&mut self, skip: BTreeSet<u64>) {
+        self.split = Some(skip);
     }
 
     /// The module's `source_filename` (the object's file symbol): its file's name, so the object is the same whether
@@ -197,9 +265,24 @@ impl Module {
         }
         self.symbols.insert(f.name());
         for (_, h) in f.helpers() {
-            if self.helpers.insert(h.name.clone()) {
-                let text = FnWriter::new(self, &h.body, Runs::default()).write_helper(h);
-                self.body.push_str(&text);
+            // (a middle path's helpers are inline; the helper itself is the same text with one or without: a function
+            // left without it, in the same module, calls the helper alone)
+            for (m, inline) in h.mid.iter().flat_map(|m| [(&m.test, true), (&m.value, true)]).chain([(h, false)]) {
+                match self.helpers.get(&m.name) {
+                    Some(Some(seen)) => assert!(
+                        seen.params == m.params && seen.body == m.body && seen.result == m.result,
+                        "two helpers named {} compute differently",
+                        m.name
+                    ),
+                    Some(None) => {}
+                    None => {
+                        let kept = cfg!(debug_assertions).then(|| Box::new(mir::Helper { mid: None, ..m.clone() }));
+                        self.helpers.insert(m.name.clone(), kept);
+                        self.mid |= inline;
+                        let text = FnWriter::new(self, &m.body, Runs::default()).write_helper(m, inline);
+                        self.body.push_str(&text);
+                    }
+                }
             }
         }
         let text = FnWriter::new(self, f, runs).write();
@@ -237,9 +320,11 @@ impl Module {
         self.host_functions.entry(name.to_string()).or_insert(decl);
     }
 
-    /// The host global `g` declared, of type `ty` (an LLVM type).
+    /// The host global `g` declared, of type `ty` (an LLVM type; an array of them, of a size the IR does not need,
+    /// for an element of one).
     fn host_global(&mut self, g: &Global, ty: &str) {
         let tls = if g.thread_local { "thread_local " } else { "" };
+        let ty = if g.index.is_some() { format!("[0 x {ty}]") } else { ty.to_string() };
         self.host_globals
             .entry(g.symbol.clone())
             .or_insert_with(|| format!("@{} = external {tls}global {ty}", g.symbol));
@@ -268,6 +353,9 @@ impl Module {
         }
         if self.opts.count_checks {
             out.push_str("@lifter_fast_checks = external global i64\n@lifter_slow_checks = external global i64\n");
+            if self.mid {
+                out.push_str("@lifter_mid_checks = external global i64\n");
+            }
         }
         out.push_str(&self.globals);
         for t in &self.tables {
@@ -294,17 +382,38 @@ impl Module {
                 let _ = writeln!(out, "{decl}");
             }
         }
+        let mut ctors = Vec::new();
         if let Some(unit) = &self.unit {
             // (the counters, registered with host/guest_profile.c when the game starts)
             let n = self.counters.max(1);
             let _ = writeln!(out, "@lsp.counts = internal global [{n} x i64] zeroinitializer, align 8");
             let _ =
                 writeln!(out, "@lsp.unit = private unnamed_addr constant [{} x i8] c\"{unit}\\00\"", unit.len() + 1);
-            out.push_str("@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @lsp.ctor, ptr null }]\n");
+            ctors.push("@lsp.ctor");
             out.push_str("declare void @lsp_register(ptr, i64, ptr)\n");
             let _ = writeln!(
                 out,
                 "define internal void @lsp.ctor() {{\n  call void @lsp_register(ptr @lsp.counts, i64 {n}, ptr @lsp.unit)\n  ret void\n}}"
+            );
+        }
+        if self.opts.watch_stores {
+            // (the unit's watched range, registered with host/re_watch.c when the game starts, which sets it)
+            out.push_str("@watch.range = internal global [2 x i64] zeroinitializer, align 8\n");
+            out.push_str("declare void @hos_watch_register(ptr)\n");
+            out.push_str("declare void @hos_watch_hit(i64, i64, i32, i64, i32, i64)\n");
+            out.push_str(
+                "define internal void @watch.ctor() {\n  call void @hos_watch_register(ptr @watch.range)\n  ret void\n}\n",
+            );
+            ctors.push("@watch.ctor");
+        }
+        if !ctors.is_empty() {
+            let list: Vec<String> =
+                ctors.iter().map(|c| format!("{{ i32, ptr, ptr }} {{ i32 65535, ptr {c}, ptr null }}")).collect();
+            let _ = writeln!(
+                out,
+                "@llvm.global_ctors = appending global [{} x {{ i32, ptr, ptr }}] [{}]",
+                ctors.len(),
+                list.join(", ")
             );
         }
         out.push_str(&self.body);
@@ -313,6 +422,10 @@ impl Module {
         out.push_str("attributes #2 = { nounwind willreturn noinline cold optsize memory(none) }\n");
         out.push_str("attributes #3 = { nounwind willreturn noinline cold optsize memory(read) }\n");
         out.push_str("attributes #4 = { noinline }\n");
+        if self.mid {
+            out.push_str("attributes #5 = { nounwind willreturn alwaysinline memory(none) }\n");
+            out.push_str("attributes #6 = { nounwind willreturn memory(none) }\n");
+        }
         out.push_str("!0 = !{!\"branch_weights\", i32 2000, i32 1}\n");
         for (i, m) in self.meta.iter().enumerate() {
             let _ = writeln!(out, "!{} = {m}", i + 1);
@@ -385,8 +498,23 @@ fn loc_offset(loc: Loc) -> u64 {
     }
 }
 
+fn rmw_name(op: Rmw) -> &'static str {
+    match op {
+        Rmw::Xchg => "xchg",
+        Rmw::Add => "add",
+        Rmw::And => "and",
+        Rmw::Or => "or",
+        Rmw::Xor => "xor",
+        Rmw::Max => "max",
+        Rmw::Min => "min",
+        Rmw::UMax => "umax",
+        Rmw::UMin => "umin",
+    }
+}
+
 fn order_name(o: Order) -> &'static str {
     match o {
+        Order::Relaxed => "monotonic",
         Order::Acquire => "acquire",
         Order::Release => "release",
         Order::SeqCst => "seq_cst",
@@ -459,6 +587,8 @@ struct FnWriter<'m, 'f> {
     runs: Runs<'f>,
     /// Its counters, when the module is instrumented.
     counters: Vec<(profile::Counter, u32)>,
+    /// With [`Options::watch_stores`]: the guest stores written so far in each guest block (by its address).
+    stores: BTreeMap<u64, u32>,
 }
 
 impl<'m, 'f> FnWriter<'m, 'f> {
@@ -488,6 +618,7 @@ impl<'m, 'f> FnWriter<'m, 'f> {
             at: "entry".into(),
             runs,
             counters: Vec::new(),
+            stores: BTreeMap::new(),
         }
     }
 
@@ -572,7 +703,18 @@ impl<'m, 'f> FnWriter<'m, 'f> {
 
     fn write(mut self) -> String {
         let name = self.f.name();
-        let attrs = if self.runs.cold { "#1" } else { "#0" };
+        // (made for hot-cold splitting, a setjmp owner noinline: split_cold)
+        let setjmp = self.m.split.is_some()
+            && self
+                .f
+                .blocks()
+                .any(|(_, b)| b.insts.iter().any(|&v| matches!(self.f.inst(v).op, Op::SetjmpCall { .. })));
+        let attrs = match (self.runs.cold, setjmp) {
+            (true, false) => "#1",
+            (true, true) => "#1 #4",
+            (false, false) => "#0",
+            (false, true) => "#0 #4",
+        };
         let prof = match self.runs.counts {
             Some(c) => format!(" !prof {}", self.m.node(format!("!{{!\"function_entry_count\", i64 {}}}", c.entries))),
             None => String::new(),
@@ -632,12 +774,18 @@ impl<'m, 'f> FnWriter<'m, 'f> {
         self.out
     }
 
-    /// A helper's definition: its parameters `%p0` on, its body, and the return of its result.
-    fn write_helper(mut self, h: &mir::Helper) -> String {
+    /// A helper's definition: its parameters `%p0` on, its body, and the return of its result. `inline`: a middle
+    /// path's (which reads no memory), written into the slow path that calls it.
+    fn write_helper(mut self, h: &mir::Helper, inline: bool) -> String {
         let params: Vec<String> =
             h.params.iter().enumerate().map(|(i, &t)| format!("{} %p{i}", llvm_type(t))).collect();
         let reads = h.body.blocks().any(|(_, b)| b.insts.iter().any(|&v| matches!(h.body.inst(v).op, Op::Lookup(..))));
-        let attrs = if reads { "#3" } else { "#2" };
+        let attrs = match (inline, reads) {
+            (true, false) => "#5",
+            (true, true) => unreachable!("a middle path that reads memory ({})", h.name),
+            (false, true) => "#3",
+            (false, false) => "#2",
+        };
         let ret = llvm_type(h.ret());
         let _ = writeln!(self.out, "define internal {ret} @{}({}) {attrs} {{", h.name, params.join(", "));
         self.label("entry");
@@ -718,18 +866,62 @@ impl<'m, 'f> FnWriter<'m, 'f> {
         self.line(format!("store i64 {new}, ptr {p}, align 8"));
     }
 
-    /// A conditional branch's weights from the profile (its block's entries, its taken count), as `, !prof !N`.
-    fn weights(&mut self, pc: u64) -> String {
+    /// A conditional branch's weights from the profile (its block's entries, its taken count), as `, !prof !N`; `then`
+    /// is the taken edge.
+    fn weights(&mut self, pc: u64, then: Edge, otherwise: Edge) -> String {
         let Some(c) = self.runs.counts else { return String::new() };
-        let (Some(&n), Some(&t)) = (c.blocks.get(&pc), c.taken.get(&pc)) else { return String::new() };
+        let Some(&n) = c.blocks.get(&pc) else { return String::new() };
+        // (made for hot-cold splitting ([`Module::split_cold`]): `guard`, the weights kept from marking a block that ran
+        // cold, in every function of the module; `split`, the new zero weights too, unless the function is left out)
+        let guard = self.m.split.is_some();
+        let split = self.m.split.as_ref().is_some_and(|skip| !skip.contains(&self.f.entry));
+        // (the first block of a split function's piece: passes::split makes it at the function's entry address, so the
+        // profile's counts there are the entry block's, not its own. Made for hot-cold splitting, its branch has no
+        // weights at all: any of them could be 0 for a side that ran)
+        if guard && self.piece_start(BlockId(self.cur as u32)) {
+            return String::new();
+        }
+        // (a branch never taken has no taken count in a profile; made for hot-cold splitting it is weighted 0 to n)
+        let t = match c.taken.get(&pc) {
+            Some(&t) => t,
+            None if split && n > 0 => 0,
+            None => return String::new(),
+        };
         // (taken at most the block's entries, as a profile read says, profile::Function::clamp_taken: a profile made in
         // code may not be)
         let t = t.min(n);
         let not = n - t;
         // (LLVM's weights are 32 bits: both scaled alike to fit, their sum, n, too)
         let scale = (n.max(1) >> 31) + 1;
-        let node = self.m.node(format!("!{{!\"branch_weights\", i32 {}, i32 {}}}", t / scale, not / scale));
+        let (mut tw, mut nw) = (t / scale, not / scale);
+        if guard {
+            // (hot-cold splitting takes the block behind an edge of probability 2^-31 or less for cold
+            // (build_compile::hotsplit). That is only right where the block never ran: a side that was taken, or that
+            // goes to a block that ran through another edge (a join), is weighted at least 1, and the other side kept to
+            // 2^30 times it, so that its probability stays above the cutoff after LLVM's rounding. In a function left
+            // out too: its weights without the switch can be (n, 0) into a join)
+            // (a piece's first block: its counts are not its own, so it is taken to have run)
+            let ran = |e: Edge| match e.to {
+                Dest::Block(b) => self.piece_start(b) || c.blocks.get(&self.f.block(b).pc).is_some_and(|&k| k > 0),
+                _ => false,
+            };
+            if t > 0 || ran(then) {
+                tw = tw.max(1);
+                nw = nw.min(tw << 30);
+            }
+            if not > 0 || ran(otherwise) {
+                nw = nw.max(1);
+                tw = tw.min(nw << 30);
+            }
+        }
+        let node = self.m.node(format!("!{{!\"branch_weights\", i32 {tw}, i32 {nw}}}"));
         format!(", !prof {node}")
+    }
+
+    /// Whether `b` is the first block of a split function's piece, which passes::split makes at the function's entry
+    /// address whatever block it holds (a piece's first block is the entry's only in the piece that holds the entry).
+    fn piece_start(&self, b: BlockId) -> bool {
+        self.f.pieces.as_ref().is_some_and(|p| p.index > 0) && b == self.f.start
     }
 
     fn call_guest(&mut self, target: u64) {
@@ -997,7 +1189,7 @@ impl<'m, 'f> FnWriter<'m, 'f> {
                     }
                 }
             }
-            Op::Store { addr, value, order, space: Space::Guest | Space::Stack } => {
+            Op::Store { addr, value, order, space } => {
                 let p = self.guest_ptr(addr);
                 let x = self.typed(value);
                 match order {
@@ -1007,20 +1199,13 @@ impl<'m, 'f> FnWriter<'m, 'f> {
                         self.line(format!("store atomic {x}, ptr {p} {}, align {align}", order_name(o)));
                     }
                 }
+                if self.m.opts.watch_stores && space == Space::Guest {
+                    self.watch(addr, value);
+                }
             }
             Op::Mark { addr, bytes } => self.mark(addr, bytes),
             Op::AtomicRmw { op, addr, value, order } => {
-                let name = match op {
-                    Rmw::Xchg => "xchg",
-                    Rmw::Add => "add",
-                    Rmw::And => "and",
-                    Rmw::Or => "or",
-                    Rmw::Xor => "xor",
-                    Rmw::Max => "max",
-                    Rmw::Min => "min",
-                    Rmw::UMax => "umax",
-                    Rmw::UMin => "umin",
-                };
+                let name = rmw_name(op);
                 let p = self.guest_ptr(addr);
                 let align = self.ty(value).bits() / 8;
                 let x = self.typed(value);
@@ -1153,13 +1338,34 @@ impl<'m, 'f> FnWriter<'m, 'f> {
                 self.line(format!("br i1 {cond}, label %{call}, label %{join}, !prof {unlikely}"));
                 self.label(&call);
                 self.count_check("@lifter_slow_checks");
+                let values = args;
+                let args: Vec<String> = values.iter().map(|&a| self.typed(a)).collect();
+                // (a middle path: its test of the operands (the arguments but the last, FPCR) and the fast value, then
+                // its value or the helper's)
+                let mid = h.mid.as_ref().map(|mid| {
+                    let (test, m, full) = (self.temp(), self.temp(), self.temp());
+                    let (mid_at, full_at) = (format!("m{}", &m[2..]), format!("x{}", &full[2..]));
+                    let operands = &values[..values.len().saturating_sub(1)];
+                    let tested: Vec<String> = operands.iter().chain([&fast]).map(|&x| self.opaque(x)).collect();
+                    self.line(format!("{test} = call i1 @{}({})", mid.test.name, tested.join(", ")));
+                    self.line(format!("br i1 {test}, label %{full_at}, label %{mid_at}, !prof {unlikely}"));
+                    self.label(&mid_at);
+                    self.count_check("@lifter_mid_checks");
+                    self.line(format!("{m} = call {ty} @{}({})", mid.value.name, args.join(", ")));
+                    self.line(format!("br label %{join}"));
+                    self.label(&full_at);
+                    (m, mid_at, full_at)
+                });
                 let r = self.temp();
-                let args: Vec<String> = args.iter().map(|&a| self.typed(a)).collect();
                 self.line(format!("{r} = call {ty} @{}({})", h.name, args.join(", ")));
                 self.line(format!("br label %{join}"));
                 self.label(&join);
                 let fast = self.val(fast);
-                self.line(format!("{dst} = phi {ty} [ {fast}, %{from} ], [ {r}, %{call} ]"));
+                match mid {
+                    None => self.line(format!("{dst} = phi {ty} [ {fast}, %{from} ], [ {r}, %{call} ]")),
+                    Some((m, mid_at, full_at)) => self
+                        .line(format!("{dst} = phi {ty} [ {fast}, %{from} ], [ {m}, %{mid_at} ], [ {r}, %{full_at} ]")),
+                }
             }
             Op::Svc { imm } => {
                 let (spill, reload) = self.around(v);
@@ -1172,14 +1378,33 @@ impl<'m, 'f> FnWriter<'m, 'f> {
                 let t = llvm_type(ty);
                 self.m.host_global(&global, &t);
                 let p = self.global_ptr(&global);
+                let p = self.element_ptr(&global, &t, p);
                 self.line(format!("{dst} = load volatile {t}, ptr {p}, align {}", ty.bits() / 8));
             }
             Op::HostStore { global, value } => {
                 let ty = self.ty(value);
                 self.m.host_global(&global, &llvm_type(ty));
                 let p = self.global_ptr(&global);
+                let p = self.element_ptr(&global, &llvm_type(ty), p);
                 let x = self.typed(value);
                 self.line(format!("store volatile {x}, ptr {p}, align {}", ty.bits() / 8));
+            }
+            Op::HostAtomicLoad { global, ty, order } => {
+                let t = llvm_type(ty);
+                self.m.host_global(&global, &t);
+                let p = self.global_ptr(&global);
+                let p = self.element_ptr(&global, &t, p);
+                let o = order_name(order);
+                self.line(format!("{dst} = load atomic volatile {t}, ptr {p} {o}, align {}", ty.bits() / 8));
+            }
+            Op::HostRmw { global, op, value, order } => {
+                let ty = self.ty(value);
+                self.m.host_global(&global, &llvm_type(ty));
+                let p = self.global_ptr(&global);
+                let p = self.element_ptr(&global, &llvm_type(ty), p);
+                let x = self.typed(value);
+                let (name, o) = (rmw_name(op), order_name(order));
+                self.line(format!("{dst} = atomicrmw volatile {name} ptr {p}, {x} {o}, align {}", ty.bits() / 8));
             }
             Op::HostCall { callee, args, ret } => {
                 let with_state = args.contains(&HostArg::Ctx);
@@ -1199,6 +1424,16 @@ impl<'m, 'f> FnWriter<'m, 'f> {
     /// at each access from an accessor LLVM cannot see into (`@tls.<symbol>`, weak: any unit's copy may be the one
     /// linked). `llvm.threadlocal.address` is a pure function of its global to LLVM, which may reuse one address across
     /// a call; a guest thread's fiber can resume on another host thread across a call, with another copy.
+    /// A pointer to the element of `g` it names (of LLVM type `ty`), from the global's pointer `p`: `p` itself for a
+    /// global that is no array's element.
+    fn element_ptr(&mut self, g: &Global, ty: &str, p: String) -> String {
+        let Some(i) = g.index else { return p };
+        let q = self.temp();
+        // (not inbounds: the array is declared of no size)
+        self.line(format!("{q} = getelementptr {ty}, ptr {p}, i64 {i}"));
+        q
+    }
+
     fn global_ptr(&mut self, g: &Global) -> String {
         if !g.thread_local {
             return format!("@{}", g.symbol);
@@ -1252,6 +1487,39 @@ impl<'m, 'f> FnWriter<'m, 'f> {
         if ret.is_some() { self.line(format!("{dst} = {call}")) } else { self.line(call) }
     }
 
+    /// `x` typed, as a middle path's test reads it: a single or double float, or a vector of them, through an empty
+    /// `asm` in a vector register (the same bits, which LLVM cannot see into), else as it is. Without it LLVM would
+    /// share the test's classifications with the fast path's own (the same calls of the same values), and to give them
+    /// to the slow path the fast path would compute them one by one instead of merged: work on the fast path.
+    /// (The builder targets x86-64 only: `x` is an SSE register; a 64-bit vector goes through a double.)
+    fn opaque(&mut self, x: Value) -> String {
+        let ty = self.ty(x);
+        if !matches!(ty.elem(), Type::F32 | Type::F64) {
+            return self.typed(x);
+        }
+        let t = llvm_type(ty);
+        let carrier = match ty.bits() {
+            32 => "float",
+            64 => "double",
+            _ => t.as_str(),
+        }
+        .to_string();
+        let mut v = self.val(x);
+        if carrier != t {
+            let b = self.temp();
+            self.line(format!("{b} = bitcast {t} {v} to {carrier}"));
+            v = b;
+        }
+        let o = self.temp();
+        self.line(format!("{o} = call {carrier} asm \"\", \"=x,0\"({carrier} {v}) #6"));
+        if carrier == t {
+            return format!("{t} {o}");
+        }
+        let back = self.temp();
+        self.line(format!("{back} = bitcast {carrier} {o} to {t}"));
+        format!("{t} {back}")
+    }
+
     /// With [`Options::count_checks`], one more in the counter `global`.
     fn count_check(&mut self, global: &str) {
         if self.m.opts.count_checks {
@@ -1291,6 +1559,49 @@ impl<'m, 'f> FnWriter<'m, 'f> {
         self.line(format!("call void @{slow}(ptr %c, i64 {target}, ptr {site})"));
         self.line(format!("br label %{join}"));
         self.label(&join);
+    }
+
+    /// [`Options::watch_stores`]: after a guest store of `value` at `addr`, a call of `hos_watch_hit` when the store
+    /// overlaps the unit's watched range (an unlikely branch; the range is empty, `[0, 0)`, until a watch is set).
+    fn watch(&mut self, addr: Value, value: Value) {
+        let pc = self.f.block(mir::BlockId(self.cur as u32)).pc;
+        let nth = self.stores.entry(pc).or_insert(0);
+        let n = *nth;
+        *nth += 1;
+        let bits = self.ty(value).bits();
+        let a = self.val(addr);
+        let (lo, hi_p, hi, end, below, above, hit) =
+            (self.temp(), self.temp(), self.temp(), self.temp(), self.temp(), self.temp(), self.temp());
+        self.line(format!("{lo} = load atomic i64, ptr @watch.range monotonic, align 8"));
+        self.line(format!("{hi_p} = getelementptr inbounds i8, ptr @watch.range, i64 8"));
+        self.line(format!("{hi} = load atomic i64, ptr {hi_p} monotonic, align 8"));
+        self.line(format!("{end} = add i64 {a}, {}", bits / 8));
+        self.line(format!("{below} = icmp ult i64 {a}, {hi}"));
+        self.line(format!("{above} = icmp ugt i64 {end}, {lo}"));
+        self.line(format!("{hit} = and i1 {below}, {above}"));
+        let (yes, done) = (self.fresh_label(), self.fresh_label());
+        let weights = self.m.unlikely();
+        self.line(format!("br i1 {hit}, label %{yes}, label %{done}, !prof {weights}"));
+        self.label(&yes);
+        // (the value's bits as an i64: zero-extended, or its low 64 bits)
+        let raw = self.temp();
+        self.line(format!("{raw} = bitcast {} to i{bits}", self.typed(value)));
+        let v = match bits.cmp(&64) {
+            std::cmp::Ordering::Equal => raw,
+            o => {
+                let w = self.temp();
+                let op = if o == std::cmp::Ordering::Less { "zext" } else { "trunc" };
+                self.line(format!("{w} = {op} i{bits} {raw} to i64"));
+                w
+            }
+        };
+        let entry = self.f.entry;
+        self.line(format!(
+            "call void @hos_watch_hit(i64 {entry}, i64 {pc}, i32 {n}, i64 {a}, i32 {}, i64 {v})",
+            bits / 8
+        ));
+        self.line(format!("br label %{done}"));
+        self.label(&done);
     }
 
     /// The soft write watch's marks for `bytes` bytes at `addr`: its first and its last byte's pages (A64_MARK).
@@ -1372,6 +1683,12 @@ impl<'m, 'f> FnWriter<'m, 'f> {
                 self.line("ret void");
             }
             Dest::BadTarget(t) => self.trap(t, 0),
+            Dest::Version { entry, state } => {
+                // (the version is in the same unit: the lift writes a function's versions beside it)
+                self.spill_exit();
+                self.line(format!("musttail call void @{}(ptr %c)", mir::version_symbol(entry, state)));
+                self.line("ret void");
+            }
             Dest::Piece { piece, entry } => {
                 let base = self.f.pieces.as_ref().expect("a piece's edge, in a piece (verified)").base.clone();
                 // (a loop's back edge that a cut made a piece edge still polls)
@@ -1424,7 +1741,7 @@ impl<'m, 'f> FnWriter<'m, 'f> {
                     self.count(profile::Counter::Taken(pc), Some(&c));
                 }
                 let (t, f) = (self.edge_label(*then), self.edge_label(*otherwise));
-                let weights = if guest { self.weights(pc) } else { String::new() };
+                let weights = if guest { self.weights(pc, *then, *otherwise) } else { String::new() };
                 self.line(format!("br i1 {c}, label {t}, label {f}{weights}"));
             }
             Term::Switch { value, cases } => {

@@ -6,16 +6,23 @@ Synthetic records only. No Vulkan, game, or ETW API. Run with --source ROOT.
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))   # (python -I leaves the check's own folder off the path)
+from area_settings import SETTINGS_CXX  # noqa: E402
 
 def block(text, marker):
-    start=text.index(marker);brace=text.index('{',start);end=brace+1;depth=1
+    start = text.index(marker)
+    brace = text.index('{', start)
+    end = brace + 1
+    depth = 1
     while depth:
-        depth+=(text[end]=='{')-(text[end]=='}');end+=1
+        depth += (text[end] == '{') - (text[end] == '}')
+        end += 1
     return text[start:end]
 
 def main():
@@ -30,11 +37,17 @@ def main():
                        block(text,'struct StateRec {')+';',block(text,'struct StateRec2 {')+';',
                        'static bool state_v1_portable(StateRec& r){return !r.mesh;}',
                        'static bool state_v2_resolve(const StateRec2&,StateRec&){return false;}',
+                       block(text,'bool scene_targets_rgba16f()'),
                        block(text,'std::vector<StateRec> state_list_read(')))
     fixture=r'''
 #define _CRT_SECURE_NO_WARNINGS 1
+#include <algorithm>
 #include <cstdio>
+#include "nvn_api.h"
+#include "longshot_env.h"
 #include <cstring>
+// (the game's snapshot as scene_targets_rgba16f reads it, settings_start(): the hdr system mod's hdr and hdr_tone_mapper)
+@SETTINGS@#include <cstring>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -108,10 +121,14 @@ int main(int argc,char** argv) {
  return failures?1:0;
 }
 '''
+    fixture=fixture.replace('@SETTINGS@',SETTINGS_CXX)
     with tempfile.TemporaryDirectory(prefix='state-reader-counts-') as tmp:
-        folder=Path(tmp);source=folder/'fixture.cpp';exe=folder/'fixture.exe'
+        folder = Path(tmp)
+        source = folder / 'fixture.cpp'
+        exe = folder / 'fixture.exe'
         source.write_text(fixture,encoding='utf-8')
-        subprocess.run([args.cxx,'-std=c++20','-Wall','-Wextra','-Werror',str(source),'-o',str(exe)],check=True)
+        subprocess.run([args.cxx,'-std=c++20','-Wall','-Wextra','-Werror','-I',str(args.source/'gpu/render'),'-I',str(args.source/'gpu/vk/compat'),str(source),'-o',str(exe)],check=True)
         subprocess.run([str(exe),str(folder)],check=True)
 
-if __name__=='__main__':main()
+if __name__ == '__main__':
+    main()

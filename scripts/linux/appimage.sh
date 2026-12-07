@@ -20,8 +20,17 @@ cp -a "$DEPS/python" "$APPDIR/usr/python"
 install -m 755 "$BUILDER" "$APPDIR/usr/bin/longshot-builder"
 
 # The Rust builder consumes the source tree and the target's prebuilt Rust library.
-git ls-files -z -- Cargo.toml Cargo.lock host game gpu third_party longshot-rs assets LICENSE tools.lock |
+git ls-files -z -- Cargo.toml Cargo.lock host game gpu third_party longshot-rs assets LICENSE tools.lock builder/crates/gen-shaders |
     tar --null -T - -cf - | tar -xf - -C "$T"
+while IFS= read -r line; do
+    case "$line" in
+        'out  '*)
+            shader=${line#'out  '}
+            install -D -m 644 "$shader" "$T/$shader"
+            ;;
+    esac
+done < gen/shaders/STAMP
+install -D -m 644 gen/shaders/STAMP "$T/gen/shaders/STAMP"
 mkdir -p "$T/longshot-rs/prebuilt"
 cp -a "$TARGET" "$T/longshot-rs/prebuilt/"
 mkdir -p "$T/builder/linux/setup_ui"

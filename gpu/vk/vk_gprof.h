@@ -19,6 +19,8 @@ bool gprof_on();
 /// A recording begins in slot (its earlier work is done: its timings are collected first); the upload command buffer is the
 /// recording's other one (submitted ahead of cmd, only when it has work)
 void gprof_begin_recording(int slot, VkCommandBuffer cmd, VkCommandBuffer upload);
+/// An async upload chunk flush switched slot's active upload command buffer to upload
+void gprof_rebind_upload(int slot, VkCommandBuffer upload);
 /// The recording is going to the GPU (upload_sent: with its upload command buffer)
 void gprof_submitted(int slot, bool upload_sent);
 /// A timed span begins in cmd (one at a time a command buffer: false when one is open already, or cmd is not a profiled one);
@@ -35,18 +37,26 @@ void gprof_collect(int slot);
 /// Every 120 presents (frames of them): every 600, the report
 void gprof_report(int frames);
 
+namespace rt::gpu_time {   // (vk_rt_gpu_time.h: RX_VK_RT_LOG's timing of the ray tracing passes; every span labelled "rt ..." is in it)
+bool on();
+void begin(VkCommandBuffer cmd, const char* name);
+void end(VkCommandBuffer cmd, const char* name);
+}  // namespace rt::gpu_time
+
 /// A span of a scope: closed by the destructor with its label (items and bytes set while it is open)
 struct GprofSpan {
     VkCommandBuffer cmd;
     const char* label;
     int items = 1;
     uint64_t bytes = 0;
-    bool on = false;
+    bool on = false, rt_on = false;
     GprofSpan(VkCommandBuffer c, const char* l) : cmd(c), label(l) {
         if (gprof_on()) on = gprof_begin(c);
+        if (l[0] == 'r' && l[1] == 't' && l[2] == ' ' && rt::gpu_time::on()) rt_on = true, rt::gpu_time::begin(c, l);
     }
     ~GprofSpan() {
         if (on) gprof_end(cmd, label, items, bytes);
+        if (rt_on) rt::gpu_time::end(cmd, label);
     }
     GprofSpan(const GprofSpan&) = delete;
     GprofSpan& operator=(const GprofSpan&) = delete;

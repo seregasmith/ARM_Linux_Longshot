@@ -445,13 +445,15 @@ if [ "$mode" = setup ]; then
     setup_builder=$cargo_target/$rust_target/release/longshot-builder
     in_shell "the setup's native Rust builder and game library" \
         "cd /work/src &&
+         export CC=$toolchain/bin/clang CXX=$toolchain/bin/clang++ AR=$toolchain/bin/llvm-ar &&
+         export CFLAGS='--sysroot=$sysroot' CXXFLAGS='--sysroot=$sysroot' &&
          export RUSTFLAGS='-C linker=$toolchain/bin/clang -C link-arg=--sysroot=$sysroot -C link-arg=-fuse-ld=lld' &&
          rustup toolchain install 1.99.1 --profile minimal &&
+         cargo +1.99.1 run --locked -p gen-shaders -- all &&
          cargo +1.99.1 build --locked --release -p longshot-builder --target $rust_target --target-dir $cargo_target --jobs $LONGSHOT_JOBS &&
-         cargo +1.99.1 build --locked --profile game -p longshot-rs --target $rust_target --target-dir $cargo_target --jobs $LONGSHOT_JOBS &&
+         SHADERC_LIB_DIR= cargo +1.99.1 build --locked --profile game -p longshot-rs --target $rust_target --target-dir $cargo_target --jobs $LONGSHOT_JOBS &&
          mkdir -p $s/$platform &&
-         cp $cargo_target/$rust_target/game/liblongshot_rs.a $s/$platform/ &&
-         $setup_builder dev rust-key > $s/$platform/sources.key"
+         cp $cargo_target/$rust_target/game/liblongshot_rs.a $s/$platform/"
     in_shell "the setup AppImage (scripts/linux/appimage.sh, with the build tools inside it)" \
         "cd /work/src && rm -f build-linux/Longshot-*-$LONGSHOT_ARCH.AppImage &&
          env -u LONGSHOT_SYSROOT -u LONGSHOT_FFMPEG -u LONGSHOT_SDL2 -u LONGSHOT_VULKAN_HEADERS \
@@ -472,8 +474,9 @@ fi
 in_shell "the game (longshot-builder)" \
     "rustup toolchain install 1.99.1 --profile minimal &&
      export RUSTUP_TOOLCHAIN=1.99.1 &&
+     cargo run --locked -p gen-shaders -- all &&
      cargo build --locked --release -p longshot-builder --jobs $LONGSHOT_JOBS &&
-     target/release/longshot-builder build --game '$LONGSHOT_GAME_IN' \
+     target/release/longshot-builder dev build --game '$LONGSHOT_GAME_IN' \
          --out /out/longshot-$LONGSHOT_ARCH --work /work/game --jobs $LONGSHOT_JOBS --no-prepare-shaders \
          ${LONGSHOT_LANGUAGE:+--language $LONGSHOT_LANGUAGE} --log /logs/longshot-builder.log &&
      du -sh /out/longshot-$LONGSHOT_ARCH"

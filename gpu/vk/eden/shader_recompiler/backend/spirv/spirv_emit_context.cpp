@@ -20,6 +20,7 @@
 #include "common/common_types.h"
 #include "common/div_ceil.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/backend/spirv/guest_page_fast32.h"
 #include "shader_recompiler/backend/spirv/mma_layout.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
@@ -1126,6 +1127,10 @@ constexpr unsigned long long kGuestPagesBytes2 = 16ull << 30;
 // virtual page, written where a storage buffer there is bound (vk_memory.cpp memory_table_cover))
 constexpr unsigned long long kGuestPagesBase3 = 0x10000000000ull;
 constexpr unsigned long long kGuestPagesBytes3 = 4ull << 30;
+static_assert(kGuestPageWindows[0].base == kGuestPagesBase && kGuestPageWindows[0].bytes == kGuestPagesBytes &&
+                  kGuestPageWindows[1].base == kGuestPagesBase2 && kGuestPageWindows[1].bytes == kGuestPagesBytes2 &&
+                  kGuestPageWindows[2].base == kGuestPagesBase3 && kGuestPageWindows[2].bytes == kGuestPagesBytes3,
+              "guest_page_fast32.h's windows are these");
 
 void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     if (!info.uses_global_memory || !profile.support_int64) {
@@ -1215,21 +1220,55 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         const Id page_index{OpSelect(U64, in_a, OpShiftRightLogical(U64, offset_a, Const(12U)), OpSelect(U64, in_b, page_b, page_c))};
         return std::pair{OpLogicalOr(U1, in_a, OpLogicalOr(U1, in_b, in_c)), page_index};
     };
+    // (longshot, guest_page_fast32.h; RX_VK_GP_FAST32, from #2515's) the same lookup in 32-bit words: whether addr is in a window,
+    // its entry's byte in the table (entries < 2^23, so 8 bytes each fit in 32 bits) and its byte in the page. Exactly
+    // fast32_lookup's operations; GCN has no 64-bit add or compare, and its 64-bit shift is a slow one
+    static const bool fast32{!getenv("RX_VK_GP_FAST32") || atoi(getenv("RX_VK_GP_FAST32")) != 0};
+    struct Lookup32 {
+        Id in_window, slot_bytes, offset;
+    };
+    const auto table_window32 = [&](Id addr) {
+        const Id words{OpBitcast(U32[2], addr)};
+        const Id lo{OpCompositeExtract(U32[1], words, 0U)};
+        const Id hi{OpCompositeExtract(U32[1], words, 1U)};
+        const auto& w{kGuestPageWindows32};
+        const auto in = [&](int i) { return OpIEqual(U1, OpBitwiseAnd(U32[1], hi, Const(w[i].mask)), Const(w[i].base_hi)); };
+        const Id in_a{in(0)};
+        const Id in_b{in(1)};
+        const Id in_c{in(2)};
+        const Id delta{OpSelect(U32[1], in_a, Const(w[0].delta), OpSelect(U32[1], in_b, Const(w[1].delta), Const(w[2].delta)))};
+        const Id index{OpBitwiseOr(U32[1], OpShiftLeftLogical(U32[1], OpIAdd(U32[1], hi, delta), Const(20U)),
+                                   OpShiftRightLogical(U32[1], lo, Const(12U)))};
+        return Lookup32{OpLogicalOr(U1, in_a, OpLogicalOr(U1, in_b, in_c)), OpShiftLeftLogical(U32[1], index, Const(3U)),
+                        OpBitwiseAnd(U32[1], lo, Const(0xfffU))};
+    };
     const auto guest_lookup = [&](Id addr, u32 size, auto&& hit) {
         if (!follow_pointers || gp_level < 2) return;
         const Id table{wants_guest_pages && rescaling_push_constants.value != 0
                            ? OpLoad(U64, OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U64), rescaling_push_constants,
                                                        Const(guest_pages_member_index)))
                            : Constant(U64, u64{0})};   // (pushed: the table's device address, 0 for none)
-        const auto [in_window, page_index] = table_window(addr);
-        const Id fits{OpULessThanEqual(U1, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff})), Constant(U64, u64{0x1000 - size}))};
+        Id in_window, fits, slot_offset, page_offset;
+        if (fast32) {
+            const Lookup32 l{table_window32(addr)};
+            in_window = l.in_window;
+            fits = OpULessThanEqual(U1, l.offset, Const(0x1000U - size));
+            slot_offset = OpUConvert(U64, l.slot_bytes);
+            page_offset = OpUConvert(U64, l.offset);
+        } else {
+            const auto [in, page_index] = table_window(addr);
+            in_window = in;
+            fits = OpULessThanEqual(U1, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff})), Constant(U64, u64{0x1000 - size}));
+            slot_offset = OpShiftLeftLogical(U64, page_index, Const(3U));
+            page_offset = OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff}));
+        }
         const Id inside{OpLogicalAnd(U1, OpLogicalAnd(U1, in_window, OpINotEqual(U1, table, Constant(U64, u64{0}))), fits)};
         const Id then_label{OpLabel()};
         const Id else_label{OpLabel()};
         OpSelectionMerge(else_label, spv::SelectionControlMask::MaskNone);
         OpBranchConditional(inside, then_label, else_label);
         AddLabel(then_label);
-        const Id slot{OpIAdd(U64, table, OpShiftLeftLogical(U64, page_index, Const(3U)))};
+        const Id slot{OpIAdd(U64, table, slot_offset)};
         const Id page{psb_load(U64, slot, 8U)};
         const Id mapped{OpINotEqual(U1, page, Constant(U64, u64{0}))};   // (before the merge: it must stand right before its branch)
         const Id hit_label{OpLabel()};
@@ -1237,7 +1276,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         OpSelectionMerge(miss_label, spv::SelectionControlMask::MaskNone);
         OpBranchConditional(mapped, hit_label, miss_label);
         AddLabel(hit_label);
-        hit(OpIAdd(U64, page, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff}))));
+        hit(OpIAdd(U64, page, page_offset));
         AddLabel(miss_label);
         OpBranch(else_label);
         AddLabel(else_label);
@@ -1369,7 +1408,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             const Id ssbo_size{OpUConvert(U64, OpLoad(U32[1], ssbo_size_pointer))};
             Id ssbo_end{OpIAdd(U64, unaligned_addr, ssbo_size)};
             // (EvilOOT) no further than what is bound: a buffer the back end could not bind is a null descriptor (length 0), and an
-            // address in its range read 0 through it instead of going on to the page table (OoT's ambient light probes: 0, the
+            // address in its range read 0 through it instead of going on to the page table (the game's ambient light probes: 0, the
             // foliage and signs black)
             if (Sirit::ValidId(struct_pointer_of(ssbo_member)) && Sirit::ValidId(ssbos[index].*ssbo_member)) {
                 const Id elements{OpArrayLength(U32[1], ssbos[index].*ssbo_member, 0U)};
@@ -1458,7 +1497,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                 const Id ssbo_addr{OpBitwiseAnd(U64, unaligned_addr, Constant(U64, ssbo_align_mask))};
                 const Id size_word{OpCompositeExtract(U32[1], OpLoad(U32[2], size_pointer), 0U)};
                 Id ssbo_end{OpIAdd(U64, unaligned_addr, OpUConvert(U64, size_word))};
-                // (EvilOOT) an entry without a size (OoT's culling setup keeps bare pointers, the size word 0: the back end
+                // (EvilOOT) an entry without a size (the game's culling setup keeps bare pointers, the size word 0: the back end
                 // binds those up to 1 MB of their pool, vk_draw.cpp): the binding's own length is the end
                 if (const Id struct_pointer{struct_pointer_of(ssbo_member)}; Sirit::ValidId(struct_pointer)) {
                     const Id elements{OpArrayLength(U32[1], OpAccessChain(struct_pointer, table_id, Const(k)), 0U)};
@@ -1499,6 +1538,15 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         const Id table{OpLoad(U64, OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U64), rescaling_push_constants,
                                                  Const(guest_pages_member_index)))};
         const Id u64_zero{Constant(U64, u64{0})};
+        if (fast32) {   // (the same words: the 32-bit lookup, the entry's byte 0 outside the windows, so the table's first word)
+            const Lookup32 l{table_window32(addr)};
+            const Id inside{OpLogicalAnd(U1, l.in_window, OpINotEqual(U1, table, u64_zero))};
+            const Id slot{OpIAdd(U64, table, OpUConvert(U64, OpSelect(U32[1], inside, l.slot_bytes, zero)))};
+            const Id page{psb_load(U64, slot, 8U)};
+            const Id mapped{OpLogicalAnd(U1, inside, OpINotEqual(U1, page, u64_zero))};
+            const Id target{OpSelect(U64, mapped, OpIAdd(U64, page, OpUConvert(U64, l.offset)), table)};
+            return OpSelect(type, mapped, psb_load(type, target, 4U), ConstantNull(type));
+        }
         const auto [in_window, page_index] = table_window(addr);
         const Id inside{OpLogicalAnd(U1, in_window, OpINotEqual(U1, table, u64_zero))};
         // (outside the table's windows the table's own first word is read, and the answer is 0 all the same)
@@ -1513,7 +1561,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     const auto define_load{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
         const Id function_type{TypeFunction(type, U64)};
         // (#994, the floating trees) the task and mesh stages' load helpers are inlined (EDEN_NX2_GM_INLINE=0: not; an EDEN_
-        // switch, so in the program cache's stamp). Not inlined, NVIDIA's compiler (RTX 3070, Windows) gave OoT's tree task
+        // switch, so in the program cache's stamp). Not inlined, NVIDIA's compiler (RTX 3070, Windows) gave the game's tree task
         // 3cb76827 a wrong address for its third load: n = load(file + 4), code = load(cells[e]), then
         // load(file + (n + 9 + e) * 4) went to file + (code + 9 + e) * 4, the second call's result in place of the first's,
         // though the SPIR-V names the first. That load, the cell's end in the placement file's prefix sums, read 0 outside
@@ -1861,6 +1909,18 @@ Id EmitContext::MeshFallbackWord(Id address) {
     }
     const Id pointer_type{TypePointer(spv::StorageClass::PhysicalStorageBuffer, U32[1])};
     return OpAccessChain(pointer_type, OpConvertUToPtr(mesh_fallback_word_ptr, address), Const(0U));
+}
+
+/// (longshot #1477 BC-1a) the same, for four words at once: a block of four, member 0 of which the vec4's address is
+Id EmitContext::MeshFallbackVec4(Id address) {
+    if (!Sirit::ValidId(mesh_fallback_vec4_ptr)) {
+        const Id block{TypeStruct(U32[4])};
+        Decorate(block, spv::Decoration::Block);
+        MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+        mesh_fallback_vec4_ptr = TypePointer(spv::StorageClass::PhysicalStorageBuffer, block);
+    }
+    const Id pointer_type{TypePointer(spv::StorageClass::PhysicalStorageBuffer, U32[4])};
+    return OpAccessChain(pointer_type, OpConvertUToPtr(mesh_fallback_vec4_ptr, address), Const(0U));
 }
 
 void EmitContext::DefineRescalingInputUniformConstant() {
@@ -2583,7 +2643,10 @@ void EmitContext::DefineSharedWarp() {
     OpLoopMerge(done, next, spv::LoopControlMask::DontUnroll);
     OpBranch(body);
     AddLabel(body);
-    const Id seen{OpAtomicLoad(U32[1], pointer, Const(static_cast<u32>(spv::Scope::Workgroup)), u32_zero_value)};
+    // Observing the arrivals also acquires the data published by their RMW chain.
+    const auto semantics{spv::MemorySemanticsMask::Acquire | spv::MemorySemanticsMask::WorkgroupMemory};
+    const Id seen{OpAtomicLoad(U32[1], pointer, Const(static_cast<u32>(spv::Scope::Workgroup)),
+                               Const(static_cast<u32>(semantics)))};
     const Id count{OpLoad(U32[1], waited)};
     const Id go{OpLogicalOr(U1, OpIEqual(U1, OpBitwiseAnd(U32[1], seen, lanes), lanes),
                             OpUGreaterThanEqual(U1, count, Const(WARP_WAIT)))};
@@ -2658,7 +2721,7 @@ void EmitContext::DefineMesh(const IR::Program& program) {
         1U);
     // Whole blocks of 32 primitives, as the attributes: the program writes the index bytes of every primitive block, lanes past
     // max_primitives too (a count of 0 wraps its min(count - 1, lane) to every lane). Sized to max_primitives, those writes were
-    // clamped onto the last byte, the last primitive's last corner: with 126 primitives (most of OoT's) a stray vertex, flashing
+    // clamped onto the last byte, the last primitive's last corner: with 126 primitives (most of the game's) a stray vertex, flashing
     // triangles over Kokiri's foliage and ground (as nxnative found: "primitive index bytes for every primitive block")
     mesh_map_bytes = 4 + mesh_info.Corners() * Common::DivCeil(mesh_info.max_primitives, 32U) * 32;
     mesh_shared_u32 = TypePointer(spv::StorageClass::Workgroup, U32[1]);

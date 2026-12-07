@@ -52,7 +52,7 @@ impl crate::progress::UserUi for Windows {
 }
 
 /// Where a run's crash files are: the game folder's (`bug-reports/`, `logs/`, longshot_crash.ini), the profile's
-/// settings file (`settings.ini`) when there is one, and what the diagnostics bundle adds (the build's record,
+/// settings file (`settings/settings.toml`) when there is one, and what the diagnostics bundle adds (the build's record,
 /// profile.json, the update's log).
 pub fn paths(folder: &Path, profile: &Path) -> crash::Paths {
     let mut p = crash::Paths::of_game(folder);
@@ -115,9 +115,16 @@ pub fn at_start(paths: &crash::Paths) {
 
 /// The game the builder started has ended: a crash said, as the output asks. `pid`, `started` (seconds since 1970) and
 /// `oom` are the run's ([`watch`]).
-pub fn after_game(paths: &crash::Paths, pid: u32, started: i64, status: std::process::ExitStatus, oom: bool) {
+pub fn after_game(
+    paths: &crash::Paths,
+    pid: u32,
+    started: i64,
+    status: std::process::ExitStatus,
+    oom: bool,
+    end: build_core::crash_block::End,
+) {
     let exit = crash::Exit { code: status.code().map(|c| c as u32) };
-    let run = crash::Run { pid, started, exit, oom };
+    let run = crash::Run { pid, started, exit, oom, end };
     if let Some(s) = crash::after_run(paths, &run) {
         // (sent with no window (send=1) when it can be, whatever the output)
         if output() != crate::output::Output::User && crash::flow::send_quietly(&s, &mut crash::Desk::system()) {
@@ -183,6 +190,22 @@ pub fn take_flag_before_dashes(args: &mut Vec<String>, flag: &str) -> bool {
         !(i <= end && a == flag)
     });
     args.len() != before
+}
+
+/// Each `flag <value>` taken out of `args` before a `--`, in order: their values. A `flag` with no value after it is left
+/// in `args` (the caller's usage then says what is wrong).
+pub fn take_values_before_dashes(args: &mut Vec<String>, flag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < args.len() && args[i] != "--" {
+        if args[i] == flag && args[i + 1] != "--" {
+            out.push(args.remove(i + 1));
+            args.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// A build begins with options `o`; `kind` is br's ([`br::FIRST_BUILD`], [`br::UPDATE`], [`br::REBUILD`]).
@@ -281,11 +304,13 @@ pub fn build_ended(result: &Result<(), String>, release: Option<&str>, builder: 
     let who = crash::redact::Who::here();
     if STATISTICS.load(std::sync::atomic::Ordering::SeqCst) {
         let json = report(outcome, why, release, builder, true).json(&who.home, &[who.user.as_str()]);
-        let payload = seen().lock().unwrap_or_else(|e| e.into_inner()).out.join("logs").join("build-statistics.json");
+        let payload = build_core::game_layout::diagnostics(&seen().lock().unwrap_or_else(|e| e.into_inner()).out)
+            .join("logs")
+            .join("build-statistics.json");
         let t = std::thread::spawn(move || {
             let _ = std::fs::create_dir_all(payload.parent().unwrap_or(Path::new(".")));
             let (_, said, _) = br::send(&json, &payload, br::ADDRESS);
-            eprintln!("longshot: build statistics: {said}");
+            crate::output::log(format!("build statistics: {said}"));
         });
         SENDING.lock().unwrap_or_else(|e| e.into_inner()).push(t);
     }
@@ -342,7 +367,11 @@ pub fn error_window(text: &str) -> bool {
                     buttons: &["Send", "Cancel"],
                 });
                 if sent == Ok(Some(0)) {
-                    let (_, said, _) = br::send(&json, &out.join("logs").join("build-report.json"), br::ADDRESS);
+                    let (_, said, _) = br::send(
+                        &json,
+                        &build_core::game_layout::diagnostics(&out).join("logs").join("build-report.json"),
+                        br::ADDRESS,
+                    );
                     let _ = ui.page(&Page {
                         title: "Longshot: send the report",
                         text: &said,
@@ -359,8 +388,9 @@ pub fn error_window(text: &str) -> bool {
                 for f in [log.clone().unwrap_or_default(), out.join(build_driver::folder::RECORD_FILE)] {
                     b.add(f);
                 }
-                let zip =
-                    out.join("bug-reports").join(format!("diagnostics-{}.zip", crash::names::utc(crash::store::now())));
+                let zip = build_core::game_layout::diagnostics(&out)
+                    .join("bug-reports")
+                    .join(format!("diagnostics-{}.zip", crash::names::utc(crash::store::now())));
                 let said = match crash::diag::write(&b, &zip, &who) {
                     Ok(()) => {
                         crash::desk::open(&zip.parent().unwrap_or(&out).display().to_string());
@@ -383,6 +413,24 @@ pub fn error_window(text: &str) -> bool {
 /// nothing sent. Without `--folder`, the version folder's (this program's) `builds/*`; without `--profile`, its
 /// `profile/`. The exit status.
 pub fn diagnostics(exe: &Path, args: &[String]) -> i32 {
+    let mut args = args.to_vec();
+    let requested_json = crate::output::json_requested(&args);
+    let json = match crate::output::take(&mut args) {
+        Ok(output) => output == Some(crate::output::Output::Json),
+        Err(error) => {
+            let _ = crate::usage_error(error, requested_json);
+            return 2;
+        }
+    };
+    let reporter = build_core::report::Reporter::stdout(build_core::report::Format::Json);
+    let failed = |code, text: String, status| {
+        if json {
+            reporter.send(build_core::report::Event::Error { code, text });
+        } else {
+            eprintln!("longshot-builder diagnostics: {text}");
+        }
+        status
+    };
     let (mut out, mut profile, mut folders) = (None, None, Vec::new());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -391,23 +439,21 @@ pub fn diagnostics(exe: &Path, args: &[String]) -> i32 {
             "--profile" => profile = it.next().map(PathBuf::from),
             "--folder" => folders.extend(it.next().map(PathBuf::from)),
             other => {
-                eprintln!(
-                    "longshot-builder diagnostics: {other:?}: usage: diagnostics --out <zip> [--profile <dir>] [--folder <dir>]"
+                return failed(
+                    "usage",
+                    format!("{other:?}: usage: diagnostics --out <zip> [--profile <dir>] [--folder <dir>]"),
+                    2,
                 );
-                return 2;
             }
         }
     }
     let Some(out) = out else {
-        eprintln!("longshot-builder diagnostics: --out <zip> is needed");
-        return 2;
+        return failed("usage", "--out <zip> is needed".into(), 2);
     };
     let version = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
     let profile = profile.unwrap_or_else(|| build_driver::play::default_profile(&version));
     if folders.is_empty() {
-        folders = std::fs::read_dir(version.join("builds"))
-            .map(|d| d.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()).collect())
-            .unwrap_or_default();
+        folders = game_folders(&version);
     }
     let mut b = crash::diag::Bundle::default();
     for f in &folders {
@@ -419,26 +465,39 @@ pub fn diagnostics(exe: &Path, args: &[String]) -> i32 {
     b.add(profile.join("profile.json"));
     match crash::diag::write(&b, &out, &crash::redact::Who::here()) {
         Ok(()) => {
-            println!("{}: {} files and system.txt (redacted; nothing sent)", out.display(), b.files.len());
+            let text = format!("{}: {} files and system.txt (redacted; nothing sent)", out.display(), b.files.len());
+            if json {
+                reporter.log(text);
+            } else {
+                println!("{text}");
+            }
             0
         }
-        Err(e) => {
-            eprintln!("longshot-builder diagnostics: {}: {e}", out.display());
-            1
-        }
+        Err(e) => failed("diagnostics_failed", format!("{}: {e}", out.display()), 1),
     }
 }
 
 /// Every game folder of the version folder at `version` (`builds/*`), for the records nobody showed.
 pub fn game_folders(version: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(version.join("builds"))
+    std::fs::read_dir(build_driver::play::builds_dir(version))
         .map(|d| d.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()).collect())
         .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::take_flag_before_dashes;
+    use super::{take_flag_before_dashes, take_values_before_dashes};
+
+    #[test]
+    fn values_are_taken_before_the_dashes_alone() {
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let mut a = s(&["--set", "system/a:b=1", "--profile", "p", "--set", "x/y:z=2", "--", "--set", "game"]);
+        assert_eq!(take_values_before_dashes(&mut a, "--set"), ["system/a:b=1", "x/y:z=2"]);
+        assert_eq!(a, s(&["--profile", "p", "--", "--set", "game"]), "the game's own arguments are its own");
+        let mut last = s(&["--set"]);
+        assert!(take_values_before_dashes(&mut last, "--set").is_empty());
+        assert_eq!(last, s(&["--set"]), "no value: left for the usage");
+    }
 
     #[test]
     fn a_flag_is_taken_before_a_double_dash_only() {

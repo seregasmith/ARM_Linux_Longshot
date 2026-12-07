@@ -16,6 +16,9 @@ sound going on. No game or GPU required:
   errors are not tried again; RX_VK_SUBMIT_RETRY=0 drops it as before; RX_VK_TEST_SUBMIT_REFUSE refuses the first try.
 - Every vkQueueSubmit2 of vk_replay.cpp goes through it, nothing is destroyed under the queue's lock, and texture_frame frees
   the idle staging arenas and the reaper's queue after a refusal.
+- A submit refused with VK_ERROR_INITIALIZATION_FAILED (-3) is a lost device: Qualcomm's Adreno driver on Windows answers every
+  submit so after Windows has reset a hung GPU, never with VK_ERROR_DEVICE_LOST. Returned, the game froze for good with no
+  report (nothing sent ran, and the hang watch saw nothing owed). Now device_lost() is called, once, with no retry.
 
 python -I -B tests/test_submit_oom.py [--cxx g++]
 """
@@ -101,10 +104,17 @@ static VkResult vmaCreateBuffer(void*, const VkBufferCreateInfo* bi, const VmaAl
     }
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
+// (#1477 CS-1) the records' 16-byte alignment request goes through VMA's per-buffer entry point. This model tracks heaps and
+// budgets, not where a buffer sits inside a block, and a 16-byte request changes only that, so it places the buffer as
+// vmaCreateBuffer does
+static VkResult vmaCreateBufferWithAlignment(void* allocator, const VkBufferCreateInfo* bi, const VmaAllocationCreateInfo* ai,
+                                             uint64_t, VkBuffer* buffer, VmaAllocation* allocation, VmaAllocationInfo* info) {
+    return vmaCreateBuffer(allocator, bi, ai, buffer, allocation, info);
+}
 
-// (vk_internal.h's declaration: not dedicated unless asked)
+// (vk_internal.h's declaration: not dedicated unless asked, and no alignment request from a caller that does not make records)
 bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, VkBuffer& buffer, VmaAllocation& allocation,
-                   void** mapped, bool dedicated = false);
+                   void** mapped, bool dedicated = false, uint64_t min_align = 0);
 /* CREATE_BUFFER */
 
 static int failures = 0;
@@ -179,10 +189,17 @@ SUBMIT = r"""
 #include <string>
 #include "submit_retry.h"
 
-enum VkResult { VK_SUCCESS = 0, VK_ERROR_OUT_OF_HOST_MEMORY = -1, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_DEVICE_LOST = -4 };
-struct VkSubmitInfo2 { int sType; };
+enum VkResult { VK_SUCCESS = 0, VK_ERROR_OUT_OF_HOST_MEMORY = -1, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_INITIALIZATION_FAILED = -3,
+                VK_ERROR_DEVICE_LOST = -4 };
+typedef void* VkSemaphore;
+enum { VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO = 1000314005, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT = 0x10000 };
+struct VkSemaphoreSubmitInfo { int sType; VkSemaphore semaphore; uint64_t value; int stageMask; };
+struct VkSubmitInfo2 { int sType; uint32_t waitSemaphoreInfoCount; const VkSemaphoreSubmitInfo* pWaitSemaphoreInfos; };
 typedef void* VkFence;
 typedef void* VkQueue;
+// (the present gate, #3298, cut out: never armed here, so submit_or_retry adds no wait)
+static VkSemaphore present_gate = nullptr;
+static std::atomic<uint64_t> present_gate_pending{0};
 static struct { VkQueue queue = nullptr; } dev;
 static std::string log_text;
 #define logf fixture_logf   // (not <cmath>'s logf)
@@ -205,6 +222,13 @@ static VkResult vkQueueSubmit2(VkQueue, int, const VkSubmitInfo2*, VkFence) {
     driver_calls++;
     return script[std::min(script_at++, 7)];
 }
+// (vk_replay.cpp's device_lost never returns: it writes the report and ends the process. Here it throws, so the test sees it)
+struct DeviceLost { std::string why; };
+static int lost_calls = 0;
+[[noreturn]] static void device_lost(const char* why = nullptr) {
+    lost_calls++;
+    throw DeviceLost{why ? why : ""};
+}
 
 /* SUBMIT_OR_RETRY */
 
@@ -216,7 +240,7 @@ static VkResult run(std::initializer_list<VkResult> answers) {
     int i = 0;
     for (VkResult r : answers) script[i++] = r;
     for (; i < 8; i++) script[i] = VK_SUCCESS;
-    script_at = 0, waits = 0, told = 0, driver_calls = 0;
+    script_at = 0, waits = 0, told = 0, driver_calls = 0, lost_calls = 0;
     VkSubmitInfo2 si{};
     return submit_or_retry(si, nullptr);
 }
@@ -243,6 +267,21 @@ int main(int argc, char** argv) {
         retry_switch = false;
         const VkResult r = run({VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_SUCCESS});
         expect(r == VK_ERROR_OUT_OF_DEVICE_MEMORY && driver_calls == 1 && waits == 0, "RX_VK_SUBMIT_RETRY=0: dropped, as before");
+    } else if (mode == "reset") {   // (Qualcomm's driver after Windows reset a hung GPU: -3 from every submit)
+        bool lost = false;
+        std::string why;
+        try {
+            run({VK_ERROR_INITIALIZATION_FAILED, VK_SUCCESS});
+        } catch (const DeviceLost& e) {
+            lost = true, why = e.why;
+        }
+        if (!lost)
+            std::printf("FAIL: a submit refused with VK_ERROR_INITIALIZATION_FAILED (-3) after a GPU reset is not taken as a lost "
+                        "device: the game froze for good with no report (Adreno X1-85, Qualcomm's Windows driver)\n"), failures++;
+        expect(!lost || lost_calls == 1, "device_lost is called once");
+        expect(driver_calls == 1 && waits == 0, "a submit refused with -3 is not tried again");
+        expect(!lost || why.find("reset") != std::string::npos, "the report says the GPU was reset");
+        expect(log_text.find("taken as a lost device") != std::string::npos, "the log says why the game ends");
     } else if (mode == "refuse") {   // (RX_VK_TEST_SUBMIT_REFUSE=1: the first try of every submit refused without the driver)
         for (int i = 0; i < 3; i++) {
             const VkResult r = run({VK_SUCCESS});
@@ -256,7 +295,8 @@ int main(int argc, char** argv) {
 """
 
 START_SUBMIT = "bool submit_retry_on() {"
-END_SUBMIT = "// ---- (longshot) recordings by number"
+END_SUBMIT = "// (longshot) The present gate ("   # (the present gate's code, #3298: its stand-ins in SUBMIT)
+SUBMIT_OR_RETRY = "VkResult submit_or_retry(const VkSubmitInfo2& "
 
 
 def compile_and_run(cxx, source, temp, name, runs, includes=()):
@@ -316,10 +356,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="longshot-submit-oom-") as temp:
         placement = PLACEMENT.replace("/* CREATE_BUFFER */", block(vma, "bool create_buffer(uint64_t size, VkBufferUsageFlags usage"))
         failed |= compile_and_run(a.cxx, placement, temp, "placement", [([], {})])
-        submit = SUBMIT.replace("/* SUBMIT_OR_RETRY */", between(replay, START_SUBMIT, END_SUBMIT))
+        submit = SUBMIT.replace("/* SUBMIT_OR_RETRY */", between(replay, START_SUBMIT, END_SUBMIT) + block(replay, SUBMIT_OR_RETRY))
         env_clear = {"RX_VK_TEST_SUBMIT_REFUSE": ""}
         failed |= compile_and_run(a.cxx, submit, temp, "submit",
-                                  [(["on"], env_clear), (["off"], env_clear), (["refuse"], {"RX_VK_TEST_SUBMIT_REFUSE": "1"})],
+                                  [(["on"], env_clear), (["off"], env_clear), (["reset"], env_clear),
+                                   (["refuse"], {"RX_VK_TEST_SUBMIT_REFUSE": "1"})],
                                   includes=[VK])
     for problem in check_source():
         print("FAIL:", problem)

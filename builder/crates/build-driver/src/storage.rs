@@ -8,7 +8,6 @@
 //! runtimes   <cache>/runtimes/: the upscalers' vendor files (crate::runtimes)
 //! tools      <cache>/tools/<name>-<hash>/: the carried build tools, unpacked (crate::sources)
 //! sources    <cache>/sources/<hash>/: the carried trees, unpacked (crate::sources)
-//! rust       <cache>/rust/<version>-<key>/: the Rust toolchains `from-source` installs
 //! work       <cache>/work/<name>-<hash>/: the game folders' work folders (crate::layout)
 //! mods       <cache>/mods/: the Mod API's store, each folder in it an entry ([`register`] puts its own rule)
 //! ```
@@ -115,14 +114,13 @@ pub fn register(kind: Arc<dyn Kind>) {
 /// Every kind, in the report's order: the builder's own, each replaced by one registered of its name.
 pub fn kinds() -> Vec<Arc<dyn Kind>> {
     let registered = REGISTERED.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let own: [Arc<dyn Kind>; 9] = [
+    let own: [Arc<dyn Kind>; 8] = [
         Arc::new(Objects),
         Arc::new(Lifts),
         Arc::new(Shaders),
         Arc::new(Runtimes),
         Arc::new(Folders { name: "tools", dir: "tools" }),
         Arc::new(Folders { name: "sources", dir: "sources" }),
-        Arc::new(Folders { name: "rust", dir: "rust" }),
         Arc::new(Works),
         Arc::new(Mods),
     ];
@@ -312,12 +310,17 @@ fn used_of(d: &Path, marks: &[&str]) -> SystemTime {
     marks.iter().filter_map(|m| time_of(&d.join(m))).max().or_else(|| time_of(d)).unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// `path`'s use marked now: its [`crate::sources::USED`] mark when it is a folder, its own time when a file (best
-/// effort: an unmarked entry is only older).
+/// `path`'s use marked now: its [`crate::sources::USED`] mark when it is a folder (made if missing), its own time when
+/// a file (best effort: an unmarked entry is only older). The mark is written empty and its time set too: on Windows
+/// the write leaves an empty file's time as it was, and on Unix setting a time needs the file's owner, where the write
+/// (another user's mark in a shared cache) needs only write access.
 pub fn mark_used(path: &Path) {
-    if path.is_dir() {
-        let _ = std::fs::write(path.join(crate::sources::USED), b"");
-    } else if let Ok(f) = std::fs::File::options().write(true).open(path) {
+    let file = if path.is_dir() {
+        std::fs::File::options().create(true).truncate(true).write(true).open(path.join(crate::sources::USED))
+    } else {
+        std::fs::File::options().write(true).open(path)
+    };
+    if let Ok(f) = file {
         let _ = f.set_modified(SystemTime::now());
     }
 }
@@ -415,7 +418,7 @@ impl Kind for Lifts {
 }
 
 /// The shader cache folders (crate::shaders::cache_dir), each `<translator stamp>/<driver>/` an entry: held while a
-/// game keeps its program cache's lock there (gpu/vk/vk_progcache.cpp: `longshot_programs.bin.lock`).
+/// game holds its program cache lock or a builder is preparing the shaders.
 struct Shaders;
 
 impl Kind for Shaders {
@@ -439,18 +442,27 @@ impl Kind for Shaders {
     }
 
     fn remove(&self, _: &Places, e: &Entry) -> std::io::Result<bool> {
-        remove_any(&e.path)?;
-        // (its translator's folder too, once empty)
-        if let Some(t) = e.path.parent() {
-            let _ = std::fs::remove_dir(t);
+        let _lease = match crate::shaders::preparation_lease(&e.path, false) {
+            Ok(lease) => lease,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if program_cache_held(&e.path) || used_lately(used_of(&e.path, &[crate::sources::USED])) {
+            return Ok(false);
         }
+        remove_any(&e.path)?;
         Ok(true)
     }
 }
 
-/// Whether a game holds the shader folder `d`'s program cache lock (gpu/vk/vk_progcache.cpp).
 fn shaders_held(d: &Path) -> bool {
-    ["longshot_programs.bin.lock", "longshot_programs.zst.bin.lock"].iter().any(|l| locked(&d.join(l)))
+    locked(&crate::shaders::preparation_lock_path(d)) || program_cache_held(d)
+}
+
+fn program_cache_held(d: &Path) -> bool {
+    ["longshot_programs.bin.lock", "longshot_programs.zst.bin.lock", "longshot_programs.fallback.bin.lock"]
+        .iter()
+        .any(|l| locked(&d.join(l)))
 }
 
 /// Whether a last use `t` is within [`MIN_AGE`] of now (a play's start marks what it uses).
@@ -547,9 +559,44 @@ impl Kind for Works {
     }
 }
 
-/// The Mod API's store, `<cache>/mods/`: each folder or file in it an entry (its newest time), until the Mod API
-/// registers its own kind of this name ([`register`]) with its own answer to what is in use.
+/// `<cache>/mods`: the Mod API's store of source mods (mod-store's version records over content-addressed blobs).
+/// Its entries are the versions its own collection would let go now (`modtool::service::collect`'s rule): no profile
+/// pins them (the profiles this run built, played or ran `mod` for, `--profile`'s among them, the one beside the
+/// program, and the ones beside each: `crate::modhook::profiles_in_use`), and their
+/// grace period is over. One let go is its record; the blobs no record names any more go after ([`Kind::after`]). The
+/// profiles are read again before each removal ([`Kind::in_use_now`]), so a mod installed meanwhile stays. With a
+/// profile that cannot be read, nothing is let go.
 struct Mods;
+
+impl Mods {
+    /// What the profiles pin, or `None` when one cannot be read.
+    fn pins() -> Option<Vec<mod_store::Ref>> {
+        Mods::pins_of(&crate::modhook::profiles_in_use())
+    }
+
+    /// What `profiles` and the profiles beside each pin, or `None` when one cannot be read.
+    fn pins_of(profiles: &[PathBuf]) -> Option<Vec<mod_store::Ref>> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for p in profiles {
+            for d in modtool::profile::profiles_beside(p) {
+                if !dirs.contains(&d) && d.join(modtool::profile::FILE).is_file() {
+                    dirs.push(d);
+                }
+            }
+        }
+        let pins = modtool::profile::source_pins(&dirs).ok()?;
+        Some(
+            pins.into_iter()
+                .map(|p| mod_store::Ref { id: p.id, version: Some(p.version), hash: Some(p.hash) })
+                .collect(),
+        )
+    }
+
+    /// The record an entry is.
+    fn record(e: &Entry) -> Option<mod_store::Record> {
+        serde_json::from_slice(&std::fs::read(&e.path).ok()?).ok()
+    }
+}
 
 impl Kind for Mods {
     fn name(&self) -> &'static str {
@@ -557,13 +604,37 @@ impl Kind for Mods {
     }
 
     fn entries(&self, at: &Places) -> Vec<Entry> {
-        children(&at.cache.join("mods"))
-            .into_iter()
-            .map(|p| {
-                let used = used_of(&p, &[crate::sources::USED]);
-                Entry::new(p.clone(), bytes_of(&p), used)
+        let Some(pins) = Mods::pins() else { return Vec::new() };
+        let store = mod_store::Store::in_cache(&at.cache);
+        let Ok(report) = store.gc(&pins, SystemTime::now(), true) else { return Vec::new() };
+        report
+            .removed
+            .iter()
+            .filter_map(|r| {
+                let record = store.record(&r.id, &r.version).ok()??;
+                let used = SystemTime::UNIX_EPOCH + Duration::from_secs(record.last_used);
+                Some(Entry::new(store.record_path(&r.id, &r.version).ok()?, record.size(), used))
             })
             .collect()
+    }
+
+    fn in_use_now(&self, _: &Places, e: &Entry) -> bool {
+        let (Some(pins), Some(r)) = (Mods::pins(), Mods::record(e)) else { return true };
+        pins.iter()
+            .any(|p| p.id == r.id && (p.version.as_deref() == Some(&r.version) || p.hash.as_deref() == Some(&r.hash)))
+    }
+
+    fn remove(&self, at: &Places, e: &Entry) -> std::io::Result<bool> {
+        let Some(r) = Mods::record(e) else { return Ok(false) };
+        mod_store::Store::in_cache(&at.cache).remove(&r.id, &r.version).map_err(std::io::Error::other)
+    }
+
+    fn after(&self, at: &Places, removed: usize) {
+        if removed > 0
+            && let Some(pins) = Mods::pins()
+        {
+            let _ = mod_store::Store::in_cache(&at.cache).gc(&pins, SystemTime::now(), false);
+        }
     }
 }
 
@@ -694,8 +765,8 @@ mod tests {
         register(Arc::new(Theirs));
         let all = kinds();
         let names: Vec<&str> = all.iter().map(|k| k.name()).collect();
-        assert_eq!(names, ["objects", "lifts", "shaders", "runtimes", "tools", "sources", "rust", "work", "mods"]);
-        assert!(all[8].entries(&at())[0].held, "the Mod API's own answer");
+        assert_eq!(names, ["objects", "lifts", "shaders", "runtimes", "tools", "sources", "work", "mods"]);
+        assert!(all[7].entries(&at())[0].held, "the Mod API's own answer");
         REGISTERED.lock().unwrap().clear();
     }
 
@@ -704,6 +775,40 @@ mod tests {
         assert_eq!(budget(|_| None), 12 << 30);
         assert_eq!(budget(|k| (k == BUDGET_VAR).then(|| "100".into())), 100 << 20);
         assert_eq!(budget(|k| (k == BUDGET_VAR).then(|| "lots".into())), 12 << 30);
+    }
+
+    #[test]
+    fn eviction_keeps_an_active_shader_preparation() {
+        let root = crate::scratch("storage-active-preparation");
+        let places = Places { cache: root.join("cache"), store: root.join("store") };
+        let path = places.cache.join(crate::shaders::SHADERS).join("translator/driver");
+        std::fs::create_dir_all(&path).unwrap();
+        let used = std::fs::File::create(path.join(crate::sources::USED)).unwrap();
+        used.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        drop(used);
+        let e = Shaders.entries(&places).pop().unwrap();
+        assert!(!e.held);
+        let lease = crate::shaders::preparation_lease(&path, false).unwrap();
+        assert!(Shaders.entries(&places)[0].held);
+        assert!(Shaders.in_use_now(&places, &e));
+        assert!(!Shaders.remove(&places, &e).unwrap());
+        assert!(path.is_dir());
+        drop(lease);
+        let fallback = std::fs::File::create(path.join("longshot_programs.fallback.bin.lock")).unwrap();
+        fallback.lock().unwrap();
+        assert!(Shaders.entries(&places)[0].held);
+        assert!(!Shaders.remove(&places, &e).unwrap());
+        drop(fallback);
+        // (a child another test spawns at that moment holds a copy of the lock's open file between its fork and its
+        // exec, and a flock lives while any copy does: the folder is kept until that copy closes, so try a while)
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !Shaders.remove(&places, &e).unwrap() {
+            assert!(std::time::Instant::now() < deadline, "the folder stayed held after its lease was dropped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!path.exists());
+        assert!(crate::shaders::preparation_lock_path(&path).is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -726,12 +831,68 @@ mod tests {
         let lock = build_core::lock::WorkLock::take(&d.join("cache/work/game-1")).unwrap();
         let r = prune_with(&at, 0, SystemTime::now() + Duration::from_secs(7200), &kinds(), true);
         let of = |k: &str| r.kinds.iter().find(|u| u.kind == k).unwrap().clone();
-        assert_eq!((of("objects").bytes, of("shaders").bytes, of("mods").bytes), (100, 300, 10));
+        // (mods: the mod store's versions no profile pins; a file of its folder that is no record is not one)
+        assert_eq!((of("objects").bytes, of("shaders").bytes, of("mods").bytes), (100, 300, 0));
         assert_eq!(of("tools").bytes, 70);
         // (a build holds game-1: its work folder, the tools and the runtimes stay; game-2, older or newer, is one of two)
         assert!(d.join("cache/work/game-1").is_dir());
         assert!(d.join("cache/tools/clang-1234").is_dir() && d.join("cache/runtimes/00ff-x.dll").is_file());
         drop(lock);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_mod_store_keeps_what_a_noted_profile_pins_in_a_cache_of_its_own() {
+        // (a launcher's --cache and --profile, neither the default layout's)
+        let d = crate::scratch("storage-mod-store");
+        let cache = d.join("launcher-cache");
+        let at = Places { cache: cache.clone(), store: cache.join("store") };
+        let store = mod_store::Store::in_cache(&cache);
+        let put = |version: &str, body: &[u8]| {
+            let meta = mod_store::Meta {
+                id: "a/b".into(),
+                version: version.into(),
+                source: mod_store::Source::default(),
+                expected: None,
+            };
+            let file = mod_store::Input { path: "mod.toml".into(), data: mod_store::Data::Bytes(body.to_vec()) };
+            store.put(&meta, vec![file], SystemTime::UNIX_EPOCH).unwrap()
+        };
+        let pinned = put("1.0.0", b"{}");
+        let _old = put("0.9.0", b"{ }");
+        let profile = d.join("launcher/profiles/one");
+        std::fs::create_dir_all(&profile).unwrap();
+        let text = format!(r#"{{"v":1,"mods":[{{"id":"a/b","version":"1.0.0","hash":"{}","on":true}}]}}"#, pinned.hash);
+        std::fs::write(profile.join("profile.json"), text).unwrap();
+        crate::modhook::note_profile(&profile);
+        let entries = Mods.entries(&at);
+        let paths: Vec<&Path> = entries.iter().map(|e| e.path.as_path()).collect();
+        assert_eq!(paths, [store.record_path("a/b", "0.9.0").unwrap().as_path()], "the pinned version is kept");
+        assert!(!Mods.in_use_now(&at, &entries[0]));
+        assert!(Mods.remove(&at, &entries[0]).unwrap());
+        assert!(store.record("a/b", "1.0.0").unwrap().is_some() && store.record("a/b", "0.9.0").unwrap().is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_use_marks_a_folder_and_a_file_now_each_time() {
+        let d = crate::scratch("storage-mark-used");
+        let (dir, file) = (d.join("tools-x"), d.join("runtime.dll"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        mark_used(&dir);
+        let mark = dir.join(crate::sources::USED);
+        assert!(mark.is_file(), "the first use makes the mark");
+        // (each used a month ago, then used again: its time is now, the mark's (empty, as it was) too)
+        let month = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        for p in [&mark, &file] {
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(month).unwrap();
+        }
+        mark_used(&dir);
+        mark_used(&file);
+        for (p, t) in [(&mark, used_of(&dir, &[crate::sources::USED])), (&file, time_of(&file).unwrap())] {
+            assert!(t.elapsed().unwrap_or_default() < Duration::from_secs(3600), "{} still a month old", p.display());
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

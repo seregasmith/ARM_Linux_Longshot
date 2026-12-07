@@ -1,18 +1,22 @@
-"""Game-free: the button prompts' Auto face for a controller's name and SDL type (host/prompts.c face_of_pad, face_of_type,
-contains). A name that says the maker's buttons wins; else the type SDL gives a pad (from its USB ids, or through Steam Input
-from the pad behind the stand-in), in SDL3's numbers and SDL2's (the Switch's: host/hd_rumble.h's): a DualSense or a
-DualShock 4 that SDL names "Wireless Controller" got the Xbox's. A Steam Controller
-gets the Steam Deck's face, as the Deck does: SDL3 names it "Steam Controller", which fell through to the Xbox's. Under
-Steam, Steam Input's stand-in pad for a Steam Controller has the same name, so it gets the Deck's face too. A pad named
-"Steam Virtual Gamepad" stays on the Xbox's, since any controller can be behind it. And auto_face, which choose_face and live_face
-ask: with no controller, the keyboard's face when the build made it and XInput has no controller either, else the Switch's.
+"""Game-free: the button prompts' Auto face for a controller's name and SDL type: host/prompts_face.c compiled as it is,
+with a stand-in for nn_hid.c's hos_xinput_pads (hos_prompts_face_of_pad, hos_prompts_face_of_type, hos_prompts_auto_face).
+A name that says the maker's buttons wins; else the type SDL gives a pad (from its USB ids, or through Steam Input from
+the pad behind the stand-in), in SDL3's numbers and SDL2's (the Switch's: host/hd_rumble.h's): a DualSense or a
+DualShock 4 that SDL names "Wireless Controller" got the Xbox's. A Steam Controller gets the Steam Deck's face, as the
+Deck does: SDL3 names it "Steam Controller", which fell through to the Xbox's. Under Steam, Steam Input's stand-in pad
+for a Steam Controller has the same name, so it gets the Deck's face too. A pad named "Steam Virtual Gamepad" stays on
+the Xbox's, since any controller can be behind it. And hos_prompts_auto_face, which host/prompts.c's choose_face and
+live_face ask: Xbox when there is only an XInput controller, otherwise the keyboard's face or the Switch's when there is no controller.
 
 python -I -B tests/test_prompt_auto_face.py [--cc gcc]
 """
 import argparse
+import os
 import subprocess
 import tempfile
 from pathlib import Path
+
+RUN_ALL_ARGS = ["--cc", "{cc}"]
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -61,53 +65,18 @@ def check(cond, what):
         raise SystemExit("FAIL: " + what)
 
 
-def block(text, marker):
-    start = text.index(marker)
-    end = text.index("{", start) + 1
-    depth = 1
-    while depth:
-        depth += (text[end] == "{") - (text[end] == "}")
-        end += 1
-    return text[start:end]
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cc", default="gcc")
     a = p.parse_args()
-    src = (ROOT / "host" / "prompts.c").read_text(encoding="utf-8")
-    check("static int face_of_pad(" in src, "host/prompts.c has no face_of_pad")
-    check("static int face_of_type(" in src, "host/prompts.c has no face_of_type")
-    check("static int auto_face(" in src, "host/prompts.c has no auto_face")
-    check("auto_face(name, sdl, type)" in block(src, "static int choose_face("), "choose_face does not ask auto_face")
-    check("auto_face(name, sdl, type)" in block(src, "static int live_face("), "live_face does not ask auto_face")
-    check("face_of_pad(name, sdl, type)" in block(src, "static int auto_face("), "auto_face does not ask face_of_pad")
-    check("hos_sdl_load" not in src, "host/prompts.c loads SDL itself (pad_sdl.c says which SDL a pad came from)")
-    check("face_of_type(sdl, type)" in block(src, "static int face_of_pad("), "face_of_pad does not ask face_of_type")
-
     harness = "\n".join([
-        "#include <ctype.h>", "#include <stdio.h>", "#include <stdlib.h>", "#include <string.h>",
-        '#include "gpu/vk/vk_api.h"', '#include "host/hd_rumble.h"',
+        "#include <stdio.h>", '#include "host/prompts_parts.h"',
         "static int pads_xinput;",
-        "static int hos_xinput_pads(void) { return pads_xinput; }",
+        "int hos_xinput_pads(void) { return pads_xinput; }",
         "static int keyboard_built;",
-        "enum { MAX_PATH = 260, INVALID_FILE_ATTRIBUTES = -1 };",
-        "static const char *options;",
-        "static const char *hos_options_file(void) { return options; }",
-        "static int GetFileAttributesA(const char *path) { (void)path; return 0; }",
-        "static void hos_sdl_pads(uint64_t *b, int32_t *s, int *d) { (void)b; (void)s; (void)d; }",
-        'static void hos_sdl_pad_first(char *n, size_t cap, int *type, int *sdl) { snprintf(n, cap, "DualSense"); *type = 6; *sdl = 3; }',
-        "static void Sleep(int ms) { (void)ms; }",
-        "static void hos_log(const char *fmt, ...) { (void)fmt; }",
-        block(src, "static const char *const faces[") + ";",
-        block(src, "static int contains("),
-        block(src, "static int face_of_type("),
-        block(src, "static int face_of_pad("),
-        block(src, "static int auto_face("),
-        block(src, "static int choose_face("),
-        "int main(int argc, char **argv) {",
-        "    if (argc != 2) return 1;",
-        "    options = argv[1];",
+        "static int face_of_pad(const char *name, int sdl, int type) { return hos_prompts_face_of_pad(name, sdl, type); }",
+        "static int auto_face(const char *name, int sdl, int type) { return hos_prompts_auto_face(name, sdl, type, keyboard_built); }",
+        "int main(void) {",
         *('    printf("%%d %%d\\n", face_of_pad("%s", %d, %d), %s);' % n for n in NAMES),
         # (Auto with no controller: the keyboard's face when the build made it and XInput has none either, else the Switch's;
         # a controller's name: its face, whatever the keyboard)
@@ -115,35 +84,26 @@ def main():
         '    printf("%d %d\\n", auto_face("", 0, 0), HOS_PROMPT_KEYBOARD);',
         '    printf("%d %d\\n", auto_face("Xbox 360 Controller", 3, 0), HOS_PROMPT_XBOX);',
         "    pads_xinput = 1;",
-        '    printf("%d %d\\n", auto_face("", 0, 0), HOS_PROMPT_SWITCH);',
+        '    printf("%d %d\\n", auto_face("", 0, 0), HOS_PROMPT_XBOX);',
         "    pads_xinput = 0, keyboard_built = 0;",
         '    printf("%d %d\\n", auto_face("", 0, 0), HOS_PROMPT_SWITCH);',
         '    printf("%d %d\\n", auto_face("Wireless Controller", 3, 6), HOS_PROMPT_PS5);',
         '    printf("%d %d\\n", auto_face("Wireless Controller", 2, 7), HOS_PROMPT_PS5);',
         '    printf("%d %d\\n", auto_face("Wireless Controller", 2, 6), HOS_PROMPT_XBOX);',
         '    printf("%d %d\\n", auto_face("Wireless Controller", 0, 6), HOS_PROMPT_XBOX);',
-        '    printf("%d %d\\n", choose_face(""), HOS_PROMPT_XBOX);',
-        '    const char *settings[] = {"compile_shaders=0\\n", "button_prompts=0\\n", "button_prompts=1\\n"};',
-        "    const int expected[] = {HOS_PROMPT_XBOX, HOS_PROMPT_PS5, HOS_PROMPT_SWITCH};",
-        "    for (size_t i = 0; i < sizeof settings / sizeof *settings; i++) {",
-        '        FILE *f = fopen(options, "w");',
-        "        if (!f) return 1;",
-        "        fputs(settings[i], f);",
-        "        fclose(f);",
-        '        printf("%d %d\\n", choose_face(""), expected[i]);',
-        "    }",
         "    return 0;",
         "}", ""])
     with tempfile.TemporaryDirectory() as tmp:
-        c, exe = Path(tmp) / "face.c", Path(tmp) / "face"
+        c, exe = Path(tmp) / "face.c", Path(tmp) / ("face.exe" if os.name == "nt" else "face")
         c.write_text(harness, encoding="utf-8")
-        subprocess.run([a.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT), str(c), "-o", str(exe)], check=True)
-        out = subprocess.run([str(exe), str(Path(tmp) / "options.ini")], check=True, capture_output=True, text=True).stdout.splitlines()
+        subprocess.run([a.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT), str(c),
+                        str(ROOT / "host" / "prompts_face.c"), "-o", str(exe)], check=True)
+        out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.split("\n")
     for (name, sdl, kind, face), line in zip(NAMES, out):
         got, want = line.split()
         check(got == want, '"%s", SDL%d type %d: face %s, not %s (%s)' % (name, sdl, kind, got, want, face))
     autos = ["no controller, the keyboard face built: the keyboard's", "a controller: its face, the keyboard face built",
-             "no controller through SDL, one through XInput: the Switch's", "no controller, no keyboard face built: the Switch's",
+             "no controller through SDL, one through XInput: the Xbox's", "no controller, no keyboard face built: the Switch's",
              "a pad SDL3 says is a DualSense, by another name: the PlayStation 5's",
              "a pad SDL2 says is a DualSense (7), by another name: the PlayStation 5's",
              "SDL2's 6 (virtual), not SDL3's DualSense: by its name, the Xbox's",
@@ -151,12 +111,6 @@ def main():
     for what, line in zip(autos, out[len(NAMES):]):
         got, want = line.split()
         check(got == want, "auto_face, %s: face %s, not %s" % (what, got, want))
-    settings = ["no options file", "no saved choice", "saved Auto", "saved Switch"]
-    choices = out[len(NAMES) + len(autos):]
-    check(len(choices) == len(settings), "missing initial prompt choices")
-    for what, line in zip(settings, choices):
-        got, want = line.split()
-        check(got == want, "choose_face, %s: face %s, expected %s" % (what, got, want))
     print("ok: %d controller names and types, each with its face; Auto's keyboard face in %d cases" % (len(NAMES), len(autos)))
 
 

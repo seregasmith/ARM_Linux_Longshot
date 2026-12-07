@@ -6,10 +6,9 @@ Measurements section, the runtime's freshness against its base and pack, the pin
 
     python -I -B tests/test_dev_ab.py
 """
-import json
 import argparse
+import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +18,9 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-from devtools import ab, packs  # noqa: E402
+sys.path.insert(0, os.path.join(ROOT, "scripts"))   # (devtools.mod_manifest: a mod's mod.toml)
+from devtools import mod_manifest  # noqa: E402
+from devtools import ab  # noqa: E402
 from tours import route  # noqa: E402
 
 HEAD = ("frame,ms,pipe_waits,pipe_wait_ms,left_out,translate_ms,uploads,upload_mb,textures,memsync_ms,pipelines_ms,uploads_ms,"
@@ -62,7 +63,7 @@ class Plan(unittest.TestCase):
 
     def test_wired_from_source(self):
         found = ab.wired_switches()
-        self.assertTrue({"HOS_COLLECT_WIDE", "HOS_OS_YIELD", "HOS_OOT_BARRIER_WAIT"} <= found, found)
+        self.assertTrue({"HOS_COLLECT_WIDE", "HOS_OS_YIELD", "HOS_GAME_BARRIER_WAIT"} <= found, found)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.makedirs(os.path.join(d, "host"))
@@ -90,6 +91,14 @@ class Plan(unittest.TestCase):
         self.assertEqual(ab.COMMON_ENV["HOS_FPS_MAX"], "1000")
         self.assertEqual(ab.COMMON_ENV["RX_VK_FRAME_TRACE"], "1")
 
+    def test_trace_where_the_game_writes_it(self):
+        # (gpu/vk/vk_paths.h log_path: diagnostics/logs/ in an organized game folder, logs/ in an old one)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(ab.trace_path(d), os.path.join(d, "logs", "longshot_frames.csv"))
+            os.makedirs(os.path.join(d, "data"))
+            open(os.path.join(d, "data", "image.bin"), "wb").close()
+            self.assertEqual(ab.trace_path(d), os.path.join(d, "diagnostics", "logs", "longshot_frames.csv"))
+
 
 class Scenes(unittest.TestCase):
     def test_every_scene_resolves(self):
@@ -114,50 +123,36 @@ class Scenes(unittest.TestCase):
             ab.scene_of("nowhere")
 
     def test_options_keys_in_source(self):
-        """The rows the pinned options file sets, by the key and the value each menu module gives them"""
-        menu = os.path.join(ROOT, "gpu", "vk", "menu")
+        """The rows the pinned options file sets, by their keys, as the mods declare them (#2434 f: every row a declaration)"""
         rows = {}
-        for name in sorted(os.listdir(menu)):
-            if name.endswith(".cpp"):
-                with open(os.path.join(menu, name), encoding="utf-8") as f:
-                    for m in re.finditer(r'\.row\(\{\.key = "(\w+)",\s*\.label = "([^"]+)"(.*?)\}', f.read(), re.S):
-                        rows[m.group(1)] = (m.group(2), m.group(3), name)
-        # (and the game's rows, game/menu/*.c: their value is the one of their option id, gpu/vk/menu/game_rows.cpp)
-        game_menu = os.path.join(ROOT, "game", "menu")
-        for name in sorted(os.listdir(game_menu)):
-            if name.endswith(".c"):
-                with open(os.path.join(game_menu, name), encoding="utf-8") as f:
-                    for m in re.finditer(r'\{\.key = "(\w+)",\s*\.label = "([^"]+)"(.*?)\}', f.read(), re.S):
-                        rows[m.group(1)] = (m.group(2), m.group(3), name)
-        for (key, value), label, field in ((ab.SKIP_TITLE, "Skip title screen", ".option = HOS_OPT_SKIP_TITLE"),
-                                           (ab.FRAMEGEN_OFF, "Frame generation", ".value = &opts.framegen"),
-                                           (ab.VSYNC_OFF, "V-Sync", ".value = &opts.vsync")):
+        for path in mod_manifest.folders(os.path.join(ROOT, "game", "mods")):
+            for s in mod_manifest.read(path).get("settings", []):
+                rows[s["id"]] = (s["label"], s, path)
+        # (Skip title screen: the skip-title system mod's toggle, its old number 44 its legacyId: tests/test_option_ids.py)
+        self.assertIn(ab.SKIP_TITLE[0], rows)
+        self.assertEqual(rows[ab.SKIP_TITLE[0]][0], "Skip title screen")
+        self.assertEqual(rows[ab.SKIP_TITLE[0]][1]["type"], "toggle")
+        self.assertEqual(rows[ab.SKIP_TITLE[0]][1]["legacyId"], 44)
+        self.assertEqual(ab.SKIP_TITLE[1], 1)
+        # (Frame generation Off and V-Sync Off by their choices' places, saved in the options file)
+        for (key, value), label, choice in ((ab.FRAMEGEN_OFF, "Frame generation", "Off"), (ab.VSYNC_OFF, "V-Sync", "Off")):
             self.assertIn(key, rows)
             self.assertEqual(rows[key][0], label)
-            self.assertRegex(rows[key][1], r'\s*=\s*'.join(map(re.escape, field.split(" = "))) + r'\s*,')
-        with open(os.path.join(menu, rows["vsync"][2]), encoding="utf-8") as f:
-            source = f.read()
-        self.assertRegex(rows["vsync"][1], r'\.text\s*=\s*\[\]\(int v\)\s*\{\s*return std::string\(tx_vsync\(v\)\);\s*$')
-        mapping = re.search(r'const char\* tx_vsync\(int v\)\s*\{\s*static const char\* const t\[\]\s*=\s*\{([^}]*)\};\s*return t\[std::clamp\(v,\s*0,\s*(\d+)\)\];', source)
-        self.assertIsNotNone(mapping)
-        labels = re.findall(r'"([^"]+)"', mapping.group(1))
-        self.assertLessEqual(ab.VSYNC_OFF[1], int(mapping.group(2)))
-        self.assertEqual(labels[ab.VSYNC_OFF[1]], "Off")
+            self.assertEqual(rows[key][1].get("store"), "options")
+            self.assertEqual(rows[key][1]["options"][value], choice)
         with open(os.path.join(ROOT, "gpu", "vk", "upscaler_rows.h"), encoding="utf-8") as f:
             self.assertIn("kPercent[] = {0, 100, 75, 67,", f.read())   # (FIXED_RESOLUTION's 3: 67 %, Auto 0)
-        with open(os.path.join(menu, "upscaler.cpp"), encoding="utf-8") as f:
-            self.assertIn('.key = "resolution"', f.read())
+        self.assertEqual(rows["resolution"][1]["options"][3], "67%")
 
-    def test_title_skipped_by_the_game_waits(self):
-        # (the bench's skip_title_screen=1 is the row's own key, and the row goes through game/oot_autoload.c's one entry,
-        # which presses as the game waits on the title, its list and its check where the build has the sites)
+    def test_title_skipped_straight_into_the_newest_save(self):
+        # (the bench's skip_title_screen=1 is the setting's own key, the Skip title system mod's, which starts the run
+        # in the newest save with no title screen: its system.titleSkip)
         self.assertEqual(ab.SKIP_TITLE, ("skip_title_screen", 1))
-        with open(os.path.join(ROOT, "game", "oot_autoload.c"), encoding="utf-8") as f:
-            autoload = f.read()
-        self.assertIn("hooked = hos_oot_button_wait_sites();", autoload)
-        self.assertIn('"Title_00", "SystemLoadList_00", "SystemSaveLoad_00"', autoload)
-        with open(ab.__file__, encoding="utf-8") as f:
-            self.assertIn("menu.buttonWait", f.read())
+        src = os.path.join(ROOT, "game", "mods", "skip-title", "src")
+        with open(os.path.join(src, "skip.ts"), encoding="utf-8") as f:
+            self.assertIn('export const KEY = "skip_title_screen";', f.read())
+        with open(os.path.join(ROOT, "game", "mods", "skip-title", "mod.toml"), encoding="utf-8") as f:
+            self.assertIn('titleSkip = "skip_title_screen"', f.read())
 
 
 class Trace(unittest.TestCase):
@@ -213,6 +208,15 @@ ab: HOS_AB: after 0 s of warm-up, HOS_COLLECT_WIDE alternates every 3.0 s betwee
 """
 
 
+def handles_log(pipes, block, fps_max="1000"):
+    """A Windows run's log as the builder starts it: its pipes' and crash block's handles in the switches line (the run
+    folder of PR 3248's Market A/B, 2026-12-05)"""
+    return ("longshot v0.9.1-12-gabc\nvk: device 0: NVIDIA GeForce RTX 5080, Vulkan 1.4, driver 0x9b118180\n"
+            "[hos host] vk: switches set (6): HOS_CONTROL=longshot-control-9b25eba300fb4e2a9e5213b73993... (diag), "
+            "HOS_FPS_MAX=%s (player), LONGSHOT_BUILDER_PIPES=%s (diag), LONGSHOT_BUILD_NAME=A: main @ 7bc53f84 · market "
+            "(diag), LONGSHOT_CRASH_BLOCK=%s (diag), RX_VK_FRAME_TRACE=1 (diag)\n" % (fps_max, pipes, block))
+
+
 class Facts(unittest.TestCase):
     def test_log(self):
         f = ab.log_facts(LOG)
@@ -240,15 +244,57 @@ class Facts(unittest.TestCase):
         self.assertNotIn("upscaler", allowed["options"])
 
     def test_run_only_switches_not_compared(self):
-        """The build's name and the queue's job switches differ from run to run and say nothing of what ran"""
+        """The build's name, the queue's job switches and the control bridge's socket's name differ from run to run and say
+        nothing of what ran; whether the bridge was on does, and so do its other switches"""
         status = {"renderer": "r", "window": None}
         facts = ab.log_facts(LOG)
         runs = {}
-        for k, extra in ((1, {"LONGSHOT_BUILD_NAME": "rt-base", "LONGSHOT_JOB_ID": "7", "LONGSHOT_JOB_MODE": "timing"}),
-                         (2, {"LONGSHOT_BUILD_NAME": "rt-x", "LONGSHOT_JOB_ID": "8", "LONGSHOT_JOBS": "4"})):
+        for k, extra in ((1, {"LONGSHOT_BUILD_NAME": "rt-base", "LONGSHOT_JOB_ID": "7", "LONGSHOT_JOB_MODE": "timing",
+                               "HOS_CONTROL": "longshot-control-1b711fd0be644c0c"}),
+                         (2, {"LONGSHOT_BUILD_NAME": "rt-x", "LONGSHOT_JOB_ID": "8", "LONGSHOT_JOBS": "4",
+                               "HOS_CONTROL": "longshot-control-5d72e30ed2e04850"})):
             runs[("A", k)] = dict(ab.what_ran(status, [], dict(facts, switches=dict(facts["switches"], **extra))), version="v")
         self.assertEqual(ab.differences(runs), [])
         self.assertNotIn("LONGSHOT_BUILD_NAME", runs[("A", 1)]["switches"])
+        self.assertEqual(runs[("A", 1)]["switches"]["HOS_CONTROL"], "on")   # (its name each run is no setting: on or off is)
+        without = {k: v for k, v in runs[("A", 2)]["switches"].items() if k != "HOS_CONTROL"}
+        off = {("A", 1): runs[("A", 1)], ("A", 2): dict(runs[("A", 2)], switches=without)}
+        self.assertEqual(len(ab.differences(off)), 1)   # (a run with the bridge against one without it: review of #2797)
+        mem = {k: dict(r, switches=dict(r["switches"], HOS_CONTROL_MEM="ro" if k[1] == 1 else "rw")) for k, r in runs.items()}
+        self.assertEqual(len(ab.differences(mem)), 1)   # (what the bridge may do is compared)
+
+    def test_builder_handles_compared_as_set_or_not(self):
+        """The handles the builder gives each game (Windows: LONGSHOT_BUILDER_PIPES, LONGSHOT_CRASH_BLOCK) are new numbers
+        in every process, so two runs of one side differ in them: compared by value they refused every Windows A/B's
+        write-up (PRs 3248 and 3242, 2026-12-05). Whether the builder handed one is still compared, as is every other
+        switch"""
+        status = {"renderer": "r", "window": None}
+        runs = {}
+        for k, (pipes, block) in enumerate((("0x2b4", "0x278,0x27c,0x280"), ("0x2bc", "0x278,0x280,0x284")), 1):
+            facts = ab.log_facts(handles_log(pipes, block))
+            runs[("A", k)] = dict(ab.what_ran(status, [], facts), version="v")
+        self.assertEqual(ab.differences(runs), [])
+        gone = {k: v for k, v in runs[("A", 2)]["switches"].items() if k != "LONGSHOT_CRASH_BLOCK"}
+        self.assertEqual(len(ab.differences({("A", 1): runs[("A", 1)], ("A", 2): dict(runs[("A", 2)], switches=gone)})), 1)
+        other = dict(runs[("A", 2)], switches=dict(runs[("A", 2)]["switches"], HOS_FPS_MAX="500"))
+        self.assertEqual(len(ab.differences({("A", 1): runs[("A", 1)], ("A", 2): other})), 1)
+        sandbox = {k: dict(r, switches=dict(r["switches"], HOS_SANDBOX="1" if k[1] == 1 else "0")) for k, r in runs.items()}
+        self.assertEqual(len(ab.differences(sandbox)), 1)   # (the builder's own, but a setting: compared by value)
+
+    def test_builder_handles_from_source(self):
+        """ab.BUILDER_HANDLES is every switch the builder owns (build_core::env_own's OWN: never a run's or a player's to
+        set) whose gpu/vk/switches.def row says "Set by the builder", and nothing else: a setting (HOS_SANDBOX, the
+        builder's too) stays compared by value, and a new handle is compared as set or not"""
+        import re
+        with open(os.path.join(ROOT, "builder", "crates", "build-core", "src", "env_own.rs"), encoding="utf-8") as f:
+            own = set(re.findall(r'"([A-Z0-9_]+)"', re.search(r"pub const OWN: \[&str; \d+\] = \[(.*?)\];", f.read(),
+                                                               re.S).group(1)))
+        with open(os.path.join(ROOT, "gpu", "vk", "switches.def"), encoding="utf-8") as f:
+            by_builder = {m.group(1) for m in re.finditer(r'^SW\(([A-Z0-9_]+), \w+, \w+, "[^"]*", "Set by the builder',
+                                                          f.read(), re.M)}
+        self.assertIn("HOS_SANDBOX", own)
+        self.assertEqual(set(ab.BUILDER_HANDLES), own & by_builder)
+        self.assertTrue(set(ab.BUILDER_HANDLES) <= set(ab.ON_OR_OFF))
 
     def test_menu_rows_of_a_switch(self):
         """A compared switch that overrides a menu row (its switches.def row names the options-file key) has that row
@@ -259,6 +305,26 @@ class Facts(unittest.TestCase):
         p = ab.make_plan({}, {"HOS_FPS_MAX": "60"}, False, ab.scene_of("market"), 60, 2, 10, {}, "separate", "", {},
                          {"A": "/rt", "B": "/rt"}, "/runs/x", ["upscaler"])
         self.assertEqual(p["allow"], ["frame_rate_cap", "upscaler"])
+
+    def test_unready_area_rows_not_compared(self):
+        """A per-area row still locked with 'Load an area' does not make runs differ, while unlocked runs still compare
+        against each other and hardware-locked rows (such as upscaler 'Off') still report a difference (#2349)"""
+        status = {"renderer": "r", "window": None}
+        facts = ab.log_facts(LOG)
+        a1 = dict(ab.what_ran(status, [{"key": "sim_turf_density", "text": "Load an area", "fixed": True}], facts), version="v")
+        a2 = dict(ab.what_ran(status, [{"key": "sim_turf_density", "text": "150", "fixed": False}], facts), version="v")
+        b1 = dict(ab.what_ran(status, [{"key": "sim_turf_density", "text": "150", "fixed": False}], facts), version="v")
+        b2 = dict(ab.what_ran(status, [{"key": "sim_turf_density", "text": "200", "fixed": False}], facts), version="v")
+        self.assertEqual(ab.differences({("A", 1): a1, ("A", 2): a2, ("B", 1): b1}), [])
+        self.assertEqual(ab.differences({("A", 1): a2, ("A", 2): a1}), [])
+        diff = ab.differences({("A", 1): a1, ("A", 2): a2, ("B", 1): b2})
+        self.assertEqual(len(diff), 1)
+        self.assertIn("options sim_turf_density", diff[0])
+        u_a = dict(ab.what_ran(status, [{"key": "upscaler", "text": "FSR 3.1", "fixed": False}], facts), version="v")
+        u_b = dict(ab.what_ran(status, [{"key": "upscaler", "text": "Off", "fixed": True}], facts), version="v")
+        u_diff = ab.differences({("A", 1): u_a, ("B", 1): u_b})
+        self.assertEqual(len(u_diff), 1)
+        self.assertIn("options upscaler", u_diff[0])
 
 
 class Timing(unittest.TestCase):
@@ -439,6 +505,37 @@ class CommandPath(unittest.TestCase):
             with open(os.path.join(folder, "results.json"), encoding="utf-8") as f:
                 self.assertNotIn("periods", json.load(f)["runs"][0])
 
+    def test_windows_runs_write_their_measurements(self):
+        """Six separate runs whose switches lines differ only in the builder's handles (as every Windows run's do) write
+        measurements.md and end 0; a run with another switch of its own still writes none and ends 3"""
+        handles = [("0x2b4", "0x278,0x27c,0x280"), ("0x2bc", "0x278,0x280,0x284"), ("0x2b4", "0x264,0x268,0x270"),
+                   ("0x2bc", "0x278,0x27c,0x280"), ("0x2b4", "0x270,0x274,0x278"), ("0x2b4", "0x280,0xcc,0xc0")]
+        for odd, code in ((None, 0), ("500", 3)):
+            with tempfile.TemporaryDirectory() as d, self.subTest(odd=odd):
+                parser = argparse.ArgumentParser()
+                ab.add_commands(parser.add_subparsers())
+                args = parser.parse_args(["ab", "--env", "RX_VK_ASYNC=0", "--separate", "--runtime", d, "--runs", "3"])
+                made = []
+                def one(plan, side, k, pinned):
+                    pipes, block = handles[len(made)]
+                    facts = ab.log_facts(handles_log(pipes, block, odd if (side, k) == ("B", 2) and odd else "1000"))
+                    skip = set(plan["compared"]) | set(plan["allow"]) | {"HOS_AB"}
+                    r = {"side": side, "k": k, "seconds": 60, "warm": True, "cold": 0, "gpu": facts["gpu"],
+                         "stats": ab.frame_stats([16.0 if side == "A" else 15.5] * 600),
+                         "ran": dict(ab.what_ran({"renderer": "r", "window": None}, [], facts, skip), version=facts["version"]),
+                         "log_lines": [facts["switches_line"]]}
+                    r["line"] = ab.run_line(r)
+                    made.append(r)
+                    return r
+                with mock.patch.object(ab.common, "dev_path", return_value=d), mock.patch.object(ab, "run_one", side_effect=one), \
+                     mock.patch.object(ab, "pin_options"), mock.patch.object(ab, "say"):
+                    self.assertEqual(ab.cmd_ab(args), code)
+                folder = os.path.join(d, "ab", os.listdir(os.path.join(d, "ab"))[0])
+                self.assertEqual(os.path.exists(os.path.join(folder, "measurements.md")), code == 0)
+                with open(os.path.join(folder, "results.json"), encoding="utf-8") as f:
+                    problems = json.load(f)["problems"]
+                self.assertEqual([p.split(":")[0] for p in problems], [] if code == 0 else ["switches HOS_FPS_MAX"])
+
     def test_run_does_not_read_live_log(self):
         import longshot_bridge
         from tours import drive
@@ -462,18 +559,28 @@ class CommandPath(unittest.TestCase):
             session.stop.side_effect = stop
             session.log.side_effect = AssertionError("live log read")
             game = mock.Mock()
+            warmed = [False]
             game.status.return_value = {"map": 1, "fresh": True, "event": False, "loading": False}
-            game.must.side_effect = lambda name, **kw: {"options": []} if name == "option_get" else {}
-            rows = [{"at_ns": "0", "ms": "50"}, {"at_ns": "10000000000", "ms": "50"}]
+            def must(name, **kw):
+                if name == "option_get":
+                    self.assertTrue(warmed[0], "option_get read before warm-up settled")
+                    return {"options": []}
+                return {}
+            game.must.side_effect = must
+            # (the third read, after the menu: the first row written after it starts the window, which the last one covers)
+            rows = [{"at_ns": "0", "ms": "50"}, {"at_ns": "1000000000", "ms": "50"}, {"at_ns": "10500000000", "ms": "50"}]
             real_open = open
             real_copyfile = shutil.copyfile
             def guarded_open(path, *args, **kwargs):
                 if os.fspath(path) == log and running[0]:
                     raise AssertionError("live log read")
                 return real_open(path, *args, **kwargs)
+            def on_settled(_rows):
+                warmed[0] = True
+                return True
             with mock.patch.object(longshot_bridge, "start_session", return_value=session), mock.patch.object(drive, "Game", return_value=game), \
-                 mock.patch.object(ab.time, "sleep"), \
-                 mock.patch.object(ab, "read_trace", side_effect=[[rows[0]], [rows[0]], rows]), mock.patch.object(ab, "settled", return_value=True), \
+                 mock.patch.object(ab.time, "sleep"), mock.patch.object(ab.time, "perf_counter_ns", return_value=500000000), \
+                 mock.patch.object(ab, "read_trace", side_effect=[[rows[0]], [rows[0]], rows[:2], rows]), mock.patch.object(ab, "settled", side_effect=on_settled), \
                  mock.patch.object(ab.shutil, "copyfile") as copy, mock.patch("builtins.open", side_effect=guarded_open):
                 copy.side_effect = lambda src, dst: None if src.endswith(ab.TRACE) else real_copyfile(src, dst)
                 result = ab.run_one(p, "A", 1, pinned)
@@ -481,37 +588,133 @@ class CommandPath(unittest.TestCase):
             session.log.assert_not_called()
             self.assertIn("copy and analysis", result["timing"])
 
+    def run_after_the_menu_read(self, reads, boundary_ns):
+        """run_one with the menu read at boundary_ns on the host's clock, and reads(n) the trace's rows at its n-th read
+        after that one: where the measured window started, how many reads there were after the menu's, the run's result"""
+        import longshot_bridge
+        from tours import drive
+        with tempfile.TemporaryDirectory() as d:
+            p = plan()
+            p.update(folder=os.path.join(d, "runs"), warmup=0, seconds=10)
+            p["scene"].update(hour=None, age=None, dest=None)
+            p["sides"]["A"]["runtime"] = os.path.join(d, "rt")
+            os.makedirs(p["folder"])
+            pinned, log = os.path.join(d, "pinned"), os.path.join(d, "log")
+            for path, text in ((pinned, ""), (log, LOG)):
+                with open(path, "w") as f:
+                    f.write(text)
+            session = mock.Mock()
+            session.info.return_value = {"state": "running"}
+            session.stop.return_value = {"exit_code": 0, "log": log}
+            game = mock.Mock()
+            game.status.return_value = {"map": 1, "fresh": True, "event": False, "loading": False}
+            after = [None]   # (the trace's reads since the menu's)
+            def must(name, **kw):
+                if name == "option_get":
+                    after[0] = 0
+                    return {"options": []}
+                return {}
+            game.must.side_effect = must
+            def read_trace(path):
+                if after[0] is None:
+                    return [{"at_ns": "0", "ms": "50"}]
+                after[0] += 1
+                return reads(after[0])
+            starts = []
+            real_window = ab.window
+            def window(rows, start, seconds):
+                starts.append(start)
+                return real_window(rows, start, seconds)
+            with mock.patch.object(longshot_bridge, "start_session", return_value=session), \
+                 mock.patch.object(drive, "Game", return_value=game), mock.patch.object(ab.time, "sleep"), \
+                 mock.patch.object(ab.time, "perf_counter_ns", return_value=boundary_ns), \
+                 mock.patch.object(ab, "read_trace", side_effect=read_trace), mock.patch.object(ab, "settled", return_value=True), \
+                 mock.patch.object(ab, "window", side_effect=window), mock.patch.object(ab.shutil, "copyfile"):
+                result = ab.run_one(p, "A", 1, pinned)
+            return starts, after[0], result
+
+    def test_run_measures_from_after_the_menu_read(self):
+        # (the trace is written every 60 frames, each frame stamped before it is written: a batch of frames from before the
+        # menu's read can come into the file after the read, and the file growing says nothing of when they were. The window
+        # starts at the read, on the trace's own clock, once a frame from after it is in: review of #2797)
+        def row(s):
+            return {"at_ns": str(int(s * 1e9)), "ms": "50"}
+        late = [row(0), row(1), row(4)]   # (frames of 1 s and 4 s, from before the read at 5 s, written after it)
+        batches = [[row(0)], late, late + [row(6), row(14)]]
+        starts, reads, result = self.run_after_the_menu_read(lambda n: batches[min(n, 3) - 1], 5000000000)
+        self.assertNotIn("error", result)
+        self.assertEqual(starts, [5000000000])   # (the read: not the late batch's last frame, 4 s)
+        self.assertGreaterEqual(reads, 3)   # (it waited for the frame from after the read, 6 s)
+
+    def test_run_refuses_a_trace_on_another_clock(self):
+        # (at_ns is the host's clock, which time.perf_counter_ns reads too: a trace far from it would measure nothing, or
+        # the wrong stretch)
+        rows = [{"at_ns": "0", "ms": "50"}, {"at_ns": "10000000000", "ms": "50"}]
+        starts, _, result = self.run_after_the_menu_read(lambda n: rows, 10 ** 15)
+        self.assertIn("clock", result.get("error", ""))
+        self.assertEqual(starts, [])
+
+    def test_run_reads_the_trace_where_the_game_writes_it(self):
+        # (gpu/vk/vk_paths.h log_path: diagnostics/logs/ in a game folder longshot-builder organized, data/image.bin; logs/
+        # in one it did not. Every run of an organized runtime failed "no frame trace" while the trace was there)
+        import longshot_bridge
+        from tours import drive
+        for organized in (True, False):
+            with tempfile.TemporaryDirectory() as d:
+                p = plan()
+                p.update(folder=os.path.join(d, "runs"), warmup=0, seconds=10)
+                p["scene"].update(hour=None, age=None, dest=None)
+                rt = os.path.join(d, "rt")
+                p["sides"]["A"]["runtime"] = rt
+                if organized:
+                    os.makedirs(os.path.join(rt, "data"))
+                    with open(os.path.join(rt, "data", "image.bin"), "w") as f:
+                        f.write("image")
+                os.makedirs(p["folder"])
+                pinned = os.path.join(d, "pinned")
+                with open(pinned, "w") as f:
+                    f.write("")
+                session = mock.Mock()
+                session.info.return_value = {"state": "running"}
+                log = os.path.join(d, "log")
+                with open(log, "w") as f:
+                    f.write(LOG)
+                session.stop.return_value = {"exit_code": 0, "log": log}
+                game = mock.Mock()
+                game.status.return_value = {"map": 1, "fresh": True, "event": False, "loading": False}
+                game.must.side_effect = lambda name, **kw: {"options": []} if name == "option_get" else {}
+                rows = [{"at_ns": "0", "ms": "50"}, {"at_ns": "10000000000", "ms": "50"}]
+                read = []
+                def read_trace(path):
+                    read.append(os.path.normpath(path))
+                    return [rows[0]] if len(read) < 3 else rows
+                with mock.patch.object(longshot_bridge, "start_session", return_value=session), \
+                     mock.patch.object(drive, "Game", return_value=game), mock.patch.object(ab.time, "sleep"), \
+                     mock.patch.object(ab.time, "perf_counter_ns", return_value=500000000), \
+                     mock.patch.object(ab, "read_trace", side_effect=read_trace), mock.patch.object(ab, "settled", return_value=True), \
+                     mock.patch.object(ab.shutil, "copyfile"):
+                    ab.run_one(p, "A", 1, pinned)
+                want = os.path.normpath(os.path.join(rt, "diagnostics", "logs", "longshot_frames.csv") if organized else
+                                        os.path.join(rt, "logs", "longshot_frames.csv"))
+                self.assertTrue(read, "the trace was never read")
+                self.assertEqual(set(read), {want}, "organized" if organized else "not organized")
+
 
 class Files(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
 
-    def test_runtime_current(self):
-        base, rt = os.path.join(self.d, "base"), os.path.join(self.d, "rt")
-        game = os.path.join(base, "game")
-        os.makedirs(game)
-        os.makedirs(rt)
-        for m in packs.MODULES:
-            with open(os.path.join(game, m[0]), "w") as f:
-                f.write("base " + m[0])
-        with open(os.path.join(base, "base.json"), "w") as f:
-            json.dump({"commit": "c0ffee", "game": game, "work": os.path.join(base, "work"),
-                       "modules": {m[0]: packs.sha(os.path.join(game, m[0])) for m in packs.MODULES}}, f)
-        pack = os.path.join(base, "packs", "me")
-        os.makedirs(os.path.join(pack, "files"))
-        with open(os.path.join(pack, "pack.json"), "w") as f:
-            json.dump({"base": "c0ffee", "files": {packs.RENDERER: "newsha"}, "generated": [], "deleted": []}, f)
-        made = {"base": "c0ffee", "packs": ["me"], "modules": {packs.GAME: packs.sha(os.path.join(game, packs.GAME)),
-                                                               packs.RENDERER: "newsha"}}
-        with open(os.path.join(rt, "dev_packs.json"), "w") as f:
-            json.dump(made, f)
-        self.assertTrue(ab.runtime_current(base, rt, "me"))
-        self.assertFalse(ab.runtime_current(base, rt, None))   # (a runtime with a pack is not the base's)
-        with open(os.path.join(pack, "pack.json"), "w") as f:
-            json.dump({"base": "c0ffee", "files": {packs.RENDERER: "newer"}, "generated": [], "deleted": []}, f)
-        self.assertFalse(ab.runtime_current(base, rt, "me"))   # (the pack built again with another renderer)
-        self.assertFalse(ab.runtime_current(base, os.path.join(self.d, "none"), "me"))
+    def test_fresh_runtime(self):
+        """A change's two runtimes: kept when current (build.runtime_current), else `dev.py rt` / `dev.py rt --empty`"""
+        ran, current = [], {False: True, True: False}
+        with mock.patch.object(ab.build, "cmd_rt", lambda a: ran.append(a.empty)), \
+                mock.patch.object(ab.build, "runtime_current", lambda empty: current[empty]), \
+                mock.patch.object(ab.build, "own_dir", return_value=self.d), \
+                mock.patch.object(ab.build, "pack_name", return_value="me"):
+            self.assertEqual(ab.fresh_runtime(False), os.path.join(self.d, "rt-me"))
+            self.assertEqual(ab.fresh_runtime(True), os.path.join(self.d, "rt-base"))
+        self.assertEqual(ran, [True])
 
     def test_pin_options(self):
         mine = os.path.join(self.d, "mine.ini")

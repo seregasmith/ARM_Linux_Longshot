@@ -8,7 +8,7 @@ game is told in `LONGSHOT_SHADER_CACHE` ([where things are](build.md#where-thing
 ## The run
 
 A build's last step starts the game it has just built with `--prepare-shaders`
-(`builder/crates/build-driver/src/shaders.rs` `prepare`; `longshot-builder prepare <game folder>` for a development
+(`builder/crates/build-driver/src/shaders.rs` `prepare`; `longshot-builder dev prepare <game folder>` for a development
 base or runtime, which `scripts/devtools/packs.py` `prepare` runs). The game
 starts the Vulkan renderer with no window and no game, does what a first start does and exits
 (`gpu/vk/vk_main.cpp` `started_up`):
@@ -20,8 +20,37 @@ starts the Vulkan renderer with no window and no game, does what a first start d
    pipeline cache and let go.
 4. The pipeline cache written out.
 
-Its progress goes to the builder as `@@stage` and `@@progress` lines. A preparation that fails is never a failed build:
+Its progress goes to the builder as `@@stage` and `@@progress` lines (the weighted bar), and its real counts beside them:
+`@@counts programs|predicted|noted <done> <total>` (the shader programs finished, not the bar's work, which counts a
+compute program's driver compiles at their cost; the predicted pipelines built; the noted pipelines built) and `@@phase
+<words>` for a phase with no total yet (reading the game's shaders, the pipeline notes, the shader cache, saving the
+pipeline cache), at most four counts a second. `build-driver`'s `shaders.rs` reads them for RecompLauncher's text
+(`Preparing shaders · 5,000 of 65,000 programs`, [releases](releases.md#recomplauncher)); a game that says only
+`@@progress` still shows the step's words and the bar. A preparation that fails is never a failed build:
 the build says `the shaders were not prepared now (<why>)` and the game prepares them at its first start.
+
+For a profile's game folder, play's fast check (`shaders::would_prepare`) asks for the shaders again when their key
+(the driver, the renderer, the shader and pipeline lists, the level, and the scene-format mode) is not the prepared one's; that reason ("shaders only") runs
+the preparation alone (`BuildOptions::shaders_only`), not a build. A preparation that got to its end leaves its record
+in the shared cache, `longshot_preparations/<key>.grown` (`shader_receipt.rs`), for every installation that shares it.
+The record holds while the cache holds at least what that preparation left: the same `longshot_prepared.bin`, and a
+program cache and a pipeline cache no shorter than they were. The game grows both in play (each program it translates,
+the first start's save of the pipelines the preparation left to it, the play files written into the pipeline cache), and
+none of that asks for the shaders again; a cleared, shorter or other driver's cache, or another preparation's
+`longshot_prepared.bin`, does. Older builders read the record beside it, `<key>` alone, which takes the two caches' exact
+sizes and write times. A preparation that failed is noted by its inputs'
+key in the game folder's `cache/longshot_prepare_failed_key.txt` (`shaders::FAILED_KEY`), and the fast check does not
+ask for it again until those inputs change; a preparation that works removes the note. A profile with
+`prepare_shaders` off never has the shaders as a reason.
+
+For Native HDR with PsychoV35, preparation reads the selected profile's settings and also resolves candidate RGBX16F
+scene pipeline keys from version 2 lists. The list cannot identify every property used by live texture promotion, so
+some candidates may be unused. Multisampled targets are excluded. Builder preparation refreshes the lists even with a
+warm shader seed; an opt-in background-update start refreshes them too. An ordinary already-prepared start or a tone
+mapper change during play does not itself guarantee a list refresh. The next Builder preparation uses the scene mode in
+its reuse key. If a selected profile has no settings file yet, preparation uses defaults. After play carries legacy game-folder
+settings into that profile, the next Builder check sees the new scene mode and can prepare again. This does not address the
+separate white-texture transition when switching tone mappers.
 
 Three calls of this run enter the driver's compiler: `vkCreateShaderModule`, `vkCreateGraphicsPipelines` and
 `vkCreateComputePipelines`. Each goes through a guard in `gpu/vk/vk_draw.cpp` (`guarded_shader_module`,
@@ -159,8 +188,8 @@ every draw of its program with it.
   entry number would not be the same entry in two runs on several threads. On a built game folder:
 
   ```
-  RX_VK_TEST_PREPARE_FAULT=crash:=<key> longshot-builder prepare <game folder>
-  RX_VK_TEST_PREPARE_FAULT=hang:=<key> LONGSHOT_PREPARE_ENTRY_S=20 longshot-builder prepare <game folder>
+  RX_VK_TEST_PREPARE_FAULT=crash:=<key> longshot-builder dev prepare <game folder>
+  RX_VK_TEST_PREPARE_FAULT=hang:=<key> LONGSHOT_PREPARE_ENTRY_S=20 longshot-builder dev prepare <game folder>
   ```
 
   (a key: any program of an earlier `cache/longshot_prepare_results.txt`'s slowest rows.) The preparation then

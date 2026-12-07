@@ -35,6 +35,7 @@ using namespace mkwvk;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); std::exit(1); } } while (0)
 using VkImage = uint64_t;
 using VkImageView = uint64_t;
+enum VkFormat { VK_FORMAT_UNDEFINED = 0, VK_FORMAT_A2B10G10R10_UNORM_PACK32 = 64 };
 constexpr VkImage VK_NULL_HANDLE = 0;
 constexpr int VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL = 1;
 constexpr int VK_IMAGE_ASPECT_COLOR_BIT = 1;
@@ -44,16 +45,11 @@ struct {
     struct { uint32_t width, height; } swap_extent;
     bool hdr = false;
     std::array<VkImageView, 1> swap_views{17};
+    int swap_format = 0;   // (Streamline's HUD-less picture's image is made in it: not here)
 } dev;
-namespace colour_vision { bool enabled(int mode) { return mode != 0; } }
-int menu_colour_vision_mode() { return 0; }
-bool colour_vision_sdr(int, VkImageView, uint32_t, uint32_t, const int*, VkImage, VkImageView,
-                       PresentRect, int, bool) {
-    CHECK(false);  // The aspect fixture exercises the default, uncorrected blit.
-    return false;
-}
 std::atomic<bool> present_native_pq{false};
-struct { int hdr_contrast = 100; } opts;
+struct LsSettings { int hdr_contrast = 100; } now_settings;   // (the game's snapshot)
+const LsSettings& settings_now() { return now_settings; }
 struct Host { float (*aspect_ratio)(); };
 Host* host;
 float logical_aspect;
@@ -65,6 +61,19 @@ bool hdr_ready = true;
 uint32_t hdr_w, hdr_h;
 uint32_t scale_w, scale_h;
 PresentRect drawn;
+// (NVIDIA DLSS Frame Generation through Streamline, vk_dlssg.cpp: told where the game's picture is in the swapchain image)
+PresentRect told;
+uint32_t told_w, told_h;
+int tells;
+void dlssg_backbuffer(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t image_w, uint32_t image_h) {
+    ++tells; told = {x, y, w, h}; told_w = image_w; told_h = image_h;
+}
+// (and its HUD-less picture, vk_framegen.cpp framegen_hudless_for_dlssg and vk_dlssg.cpp dlssg_hudless: Streamline does
+// not run here)
+bool dlssg_active() { return false; }
+bool dlssg_hudless_wanted() { return false; }
+template <class... A> bool framegen_hudless_for_dlssg(A...) { return false; }
+template <class... A> void dlssg_hudless(A...) {}
 const int* drawn_crop;
 VkImage drawn_source;
 void vkCmdClearColorImage(int, VkImage, int, const VkClearColorValue* color, int count,
@@ -95,6 +104,7 @@ void actual_present(VkImage src, uint32_t sw, uint32_t sh, const int* crop, VkIm
     struct { int cmd; } f{1};
     VkImage dst = 2;
     [[maybe_unused]] const bool allow_scale = true, source_srgb = false;
+    [[maybe_unused]] const VkFormat framegen_format = VK_FORMAT_UNDEFINED;
     [[maybe_unused]] const unsigned index = 0;
 ''' + block + r'''
 }
@@ -103,8 +113,10 @@ void expect(VkImage src, uint32_t sw, uint32_t sh, const int* crop, uint32_t dw,
     Host h{with_callback ? aspect_callback : nullptr}; host = with_host ? &h : nullptr;
     logical_aspect = aspect; filtered = filter;
     dev.swap_extent = {dw, dh};
-    clears = blits = scales = barriers = hdr_calls = hdr_barriers = 0;
+    clears = blits = scales = barriers = hdr_calls = hdr_barriers = tells = 0;
     actual_present(src, sw, sh, crop, 7);
+    // (the fitted rectangle, bars or not, in the whole image: once a game frame)
+    CHECK(tells == 1 && told.x == want.x && told.y == want.y && told.w == want.w && told.h == want.h && told_w == dw && told_h == dh);
     const bool hdr_attempted = dev.hdr;   // (Native too: read through its view by the HDR pass, never blitted)
     const bool hdr_emitted = hdr_attempted && hdr_ready;
     // (Native without the HDR pass: its scaled picture (10 bits), else black; never its image blitted in the image's format)
@@ -141,9 +153,9 @@ int main() {
         expect(3, 4096, 2160, crop, 1280, 720, wide, {0, 92, 1280, 536}, filter);
         hdr_ready = true; present_native_pq = true; // Native PQ: the pass too, told it is PQ, at 100% contrast...
         expect(3, 4096, 2160, crop, 1280, 720, wide, {0, 92, 1280, 536}, filter);
-        opts.hdr_contrast = 150; // ... and graded.
+        now_settings.hdr_contrast = 150; // ... and graded.
         expect(3, 4096, 2160, crop, 1280, 720, wide, {0, 92, 1280, 536}, filter);
-        opts.hdr_contrast = 100;
+        now_settings.hdr_contrast = 100;
         hdr_ready = false; // Native without the pass: the scaled picture, else black (said once), not the image blitted.
         expect(3, 4096, 2160, crop, 1280, 720, wide, {0, 92, 1280, 536}, filter);
         hdr_ready = true;
@@ -152,9 +164,9 @@ int main() {
     CHECK(logs == 1);
     // Startup has no game image: one full clear, then the window-sized overlay.
     Host h{aspect_callback}; host = &h; logical_aspect = wide;
-    dev.swap_extent = {1600, 1000}; clears = blits = scales = barriers = 0;
+    dev.swap_extent = {1600, 1000}; clears = blits = scales = barriers = tells = 0;
     actual_present(0, 1600, 1000, nullptr, 0);
-    CHECK(clears == 1 && blits == 0 && scales == 0 && barriers == 0);
+    CHECK(clears == 1 && blits == 0 && scales == 0 && barriers == 0 && tells == 0);
     std::puts("PASS: host aspect, crop, normal/generated frames, filter targets, bars and restore");
 }
 '''

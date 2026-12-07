@@ -18,6 +18,7 @@ pub mod cache;
 pub mod census;
 pub mod draw;
 pub mod font;
+pub mod hero;
 pub mod icon;
 pub mod pipelines;
 pub mod prompts;
@@ -27,6 +28,7 @@ pub mod sarc;
 pub mod share;
 pub mod texts;
 pub mod texture;
+pub mod webm;
 pub mod zs;
 
 use build_core::key::Key;
@@ -114,8 +116,21 @@ impl<'a> Finish<'a> {
         Ok(())
     }
 
-    /// The window's icon (`longshot.png`): the game's own picture (`icon`, its JPEG), else Longshot's.
+    /// The game's own banner for the launcher's Steam tile (`hero`), decoded in process. An empty tools root uses
+    /// the embedded mark sources; otherwise they are read from the checkout.
+    pub fn hero(&self, r: &Reporter) -> Result<()> {
+        hero::make(self.romfs, &self.game, &self.root, r)?;
+        Ok(())
+    }
+
+    /// The SDL window's icon (`longshot.png`), with the legacy fallback for source bundles without the compact mark.
     pub fn window_icon(&self, icon: Option<&[u8]>) -> Result<()> {
+        let compact = self.root.join("assets/longshot-window.png");
+        match std::fs::read(&compact) {
+            Ok(png) => return fsx::write_if_changed(&self.game.join(icon::WINDOW_ICON), &png).map(|_| ()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(build_core::Error::io(&compact, e)),
+        }
         let fallback = std::fs::read(self.root.join("assets/longshot.png")).ok();
         if let Some(png) = icon::window_icon(icon, fallback.as_deref()) {
             fsx::write_if_changed(&self.game.join(icon::WINDOW_ICON), &png)?;

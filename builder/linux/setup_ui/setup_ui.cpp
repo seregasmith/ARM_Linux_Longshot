@@ -436,6 +436,8 @@ struct App {
     }
 
     bool built(const std::string& folder) const {
+        if (is_file(setup::join(folder, "data/image.bin")) &&
+            access(setup::join(folder, "longshot-game").c_str(), X_OK) == 0) return true;
         return is_file(setup::join(folder, "image.bin")) &&
                (access(setup::join(folder, "longshot").c_str(), X_OK) == 0 ||
                 access(setup::join(folder, "bin/longshot").c_str(), X_OK) == 0);
@@ -667,7 +669,7 @@ struct App {
 
     void write_steam_entry(const std::string& driver = {}, const std::string& driver_notice = {}) {
         const std::string script = setup::join(out, setup::STEAM_NAME);
-        const std::string contents = setup::steam_script(driver);
+        const std::string contents = setup::steam_script(driver, env("LONGSHOT_BUILDER_EXE"));
         if (read_text(script) != contents) {
             if (!write_text(script, contents)) {
                 say("The Steam entry's script could not be written in " + out + ": " + std::strerror(errno), true);

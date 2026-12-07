@@ -1,5 +1,6 @@
 //! Windows resource files (`.res`, what an exe's link takes) and icon files (`.ico`), as the builder writes them:
-//! Longshot's icon and the manifest (build-compile), the game's name in the version strings (build-assets).
+//! Longshot's icon and the manifest (build-compile), the version strings of the game (build-assets) and of the
+//! builder itself (longshot-builder's build.rs).
 //!
 //! A `.res` is a run of entries, each a header (data size, header size, type and name by number, flags, language)
 //! and its data padded to 4, after an empty entry that says it is one. An `.ico` here holds PNG images, as Windows
@@ -42,9 +43,13 @@ pub fn start(language: u16) -> Vec<u8> {
     entry(0, 0, b"", 0, language)
 }
 
-/// An icon's entries: each image an `RT_ICON` (1, 2, ...), then `RT_GROUP_ICON` 1 listing them (what the window
-/// class loads, `host/display.c`). `images`: (size in pixels, PNG bytes).
+/// The first icon's entries: its images start at 1, and group 1 lists them.
 pub fn icon_entries(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    icon_entries_at(images, 1, 1)
+}
+
+/// An icon group with explicit resource IDs. `images`: (size in pixels, PNG bytes).
+pub fn icon_entries_at(images: &[(u32, Vec<u8>)], group_id: u16, first_image: u16) -> Vec<u8> {
     let mut res = Vec::new();
     let mut group = Vec::new();
     for v in [0u16, 1, images.len() as u16] {
@@ -56,10 +61,11 @@ pub fn icon_entries(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
         group.extend(1u16.to_le_bytes()); // (planes)
         group.extend(32u16.to_le_bytes()); // (bits per pixel)
         group.extend((data.len() as u32).to_le_bytes());
-        group.extend((i as u16 + 1).to_le_bytes());
-        res.extend(entry(RT_ICON, i as u16 + 1, data, 0x1010, US_ENGLISH));
+        let image = first_image + i as u16;
+        group.extend(image.to_le_bytes());
+        res.extend(entry(RT_ICON, image, data, 0x1010, US_ENGLISH));
     }
-    res.extend(entry(RT_GROUP_ICON, 1, &group, 0x1030, US_ENGLISH));
+    res.extend(entry(RT_GROUP_ICON, group_id, &group, 0x1030, US_ENGLISH));
     res
 }
 
@@ -89,9 +95,24 @@ fn wide(s: &str) -> Vec<u8> {
     v
 }
 
-/// `RT_VERSION` 1: what Windows shows for the exe (Task Manager, the taskbar), `strings` (name, text) in order.
+/// A release's numeric version: a stable `vX.Y.Z` is X.Y.Z, a `nightly-<count>-<commit>` is 0.0.count, and any
+/// other build is 0.0.0.
+pub fn version_numbers(release: &str) -> [u16; 3] {
+    if let Some(rest) = release.strip_prefix("nightly-") {
+        return [0, 0, rest.split('-').next().and_then(|n| n.parse().ok()).unwrap_or(0)];
+    }
+    let parts: Option<Vec<u16>> =
+        release.strip_prefix('v').and_then(|v| v.split('.').map(|n| n.parse().ok()).collect());
+    parts.and_then(|p| p.try_into().ok()).unwrap_or_default()
+}
+
+/// `RT_VERSION` 1: what Windows shows for the exe (Task Manager, the taskbar), `strings` (name, text) in order. The
+/// numeric file and product versions are the `FileVersion` string's ([`version_numbers`]), zero without one.
 pub fn version_entry(strings: &[(&str, &str)]) -> Vec<u8> {
-    let fixed: Vec<u8> = [0xFEEF_04BDu32, 0x0001_0000, 0, 0, 0, 0, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0]
+    let release = strings.iter().find(|(k, _)| *k == "FileVersion").map_or("", |(_, v)| v);
+    let [major, minor, patch] = version_numbers(release).map(u32::from);
+    let (high, low) = (major << 16 | minor, patch << 16);
+    let fixed: Vec<u8> = [0xFEEF_04BDu32, 0x0001_0000, high, low, high, low, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
@@ -204,6 +225,19 @@ mod tests {
             [start(US_ENGLISH), icon_entries(&[(16, png.clone()), (256, png)]), version_entry(&[("A", "b")])].concat();
         assert_eq!(kinds(&res), [0, RT_ICON, RT_ICON, RT_GROUP_ICON, RT_VERSION]);
         assert_eq!(without_icons(&res).unwrap(), [start(US_ENGLISH), version_entry(&[("A", "b")])].concat());
+    }
+
+    #[test]
+    fn the_numeric_version_is_the_release_s() {
+        assert_eq!(version_numbers("v3.2.1"), [3, 2, 1]);
+        assert_eq!(version_numbers("nightly-1158-9af476a5"), [0, 0, 1158]);
+        for other in ["unknown", "v3.2", "v3.2.1-5-gabc", "v1.2.70000", ""] {
+            assert_eq!(version_numbers(other), [0, 0, 0], "{other}");
+        }
+        // (VS_FIXEDFILEINFO's file version, after its signature and its own version)
+        let entry = version_entry(&[("FileVersion", "v3.2.1")]);
+        let at = entry.windows(4).position(|w| w == 0xFEEF_04BDu32.to_le_bytes()).unwrap();
+        assert_eq!(entry[at + 8..at + 16], [2, 0, 3, 0, 0, 0, 1, 0]);
     }
 
     #[test]

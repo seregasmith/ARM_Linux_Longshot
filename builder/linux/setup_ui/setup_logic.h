@@ -262,18 +262,20 @@ inline std::string format_settings(const std::vector<std::pair<std::string, std:
 
 inline constexpr const char* STEAM_NAME = "Longshot - Ocarina of Time";
 
-inline std::string steam_script(const std::string& driver = {}) {
+inline std::string steam_script(const std::string& driver = {}, const std::string& appimage = {}) {
+    const auto quote = [](const std::string& path) {
+        std::string out = "'";
+        for (char ch : path) out += ch == '\'' ? "'\\''" : std::string(1, ch);
+        return out + "'";
+    };
     std::string script = "#!/bin/sh\n"
                          "# Starts the game in this folder; Steam names the shortcut after this file.\n"
                          "here=$(dirname \"$(readlink -f \"$0\")\")\n";
     if (!driver.empty()) {
-        script += "export VK_DRIVER_FILES='";
-        for (char ch : driver) {
-            if (ch == '\'') script += "'\\''";
-            else script += ch;
-        }
-        script += "'\nexport VK_ICD_FILENAMES=\"$VK_DRIVER_FILES\"\nunset VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE\n";
+        script += "export VK_DRIVER_FILES=" + quote(driver);
+        script += "\nexport VK_ICD_FILENAMES=\"$VK_DRIVER_FILES\"\nunset VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE\n";
     }
+    if (!appimage.empty()) return script + "exec " + quote(appimage) + " --play \"$here\" \"$@\"\n";
     return script + "exec \"$here/longshot\" \"$@\"\n";
 }
 

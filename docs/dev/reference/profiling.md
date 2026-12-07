@@ -18,11 +18,16 @@ numbers.
 | Which thread or wait actually holds the frame? | `HOS_CHAIN` ([switches](#switches)), read with `scripts/perf.py chain` |
 | What do the renderer's own threads spend time in? | `HOS_SAMPLE_ALL`, read with `scripts/perf.py renderer` |
 | What happened in the rare frames over 50 ms? | `HOS_SLOW_FRAMES` (the slow-frame recorder) |
-| GPU time by pass and program | `RX_VK_PASS_TIMING=1` (or `2`), in the log |
+| GPU time by pass and program | `RX_VK_PASS_TRACE=1` | The passes of the last frames and why each ended, including guest barrier flags. A depth attachment cleared on load shows `load=CLEAR`. Depth-clear candidates report the next guest opcode (the `NOP_*` enum in `gpu/render/rx_nvn.h`, or -1 at a replay boundary), masks and eligibility. A full depth copy can omit the preceding clear when adjacent or when separated by one ordinary timestamp report, optionally followed by a redundant `RENDER_ENABLE(1)`. Across a timestamp, both textures and the report must have disjoint contiguous backing. When a texture copy ends a depth-only clear pass with no draws, the numbered `depth clear interval` lines list every guest packet after the first clear through the copy. They include counter types and addresses, render-enable values and barrier flags. Texture copy requests show both image IDs, guest addresses, subresources and regions in replay order. Logged at a flash or a dark frame (`RX_VK_PASS_TRACE_AT=<n>`: every n-th present) |
+| `RX_VK_LOG_RAM=1` or `=2` | Linux: where the RAM goes, log lines only, from a thread of its own at the lowest priority (`gpu/vk/ram_census.h`). Every 30 s, `vk: RAM:` the machine (`/proc/meminfo`): available, free, the page cache and its shared memory, anonymous memory, the kernel's, swap used, and with zram the data swapped there, its compressed size and the RAM it takes; `vk: RAM, this process:` resident by kind and in swap (`/proc/self/status`), the device's memory placed under the game's pools and the pools left in ordinary memory (`RX_VK_PLACED_LATER_MB`), the DRM driver's own count of its memory (`drm-total-`, `drm-resident-` in fdinfo, where the kernel gives it) and the device heap as the renderer sees it; `vk: RAM, the other programs:` the eight that take the most, by name (Steam's web helper is many processes), resident and in swap. Every 2 s, when it moved by 32 MB or the pipelines made by 250 (or a minute on), `vk: RAM, the driver:` the driver's memory by client, how much of it is outside the device heap (the driver's own: pipelines' code and state, command streams, descriptor pools), the pipelines made and linked from libraries, the textures, and since the last line the KB outside the heap per pipeline made. `=2` also splits the process's memory at the game's (`/proc/self/smaps`: the game's memory resident and in swap, the rest of the process apart): a read walks every mapping, 20 to 36 s on the AYN Odin 3. There Kokiri Forest left 340-540 MB available with 6 GB in swap; the driver held 7.4 GB the kernel cannot swap, 3.1 GB of it outside the device heap |
+| `RX_VK_LOG_PIPELINE_RAM=1` | Linux: what each pipeline costs the driver in memory of its own, outside its device heap: the driver's own count (the DRM file's fdinfo) less the heap's (VK_EXT_memory_budget), read before and after the pipeline is made, the pipelines made one at a time meanwhile (loading is slower with it; the textures and buffers other threads make meanwhile are in the heap, left out). `vk: RAM, a compute pipeline took N KB` for each of 1 MB or more (the first 300, and every one of 8 MB or more), with the thread, the program it is of (the game's compute program, a task or mesh program's compute fallback, or none named: the renderer's own) and its shaders (stage, SPIR-V size and hash, the private memory an invocation asks for, shared memory, workgroup: `gpu/vk/spirv_shape.h`); `vk: RAM, pipelines weighed:` every 1000, by size; `vk: RAM, program ...: the game's first draw` (or dispatch) `with it` for a program whose pipeline took 8 MB or more (none: play never needed it); with `RX_VK_LOG_RAM` the driver line says how much the pipelines weighed took. On the AYN Odin 3 one compute pipeline of the title screen took 1.5 GiB, 373 MB another: Turnip's private memory, one buffer for the device sized for the hungriest shader so far times every invocation the GPU holds, never shrunk |
+| `RX_VK_LOG_BIG_POOLS=1` | Where the guest's pools are placed in the device's own memory (Turnip on the AYN Odin 3: no host pointers, no udmabuf), the placements of 64 MB or more followed, log lines only (`vk: big placement`): as each is made, MemAvailable before its memory is allocated, once it is, and once its contents are copied in and it is placed; the GPU's bindings in it, read and written (`gpu_buffer_bind`), and the textures' GPU reads (`gpu_buffer`), counted with the 1 MB stretches of it they reach; and every 60 s, from a thread of its own at the lowest priority, which of its 64 KB blocks hold data (read 8 MB at a time under the placements' lock: the game's thread waits that long at most to make or let go of a pool), how much of it the CPU had mapped in before that read, and a line with the sum and MemAvailable. Each line ends with a map of the placement in 64 characters: `W` bound for the GPU to write, `R` bound for it to read, `T` read by the textures' GPU path, `d` data the GPU did not reach, `.` none of these. A placement given back, or taken into a larger one, gets its line then. To tell whether a big pool can be placed in part, or later (`docs/arm64-port-plan.md`) |
+| `RX_VK_PASS_TIMING=1` (or `2`), in the log |
 | What each program's draws produce on the GPU in one frame | [Draw statistics](#draw-statistics) |
 | Is switch A faster than switch B, within the noise? | [An A/B within one run](../developing.md#an-ab-within-one-run) (`HOS_AB`) |
 | Where CPU time goes by category, for a publishable report | [CPU profile](#cpu-profile) |
 | How does Longshot run on players' PCs? | [Performance statistics](#performance-statistics) |
+| Where does a start's time go, from the process to the first frame in play? | [The start-up timeline](#the-start-up-timeline), one log line of every run |
 | How often each of the game's functions, blocks and branches runs, for the lifter to optimise by | The guest profile: an instrumented build and `HOS_GUEST_PROFILE` ([the build](build.md#the-guest-profile)) |
 
 Every profiling tool costs frame rate. Use them to find what to optimise, then measure the change without them.
@@ -48,7 +53,11 @@ It sets these defaults; a switch you set yourself keeps your value (`RX_VK_PASS_
 
 The folder also gets `cpu.csv` (the process's CPU and memory, and the system's available memory, every second),
 `events.txt` (each wait of `HOS_VCORE_LOG_MS`, default 50 ms, or more for a virtual core, with its cause), and
-`process.json` plus `longshot_options.ini` (the run's switches and settings). All times are on the host's clock
+`process.json` plus `settings.toml` (the run's switches and settings), and `symbols`: the renderer's function
+symbols (`longshot_vk.so`'s ELF symbol table on Linux, written without binutils; the code section of `longshot_vk.map` on
+Windows when it is beside the game), as `<hex offset> <name>` lines, about 1.3 MB of text (230 KB zipped) for a current Linux
+build. It never holds the game module's (`longshot`, `longshot.exe`) symbols: nothing made from the game leaves the PC. It
+is written once, at the start, on its own thread; one `# no symbols: <why>` line says there were none. All times are on the host's clock
 (`hos_now_ns`), so samples, frames, presents and events line up.
 
 Read it:
@@ -73,8 +82,10 @@ It also writes two files for browser viewers (both read the file locally, nothin
 Traces are several MB a minute; `--from-s`/`--to-s` keep the part that matters, `--no-trace` writes none.
 
 **Symbols.** The scripts name frames from the same build: `--maps <folder>`, else the game folder the profile is in
-(Linux: `longshot` and `longshot_vk.so` beside it), else `RX_MAPS=<folder>` (Windows: a folder with that
-build's `longshot.map` and `longshot_vk.map`). Without them frames stay `module+offset`.
+(Linux: `longshot-game` and `longshot_vk.so` beside it), else the profile folder's own `symbols` file, else `RX_MAPS=<folder>`
+(Windows: a folder with that build's `longshot-game.map` and `longshot_vk.map`). A tester's zip, unpacked anywhere, therefore
+names the renderer's frames (`longshot_vk:<function>`) without the build; the game's frames stay `longshot-game+<offset>` until you
+pass `--maps` of the same build on a PC that has it. Without any, frames stay `module+offset`.
 
 **Cost.** The sampler interrupts every thread every 2 ms, and pass timing makes the GPU finish each pass before the next.
 Read the GPU numbers as shares, not as an unprofiled frame's time, and never take frame-rate numbers from this mode.
@@ -87,7 +98,10 @@ Read the GPU numbers as shares, not as an unprofiled frame's time, and never tak
 - the FPS counter's Breakdown: `game_ms`, `render_ms`, `gpu_wait_ms`, `pace_ms`, `wait_render_ms`, `wait_gpu_ms`,
   `wait_main_ms`;
 - the game's main thread in the frame: on the CPU (`main_cpu_ms`), blocked (`main_blocked_ms`), waiting for a virtual
-  core (`main_vcore_ms`); the rest is time runnable but off the CPU;
+  core (`main_vcore_ms`); the rest is time runnable but off the CPU; and its CPU time in the acquire phase
+  (`acquire_cpu_ms`: the game side's frame, every mod's frame and the services' steps, `host/nn_vi.c`). Both count the
+  thread's cycles on Windows, so a single frame's value holds (before, `main_cpu_ms` stepped by the scheduler's 15.6 ms
+  tick and only a run's mean meant anything);
 - `at_ns` (the present on the host's clock) and `ab_side` ([an A/B within one run](../developing.md#an-ab-within-one-run)).
 
 Texture step columns `create_ms`, `reuse_ms`, `astc_stage_ms`, `astc_record_ms`, `astc_view_ms`, and `astc_flush_ms` are CPU wall-time deltas in milliseconds since the preceding present; `astc_flushes` and `create_n` are count deltas. View and flush time are excluded from record time. Pool columns `pool_reused` (exact images), `pool_resized` (new images on pooled memory), `pool_new` (new allocations for pool-eligible images), `pool_put`, `pool_idle`, and `pool_destroyed` are count deltas. `pool_holds` and `dead_waiting` are image-count snapshots, and `compact_pass` is a 0/1 snapshot.
@@ -111,6 +125,40 @@ Texture step columns `create_ms`, `reuse_ms`, `astc_stage_ms`, `astc_record_ms`,
   for the previous draw), the optional task dispatch, and the mesh dispatch. Each dispatch includes its following
   barrier. These lines are subdivisions of the existing fallback total.
 
+## The start-up timeline
+
+Every run writes one line at its first frame in play (the game's state in play, `game_core::state`), with each
+stage of the start as milliseconds since the process started (the system's start time: Linux's `/proc/self/stat`,
+Windows' `GetProcessTimes`), so the time to load the executable is in the first one. `key=ms`, in the order the
+stages were reached; a stage's own time is its value less the one before it:
+
+```text
+start: timeline ms: main=31 channel=33 settings=40 reserve=41 image=118 host=125 mods_found=160 game_init=204 display=230 renderer=262 libc0=270 nnos=271 libc1=272 nninit=274 libc2=274 module_init=290 mods_started=1450 frame=3120 play=9800 rss_mb=2100 shmem_mb=1500
+```
+
+| Key | Reached when |
+|---|---|
+| `main` | `main` runs: the executable and its libraries loaded |
+| `channel` | the builder's channel's ends are kept (`bc_claim`) |
+| `settings` | the settings, the saves' folder and the options file are read |
+| `reserve` | the guest window is reserved (`reserve_guest`) |
+| `image` | `image.bin` is in the guest window |
+| `host` | the host's services are up, just before `game_init` |
+| `mods_found` | the loader's scan is done: the mods found and resolved (`game_init`) |
+| `game_init` | the game side is made: the mods' content stage and layers too |
+| `display` | the window is started (`hos_display_start`) |
+| `renderer` | the renderer's library is loaded (`longshot_vk.so` / `.dll`) |
+| `libc0` ... `libc2`, `nnos`, `nninit` | the guest's start-up calls returned (`_init_libc0`, `nnosInitialize`, `_init_libc1`, `nninitStartup`, `_init_libc2`) |
+| `module_init` | every module's `DT_INIT` ran: `nnMain` is entered next |
+| `mods_started` | the mod runtime is made and has started its mods (a player's mod's TypeScript compiled, a system mod's JavaScript compiled by the build; each run), at its first frame |
+| `frame` | the first frame the game presents |
+| `play` | the first frame in play; the line is written then |
+
+`rss_mb` and `shmem_mb` (Linux) are the process's resident memory then, and of it the shared memory (the guest
+window's pages). A stage that was not reached is not in the line; a run that never reaches play writes none. The marks
+are `hos_start_mark` (`host/start_timeline.h`; the game side's `host_sys::start::mark`). To compare starts:
+`grep 'start: timeline' longshot_log.txt`.
+
 ## Switches
 
 The profiling switches beyond those the profiling mode sets. Defaults and the full list:
@@ -128,11 +176,7 @@ Switches that name a file (`HOS_SAMPLE_FILE`, `HOS_SAMPLE_ALL`, `HOS_SLOW_FRAMES
 | `HOS_HLE_STATS=1` | Calls of each HLE function and host call, about every 5 s (`hle:` lines). Take performance numbers from a run without it |
 | `HOS_PROFILE_EVERY=<s>`, `HOS_THREAD_TIMES=<s>` | Busiest threads; threads over 5 % of a core |
 | `HOS_FPS_LOG=1`, `HOS_PRESENT_TRACE=<csv>` | Frame limiter and game clock speed (1.000 is real time); one CSV line per present with host-clock (CPU, not scanout) times |
-| `RX_VK_PASS_TRACE=1` | The passes of the last frames and why each ended, including guest barrier flags. A depth attachment cleared on load shows `load=CLEAR`. Depth-clear candidates report the next guest opcode (the `NOP_*` enum in `gpu/render/rx_nvn.h`, or -1 at a replay boundary), masks and eligibility. A full depth copy can omit the preceding clear when adjacent or when separated by one ordinary timestamp report, optionally followed by a redundant `RENDER_ENABLE(1)`. Across a timestamp, both textures and the report must have disjoint contiguous backing. When a texture copy ends a depth-only clear pass with no draws, the numbered `depth clear interval` lines list every guest packet after the first clear through the copy. They include counter types and addresses, render-enable values and barrier flags. Texture copy requests show both image IDs, guest addresses, subresources and regions in replay order. Logged at a flash or a dark frame (`RX_VK_PASS_TRACE_AT=<n>`: every n-th present) |
-| `RX_VK_LOG_RAM=1` or `=2` | Linux: where the RAM goes, log lines only, from a thread of its own at the lowest priority (`gpu/vk/ram_census.h`). Every 30 s, `vk: RAM:` the machine (`/proc/meminfo`): available, free, the page cache and its shared memory, anonymous memory, the kernel's, swap used, and with zram the data swapped there, its compressed size and the RAM it takes; `vk: RAM, this process:` resident by kind and in swap (`/proc/self/status`), the device's memory placed under the game's pools and the pools left in ordinary memory (`RX_VK_PLACED_LATER_MB`), the DRM driver's own count of its memory (`drm-total-`, `drm-resident-` in fdinfo, where the kernel gives it) and the device heap as the renderer sees it; `vk: RAM, the other programs:` the eight that take the most, by name (Steam's web helper is many processes), resident and in swap. Every 2 s, when it moved by 32 MB or the pipelines made by 250 (or a minute on), `vk: RAM, the driver:` the driver's memory by client, how much of it is outside the device heap (the driver's own: pipelines' code and state, command streams, descriptor pools), the pipelines made and linked from libraries, the textures, and since the last line the KB outside the heap per pipeline made. `=2` also splits the process's memory at the game's (`/proc/self/smaps`: the game's memory resident and in swap, the rest of the process apart): a read walks every mapping, 20 to 36 s on the AYN Odin 3. There Kokiri Forest left 340-540 MB available with 6 GB in swap; the driver held 7.4 GB the kernel cannot swap, 3.1 GB of it outside the device heap |
-| `RX_VK_LOG_PIPELINE_RAM=1` | Linux: what each pipeline costs the driver in memory of its own, outside its device heap: the driver's own count (the DRM file's fdinfo) less the heap's (VK_EXT_memory_budget), read before and after the pipeline is made, the pipelines made one at a time meanwhile (loading is slower with it; the textures and buffers other threads make meanwhile are in the heap, left out). `vk: RAM, a compute pipeline took N KB` for each of 1 MB or more (the first 300, and every one of 8 MB or more), with the thread, the program it is of (the game's compute program, a task or mesh program's compute fallback, or none named: the renderer's own) and its shaders (stage, SPIR-V size and hash, the private memory an invocation asks for, shared memory, workgroup: `gpu/vk/spirv_shape.h`); `vk: RAM, pipelines weighed:` every 1000, by size; `vk: RAM, program ...: the game's first draw` (or dispatch) `with it` for a program whose pipeline took 8 MB or more (none: play never needed it); with `RX_VK_LOG_RAM` the driver line says how much the pipelines weighed took. On the AYN Odin 3 one compute pipeline of the title screen took 1.5 GiB, 373 MB another: Turnip's private memory, one buffer for the device sized for the hungriest shader so far times every invocation the GPU holds, never shrunk |
-| `RX_VK_LOG_BIG_POOLS=1` | Where the guest's pools are placed in the device's own memory (Turnip on the AYN Odin 3: no host pointers, no udmabuf), the placements of 64 MB or more followed, log lines only (`vk: big placement`): as each is made, MemAvailable before its memory is allocated, once it is, and once its contents are copied in and it is placed; the GPU's bindings in it, read and written (`gpu_buffer_bind`), and the textures' GPU reads (`gpu_buffer`), counted with the 1 MB stretches of it they reach; and every 60 s, from a thread of its own at the lowest priority, which of its 64 KB blocks hold data (read 8 MB at a time under the placements' lock: the game's thread waits that long at most to make or let go of a pool), how much of it the CPU had mapped in before that read, and a line with the sum and MemAvailable. Each line ends with a map of the placement in 64 characters: `W` bound for the GPU to write, `R` bound for it to read, `T` read by the textures' GPU path, `d` data the GPU did not reach, `.` none of these. A placement given back, or taken into a larger one, gets its line then. To tell whether a big pool can be placed in part, or later (`docs/arm64-port-plan.md`) |
-| `RX_VK_PASS_TIMING=1` or `2` | GPU time per pass (`2`: per program too), logged every 600 presents. The GPU's ASTC decode is a span a texture, kind `astc`, in four rows: decoded only or re-encoded to BC too, and whether the upload budget can put it off (`RX_VK_UPLOAD_BUDGET_MS`) or never does (a layer array, or over 1024x1024) |
+| `RX_VK_PASS_TIMING=1` or `2` | GPU time per pass (`2`: per program too), logged every 600 presents. The GPU's ASTC decode is a span a texture, kind `astc`, in four rows: decoded only or re-encoded to BC too, and whether the upload budget can put it off (`RX_VK_UPLOAD_BUDGET_MS`) or never does (a layer array, or over 1024x1024); on the texel route (`RX_VK_ASTC_BC_TEXELS`) those spans hold the decodes, and a group's encodes and copies are a span of their own, `astc BC3 encodes + copies (a group of textures)` |
 | `RX_VK_SLOW_LOG=<ms>` | The replay's times for each frame over `<ms>` |
 
 ## Draw statistics
@@ -240,7 +284,7 @@ user name, saves, logs, game files or IDs are sent.
 
 | Part | Where |
 |---|---|
-| Counting, summaries, the game's own sending (system curl, off the render thread) | [`gpu/vk/perf_report.cpp`](../../../gpu/vk/perf_report.cpp), [`perf_curl.cpp`](../../../gpu/vk/perf_curl.cpp) |
+| Counting, summaries, their sending through the builder (`builder_perf_send`, off the render thread) | [`gpu/vk/perf_report.cpp`](../../../gpu/vk/perf_report.cpp) |
 | The tick | `send=1` in the game folder's `longshot_perf.ini` (`keep_sent=0` keeps no copies), written by the launcher |
 | Waiting and sent summaries | `perf_pending/` (48 at most): the game writes each there and sends it as it plays; what it could not send waits there for the launcher's sender. `perf_sent/`: a copy of each the relay took, exactly as sent, unless `keep_sent=0` (the game keeps all of its own, the launcher's sender trims the folder to the last 48) |
 | Relay address | The game sends to `perf_reports=` in `longshot_version.txt`, which the build's finish stamps from [`assets/addresses.ini`](../../../assets/addresses.ini) (packaged tools only: a `VERSION` or `version.txt` at the tools' root). The launcher's sender sends to its own tree's `assets/addresses.ini` (a release's tree only), never to what the game folder names |
@@ -249,7 +293,7 @@ user name, saves, logs, game files or IDs are sent.
 
 A summary goes every `RX_VK_PERF_INTERVAL` seconds of play (default 300, 60 to 840) and at exit, holds at most 16 maps,
 and stays under 60 KiB (`perf_report::kMaxBody`; samples are thinned to fit). The log says `vk: performance statistics
-on (...)` at the first frame. `RX_VK_PERF_TEST_CURL=<path>` (test builds only) replaces curl in the checks.
+on (...)` at the first frame.
 The launcher's sender reads its own switches: `LONGSHOT_PERF_URL`, `LONGSHOT_PERF_TIMEOUT`, `LONGSHOT_PERF_MAX_SENDS`
 (at most 5 a start by default: the ingest route takes 6 a minute with a burst of 6 per address — the two numbers live together, if you
 raise one, raise the other; one sender at a time, holding `perf_pending/.sending`, a lease it renews while it sends),

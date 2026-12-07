@@ -24,7 +24,7 @@ python -I scripts/pipeline_states.py check      # every source and the merge, as
 
 `add` keeps only pipelines no other contributed list has. A list depends on its settings: one recorded at 1440p with
 DLSS shares few pipelines with one at 360p. Players send theirs with the Insert menu's **Save my pipeline list** (Debug
-tab), or `longshot-builder share <game folder>`, which zips it for the "Submit your pipelines" issue.
+tab), or `longshot-builder dev share <game folder>`, which zips it for the "Submit your pipelines" issue.
 
 Refresh the tour's list before each release, and after a change to the shader translation or to the state a pipeline is
 made from. When the record format changes (`MAGIC2` and `SIZE2` in `scripts/pipeline_states.py` for the current version 2
@@ -45,7 +45,8 @@ python -I scripts/pipeline_tour.py compare <new>/play.bin <old>/play.bin  # what
 ```
 
 - `tour` runs the parts (`--parts`: opening, child overworld, dungeons, adult overworld) one game at a time in a copy of
-  the game folder (`<game folder>-tour`), at nice 19, a fresh game every `--chunk` stops (8). `--publish` writes
+  the game folder (`<game folder>-tour`; without reflinks, `romfs/` is hard-linked and the rest copied, about 12 GB),
+  at nice 19, a fresh game every `--chunk` stops (8). `--publish` writes
   `assets/pipeline_states/tour.bin.xz` and `tour.md`.
 - Each game starts with no save, its own data folder and none of your switches. It runs headless at settings that change
   no pipeline's key, uses the Debug tab's inventory and teleports, looks around at each stop, and moves on once no new

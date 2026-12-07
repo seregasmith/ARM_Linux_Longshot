@@ -171,7 +171,7 @@ def fail(why):
 def builder_spans():
     source = (ROOT / "builder/crates/build-core/src/report.rs").read_text(encoding="utf-8")
     return {stage.lower(): (float(lo), float(hi)) for stage, lo, hi in
-            re.findall(r"Stage::(Read|Lift|Compile|Finish|Shaders) => \(([0-9.]+), ([0-9.]+)\)", source)}
+            re.findall(r"Stage::(Read|Lift|Compile|Finish|Shaders)(?: \| Stage::Start)? => \(([0-9.]+), ([0-9.]+)\)", source)}
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])

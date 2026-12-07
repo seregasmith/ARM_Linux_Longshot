@@ -1,6 +1,6 @@
 """A character's shadow map reserves the storage of the next step of sides up, so the targets made after it keep their place.
 
-OoT sizes each near character's square depth map anew every frame (384 from far, up to 1920 near, a few pixels different each
+The game sizes each near character's square depth map anew every frame (384 from far, up to 1920 near, a few pixels different each
 frame) and makes a frame's render targets one after another in a first-fit heap, asking the host the storage size and
 alignment of each: a map a few pixels larger moved every target made after it to a new address (host/shadow_slot.h). The host
 now answers such a map with the storage of the next multiple of 384 up. This compiles shadow_slot.h with a small C fixture and
@@ -75,16 +75,19 @@ def wiring():
 
     need('#include "shadow_slot.h"' in src, "nvn_native.c includes shadow_slot.h")
     slot = block(src, "static int shadow_slot_layout(const nvn_texdesc *d, nvn_texlayout *out)")
-    need('getenv("HOS_SHADOW_BUCKET")' in slot and "HOS_SHADOW_SLOT_STEP" in slot, "HOS_SHADOW_BUCKET sets the step, 384 without it")
+    need("HOS_SETTING_START(shadow_bucket, 0)" in slot and "set > 0 ? set - 1 : HOS_SHADOW_SLOT_STEP" in slot,
+         "system/host-settings:shadow_bucket (HOS_SHADOW_BUCKET's, n + 1) sets the step, 384 without it")
     need("hos_shadow_slot_side(d->target == NVN_TEXTURE_TARGET_2D, d->format, d->levels, d->depth, d->width," in slot,
          "the slot's side comes from shadow_slot.h")
     need("nvn_texdesc slot = *d;" in slot and "slot.width = slot.height = side;" in slot and "nvn_tex_layout(&slot, out);" in slot,
          "the slot's layout is a copy's: the texture's own description is not changed")
     size = block(src, "NV(nvnTextureBuilderGetStorageSize)")
-    need("shadow_slot_layout(&CTB(P(0))->d, &slot) && slot.size > L.size) L.size = slot.size;" in size,
+    need("shadow_slot_layout(&made, &slot) && slot.size > L.size) L.size = slot.size;" in size and
+         "const nvn_texdesc made = made_desc(TB(P(0)));" in size,
          "the storage size answers the slot's where it is larger")
     align = block(src, "NV(nvnTextureBuilderGetStorageAlignment)")
-    need("shadow_slot_layout(&CTB(P(0))->d, &slot) && slot.align > L.align) L.align = slot.align;" in align,
+    need("shadow_slot_layout(&made, &slot) && slot.align > L.align) L.align = slot.align;" in align and
+         "const nvn_texdesc made = made_desc(TB(P(0)));" in align,
          "the alignment answers the slot's where it is larger")
     own = block(src, "NV(nvnTextureGetStorageSize)")
     need("shadow_slot" not in own, "a made texture's own storage size is its own")

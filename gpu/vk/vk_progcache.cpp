@@ -18,6 +18,7 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/file.h>
+#include <dlfcn.h>
 #else
 #include <fcntl.h>   // (_O_RDONLY: open_shared)
 #endif
@@ -29,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -53,13 +55,15 @@
 #include "prepare_workers.h"
 #include "threaded_rendering.h"   // (longshot: usable_cores counts by threaded::cores_of)
 #include "vk_programs.h"
+#include "vk_rt.h"   // (gi_patch_fragment)
 
 namespace mkwvk {
 
 /// (longshot) The cache's own format: raise it with any change to what a record holds or how the file or its index is laid out.
 /// 2: a stage's SPIR-V may be a reference into the shader store (spirv_pack.h), and the file's head names the store
 /// 3: the reference keeps the words' hash too, which a read of them checks
-constexpr uint32_t kProgramCacheFormat = 3;
+/// 4: the references name places in the compressed store (spirv.zpack): a cache naming a spirv.pack starts over
+constexpr uint32_t kProgramCacheFormat = 4;
 // (what a record holds as it lies in memory, as format 1 has it: a build that changes one stops here. Raise kProgramCacheFormat, then
 // change these to the new layout)
 static_assert(sizeof(Program::Answer) == 6 && offsetof(Program::Answer, stage) == 0 && offsetof(Program::Answer, desc) == 2 &&
@@ -120,6 +124,7 @@ std::unordered_map<uint64_t, std::vector<DiskRecord>> disk_records;
 // programs the state list's notes name, which its own preparation had just read in: "predicted 0 pipelines" on every new build
 std::unordered_map<uint64_t, std::vector<DiskRecord>> disk_taken;
 FILE* disk_out = nullptr;
+bool disk_write_failed = false;   // (under disk_mu: leave a failed tail for disk_init to remove on the next start)
 // (the records' heads, in the file's order, in longshot_programs.idx beside it: see disk_init)
 FILE* disk_idx = nullptr;
 bool disk_listing = false;
@@ -128,10 +133,12 @@ bool disk_zstd = false;   // (longshot) RX_VK_PROGRAM_CACHE_ZSTD=1: records comp
 // (longshot) The shader store (spirv_pack.h): each stage's SPIR-V kept once for all the player's game folders, the record naming
 // its place. A stage's code in a record is [u64 words][the words], as format 1 had it, or [u64 words | kStoreWords][i64 place]
 // [u64 hash a][u64 hash b] for words in the store (spirv_pack::hash_words: the store gives only those words for it). The file's head names the store its records name (its second word, 0: none), and a file of another
-// store starts over. Not with RX_VK_PROGRAM_CACHE_ZSTD, whose records are compressed whole
+// store starts over (a store made again, the variable naming another, or no record of where the file's store is), except a
+// file whose record (longshot_shader_store_ref.txt) names its store and that store is out of reach this run: kept as it is, this
+// run uses a separate writable cache (disk_init). Not with RX_VK_PROGRAM_CACHE_ZSTD, whose records are compressed whole
 // (never destroyed, as the other globals here: its files closed at a DLL's detach after ExitProcess could wait on a stream lock
 // a compile thread ended holding)
-spirv_pack::Store& store = *new spirv_pack::Store;
+spirv_pack::Store* store = new spirv_pack::Store;
 bool store_on = false;
 constexpr uint64_t kStoreWords = 1ull << 63;
 /// (on a stage's or a program's code_at: the words are at this place in the store, not in longshot_programs.bin)
@@ -172,7 +179,7 @@ void idx_write(const std::string& path, uint64_t stamp, const std::vector<std::p
 // (longshot) The per-user copy of a prepared program cache, beside the shader store whose SPIR-V its records name: what the
 // last preparation of this translator made (program_cache_publish), the start of a game folder that has none of its own
 // (disk_init), so that a new folder, or a new build of an unchanged translator, translates nothing again. Named under the
-// store's own files (spirv.pack.*, spirv.idx.*) so that the launcher's Free up space and its count of the store take them
+// store's names of format 1 (spirv.pack.*, spirv.idx.*; not yet the launcher's names for the files of now) so that the launcher's Free up space and its count of the store take them
 // with it (LongshotLauncher ShaderCaches.StoreFiles), and a store made again leaves no copy naming its old blobs: a copy of
 // another store is dropped by disk_init's own check of the file's head anyway. A copy is written beside its place and put
 // there whole (rename): a Longshot reading the old one keeps it, and the folder's own file is never shared between two
@@ -180,7 +187,7 @@ void idx_write(const std::string& path, uint64_t stamp, const std::vector<std::p
 std::string seed_path(bool idx, uint64_t stamp) {
     char name[64];
     snprintf(name, sizeof name, "%s.programs-%016llx", idx ? "spirv.idx" : "spirv.pack", (unsigned long long)stamp);
-    return (std::filesystem::path(store.folder()) / name).string();
+    return (std::filesystem::path(store->folder()) / name).string();
 }
 /// path opened to read, another program free to rename a file over it meanwhile (Windows: FILE_SHARE_DELETE, so a Longshot
 /// publishing a new copy under the store's lock is not refused while this one copies the old one out): nullptr when it can't be
@@ -233,6 +240,255 @@ bool cache_of_stamp(const std::string& path, uint32_t magic, uint64_t stamp) {
     fclose(f);
     return same;
 }
+/// The store the cache at path names in its head (its second word) when the head is of this stamp: 0 for none, or another stamp
+uint32_t cache_store_of(const std::string& path, uint32_t magic, uint64_t stamp) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return 0;
+    uint32_t head[2]{};
+    uint64_t kept = 0;
+    const bool same = fread(head, 4, 2, f) == 2 && fread(&kept, 8, 1, f) == 1 && head[0] == magic && kept == stamp;
+    fclose(f);
+    return same ? head[1] : 0;
+}
+
+// (longshot) The shader store a folder's cache was written with: <cache folder>/longshot_shader_store_ref.txt, one line, the
+// store's id (8 hex digits), a space and its folder (absolute). Since #2629 / #2632 longshot-builder prepares in a store of
+// its own (<its cache>/shader-store) and names it to the games it starts (LONGSHOT_SHADER_STORE). A game started by itself
+// (from its folder, a developer's tools, a test harness) has no variable and opens the player's default store
+// (spirv_pack::default_dir), where the cache's programs are not: the cache started over, every prepared program of the build
+// lost. So every start that opens a store writes it here, and a start with no variable opens the folder written here first
+// (disk_init). The id says which store the record is of: one of another store than the cache's head names (a write of it
+// that failed after the cache moved to another store) says nothing about where the cache's is. Written through a file of
+// this process's own and a rename, and only when it changes
+std::string store_record_path() { return cache_path("longshot_shader_store_ref.txt"); }
+/// The record's line, without its line end; "" for none (no record, an empty one, or more than one line)
+std::string store_record_line() {
+    std::string s;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::path(store_record_path()), ec)) return s;   // (a pipe: never read)
+    if (FILE* f = fopen(store_record_path().c_str(), "rb")) {
+        char buf[4096];
+        const size_t n = fread(buf, 1, sizeof buf, f);
+        fclose(f);
+        if (n < sizeof buf) s.assign(buf, n);
+    }
+    if (!s.empty() && s.back() == '\n') s.pop_back();   // (one line end, as write_store_record writes it; a CR before it too)
+    if (!s.empty() && s.back() == '\r') s.pop_back();
+    return s.find_first_of("\r\n") == std::string::npos ? s : std::string();
+}
+struct StoreRecord {
+    uint32_t id = 0;
+    std::string folder;   // ("": no record, or not one of this form)
+};
+StoreRecord store_record() {
+    StoreRecord r;
+    const std::string s = store_record_line();
+    if (s.size() < 10 || s[8] != ' ') return r;
+#ifndef _WIN32
+    if (s.back() == '\\') return r;   // (Store::open would take that backslash for its separator: never written so)
+#endif
+    for (const char ch : s)   // (a control character, a NUL or a DEL among them, is no part of a folder this writes)
+        if ((unsigned char)ch < 0x20 || (unsigned char)ch == 0x7f) return r;
+    uint32_t id = 0;
+    for (int i = 0; i < 8; i++) {
+        const char c = s[i];
+        const int v = c >= '0' && c <= '9'   ? c - '0'
+                      : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                      : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                             : -1;
+        if (v < 0) return r;
+        id = id << 4 | (uint32_t)v;
+    }
+    if (!id) return r;
+    try {   // (only an absolute folder, as write_store_record writes it: a relative one would be read against any folder)
+        if (!std::filesystem::path(s.substr(9)).is_absolute()) return r;
+    } catch (const std::exception&) {
+        return r;
+    }
+    r.id = id, r.folder = s.substr(9);
+    return r;
+}
+/// A store's folder without the separator Store::open puts at its end (a drive's root keeps it: "D:" alone is relative)
+std::string record_form(std::string folder) {
+#ifdef _WIN32
+    if (folder.rfind("\\\\?\\", 0) == 0) return folder;   // (an extended path \\?\...: kept as it is, its separator too)
+    while (folder.size() > 1 && (folder.back() == '/' || folder.back() == '\\') && !(folder.size() == 3 && folder[1] == ':'))
+        folder.pop_back();
+#else
+    while (folder.size() > 1 && folder.back() == '/') folder.pop_back();   // (a backslash is a letter of the name here)
+#endif
+    return folder;
+}
+/// A store's folder as the record keeps it: absolute, and on Linux weakly canonical (the links of the part that is there
+/// followed, its . and .. gone: a spelling through a folder removed later would not resolve at the next start, and a folder
+/// deleted since keeps the form it was written in; not on Windows, where the system's answer is an extended \\?\ path).
+/// "" when it has none: a folder the file system's names can't hold, a drive-relative D:x,
+/// or (Linux) a name ending in a backslash, which Store::open takes for its separator, so its files are not in the folder
+/// the name says (looked at before any link is followed)
+std::string recorded_form(const std::string& folder) {
+    try {
+        const std::string given = record_form(folder);
+#ifndef _WIN32
+        if (!given.empty() && given.back() == '\\') return std::string();
+#endif
+        std::error_code ec;
+        std::filesystem::path p = std::filesystem::absolute(std::filesystem::path(given), ec);
+        if (ec || !p.is_absolute()) return std::string();
+#ifndef _WIN32
+        std::error_code real;
+        if (const std::filesystem::path c = std::filesystem::weakly_canonical(p, real); !real) p = c;
+        else p = p.lexically_normal();
+#endif
+        const std::string where = record_form(p.string());
+#ifndef _WIN32
+        if (!where.empty() && where.back() == '\\') return std::string();
+#endif
+        return where;
+    } catch (const std::exception&) {
+        return std::string();
+    }
+}
+/// Whether two folders in the record's form are one name: on Windows as its file systems mostly compare names, without
+/// case (a LOCALAPPDATA spelled in another case is the same folder), elsewhere byte for byte
+bool same_recorded_name(const std::string& a, const std::string& b) {
+#ifdef _WIN32
+    if (a.empty() || b.empty() || a.size() > 32767 || b.size() > 32767) return a == b;
+    std::wstring wa(a.size(), L'\0'), wb(b.size(), L'\0');   // (one wide character a byte at most)
+    // (the game's strings are UTF-8; one that is not, a name of another code page, is compared byte for byte: two invalid
+    // names would both turn into U+FFFD and look alike)
+    const int na =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, a.data(), (int)a.size(), wa.data(), (int)wa.size());
+    const int nb =
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, b.data(), (int)b.size(), wb.data(), (int)wb.size());
+    if (na <= 0 || nb <= 0) return a == b;
+    return CompareStringOrdinal(wa.data(), na, wb.data(), nb, TRUE) == CSTR_EQUAL;
+#else
+    return a == b;
+#endif
+}
+void write_store_record(uint32_t id, const std::string& where) {
+    char head[16];
+    snprintf(head, sizeof head, "%08x ", (unsigned)id);
+    const std::string line = head + where;
+    // (no longer than store_record_line reads: a record cut there would be taken as none)
+    if (!id || where.empty() || line.size() + 1 >= 4096 || store_record_line() == line) return;
+    for (const char ch : line)   // (what store_record refuses: a control character, a tab or a DEL among them; no record)
+        if ((unsigned char)ch < 0x20 || (unsigned char)ch == 0x7f) return;
+    const std::string to = store_record_path(), fresh = fresh_name(to);
+    FILE* f = fopen(fresh.c_str(), "wb");
+    if (!f) return;
+    const bool ok = fwrite(line.data(), 1, line.size(), f) == line.size() && fputc('\n', f) != EOF;
+    if (fclose(f) != 0 || !ok) {
+        remove(fresh.c_str());
+        return;
+    }
+    put_in_place(fresh, to);
+}
+/// Where the store the record names is, this start: open (in `store`), gone (another store is there now: it was made
+/// again), or not known (its pack not there or not readable: a drive not mounted, a folder moved or deleted, a file held)
+enum class RecordedStore { opened, gone, default_store, unknown };
+RecordedStore open_recorded(const StoreRecord& rec, spirv_pack::Store& candidate) {
+    try {
+        namespace fs = std::filesystem;
+        const fs::path dir(rec.folder);
+        // (what is at p: 1 there, 0 not there, -1 not known (no access, a drive not ready). A path not found is no error,
+        // though some libraries set the code for it)
+        const auto at = [](const fs::path& p, fs::file_type want) {
+            std::error_code ec;
+            const fs::file_status st = fs::status(p, ec);
+            if (st.type() == fs::file_type::not_found) return 0;
+            return ec ? -1 : st.type() == want ? 1 : 0;
+        };
+        const int pack = at(dir / "spirv.zpack", fs::file_type::regular);
+        if (pack < 0) return RecordedStore::unknown;
+        // (no pack there: not known, whatever else is there. A folder deleted, a volume not mounted over its mount point
+        // (which may hold an older store's lock), a store moved: the cache is kept for the start that reaches it again, or
+        // one that names a store. Not made again there either: a store made there would only be another one)
+        if (!pack) return RecordedStore::unknown;
+        // (nor without its index: Store::open would make the store again over its pack, which main, not looking there,
+        // leaves as it is)
+        if (at(dir / "spirv.zidx", fs::file_type::regular) <= 0) return RecordedStore::unknown;
+        // (the two heads read first, as the store keeps them (its magic, its version, its id): another store's pack there is
+        // one made again, so the cache's is gone; a head that is not whole, of another version, or an index of another id
+        // than its pack, is a store Store::open would make again over the pack: not opened, not known)
+        const auto head_id = [](const fs::path& p, uint32_t magic) -> int64_t {
+            FILE* f = open_shared(p.string());   // (Windows: a Longshot replacing the file meanwhile is not refused)
+            if (!f) return -1;
+            uint32_t h[4]{};
+            const bool whole = fread(h, 4, 4, f) == 4;
+            fclose(f);
+            return whole && h[0] == magic && h[1] == spirv_pack::kVersion && h[2] ? (int64_t)h[2] : -1;   // (id 0: none)
+        };
+        const int64_t pack_id = head_id(dir / "spirv.zpack", spirv_pack::kPackMagic);
+        const int64_t idx_id = head_id(dir / "spirv.zidx", spirv_pack::kIdxMagic);
+        if (pack_id < 0 || idx_id < 0 || pack_id != idx_id) return RecordedStore::unknown;
+        if (pack_id != rec.id) return RecordedStore::gone;   // (made again since: the cache's SPIR-V is not in it)
+        return candidate.open_existing(rec.folder, rec.id) ? RecordedStore::opened : RecordedStore::unknown;
+    } catch (const std::exception&) {
+        return RecordedStore::unknown;
+    }
+}
+
+struct RecordedProbe {
+    RecordedStore status = RecordedStore::unknown;
+    std::unique_ptr<spirv_pack::Store> opened;
+    std::string path;
+};
+
+RecordedProbe probe_recorded(const StoreRecord& rec, const std::string& def) {
+    RecordedProbe result;
+    try {
+        const std::string def_form = recorded_form(def);
+        const std::string rec_form = recorded_form(rec.folder);
+        std::error_code ec, ec2;
+        const bool same_name =
+            !def_form.empty() &&
+            (def_form == rec.folder || def_form == rec_form ||
+             ((same_recorded_name(def_form, rec.folder) || same_recorded_name(def_form, rec_form)) &&
+              !std::filesystem::exists(std::filesystem::path(rec.folder), ec2) && !ec2));
+        if (!def.empty() && (same_name || (std::filesystem::equivalent(std::filesystem::path(rec.folder),
+                                                                      std::filesystem::path(def), ec) && !ec))) {
+            result.status = RecordedStore::default_store;
+        } else {
+            auto candidate = std::make_unique<spirv_pack::Store>();
+            result.status = open_recorded(rec, *candidate);
+            if (result.status == RecordedStore::opened) {
+                result.opened = std::move(candidate);
+                result.path = rec_form;
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    return result;
+}
+
+// All filesystem operations on a path read from the cache run away from startup. A hard-mounted
+// filesystem may never reply. The worker owns its result and cannot publish it after we time out.
+RecordedProbe probe_recorded_with_deadline(const StoreRecord& rec, const std::string& def) {
+    try {
+#ifdef _WIN32
+        HMODULE module = nullptr;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                reinterpret_cast<LPCSTR>(&probe_recorded), &module))
+            return {};
+#else
+        // Keep the renderer's code mapped even if a host unloads it while the worker still waits.
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<const void*>(&probe_recorded), &info) && info.dli_fname) {
+            if (void* module = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_NODELETE | RTLD_LAZY))
+                dlclose(module);
+        }
+#endif
+        std::promise<RecordedProbe> result;
+        auto ready = result.get_future();
+        std::thread([rec, def, result = std::move(result)]() mutable {
+            result.set_value(probe_recorded(rec, def));
+        }).detach();
+        if (ready.wait_for(std::chrono::milliseconds(750)) == std::future_status::ready) return ready.get();
+    } catch (const std::exception&) {
+    }
+    return {};
+}
 
 void disk_init() {
     static std::once_flag once;
@@ -241,46 +497,98 @@ void disk_init() {
         // (longshot) RX_VK_PROGRAM_CACHE_ZSTD=1: each record compressed with zstd, in a file of its own so that a build
         // without this switch never reads it. SPIR-V compresses about 7.7x at zstd's level 3.
         disk_zstd = env_on("RX_VK_PROGRAM_CACHE_ZSTD");
-        const std::string path = cache_path(disk_zstd ? "longshot_programs.zst.bin" : "longshot_programs.bin");   // (vk_paths.h)
+        std::string path = cache_path(disk_zstd ? "longshot_programs.zst.bin" : "longshot_programs.bin");   // (vk_paths.h)
         // (one Longshot at a time on a cache: a second one, started while the first wrote, took the record being written for one
         // cut short and cut the file there, under the first, whose list of records then named bytes written over since. A lock on
         // a file beside the cache, cache/longshot_programs.bin.lock, held until the process ends, when the system lets it go.
         // On Windows too: a named mutex there was the session's (Local\), so a Longshot of another user or session, or a
         // second spelling of one folder (a share, a junction), took the same cache under the first)
-        {
+#ifdef _WIN32
+        HANDLE held = INVALID_HANDLE_VALUE;
+#else
+        int held = -1;
+#endif
+        const auto take_lock = [&] {
 #ifdef _WIN32
             // (no FILE_SHARE_DELETE: the lock's file can't be deleted or renamed away while held, which would let a second
             // Longshot make a new one and lock that. A lock file that can't be opened at all counts as free, as on Linux)
-            const HANDLE held = CreateFileA((path + ".lock").c_str(), GENERIC_READ | GENERIC_WRITE,
-                                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                                            nullptr);
+            held = CreateFileA((path + ".lock").c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             OVERLAPPED ov{};
             const bool taken = held != INVALID_HANDLE_VALUE &&
                                !LockFileEx(held, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
             if (taken) CloseHandle(held);
 #else
-            const int fd = open((path + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
-            const bool taken = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0;
+            held = open((path + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+            const bool taken = held >= 0 && flock(held, LOCK_EX | LOCK_NB) != 0;
 #endif
             if (taken) {
                 logf("vk: program cache %s: another Longshot is using it: this one runs without it", path.c_str());
-                return;
+                return false;
             }
-        }
-        // (the shader store: one for every game folder of the player; none for the compressed cache)
-        if (!disk_zstd) store_on = store.open(spirv_pack::default_dir());
-        const uint32_t store_id = store_on ? store.id() : 0;
-        uint32_t file_store = 0;   // (the store the file's records name: 0 none)
+            return true;
+        };
+        if (!take_lock()) return;
+        // Return the primary cache's lock before switching to a separate fallback.
+        // (unlocked first: the system lets a closed handle's lock go when it gets to it, so a start right after could still
+        // find it held)
+        const auto let_lock_go = [&] {
+#ifdef _WIN32
+            if (held != INVALID_HANDLE_VALUE) {
+                OVERLAPPED ov{};
+                UnlockFileEx(held, 0, 1, 0, &ov);
+                CloseHandle(held), held = INVALID_HANDLE_VALUE;
+            }
+#else
+            if (held >= 0) flock(held, LOCK_UN), close(held), held = -1;
+#endif
+        };
         const uint64_t stamp = program_cache_stamp();
         const size_t head_size = disk_zstd ? kZstdHead : 16;   // (the zstd cache's head has the record's kind too)
         const uint32_t magic = disk_zstd ? kDiskMagicZstd : kDiskMagic;
+        // (the shader store: one for every game folder of the player; none for the compressed cache. LONGSHOT_SHADER_STORE
+        // names it (0: none). Without it: the store the cache's record names (longshot_shader_store_ref.txt), when the record is
+        // of the store the cache's head names (or the head names none) and that store is there; else the player's default.
+        // A recorded folder with no store in it now is not made again there)
+        const char* named = std::getenv("LONGSHOT_SHADER_STORE");
+        const bool store_named = named && *named;
+        const StoreRecord rec = store_named || disk_zstd ? StoreRecord{} : store_record();
+        const uint32_t wanted = cache_store_of(path, magic, stamp);
+        // (taken only for a cache of this translator whose head names the record's store: a record of another store (one
+        // whose write failed after the cache moved on) is taken as none; and with no such cache there is nothing to keep,
+        // so the store is chosen as before the record existed: the default, with its copy of a prepared cache)
+        const bool rec_ok = !rec.folder.empty() && wanted && rec.id == wanted;
+        const std::string default_store = spirv_pack::default_dir();
+        RecordedProbe probe;
+        if (rec_ok) probe = probe_recorded_with_deadline(rec, default_store);
+        const bool fallback = rec_ok && probe.status == RecordedStore::unknown;
+        if (fallback) {
+            logf("vk: program cache %s: the recorded shader store (%08x, %s) is out of reach; using a separate cache",
+                 path.c_str(), rec.id, rec.folder.c_str());
+            let_lock_go();
+            path = cache_path("longshot_programs.fallback.bin");
+            if (!take_lock()) return;
+        }
+        // Do the disk work during shader preparation, outside ordinary Play startup.
+        constexpr uint64_t gib = 1ull << 30;
+        if (probe.opened) {
+            delete store;
+            store = probe.opened.release();
+            store_on = true;
+        } else if (!disk_zstd) {
+            store_on = env_on("LONGSHOT_PREPARE_ONLY") ? store->open(default_store, 8 * gib, 6 * gib)
+                                                     : store->open(default_store);
+        }
+        const uint32_t store_id = store_on ? store->id() : 0;
+        uint32_t file_store = 0;   // (the store the file's records name: 0 none)
         // (longshot_programs.idx: the records' heads, 20 bytes each, in the file's order. The records follow one another in the
         // file, so finding them was a read of each one's head, 22000 of them over the 4 GB: seconds at every start, each a read
         // somewhere else on the disk (and on a compressed file system a block of 128 KB unpacked for those 20 bytes). The index
         // is taken when its stamp is the cache's, its sizes fit in the file and the last record's head in the file is the one
         // it names; the records past it (written by a build without the index, or after a run that ended between the two
         // writes) are read as before. Anything else: all of them read as before, and the index written again)
-        const std::string idx_path = path.substr(0, path.size() - 4) + ".idx";
+        const std::string idx_path = fallback ? cache_path("longshot_programs.fallback.idx")
+                                              : path.substr(0, path.size() - 4) + ".idx";
         // (a folder with no program cache of this translator: the store's copy, when a preparation left one. Under the store's
         // lock, as program_cache_publish writes it: the copy and its index both of one preparation, never one of another
         // Longshot's that replaced them between the two)
@@ -288,7 +596,7 @@ void disk_init() {
         // another Longshot's start or publish does not wait for it; what it reads is still the pair that was there together)
         if (store_on && !cache_of_stamp(path, magic, stamp)) {
             FILE *seed = nullptr, *seed_idx = nullptr;
-            store.with_lock([&] {
+            store->with_lock([&] {
                 if (!cache_of_stamp(seed_path(false, stamp), magic, stamp)) return;
                 seed = open_shared(seed_path(false, stamp));
                 if (seed) seed_idx = open_shared(seed_path(true, stamp));
@@ -317,9 +625,8 @@ void disk_init() {
             uint32_t head[2]{};
             uint64_t kept = 0;
             const bool read_head = whole >= 16 && fread(head, 4, 2, f) == 2 && fread(&kept, 8, 1, f) == 1 && head[0] == magic && kept == stamp;
-            // (records naming a store that did not open this run (a file of it held by another program, the disk full): kept
-            // for the next run, which finds the store again, and this one goes without the cache rather than prepare it all)
-            if (read_head && head[1] && !store_on && !disk_zstd && !spirv_pack::default_dir().empty()) {
+            // Keep records whose store could not be opened; an explicit "=0" still selects the inline format.
+            if (read_head && head[1] && !store_on && !disk_zstd && !default_store.empty() && !fallback) {
                 fclose(f);
                 logf("vk: program cache %s: the shader store it names (%08x) did not open: this run without the cache, kept for "
                      "the next", path.c_str(), head[1]);
@@ -430,8 +737,13 @@ void disk_init() {
         disk_in = disk_out ? fopen(path.c_str(), "rb") : nullptr;
         disk_path = path;
         disk_on = disk_out != nullptr && disk_in != nullptr;
+        // (the store this cache's records name from now on, for a later start with no variable)
+        if (disk_on && store_on && !fallback)
+            write_store_record(store->id(), probe.path.empty() ? recorded_form(store->folder()) : probe.path);
         logf("vk: program cache %s: %zu program keys kept, %lld KB", path.c_str(), disk_records.size(), (long long)(good >> 10));
-        if (store_on) logf("vk: shader store %s: %zu SPIR-V blobs, for every game folder", store.folder().c_str(), store.blob_count());
+        if (probe.status == RecordedStore::opened || (probe.status == RecordedStore::default_store && store_on))
+            logf("vk: shader store: the one the cache's longshot_shader_store_ref.txt names");
+        if (store_on) logf("vk: shader store %s: %zu SPIR-V blobs, for every game folder", store->folder().c_str(), store->blob_count());
         else if (!disk_zstd) logf("vk: shader store: none (%s): each record keeps its SPIR-V", spirv_pack::default_dir().empty() ? "LONGSHOT_SHADER_STORE=0" : "not opened");
     });
 }
@@ -554,7 +866,7 @@ bool get_code(Reader& r, std::vector<uint32_t>& spirv, int64_t* store_at, spirv_
         return false;
     }
     spirv.resize((size_t)n);
-    if (!store.read(at, n, h, spirv.data())) {
+    if (!store->read(at, n, h, spirv.data())) {
         static std::atomic<int> logged{0};
         if (logged++ < 20) logf("vk: program cache: the shader store has no SPIR-V at %lld (%llu words)", (long long)at, (unsigned long long)n);
         spirv.clear();
@@ -567,7 +879,7 @@ bool get_code(Reader& r, std::vector<uint32_t>& spirv, int64_t* store_at, spirv_
 /// code_at's words (a place in longshot_programs.bin, read with in, under mu when given; or one in the store, kInStore, with
 /// st's hash of them) into spirv, sized already
 bool read_code(FILE* in, std::mutex* mu, int64_t code_at, const Stage& st, std::vector<uint32_t>& spirv) {
-    if (code_at & kInStore) return store.read(code_at & ~kInStore, spirv.size(), {st.code_hash_a, st.code_hash_b}, spirv.data());
+    if (code_at & kInStore) return store->read(code_at & ~kInStore, spirv.size(), {st.code_hash_a, st.code_hash_b}, spirv.data());
     if (!in) return false;
     std::unique_lock<std::mutex> lk;
     if (mu) lk = std::unique_lock<std::mutex>(*mu);
@@ -575,6 +887,14 @@ bool read_code(FILE* in, std::mutex* mu, int64_t code_at, const Stage& st, std::
 }
 /// The bytes of a stage's code the record itself holds: none when they are in the store
 uint64_t program_cache_code_in_record(int64_t code_at, uint64_t words) { return (code_at & kInStore) ? 0 : words * 4; }
+
+namespace {
+/// A stage of a program translated in this run, where its SPIR-V is in the shader store (the cache keeps what it saves there)
+struct SavedCode { int64_t at; uint64_t ha, hb, words; };
+std::mutex saved_code_mu;
+std::unordered_map<uint64_t, SavedCode> saved_code;   // (by key, variant and stage number)
+uint64_t saved_key(uint64_t key, uint64_t variant, uint64_t stage) { return ((key * 0x9e3779b97f4a7c15ull ^ variant) * 0xff51afd7ed558ccdull) ^ (stage + 1); }
+}   // namespace
 
 void program_cache_save(const Program& p, const std::vector<std::vector<uint32_t>>& spirv) {
     // (each stage's phis, for fallback_compute_pipelines: the SPIR-V is not kept after this. Before the program is published)
@@ -585,6 +905,7 @@ void program_cache_save(const Program& p, const std::vector<std::vector<uint32_t
             p.stages[k].lane_free = fallback_lanes::spirv_lane_free(spirv[k].data(), spirv[k].size());
         }
     descriptor_arrays_note(p);   // (its indexed descriptor arrays counted: every translated program passes here, vk_programs.cpp)
+    if (rt::on()) rt::scene_program_translated(p, spirv);
     disk_init();
     if (!disk_on || spirv.size() != p.stages.size()) return;
     std::vector<uint8_t> o;
@@ -597,7 +918,11 @@ void program_cache_save(const Program& p, const std::vector<std::vector<uint32_t
         put(o, st.vk_stage);
         // (in the store, once for every game folder; where it can't be written, in the record as before)
         const spirv_pack::Hash h = store_on && !spirv[k].empty() ? spirv_pack::hash_words(spirv[k].data(), spirv[k].size()) : spirv_pack::Hash{};
-        const int64_t at = store_on && !spirv[k].empty() ? store.put(spirv[k].data(), spirv[k].size(), h) : -1;
+        const int64_t at = store_on && !spirv[k].empty() ? store->put(spirv[k].data(), spirv[k].size(), h) : -1;
+        if (at > 0) {   // (where a stage of this run's translation can be read again: program_cache_stage_code)
+            std::lock_guard sk(saved_code_mu);
+            saved_code[saved_key(p.key, p.variant, (uint64_t)k)] = {at, h.a, h.b, (uint64_t)spirv[k].size()};
+        }
         if (at > 0) put(o, (uint64_t)spirv[k].size() | kStoreWords), put(o, at), put(o, h.a), put(o, h.b);
         else put_list(o, spirv[k]);
         put_list(o, st.c1);
@@ -619,26 +944,55 @@ void program_cache_save(const Program& p, const std::vector<std::vector<uint32_t
     const size_t head_size = disk_zstd ? kZstdHead : 16;
     const uint64_t head[2] = {p.key, stored};
     std::lock_guard lk(disk_mu);
-    _fseeki64(disk_out, 0, SEEK_END);
+    if (disk_write_failed) return;
+    const bool seek_ok = _fseeki64(disk_out, 0, SEEK_END) == 0;
     const int64_t at = _ftelli64(disk_out);
-    fwrite(head, 8, 2, disk_out);
-    if (disk_zstd) fwrite(&kind, 4, 1, disk_out);
-    if (compressed_ok) {
+    bool ok = seek_ok && at >= 0 && fwrite(head, 8, 2, disk_out) == 2;
+    if (ok && disk_zstd) ok = fwrite(&kind, 4, 1, disk_out) == 1;
+    if (ok && compressed_ok) {
         const uint64_t usize = o.size();
-        fwrite(&usize, 8, 1, disk_out);
-        fwrite(compressed.data(), 1, compressed.size(), disk_out);
-    } else {
-        fwrite(o.data(), 1, o.size(), disk_out);
+        ok = fwrite(&usize, 8, 1, disk_out) == 1 && fwrite(compressed.data(), 1, compressed.size(), disk_out) == compressed.size();
+    } else if (ok) {
+        ok = fwrite(o.data(), 1, o.size(), disk_out) == o.size();
     }
-    fflush(disk_out);
+    if (fflush(disk_out) != 0) ok = false;
+    if (!ok) {
+        disk_write_failed = true;
+        logf("vk: program cache: record write failed; no more records will be saved this start");
+        return;
+    }
     if (disk_idx) {   // (after the record: an index ahead of the file would name a record it does not have)
         std::vector<uint8_t> e;
         idx_put(e, p.key, stored, kind);
-        fwrite(e.data(), 1, e.size(), disk_idx);
-        fflush(disk_idx);
+        const bool idx_ok = fwrite(e.data(), 1, e.size(), disk_idx) == e.size();
+        if (fflush(disk_idx) != 0 || !idx_ok) fclose(disk_idx), disk_idx = nullptr;
     }
     // (the precompile's: nothing holds them but the file, and the game starts on them at once)
     if (disk_listing) disk_records[p.key].push_back({at + (int64_t)head_size, (size_t)stored, kind});
+}
+
+bool program_cache_stage_code(const Program& prog, size_t stage, std::vector<uint32_t>& spirv) {
+    if (stage >= prog.stages.size()) return false;
+    const Stage& st = prog.stages[stage];
+    if (st.code_words && st.code_at) {   // (a program read from the cache: its stage's place in the file or the store)
+        spirv.resize((size_t)st.code_words);
+        if (st.code_at & kInStore) return read_code(nullptr, nullptr, st.code_at, st, spirv);
+        FILE* in = !disk_path.empty() ? fopen(disk_path.c_str(), "rb") : nullptr;
+        const bool ok = in && _fseeki64(in, st.code_at, SEEK_SET) == 0 && fread(spirv.data(), 4, spirv.size(), in) == spirv.size();
+        if (in) fclose(in);
+        return ok;
+    }
+    SavedCode saved{};
+    {
+        std::lock_guard sk(saved_code_mu);
+        const auto it = saved_code.find(saved_key(prog.key, prog.variant, (uint64_t)stage));
+        if (it == saved_code.end()) return false;
+        saved = it->second;
+    }
+    Stage where;   // (read_code takes the hash of the words from the stage)
+    where.code_hash_a = saved.ha, where.code_hash_b = saved.hb;
+    spirv.resize((size_t)saved.words);
+    return read_code(nullptr, nullptr, saved.at | kInStore, where, spirv);
 }
 
 bool program_cache_payload(const uint8_t* stored, size_t stored_size, uint32_t kind, std::vector<uint8_t>& plain,
@@ -1029,9 +1383,9 @@ void program_cache_publish() {
     if (cache) fclose(cache);
     if (index) fclose(index);
     int pruned = 0;   // (the copies of translators before the last two: removed, as each is hundreds of MB)
-    store.with_lock([&] {
+    store->with_lock([&] {
         ok = copied && put_in_place(fresh, seed_path(false, stamp)) && put_in_place(fresh_idx, seed_path(true, stamp));
-        pruned = spirv_pack::prune_program_copies(store.folder(), stamp, 2);
+        pruned = spirv_pack::prune_program_copies(store->folder(), stamp, 2);
     });
     if (!ok) remove(fresh.c_str()), remove(fresh_idx.c_str());
     logf("vk: program cache: %s the shader store, for the next game folder (%s)%s", ok ? "copied into" : "not copied into",
@@ -1132,11 +1486,10 @@ void program_cache_borrow(uint64_t key, const std::function<void(Program&)>& fn)
 }
 
 // (longshot) Which programs' graphics modules program_cache_drop_modules let go, and which of those did not make again: kept
-// here and not in Program, whose size is part of the translator's stamp (vk_shader.cpp translator_stamp, abi[]): members added
-// there made every player prepare every shader again at the first start after the update (251.6 s on a Steam Deck). By key and
-// variant, with the program let go beside them: one borrowed for the prepare (program_cache_borrow) has the same key and
-// variant as the one in play, and its own modules. The programs in play live for the session, so an entry does not outlive
-// its program. mu is taken last (after shader_mu and light_mu), and nothing is taken under it
+// here and not in Program, by key and variant, with the program let go beside them: one borrowed for the prepare
+// (program_cache_borrow) has the same key and variant as the one in play, and its own modules. The programs in play live
+// for the session, so an entry does not outlive its program. mu is taken last (after shader_mu and light_mu), and nothing
+// is taken under it
 namespace module_remake {
 struct KeyVariant {
     uint64_t key = 0, variant = 0;
@@ -1332,6 +1685,95 @@ size_t program_cache_drop_modules() {
         }
     }
     return dropped;
+}
+
+// ---- (longshot) The state lists' programs let go again once their pipelines are noted (vk_draw.cpp state_list_prepare) ----
+// The start that prepares the shaders (a first start, a new translator, an update's lists) reads every program a state list
+// names in whole, to note its pipelines, and kept them all for the session, each with its vertex and fragment modules, whose
+// SPIR-V the driver keeps in the process's heap. A Steam Machine's first start (16 GB, RADV) read 23,926 of them, 123 KB of
+// SPIR-V a program in its cache: malloc held 4,683 MB in use from the title to the end of a 90 minute session, where a later
+// start of the same game holds 1,133-1,761 MB, and the process went 4-5 GB into swap. program_cache_drop_modules lets go only
+// what precompile_run built, and that start does not run it (RX_VK_LOAD=create: precompile_warm borrows its programs). Their
+// records were taken from the list as they were read, too, so the loads at the game's create calls had nothing to read for
+// them ("15241 create calls with nothing kept for their stages", a later start 2,404) and their pipelines were made at their
+// first draws, with the draws left out: 7,731 new graphics pipelines and 15,577 draws left out in play, a later start 12 and
+// 55. Nothing uses those programs between the notes and play, so each is let go here, modules and layouts, and its record
+// goes back in the list, in the file's order: the start goes on as a later one does, and the game's create calls load them.
+// What stays in memory: a mesh fallback program (its compute pipelines are made before the title: fallback_loaded.h), a
+// compute program, one with a pipeline or modules let go already, and a variant made in this start whose record the list
+// does not name (its head did not read by position, or the cache is off or compressed).
+// tests/test_state_list_give_back.py
+namespace {
+/// (shader_mu held) Whether p, a program in memory of key, has its record in the list again (or still): then it can be let go
+bool give_back_record(uint64_t key, const Program& p, FILE* own_in) {
+    if (!p.ready.load(std::memory_order_acquire) || p.failed || p.compute || p.fallback || p.stages.empty() ||
+        p.compute_pipeline != VK_NULL_HANDLE || !p.fallback_compute.empty() || program_modules_dropped(p))
+        return false;
+    size_t read_in = 0;
+    for (const Stage& st : p.stages) read_in += st.record_size != 0 && st.record_at == p.stages[0].record_at;
+    if (read_in && read_in != p.stages.size()) return false;
+    std::lock_guard dk(disk_mu);
+    const auto listed = disk_records.find(key);
+    if (!read_in) {   // (made in this start, seed_variant_of: its record was listed when it was saved, and is found by its variant)
+        if (listed == disk_records.end()) return false;
+        FILE* const in = own_in ? own_in : disk_in;
+        for (const DiskRecord& d : listed->second) {
+            uint64_t variant = 0;
+            if (program_cache_variant(in, key, d, &variant) && variant == p.variant) return true;
+        }
+        return false;
+    }
+    const int64_t at = p.stages[0].record_at;
+    const auto same = [at](const DiskRecord& d) { return d.at == at; };
+    if (listed != disk_records.end() && std::any_of(listed->second.begin(), listed->second.end(), same)) return true;
+    const auto taken = disk_taken.find(key);
+    if (taken == disk_taken.end()) return false;
+    const auto d = std::find_if(taken->second.begin(), taken->second.end(), same);
+    if (d == taken->second.end()) return false;
+    // (in the file's order, as disk_init lists them: a pick takes the first variant that fits what is bound)
+    auto& list = disk_records[key];
+    list.insert(std::upper_bound(list.begin(), list.end(), *d, [](const DiskRecord& a, const DiskRecord& b) { return a.at < b.at; }), *d);
+    taken->second.erase(d);
+    if (taken->second.empty()) disk_taken.erase(taken);
+    return true;
+}
+}   // namespace
+ProgramsGivenBack program_cache_give_back(const std::unordered_set<uint64_t>& keys) {
+    ProgramsGivenBack out;
+    disk_init();
+    if (!disk_on || disk_zstd) return out;   // (a compressed record is not read by its place: its programs stay as they are)
+    FILE* own_in = !disk_path.empty() ? fopen(disk_path.c_str(), "rb") : nullptr;
+    std::vector<std::unique_ptr<Program>> gone;
+    {
+        std::lock_guard sk(shader_mu);
+        for (const uint64_t key : keys) {
+            const auto it = programs.find(key);
+            if (it == programs.end()) continue;
+            auto& variants = it->second;
+            for (size_t i = 0; i < variants.size();) {
+                if (!variants[i] || !give_back_record(key, *variants[i], own_in)) {
+                    out.kept++, i++;
+                    continue;
+                }
+                gone.push_back(std::move(variants[i]));
+                variants.erase(variants.begin() + (ptrdiff_t)i);
+            }
+            if (variants.empty()) programs.erase(it);
+        }
+    }
+    if (own_in) fclose(own_in);
+    // (outside the locks: tens of thousands of modules, each a free of its SPIR-V in the driver)
+    for (const auto& p : gone) {
+        out.programs++;
+        for (Stage& st : p->stages) {
+            if (!st.module) continue;
+            vkDestroyShaderModule(dev.device, st.module, nullptr);
+            out.modules++, out.code_bytes += st.code_words * 4;
+        }
+        if (p->layout) vkDestroyPipelineLayout(dev.device, p->layout, nullptr);
+        if (p->set_layout) vkDestroyDescriptorSetLayout(dev.device, p->set_layout, nullptr);
+    }
+    return out;
 }
 
 /// (longshot, the prepare's driver part: vk_draw.cpp warm_libraries) the key of every kept graphics and mesh program, whoever made

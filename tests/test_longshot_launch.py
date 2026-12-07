@@ -119,6 +119,22 @@ class LaunchTests(unittest.TestCase):
                 self.assertEqual(ran.returncode, 0, ran.stderr)
                 self.assertEqual(Path(ran.stdout.splitlines()[0]).resolve(), folder.resolve())
 
+    def test_organized_game_uses_the_builder_channel(self):
+        with tempfile.TemporaryDirectory(prefix="longshot-launch-") as tmp:
+            folder = Path(tmp) / "game folder"
+            (folder / "data").mkdir(parents=True)
+            (folder / "data/image.bin").touch()
+            (folder / "longshot-game").touch(mode=0o755)
+            builder = Path(tmp) / "setup builder"
+            builder.write_text('#!/bin/sh\nprintf "%s\\n" "$LONGSHOT_PROFILE" "$@"\n', encoding="utf-8")
+            builder.chmod(0o755)
+            ran = self.run_launch(str(folder), "game argument", home=tmp, LONGSHOT_SETUP_PLAY_BUILDER=str(builder))
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            profile, command, flag, executable, arg = ran.stdout.splitlines()
+            self.assertEqual((command, flag, arg), ("game", "--log", "game argument"))
+            self.assertEqual(Path(profile).resolve(), folder.resolve() / "profile")
+            self.assertEqual(Path(executable).resolve(), folder.resolve() / "longshot-game")
+
     def test_no_game_is_an_error(self):
         with tempfile.TemporaryDirectory(prefix="longshot-launch-") as tmp:
             folder = Path(tmp) / "game"

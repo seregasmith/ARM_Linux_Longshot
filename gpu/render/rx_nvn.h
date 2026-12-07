@@ -74,7 +74,12 @@ typedef struct {
     void *dev; nvn_texdesc d; nvn_pool *pool; int64_t off;
     uint8_t has_layout, layout[8];
     uint64_t pkg_data;                    /* SetPackagedTextureData (guest address): copied into the storage at Initialize */
+    /* (longshot) the scene format's answer for this description (host/scene_format.h): what the size and alignment were
+       answered with is what the texture is made in, though the tone mapper changes between (nvn_native.c made_desc) */
+    uint32_t scene_key;                   /* the description's hash it was answered for */
+    uint8_t scene_set, scene_on;          /* answered; RGBX16F */
 } nvn_tex_builder;
+NVN_FITS(nvn_tex_builder, NVNtextureBuilder);
 typedef struct {
     uint32_t magic; nvn_texdesc d; uint8_t has_layout, layout[8];
     uint8_t output_preview;               /* 1–3 for preview slots, 0 for regular textures */
@@ -242,6 +247,7 @@ uint64_t rx_nvn_fence_q(uint64_t queue);   /* (longshot) a fence of one queue */
 uint64_t rx_nvn_pushed(void);
 uint64_t rx_nvn_replayed(void);
 int rx_nvn_wait(uint64_t fence, uint64_t timeout_ns);
+int rx_nvn_skip_tail_wait(uint64_t fence, uint64_t timeout_ns);   /* (HOS_FRAME_SKIP_TAIL: -1 without the Vulkan renderer) */
 /* (the threaded web build) waits while a render target writeback not in guest memory yet will write [p, p + n): the
    game's memcpy reads the targets it copies with the CPU through this, so fences need not wait for them */
 void rx_wait_writebacks_reading(const void *p, uint64_t n);
