@@ -332,6 +332,10 @@ Written 2026-11-17, not yet run (it needs Docker on the Mac):
     the compile's time left and the live log. When the game is built: Play, and **Add to Steam**, as TotK's installer
     does it (a `Longshot - Ocarina of Time` script in the game folder, then `steam://addnonsteamgame` to the running
     Steam). It remembers its choices in `~/.config/longshot/setup.ini`; full screen under gamescope.
+    The Steam shortcut uses the driver that matches the shader cache. If Setup finds no match on ARM64,
+    it uses `/usr/share/armada/turnip/devel/icd.aarch64.json` when installed. With that driver the shortcut
+    changes to the game folder, clears `HOS_FILE_LOG`, and sets `DISPLAY=:1`. Select **Add to Steam** again
+    to update the script in an existing game folder.
     `build_docker.sh setup` builds it against the sysroot and runs its `--selftest` (every screen offscreen, and a
     stand-in build, `stand_in_build.sh`, through the window to its end). Checks: `tests/test_setup_ui.py`.
   - **Build logs** go next to the AppImage, in `Longshot-logs/build-<date>-<time>.log` (`AppRun` adds `--log` to a

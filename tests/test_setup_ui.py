@@ -34,6 +34,7 @@ HEADER = ROOT / "builder" / "linux" / "setup_ui" / "setup_logic.h"
 PATHS = ["/home/deck/Games/Longshot/Longshot - Ocarina of Time", "/run/media/deck/SD card/Игры/Longshot/x",
          "/a&b=c?d#e%f+g~h_i.j-k"]
 DRIVER = "/usr/share/armada/turnip/owner's build $(exit 9)/icd.aarch64.json"
+ARMADA = "/usr/share/armada/turnip/devel/icd.aarch64.json"
 
 FIXTURE = r'''
 #include "setup_logic.h"
@@ -156,6 +157,9 @@ int main() {
     for (const char* path : {@PATHS@}) std::printf("URL %s\n", steam_url(path).c_str());
     std::printf("SCRIPT_BEGIN\n%sSCRIPT_END\n", steam_script().c_str());
     std::printf("PINNED_BEGIN\n%sPINNED_END\n", steam_script("@DRIVER@").c_str());
+    std::printf("ARMADA_BEGIN\n%sARMADA_END\n", steam_script("@ARMADA@").c_str());
+    CHECK(steam_script({}, {}, true) == steam_script("@ARMADA@"));
+    CHECK(steam_script("@DRIVER@", {}, true) == steam_script("@DRIVER@"));
     std::printf("NAME %s\n", STEAM_NAME);
     if (fails) return 1;
     std::puts("PASS: setup_logic.h");
@@ -178,7 +182,7 @@ def main():
     p.add_argument("--cxx", default=os.environ.get("CXX", "clang++"))
     a = p.parse_args()
     fixture = FIXTURE.replace("@PATHS@", ", ".join('"%s"' % x.replace("\\", "\\\\").replace('"', '\\"') for x in PATHS))
-    fixture = fixture.replace("@DRIVER@", DRIVER)
+    fixture = fixture.replace("@DRIVER@", DRIVER).replace("@ARMADA@", ARMADA)
     with tempfile.TemporaryDirectory(prefix="setup-ui-") as tmp:
         tmp = Path(tmp)
         src, exe = tmp / "fixture.cpp", tmp / ("fixture.exe" if os.name == "nt" else "fixture")
@@ -206,6 +210,7 @@ def main():
         # with the arguments)
         script = out.split("SCRIPT_BEGIN\n")[1].split("SCRIPT_END")[0]
         pinned = out.split("PINNED_BEGIN\n")[1].split("PINNED_END")[0]
+        armada = out.split("ARMADA_BEGIN\n")[1].split("ARMADA_END")[0]
         name = re.search(r"^NAME (.*)$", out, re.M).group(1)
         readlink = shutil.which("readlink")
         if readlink and subprocess.run([readlink, "-f", str(tmp)], capture_output=True).returncode == 0:
@@ -229,6 +234,16 @@ def main():
             r = subprocess.run(args, capture_output=True, text=True, cwd=tmp, env=env)
             if r.returncode or r.stdout.splitlines()[-3:] != [DRIVER, DRIVER, ""] or "with: --a b c" not in r.stdout:
                 fail("the Steam entry did not pass the selected driver to Longshot: %r %r" % (r.stdout, r.stderr))
+            (game / name).write_text(armada, encoding="utf-8")
+            (game / "longshot").write_text(
+                '#!/bin/sh\npwd -P\nprintf "%s\\n" "$DISPLAY" "${HOS_FILE_LOG-unset}" "$VK_DRIVER_FILES" '
+                '"$VK_ICD_FILENAMES" "${VK_LOADER_DRIVERS_SELECT-unset}" "${VK_LOADER_DRIVERS_DISABLE-unset}" "$@"\n',
+                encoding="utf-8")
+            env.update(DISPLAY=":0", HOS_FILE_LOG="1", VK_LOADER_DRIVERS_DISABLE="*")
+            r = subprocess.run(args, capture_output=True, text=True, cwd=tmp, env=env)
+            expected = [str(game.resolve()), ":1", "unset", ARMADA, ARMADA, "unset", "unset", "--a", "b c"]
+            if r.returncode or r.stdout.splitlines() != expected:
+                fail("incorrect Armada Steam launch: %r %r" % (r.stdout, r.stderr))
     print("PASS: the setup window's logic")
 
 

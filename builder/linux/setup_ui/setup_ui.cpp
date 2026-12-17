@@ -672,7 +672,11 @@ struct App {
         const std::string script = setup::join(out, setup::STEAM_NAME);
         const bool local = access(setup::join(out, "data/longshot-builder").c_str(), X_OK) == 0 &&
                            access(setup::join(out, "longshot").c_str(), X_OK) == 0;
-        const std::string contents = setup::steam_script(driver, local ? "" : env("LONGSHOT_BUILDER_EXE"));
+        bool armada_devel = false;
+#if defined(__aarch64__)
+        armada_devel = is_file(setup::ARMADA_DEVEL);
+#endif
+        const std::string contents = setup::steam_script(driver, local ? "" : env("LONGSHOT_BUILDER_EXE"), armada_devel);
         if (read_text(script) != contents) {
             if (!write_text(script, contents)) {
                 say("The Steam entry's script could not be written in " + out + ": " + std::strerror(errno), true);
@@ -703,6 +707,7 @@ struct App {
         }
         note("steam: %s %s", tool.c_str(), setup::steam_url(script).c_str());
         if (!driver.empty()) note("steam: using the shader cache's Vulkan driver %s", driver.c_str());
+        else if (armada_devel) note("steam: using Armada's default for this shortcut %s", setup::ARMADA_DEVEL);
         if (!spawn_detached({tool, setup::steam_url(script)})) {
             say("Steam could not be asked: " + std::string(std::strerror(errno)), true);
             return;

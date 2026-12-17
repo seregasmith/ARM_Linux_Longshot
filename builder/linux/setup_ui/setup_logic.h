@@ -260,8 +260,9 @@ inline std::string format_settings(const std::vector<std::pair<std::string, std:
 // "Longshot" would collide with the folder's longshot.
 
 inline constexpr const char* STEAM_NAME = "Longshot - Ocarina of Time";
+inline constexpr const char* ARMADA_DEVEL = "/usr/share/armada/turnip/devel/icd.aarch64.json";
 
-inline std::string steam_script(const std::string& driver = {}, const std::string& appimage = {}) {
+inline std::string steam_script(std::string driver = {}, const std::string& appimage = {}, bool armada_devel_installed = false) {
     const auto quote = [](const std::string& path) {
         std::string out = "'";
         for (char ch : path) out += ch == '\'' ? "'\\''" : std::string(1, ch);
@@ -270,6 +271,11 @@ inline std::string steam_script(const std::string& driver = {}, const std::strin
     std::string script = "#!/bin/sh\n"
                          "# Starts the game in this folder; Steam names the shortcut after this file.\n"
                          "here=$(dirname \"$(readlink -f \"$0\")\")\n";
+    // Use the cache's matching driver first. On Armada, Setup can also create a shortcut before a cache exists.
+    if (driver.empty() && armada_devel_installed) driver = ARMADA_DEVEL;
+    if (driver == ARMADA_DEVEL) {
+        script += "cd \"$here\" || exit 1\nunset HOS_FILE_LOG\nexport DISPLAY=:1\n";
+    }
     if (!driver.empty()) {
         script += "export VK_DRIVER_FILES=" + quote(driver);
         script += "\nexport VK_ICD_FILENAMES=\"$VK_DRIVER_FILES\"\nunset VK_LOADER_DRIVERS_SELECT VK_LOADER_DRIVERS_DISABLE\n";
