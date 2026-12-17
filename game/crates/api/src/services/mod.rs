@@ -43,6 +43,8 @@ pub mod actors;
 pub mod animations;
 pub mod audio;
 pub mod audio_mix;
+mod benchmark;
+pub mod calls;
 pub mod camera;
 pub mod content;
 pub mod curve;
@@ -63,7 +65,10 @@ pub mod images;
 pub mod input;
 pub mod inspect;
 pub mod items;
+mod lock_on;
 pub mod longshot;
+pub mod map;
+pub mod materials;
 pub mod memory;
 pub mod menu_flow;
 pub mod menu_input;
@@ -72,16 +77,19 @@ pub mod mods_host;
 pub mod native;
 pub mod nav;
 pub mod net;
+mod nfd_fold;
 pub mod notices;
 pub mod ogg;
 pub mod output;
 pub mod pad_routes;
 mod pause_menu;
 pub mod poses;
+mod progress;
 pub mod recordings;
 pub mod renderer_reasons;
 pub mod restart_note;
 pub mod rules;
+pub mod served;
 pub mod settings_host;
 mod settings_push;
 pub mod shared;
@@ -89,8 +97,10 @@ mod slots;
 mod stats;
 mod store;
 pub mod time;
+mod title_menu;
 pub mod together;
 pub mod ui;
+pub mod ui_map;
 pub mod world;
 pub mod writes;
 
@@ -103,10 +113,14 @@ pub struct ServicesConfig {
     /// `<user>/modstore`.
     pub storage_root: PathBuf,
     /// `<profile>/saves/modstore` when the run keeps its saves in a launcher profile: the per-save stores' root (`StorageConfig`'s
-    /// `save_root`); `None` under `storage_root`.
+    /// `save_root`) and of the mods' grant queue ([`items::journal_path`]); `None` under `storage_root`.
     pub save_storage_root: Option<PathBuf>,
-    /// The save profile the run plays in when it is a mod's own (`StorageConfig::save_profile`).
+    /// The save profile the run plays in when it is a mod's own (`StorageConfig::save_profile`; its grant queue a file
+    /// of its own too).
     pub save_profile: Option<String>,
+    /// The run plays a launcher profile (`LONGSHOT_PROFILE`, as the builder gave it): its mods' grant queue is its saves'
+    /// own ([`items::journal_path`]) even when its saves folder is the user folder (no `save_storage_root` then).
+    pub launcher_profile: bool,
     /// The profile's `profile.json`'s path (the storage profile's), when the run has a profile.
     pub mods_list: Option<String>,
     /// The save folder's last part, `None` before the game mounted its saves.
@@ -169,11 +183,15 @@ pub struct Services {
     world: RefCell<world::WorldService>,
     nav: RefCell<nav::NavService>,
     pause_menu: RefCell<pause_menu::PauseMenuService>,
+    map: RefCell<map::MapService>,
+    title_menu: RefCell<title_menu::TitleMenuService>,
+    progress: RefCell<progress::ProgressService>,
     settings_host: RefCell<settings_host::SettingsHostService>,
     mods_host: RefCell<mods_host::ModsHostService>,
     memory: RefCell<memory::MemoryService>,
     hooks: RefCell<hooks::HooksService>,
-    hosts: RefCell<host::Hosts>,
+    /// The host's parts, given once at start ([`Services::set_hosts`]): shared, so a service takes one for a count.
+    hosts: RefCell<Rc<host::Hosts>>,
     gfx: RefCell<gfx::GfxService>,
     programs: RefCell<gfx_programs::ProgramsService>,
     pad: RefCell<pad_routes::PadRoutesService>,
@@ -202,6 +220,8 @@ pub struct Services {
     removed_features: RefCell<Vec<String>>,
     /// Preview features a fake game has ([`Services::set_previews_on`]).
     previews_on: RefCell<Vec<String>>,
+    /// [`Services::feature`]'s answers, kept until one of their inputs changes.
+    features_here: RefCell<Option<features::FeatureBits>>,
     disk: Arc<dyn Disk>,
 }
 
@@ -218,8 +238,19 @@ impl Services {
     /// The services, over these places.
     #[must_use]
     pub fn new(cfg: ServicesConfig) -> Self {
-        let items_file = cfg.storage_root.parent().map(|user| user.join(items::JOURNAL_NAME));
-        let shots_dir = cfg.storage_root.parent().map(|user| user.join("screenshots"));
+        // (the mods' grants with the saves they are for: a launcher profile's, a mod's save profile's, else the user
+        // folder's, items::journal_path)
+        let items_file = items::journal_path(
+            &cfg.storage_root,
+            cfg.save_storage_root.as_deref(),
+            cfg.save_profile.as_deref(),
+            cfg.launcher_profile,
+        );
+        // Screenshots belong to the player even when a pack supplies its own mod store.
+        let shots_dir = host_sys::paths::dir(host_sys::paths::Dir::User)
+            .as_deref()
+            .or_else(|| cfg.storage_root.parent())
+            .map(|user| user.join("screenshots"));
         let storage = Storage::new(StorageConfig {
             disk: Arc::clone(&cfg.disk),
             root: cfg.storage_root,
@@ -254,6 +285,9 @@ impl Services {
             world: RefCell::default(),
             nav: RefCell::default(),
             pause_menu: RefCell::default(),
+            map: RefCell::default(),
+            title_menu: RefCell::default(),
+            progress: RefCell::default(),
             settings_host: RefCell::default(),
             mods_host: RefCell::default(),
             memory: RefCell::default(),
@@ -279,6 +313,7 @@ impl Services {
             saves: RefCell::default(),
             removed_features: RefCell::default(),
             previews_on: RefCell::default(),
+            features_here: RefCell::default(),
             disk: Arc::clone(&cfg.disk),
         }
     }
@@ -296,6 +331,7 @@ impl Services {
             storage_root: "/u/modstore".into(),
             save_storage_root: None,
             save_profile: None,
+            launcher_profile: false,
             mods_list: None,
             save_user: Box::new(|| None),
             options: Arc::new(MemOptions::default()),
@@ -379,6 +415,7 @@ impl Services {
     pub fn mod_starting(&mut self, main: &MainThread, id: &ModId, m: &Arc<ModManifest>, grants: &Grants, system: bool) {
         self.manifests.get_mut().insert(id.clone(), Arc::clone(m));
         self.perms.get_mut().started(id.as_str(), grants.clone());
+        self.pause_menu_followers(id);
         let storage = self.storage.get_mut();
         // (any mod may write the game's state, so the journal follows the saves whatever it holds)
         storage.watch(main);
@@ -399,6 +436,8 @@ impl Services {
     /// what the mod wrote: game/DESIGN.md, "The undo journal"), its claims free, its grants and requests gone.
     pub fn mod_stopped(&mut self, main: &MainThread, id: &ModId) {
         game_core::equipment::drop_owner(id.as_str());
+        game_core::quick_select::drop_owner(id.as_str());
+        game_core::magic::highlight(id.as_str(), false);
         let live = self.journal.get_mut().take_live(id);
         for l in live {
             (l.undo)(self, main);
@@ -406,6 +445,7 @@ impl Services {
         self.journal.get_mut().undo(id);
         self.claims.get_mut().gone(id.as_str());
         self.perms.get_mut().gone(id.as_str());
+        self.pause_menu_followers(id);
         self.settings.get_mut().detach(id.as_str());
         self.running.get_mut().remove(id);
         Rc::make_mut(self.load_order.get_mut()).retain(|o| o != id);
@@ -417,6 +457,7 @@ impl Services {
         self.input_gone(id);
         self.items_gone(id);
         self.actors_gone(id);
+        self.map_gone(id);
         self.world_gone(main, id);
         self.nav_gone(main, id);
         self.reshade_split_drop(id);
@@ -430,18 +471,22 @@ impl Services {
     /// At the acquire phase, before the mods' frame event: the save's moments (the journal follows them), and the
     /// stores' writes handed over. `on_title`: the game's state says the title screen (`None`: it cannot tell).
     pub fn save_frame(&mut self, main: &MainThread, now_ns: i64, on_title: Option<bool>) {
+        game_core::quick_select::invalidate_candidates();
         self.storage.get_mut().frame(main, now_ns, on_title, self.journal.get_mut());
     }
 
     /// `storage.save.loaded` (order 1, after `frame`, before `update`), when the save's data changed.
     pub fn loaded_events(&mut self, main: &MainThread) -> Vec<Outgoing> {
-        self.storage
-            .get_mut()
+        let storage = self.storage.get_mut();
+        storage
             .take_loaded(main)
             .map(|slot| Outgoing {
                 path: "storage.save.loaded",
                 to: None,
-                payload: Value::Record(vec![("slot".into(), slot.map_or(Value::Null, |s| Value::Int(i64::from(s))))]),
+                payload: Value::Record(vec![
+                    ("slot".into(), slot.map_or(Value::Null, |s| Value::Int(i64::from(s)))),
+                    ("playthroughId".into(), Value::String(storage.playthrough_id().to_string())),
+                ]),
             })
             .into_iter()
             .collect()
@@ -466,6 +511,12 @@ impl Services {
             .into_iter()
             .map(|(id, path, payload)| Outgoing { path, to: Some(ModId::new(id)), payload })
             .collect();
+        // (a keybind changed: the mod's actions on it rebound now, not at its next start)
+        for o in &out {
+            if let (Some(id), "settings.changed", Some(Value::String(key))) = (&o.to, o.path, o.payload.field("id")) {
+                self.actions_rebind(id, key);
+            }
+        }
         let changed = self.perms.get_mut().fire(main);
         // (a mod whose grants changed has its network grant sent again)
         let mut regrant: Vec<ModId> = changed.iter().map(|(id, _)| ModId::new(id.as_str())).collect();
@@ -473,6 +524,10 @@ impl Services {
         for id in &regrant {
             if !self.holds_p(id, Permission::InputWrite) {
                 game_core::equipment::drop_owner(id.as_str());
+                game_core::quick_select::drop_owner(id.as_str());
+            }
+            if !self.holds_p(id, Permission::StateWrite) {
+                game_core::magic::highlight(id.as_str(), false);
             }
             self.net_regrant(id);
         }
@@ -489,13 +544,35 @@ impl Services {
         self.settings.borrow().publish_menu(&self.storage.borrow());
     }
 
+    /// What mod `id`'s row of its setting `key` says beside its help now, for its `<SettingRow>`
+    /// (`native.settings.state`): `{hint, locked, shown}` as JSON text ([`crate::settings::RowState`]; `shown` null
+    /// unless a lock shows a value of its own). `None` while the settings or the storage are in use (a call from
+    /// inside theirs).
+    #[must_use]
+    pub fn setting_state_json(&self, id: &str, key: &str) -> Option<String> {
+        let settings = self.settings.try_borrow().ok()?;
+        let storage = self.storage.try_borrow().ok()?;
+        let s = settings.row_state(&storage, id, key);
+        Some(serde_json::json!({ "hint": s.hint, "locked": s.locked, "shown": s.shown }).to_string())
+    }
+
     /// The Mods tab's value of a setting of a mod's page, made on the main thread: `false` when it is not one of its
-    /// values or not editable now (a save's only while a playthrough is open and its mod runs).
+    /// values or not editable now (a save's only while a playthrough is open and its mod runs; none while its row is
+    /// locked).
     pub fn menu_setting(&mut self, _main: &MainThread, id: &str, key: &str, json: Option<&str>) -> bool {
         let Some(m) = self.manifest(id) else { return false };
         let save = m.setting(key).is_some_and(|(_, s)| s.scope == Scope::Save);
         let editable = !save || (self.runs(&ModId::new(id)) && self.storage.get_mut().save_open());
         self.settings.get_mut().player_set(self.storage.get_mut(), id, &m, key, json, editable)
+    }
+
+    /// As [`Services::menu_setting`], for a value the player stored before the game started (a test's start
+    /// settings): kept whatever locks its row as the game starts.
+    pub fn start_setting(&mut self, _main: &MainThread, id: &str, key: &str, json: Option<&str>) -> bool {
+        let Some(m) = self.manifest(id) else { return false };
+        let save = m.setting(key).is_some_and(|(_, s)| s.scope == Scope::Save);
+        let editable = !save || (self.runs(&ModId::new(id)) && self.storage.get_mut().save_open());
+        self.settings.get_mut().player_kept(self.storage.get_mut(), id, &m, key, json, editable)
     }
 
     /// A live effect a service set up for a mod: its undo runs when the mod stops (newest first), unless the mod takes
@@ -507,12 +584,69 @@ impl Services {
         what: String,
         undo: impl FnOnce(&Services, &MainThread) + Send + 'static,
     ) -> LiveKey {
-        self.journal.borrow_mut().live(main, id, Live { what, undo: Box::new(undo) })
+        let key = self.live_key();
+        self.live_hold(main, id, key, what, undo);
+        key
     }
 
-    /// A live effect the mod took down itself: its entry ends, its undo dropped unrun.
-    pub(crate) fn live_end(&self, key: LiveKey) {
+    /// The key of the live effect a service sets up next: kept with its handle from the start, and held with
+    /// [`Services::live_hold`] once the handle is there.
+    pub(crate) fn live_key(&self) -> LiveKey {
+        self.journal.borrow_mut().live_key()
+    }
+
+    /// [`Services::live_add`] under a key of [`Services::live_key`].
+    pub(crate) fn live_hold(
+        &self,
+        main: &MainThread,
+        id: &ModId,
+        key: LiveKey,
+        what: String,
+        undo: impl FnOnce(&Services, &MainThread) + Send + 'static,
+    ) {
+        self.journal.borrow_mut().live_at(main, id, key, Live { what, undo: Box::new(undo) });
+    }
+
+    /// A live effect the mod took down itself: its entry ends, its undo dropped unrun. Takes what a service's give
+    /// handed back (`None`: nothing was held), and says whether there was one.
+    pub(crate) fn live_end(&self, key: impl Into<Option<LiveKey>>) -> bool {
+        let Some(key) = key.into() else { return false };
         drop(self.journal.borrow_mut().live_done(key));
+        true
+    }
+
+    /// A service's live handle taken down each way, for its tests: given back, its mod stopped, and given back then its
+    /// mod stopped. `make` sets one up for the mod, `give` gives it back, `held` counts the mod's in the service's
+    /// table. Once given back, nothing of it is left for the stop to undo.
+    #[cfg(test)]
+    pub(crate) fn live_handle_ends(
+        &mut self,
+        make: impl Fn(&Services, &mut crate::call::CallCx<'_>) -> crate::value::Handle,
+        give: impl Fn(&Services, &mut crate::call::CallCx<'_>, crate::value::Handle),
+        held: impl Fn(&Services, &ModId) -> usize,
+    ) {
+        use crate::call::CallCx;
+        let main = MainThread::for_tests();
+        let id = ModId::new("test/live");
+        let mut host = together::tests::Host::new();
+        let mut cx = CallCx::on_main(&main, &id, &mut host);
+        let h = make(&*self, &mut cx);
+        assert_eq!(held(&*self, &id), 1, "made");
+        give(&*self, &mut cx, h);
+        assert_eq!(held(&*self, &id), 0, "given back");
+        assert!(self.journal.get_mut().take_live(&id).is_empty(), "given back: nothing left to undo");
+        give(&*self, &mut cx, h);
+        assert_eq!(held(&*self, &id), 0, "given back twice");
+
+        make(&*self, &mut cx);
+        self.mod_stopped(&main, &id);
+        assert_eq!(held(&*self, &id), 0, "its mod stopped");
+
+        let h = make(&*self, &mut cx);
+        give(&*self, &mut cx, h);
+        self.mod_stopped(&main, &id);
+        assert_eq!(held(&*self, &id), 0, "given back, then its mod stopped");
+        assert!(self.journal.get_mut().take_live(&id).is_empty());
     }
 
     /// What a native mod is given each time it is called.
@@ -546,12 +680,6 @@ impl ModApi<'_> {
     /// `PermissionError` unless it holds `permission`.
     pub fn require(&self, permission: Permission) -> ApiResult<()> {
         if self.grants.holds(permission) { Ok(()) } else { Err(ApiError::permission(permission.name())) }
-    }
-
-    /// Whether it holds `permission` now.
-    #[must_use]
-    pub fn has_permission(&self, permission: Permission) -> bool {
-        self.grants.holds(permission)
     }
 
     /// A short message on screen (`ui.hud`): [`notices`]' bounds, `key` replacing the mod's notice of that key.
@@ -624,30 +752,12 @@ impl ModSettings<'_> {
         let s = &mut *self.services;
         s.settings.get_mut().published(s.storage.get_mut(), self.id.as_str(), key)
     }
-    /// Another system mod's setting, for a system mod (`"system/cheats"`, `"debug_tools"`): a row that only works
-    /// while another mod's switch is on reads it here.
-    pub fn get_of(&self, mod_id: &str, key: &str) -> ApiResult<SettingValue> {
-        self.check_other(mod_id)?;
-        self.services.settings.borrow().native_get(self.main, &self.services.storage.borrow(), mod_id, key)
-    }
-
     /// Another system mod's setting set, for a system mod (the cheats' Debug tools turn the developer area's Autosave
     /// off), as that mod's own change.
     pub fn set_of(&mut self, mod_id: &str, key: &str, value: &SettingValue) -> ApiResult<()> {
         self.check_other(mod_id)?;
         let s = &mut *self.services;
         s.settings.get_mut().native_set(self.main, s.storage.get_mut(), mod_id, key, value)
-    }
-
-    /// Another system mod's setting published, as [`Self::published`] (a system mod's only).
-    pub fn published_of<T: Publish + Send + Sync + 'static>(
-        &mut self,
-        mod_id: &str,
-        key: &str,
-    ) -> ApiResult<Arc<Published<T>>> {
-        self.check_other(mod_id)?;
-        let s = &mut *self.services;
-        s.settings.get_mut().published(s.storage.get_mut(), mod_id, key)
     }
 
     fn check_other(&self, mod_id: &str) -> ApiResult<()> {
@@ -734,6 +844,32 @@ mod tests {
     use crate::disk::MemDisk;
     use crate::manifest::{Reader, parse};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn a_live_effect_ends_once_given_back_or_undone() {
+        let main = MainThread::for_tests();
+        let mut s = Services::for_tests(Arc::new(MemDisk::new()));
+        let id = ModId::new("test/live");
+        let undone = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let undo = |n: &Arc<std::sync::atomic::AtomicUsize>| {
+            let n = Arc::clone(n);
+            move |_: &Services, _: &MainThread| {
+                n.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        assert!(!s.live_end(None::<LiveKey>), "nothing held");
+        let first = s.live_key();
+        let given = s.live_add(&main, &id, "given back".into(), undo(&undone));
+        s.live_hold(&main, &id, first, "held".into(), undo(&undone));
+        assert!(first < given, "a key is the effect's from before it is held");
+        assert!(s.live_end(Some(given)));
+        // (again: its entry is gone already)
+        s.live_end(given);
+        s.mod_stopped(&main, &id);
+        assert_eq!(undone.load(Ordering::Relaxed), 1, "only the one still held is undone");
+        s.mod_stopped(&main, &id);
+        assert_eq!(undone.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn a_flags_only_mods_write_is_kept_once_a_save_takes_it() {

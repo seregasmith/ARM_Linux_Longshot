@@ -12,6 +12,7 @@
 //! - `gyro`: the motion controls' gyroscope (2 one found, 1 the pad has none, 0 no controller).
 //! - `missing`: the row's chosen device is not connected (a device list's row).
 //! - `render.w`, `render.h`: the 3D's size the renderer draws at Render resolution value `value` (0 at Auto).
+//! - `drsMin.w`, `drsMin.h`: the same at Dynamic res. min.'s choice `value`.
 //! - the computed facts of [`COMPUTED`].
 
 use host_sys::settings_link::{LsCapabilities, LsRendererStatus, c_text};
@@ -40,6 +41,9 @@ pub const STATUS: &[&str] = &[
     "micTesting",
 ];
 
+/// Dynamic res. min.'s choices (33%, 42%, 50%, 58%, 67%, 75%) in twelfths of the output.
+pub const DRS_MIN_TWELFTHS: [u32; 6] = [4, 5, 6, 7, 8, 9];
+
 /// The computed facts: each a value worked out from others, with the names it reads (its row's dependencies).
 /// `"dlss5_*"` stands for every row of DLSS 5's preset, `"sim_turf_*"` for every row of the turf's, `"rt_*"` for every row of
 /// the Ray tracing preset's.
@@ -49,7 +53,8 @@ pub const COMPUTED: &[(&str, &[&str])] = &[
     ("fg.running", &["status.fgBits", "status.fgRunning", "frame_generation"]),
     // (RX_VK_DLSS_PRESET's letter, a string)
     ("dlss.envPresetLetter", &["status.dlssEnvPreset"]),
-    // (the Aspect ratio's listed shape against 16:9: 1 the monitor's own, 2 wider, 3 narrower, 4 16:9, 0 none)
+    // (the Aspect ratio's monitor's shape (value 1) against 16:9: 2 wider, 3 narrower, 4 16:9, 0 not known or the
+    // game's 16:9)
     ("aspect.compare", &["value"]),
     // (the Output resolution's listed size: 1 Custom, 2 the screen's own, 3 the reduced one, 4 larger than the
     // screen, 5 smaller, 0 none)
@@ -59,13 +64,31 @@ pub const COMPUTED: &[(&str, &[&str])] = &[
     // (why DLSS 5's preset waits: no Custom set kept; "" not)
     ("dlss5.noCustom", &["dlss5_*", "dlss5_custom"]),
     // (the turf's preset by its rows, sim_turf::CUSTOM for none)
-    ("simTurf.preset", &["sim_turf_*"]),
+    ("view.tier", &["quality_preset", "memory_budget", "view_distance_preset"]),
+    (
+        "view.custom",
+        &["lod_distance", "foliage_distance", "ground_detail_distance", "grass_distance", "shadow_distance"],
+    ),
+    ("simTurf.preset", &["sim_turf_*", "sim_turf_actor_preset"]),
+    (
+        "turf.density",
+        &["sim_turf_*", "sim_turf_actor_preset", "quality_preset", "memory_budget", "view_distance_preset"],
+    ),
+    (
+        "turf.distance",
+        &["sim_turf_*", "sim_turf_actor_preset", "quality_preset", "memory_budget", "view_distance_preset"],
+    ),
+    ("turf.fade", &["sim_turf_*", "sim_turf_actor_preset", "quality_preset", "memory_budget", "view_distance_preset"]),
     // (the Ray tracing preset by its rows, ray_tracing::CUSTOM for none)
     ("rayTracing.preset", &["rt_*"]),
     // (the 3D's width and height at Render resolution value `value` under the Upscaler now, at the picture shown:
     // the renderer's own size (LsRendererStatus.render_size), 0 at Auto or a value past the row)
     ("render.w", &["value", "status.renderSize"]),
     ("render.h", &["value", "status.renderSize"]),
+    // (the 3D's size at Dynamic res. min.'s choice `value`: its share (DRS_MIN_TWELFTHS) of the 100% size, as Dynamic
+    // resolution draws it under the Upscaler, not snapped to the fixed ladder)
+    ("drsMin.w", &["value", "status.renderSize", "dlss"]),
+    ("drsMin.h", &["value", "status.renderSize", "dlss"]),
     // (a text: the row's own line with why DLSS, FSR 4 and XeSS are not offered, each after it)
     ("upscalers.whyLine", &["value"]),
     // (Visual FPS target's Display Hz (N) choice text from capabilities refresh_mhz)
@@ -93,13 +116,16 @@ pub const COMPUTED: &[(&str, &[&str])] = &[
             "status.rowBits",
         ],
     ),
-    // (two-line cadence bar + live framegen UX hint for Frame generation multiplier)
+    // (two-line cadence bar + live framegen UX hint for Frame generation multiplier, after MFG Unlocker's line)
     (
         "framegen.multiplierHint",
         &[
             "value",
             "status.fgMaker",
+            "status.rowBits",
+            "status.fgUnavailable",
             "frame_generation",
+            "frame_generation_by",
             "frame_generation_multiplier",
             "frame_generation_target",
             "frame_rate_cap",
@@ -188,12 +214,10 @@ fn status_field(s: &LsRendererStatus, f: &str) -> Option<Val> {
     }
 }
 
-/// The Aspect ratio's shape `shape` (`"21:9"`, `own` the monitor's) against 16:9 ([`COMPUTED`]'s `aspect.compare`).
+/// The monitor's shape `shape` (`"21:9"`) against 16:9 ([`COMPUTED`]'s `aspect.compare`): 2 wider, 3 narrower, 4
+/// 16:9, 0 not known.
 #[must_use]
-pub fn aspect_compare(shape: &str, own: bool) -> i64 {
-    if own {
-        return 1;
-    }
+pub fn aspect_compare(shape: &str) -> i64 {
     let Some((w, h)) = shape.split_once(':') else { return 0 };
     let (Ok(w), Ok(h)) = (w.trim().parse::<f64>(), h.trim().parse::<f64>()) else { return 0 };
     if h <= 0.0 {
@@ -227,6 +251,12 @@ pub fn output_compare(z: &host_sys::settings_link::LsSize, native: Option<&host_
 }
 
 impl Ctx<'_> {
+    /// The window's monitor's shape, the Aspect ratio's value 1 (the capabilities' `aspects`, `output.rs`): `""` not
+    /// known.
+    fn monitor_shape(&self) -> String {
+        self.caps.and_then(|c| c.aspects().into_iter().find(|(_, own)| *own)).map(|(s, _)| s).unwrap_or_default()
+    }
+
     fn computed(&self, name: &str) -> Option<Val> {
         let get = |k: &str| (self.setting)(k);
         Some(match name {
@@ -241,12 +271,7 @@ impl Ctx<'_> {
             "dlss.envPresetLetter" => {
                 Val::Str(self.status.map(|s| char::from(s.dlss_env_preset).to_string()).unwrap_or_default())
             }
-            "aspect.compare" => {
-                let shape = self
-                    .caps
-                    .and_then(|c| usize::try_from(self.value - 2).ok().and_then(|i| c.aspects().get(i).cloned()));
-                Val::Int(shape.map_or(0, |(s, own)| aspect_compare(&s, own)))
-            }
+            "aspect.compare" => Val::Int(if self.value == 1 { aspect_compare(&self.monitor_shape()) } else { 0 }),
             "output.compare" => Val::Int(self.caps.map_or(0, |c| {
                 let sizes = c.sizes();
                 let native = sizes.iter().find(|z| z.native != 0);
@@ -257,13 +282,55 @@ impl Ctx<'_> {
                 let custom = (self.setting_text)(dlss5::CUSTOM).unwrap_or_default();
                 Val::Str(dlss5::no_custom(&dlss5::values(get), &custom).unwrap_or("").to_owned())
             }
-            "simTurf.preset" => Val::Int(sim_turf::preset_of(&sim_turf::values(get))),
+            "view.tier" => Val::Int(i64::try_from(super::view_distance::tier(get)).unwrap_or(1)),
+            "view.custom" => {
+                Val::Int(i64::from(super::view_distance::ROWS.iter().any(|&(k, a)| get(k).is_some_and(|v| v != a))))
+            }
+            "simTurf.preset" => Val::Int(if get(sim_turf::PRESET) == Some(sim_turf::AUTO) {
+                sim_turf::AUTO
+            } else {
+                sim_turf::preset_of(&sim_turf::values(get))
+            }),
+            "turf.density" | "turf.distance" | "turf.fade" => {
+                let v = if get(sim_turf::PRESET) == Some(sim_turf::AUTO) {
+                    sim_turf::recommended(super::view_distance::tier(get))
+                } else {
+                    sim_turf::values(get)
+                };
+                Val::Int(
+                    v[match name {
+                        "turf.density" => 0,
+                        "turf.distance" => 1,
+                        _ => 2,
+                    }],
+                )
+            }
             "rayTracing.preset" => Val::Int(ray_tracing::preset_of(&ray_tracing::values(get))),
             "render.w" | "render.h" => {
                 let axis = usize::from(name == "render.h");
-                let size =
-                    usize::try_from(self.value).ok().and_then(|v| self.status.and_then(|s| s.render_size.get(v)));
+                // (slot 0 is the picture's whole size, not Auto's: Auto has none)
+                let size = usize::try_from(self.value)
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .and_then(|v| self.status.and_then(|s| s.render_size.get(v)));
                 Val::Int(size.map_or(0, |z| i64::from(z[axis])))
+            }
+            "drsMin.w" | "drsMin.h" => {
+                // (Dynamic resolution's stops are not the fixed ladder's: the floor's own share of the picture's whole
+                // size (render_size's slot 0, not 100%'s, which DLSS, FSR 4 and XeSS snap to 92%), as gpu/vk/upscaler_rows.h share_size cuts it; Game's own goes no lower than 50%, DLSS skips 42%)
+                let Some(&k) = usize::try_from(self.value).ok().and_then(|v| DRS_MIN_TWELFTHS.get(v)) else {
+                    return Some(Val::Int(0));
+                };
+                let k = match get("dlss").unwrap_or(0) {
+                    0 => k.max(6),
+                    1 if k == 5 => 6,
+                    _ => k,
+                };
+                let full = self
+                    .status
+                    .and_then(|s| s.render_size.first())
+                    .map_or([0, 0], |z| [u32::from(z[0]), u32::from(z[1])]);
+                Val::Int(i64::from(if name == "drsMin.h" { full[1] * k / 12 } else { (full[0] * k).div_ceil(12) }))
             }
             _ => return None,
         })
@@ -323,9 +390,25 @@ impl Names for Ctx<'_> {
             "framegen.capHint" => self.framegen_hint(true, None),
             "framegen.multiplierHint" => {
                 let mult = multiplier_hint(self.value, self.status.is_some_and(|s| s.fg_maker == 3));
-                Some(match self.framegen_hint(false, Some(self.value)) {
+                let hint = match self.framegen_hint(false, Some(self.value)) {
                     Some(h) => join_hints(mult, h),
                     None => mult,
+                };
+                let bits = self.status.map_or(0, |s| s.row_bits);
+                // (DLSS FG as the run makes it: the row's choice, or RX_VK_DLSS_FG=1 choosing it for the run, the high
+                // bit of status.fgUnavailable)
+                let dlss = (self.setting)("frame_generation_by").unwrap_or(0) == 0
+                    || self.status.is_some_and(|s| s.fg_unavailable & 0x80 != 0);
+                // (the slider's top: its choiceTop, the most frames DLSS FG makes here, as settings_host.rs top_in; no
+                // line while DLSS FG reports none, with no capabilities yet or dlss_fg_most 0 (a non-temporal
+                // upscaler): the slider's own 8x then is not the mod's)
+                let top = self
+                    .caps
+                    .and_then(|c| super::decl::choice_top("dlssFgMost", i64::from(c.dlss_fg_most), c.refresh_mhz))
+                    .map(|t| t.min(8));
+                Some(match top.and_then(|top| mfg_unlocker_line(bits, dlss, top)) {
+                    Some(line) => join_hints(line, hint),
+                    None => hint,
                 })
             }
             _ => None,
@@ -405,6 +488,31 @@ fn clean_target_divisors(target: i64) -> Option<String> {
         .map(|k| (target / k).to_string())
         .collect();
     (!divs.is_empty()).then(|| divs.join(", "))
+}
+
+/// MFG Unlocker's line on the Frame gen. multiplier (a community mod, NVIDIA GPU only), while the renderer says it is
+/// loaded and makes this GPU's DLSS FG multipliers past NVIDIA's own (`row_bits`' `LS_ROW_MFG_UNLOCKER_FROM_*`: from 2x
+/// on an RTX 20 or 30, from 3x on an RTX 40) and DLSS FG makes the frames (`dlss`): those multipliers up to the slider's
+/// `top` (the most DLSS FG reports; the caller gives no line without one), none when it stops below them. A warning
+/// (`"! "`) the menu shows first, under the row's name (`"^"`: menu view.ts helpOf, for this row alone), not after its
+/// help.
+fn mfg_unlocker_line(row_bits: u32, dlss: bool, top: i64) -> Option<J> {
+    use host_sys::settings_link::{ROW_MFG_UNLOCKER_FROM_2X, ROW_MFG_UNLOCKER_FROM_3X};
+    let from = if row_bits & ROW_MFG_UNLOCKER_FROM_2X != 0 {
+        2
+    } else if row_bits & ROW_MFG_UNLOCKER_FROM_3X != 0 {
+        3
+    } else {
+        return None;
+    };
+    if !dlss || top < from {
+        return None;
+    }
+    Some(if top == from {
+        with("^! %dx EXPERIMENTAL - Enabled by MFG Unlocker", vec![json!(from)])
+    } else {
+        with("^! %dx-%dx EXPERIMENTAL - Enabled by MFG Unlocker", vec![json!(from), json!(top)])
+    })
 }
 
 /// Join two hint text values on separate paragraphs (`"%s\n\n%s"`).

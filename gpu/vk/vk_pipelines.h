@@ -29,6 +29,7 @@ struct NoteRef {
 std::vector<NoteRef> pipe_notes_refs(bool* whole = nullptr);
 std::unordered_set<uint64_t> program_cache_kept_keys();   // (vk_progcache.cpp: kept program keys, for load-at-create index)
 std::vector<uint64_t> program_cache_compute_keys();   // (vk_progcache.cpp: the kept compute programs, for the first start's warm)
+void program_cache_add_fallback_keys(std::vector<uint64_t>& keys);
 size_t program_cache_fallback_steps();   // (vk_progcache.cpp: the load at create's steps, for the first start's bar)
 std::string load_fallback_path();   // (longshot_load_start.txt beside the notes: load_default.h)
 std::string pipe_notes_file();   // (longshot_pipelines.bin's path)
@@ -49,6 +50,9 @@ bool pipeline_keep_ready(uint64_t key, VkPipeline pl);
 bool note_key_holds(const Program& p, const PipeNote& n);
 /// Remember a noted state whose cache probe the waiting draw can take on first use.
 void pipeline_defer(uint64_t key);
+/// The same for a key whose pipeline was made ahead and destroyed before any draw took it: counted as let go
+/// (kept_released), so its first draw makes it again from the caches as one pipelines_undrawn_tick_at let go
+void pipeline_let_go(uint64_t key);
 void program_layout(Program& p);   // (ensure_layout)
 /// The compute program variants this install's play dispatched before (longshot_compute_variants.bin): key, variant
 std::vector<std::pair<uint64_t, uint64_t>> compute_variants_learned();

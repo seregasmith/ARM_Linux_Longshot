@@ -2,11 +2,13 @@
 //!
 //! **Grass distance** (`grass_distance`: Game's, 2x, 3x, 4x). The game draws the short decorative blades (Kokiri
 //! Forest's tufts, the moss on its stones) from patches a compute program picks around Link, whose scene buffer's word
-//! 75 is the radius (22 m), or where that one doesn't run (Zora's Domain) from the game's GPU culling, which hands them out
-//! within the same word 75 (30 m there): both are scaled, or the fades moved past a radius left alone and whole patches
-//! popped in at its edge. Each blade then goes through a random cut by its distance in both programs that draw it,
-//! words 46 and 47 of their scene buffer giving a fade from 12 to 22 m. At n times the reach the radius is n times
-//! as large and both fades n times as far: [`PROGRAMS`], each word a `gfx.programs.scaleConstant` hook on the copy the
+//! 75 is the radius (22 m), or where that one doesn't run (Zora's Domain, Hyrule Field by its walls) from the game's
+//! GPU culling, which hands them out within the same word 75 (30 m in Zora's Domain, 22 m in Hyrule Field), or, on the
+//! 4 frames a sword swing starts, from that culling's variant in its place: all three are scaled, or the fades moved
+//! past a radius left alone and whole patches popped in at its edge (#4186: for a swing's first frames). Each blade
+//! then goes through a random cut by its distance in both programs that draw it, words 46 and 47 of their scene
+//! buffer giving a fade from 12 to 22 m. At n times the reach the radius is n times as large and both fades n times as
+//! far: [`PROGRAMS`], each word a `gfx.programs.scaleConstant` hook on the copy the
 //! GPU reads (never the game's memory), `reciprocal` on the fades' words, which hold a reciprocal. At Game's the mod
 //! holds no hook, so the renderer copies nothing.
 //!
@@ -38,11 +40,14 @@ pub struct ProgramWord {
 /// The scene buffer the words are in (`c3`).
 pub const BUFFER: u32 = 3;
 
-/// The short blades' words: the radius in the patch picker and in the game's GPU culling, and both drawing programs' two
-/// fades.
-pub const PROGRAMS: [ProgramWord; 6] = [
+/// The short blades' words: the radius in the patch picker, in the game's GPU culling and in that culling's variant,
+/// which runs in its place on the frames a sword swing starts (72de3bd84b077cc1, the same word 75 of the same scene
+/// buffer: unscaled, the blades past the game's reach flashed out for those frames, #4186), and both drawing programs'
+/// two fades.
+pub const PROGRAMS: [ProgramWord; 7] = [
     ProgramWord { program: "383a566958350efe", word: 75, reciprocal: false },
     ProgramWord { program: "b612216258832b9c", word: 75, reciprocal: false },
+    ProgramWord { program: "72de3bd84b077cc1", word: 75, reciprocal: false },
     ProgramWord { program: "43ec86f35fd937b9", word: 46, reciprocal: true },
     ProgramWord { program: "43ec86f35fd937b9", word: 47, reciprocal: true },
     ProgramWord { program: "8a8304edb7bdf4bf", word: 46, reciprocal: true },
@@ -67,6 +72,7 @@ pub fn hook_options(w: &ProgramWord, factor: f64) -> serde_json::Value {
 /// The mod: the Grass distance hooks (none at Game's).
 #[derive(Debug, Default)]
 pub struct Grass {
+    revision: usize,
     hooks: Vec<Handle>,
     reach: f64,
 }
@@ -78,7 +84,12 @@ fn int(cx: &mut ModCx<'_>, key: &str) -> i64 {
 impl Grass {
     /// The hooks made to follow the reach: released at Game's, made at the first other, their factor set after.
     fn follow_reach(&mut self, cx: &mut ModCx<'_>) {
-        let reach = reach(int(cx, GRASS_DISTANCE));
+        self.revision = api::settings::view_distance::revision();
+        let reach = reach(api::settings::view_distance::resolve(
+            3,
+            int(cx, GRASS_DISTANCE),
+            api::settings::view_distance::current(),
+        ));
         if reach == self.reach && (reach == 1.0 || !self.hooks.is_empty()) {
             return;
         }
@@ -115,6 +126,11 @@ impl Mod for Grass {
         Ok(())
     }
 
+    fn frame(&mut self, cx: &mut ModCx<'_>) {
+        if self.revision != api::settings::view_distance::revision() {
+            self.follow_reach(cx);
+        }
+    }
     fn setting_changed(&mut self, cx: &mut ModCx<'_>, key: &str) {
         if key == GRASS_DISTANCE {
             self.follow_reach(cx);

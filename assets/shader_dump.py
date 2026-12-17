@@ -104,7 +104,7 @@ def legacy_seed_hash(path):
 
 
 def turnip_log(path):
-    facts = re.compile(r"vk: policy: facts ([0-9a-f]+):([0-9a-f]+), driver id 18, version 0x([0-9a-f]+) "
+    facts = re.compile(r"vk: policy: facts ([0-9a-f]+):([0-9a-f]+)(?: \(arch [^)]*\))?, driver id 18, version 0x([0-9a-f]+) "
                        rf"\(Mesa ({MESA_VERSION})(.*?)\), type ")
     program = re.compile(r"vk: program cache .*?/(longshot_programs\.(?:zst\.)?bin):")
     details = {}

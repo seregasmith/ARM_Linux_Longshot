@@ -49,10 +49,15 @@ pub enum Kind {
     Compare,
     /// A place other mods' roots (and the mod's own) fill, by its name: its own children first, then theirs.
     Slot,
+    /// On a map root: its children over a spot of the map (a page's place, or a marker of a layer), moved there each
+    /// frame by the main thread's placing ([`crate::map`]).
+    MapAnchor,
+    /// On a map root: its children docked beside the pause map, not cut to it.
+    MapSide,
 }
 
 impl Kind {
-    const ALL: [(&'static str, Kind); 18] = [
+    const ALL: [(&'static str, Kind); 20] = [
         ("Box", Kind::Box),
         ("Text", Kind::Text),
         ("Image", Kind::Image),
@@ -71,6 +76,8 @@ impl Kind {
         ("World", Kind::World),
         ("Compare", Kind::Compare),
         ("Slot", Kind::Slot),
+        ("MapAnchor", Kind::MapAnchor),
+        ("MapSide", Kind::MapSide),
     ];
 
     /// By its name in a `create` op.
@@ -101,6 +108,8 @@ impl Kind {
                 | Kind::Tabs
                 | Kind::World
                 | Kind::Compare
+                | Kind::MapAnchor
+                | Kind::MapSide
         )
     }
 
@@ -115,21 +124,6 @@ impl Kind {
                 | Kind::Keybind
                 | Kind::TextInput
                 | Kind::Tabs
-                | Kind::Compare
-        )
-    }
-
-    /// It takes the input props (`disabled`, `help`, `focusKey`, `autoFocus`, `onFocus`, `onBlur`, `onReset`).
-    #[must_use]
-    pub fn is_input(self) -> bool {
-        matches!(
-            self,
-            Kind::Pressable
-                | Kind::Slider
-                | Kind::Choice
-                | Kind::Keybind
-                | Kind::TextInput
-                | Kind::List
                 | Kind::Compare
         )
     }
@@ -185,6 +179,8 @@ pub enum Surface {
         anchor: Option<u8>,
         /// Virtual px from the screen's edges (default 32).
         margin: u16,
+        /// Use regional placement and stacking. If false, the origin is the top left of the screen.
+        stack: bool,
     },
     /// A World root (its root a `World`): over its point of the world, as the main thread places it.
     World,
@@ -202,12 +198,25 @@ pub enum Surface {
     Settings,
     /// The mod's debug page, the whole screen.
     Debug,
+    /// Content of this mod's registered pause page.
+    Pause {
+        /// Hash of the page's id, compared only within this mod.
+        id: u64,
+    },
     /// The whole screen, over everything else: the engine's own screens alone (the start-up screen,
     /// `longshot-game` `screens`). No batch mounts it ("screen" is no surface a mod names): the engine sends its mount.
     Screen,
+    /// The menu frame's page and help cards. A dialog under the banner draws its own card instead.
+    MenuCards,
     /// The whole screen as `Screen`, but drawn by the host over the page it hosts (the Insert menu's prompts, which its
     /// page scrolls under): the engine's alone, as `Screen`.
     ScreenOverHost,
+    /// Over the game's map screens while one of `maps` ([`crate::map::maps`]) is up: laid out over the whole screen,
+    /// cut to the map, faded with it; its `MapAnchor`s over their spots, its `MapSide`s beside the pause map.
+    Map {
+        /// [`crate::map::maps`]: the pause map, the minimap, or both.
+        maps: u8,
+    },
 }
 
 impl Surface {
@@ -215,11 +224,12 @@ impl Surface {
     #[must_use]
     pub fn permission(self) -> &'static str {
         match self {
-            Surface::Hud { .. } | Surface::Slot { .. } => "ui.hud",
+            Surface::Hud { .. } | Surface::Slot { .. } | Surface::Map { .. } => "ui.hud",
             Surface::World => "gfx.world",
             Surface::Window { .. } => "ui.window",
             Surface::Settings | Surface::Debug => "ui.settings",
-            Surface::Screen | Surface::ScreenOverHost => "engine",
+            Surface::Pause { .. } => "ui.pausemenu",
+            Surface::Screen | Surface::MenuCards | Surface::ScreenOverHost => "engine",
         }
     }
 }
@@ -271,12 +281,7 @@ impl Dock {
     /// Its name in the wire format.
     #[must_use]
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Top => "top",
-            Self::Bottom => "bottom",
-            Self::Start => "start",
-            Self::End => "end",
-        }
+        DOCKS.iter().find(|(_, d)| *d == self).map_or("", |(n, _)| n)
     }
 }
 
@@ -304,15 +309,7 @@ impl Action {
     /// Its name in a batch and a test.
     #[must_use]
     pub fn name(self) -> &'static str {
-        match self {
-            Action::Confirm => "confirm",
-            Action::Back => "back",
-            Action::UpDown => "updown",
-            Action::LeftRight => "leftright",
-            Action::Tabs => "tabs",
-            Action::Key => "key",
-            Action::Compact => "compact",
-        }
+        ACTIONS.iter().find(|(_, a)| *a == self).map_or("", |(n, _)| n)
     }
 }
 
@@ -342,19 +339,7 @@ fn hints(v: &Value, what: &str) -> R<Arc<[Hint]>> {
         .enumerate()
         .map(|(i, x)| {
             let at = format!("{what}[{i}]");
-            let action = match word(
-                x.get("action").unwrap_or(&Value::Null),
-                &format!("{at}.action"),
-                &["confirm", "back", "updown", "leftright", "tabs", "key", "compact", "grab"],
-            )? {
-                "back" => Action::Back,
-                "updown" => Action::UpDown,
-                "leftright" => Action::LeftRight,
-                "tabs" => Action::Tabs,
-                "compact" => Action::Compact,
-                "key" | "grab" => Action::Key,
-                _ => Action::Confirm,
-            };
+            let action = pick(x.get("action").unwrap_or(&Value::Null), &format!("{at}.action"), &ACTIONS)?;
             let grab = x.get("action").and_then(Value::as_str) == Some("grab");
             let label = text(x.get("label").unwrap_or(&Value::Null), &format!("{at}.label"), 64)?;
             let key_name = match x.get("keyName") {
@@ -370,14 +355,18 @@ fn hints(v: &Value, what: &str) -> R<Arc<[Hint]>> {
         .collect()
 }
 
-/// What a node is of the Slider or the reorderable list it is in (`part`).
+/// What a node is of the Slider, Choice or reorderable list it is in (`part`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     /// The track the pointer drags along.
     Track,
+    /// A choice step button whose chevron points outwards in either layout direction.
+    Step,
+    /// The draggable knob on a slider.
+    Thumb,
     /// The value's share of the track.
     Fill,
-    /// The value's text.
+    /// The value text of a Slider or the centre target of a Choice.
     Value,
     /// An item's drag handle in a reorderable list (a Box with `onReorder`).
     Handle,
@@ -402,8 +391,12 @@ pub struct NodeProps {
     pub focus_key: Option<Arc<str>>,
     pub auto_focus: bool,
     /// A Box's `focusRow`: it is the row of the control inside it, the focus's highlight drawn on it in the keys' and
-    /// the pad's mode (a settings row: its label and its control), the pointer's hover still on the control alone.
+    /// the pad's mode (a settings row: its label and its control), no hover highlight with the pointer.
     pub focus_row: bool,
+    /// A Box's `focusEnter` (with `focusRow`): its controls are one stop of the focus (Up and Down go to the first and on
+    /// to the next row). Confirm enters it: the directions go between them alone then (but those that change a
+    /// Slider, a Compare, a Tabs or a List), Confirm is the control's, and Back leaves it.
+    pub focus_enter: bool,
     /// A Box's `reorderSplit` (with `onReorder`): its children before this index and those from it on are ordered
     /// apart, no item crossing between the two.
     pub reorder_split: Option<u32>,
@@ -411,17 +404,26 @@ pub struct NodeProps {
     pub epoch: u32,
     /// A Choice's `banner`: drawn as its icon (`name`) in the host's banner, at its action's place, a menu of its
     /// options (its value -1: none chosen); reached from the hosted page's top Tabs like a last tab.
+    /// On a hosted settings root Box, place the page under that action instead of in the usual card.
     pub banner: bool,
     /// `hints`: what the host's controller bar shows while the focus is in it (its nearest given wins).
     pub hints: Option<Arc<[Hint]>>,
     pub max_lines: Option<u32>,
     pub src: Option<Arc<str>>,
+    /// The prop that gave `src` (`src`, `item`, `map` or `mapIcon`): a null takes `src` off only when it is that one's.
+    pub src_from: Option<&'static str>,
+    /// An Icon's `mapIconFrame`: the map icon whose drawn box its `mapIcon` is cut to as well (in its `src`).
+    pub map_icon_frame: Option<Arc<str>>,
+    /// An Icon's `grey`: its `mapIcon` shown in grey (in its `src`).
+    pub map_icon_grey: bool,
     pub fit: Fit,
     pub icon: Option<u16>,
     /// An Image's or an Icon's pixels multiplied by this colour (none: as they are; an Icon's built-in shape: its ink).
     pub tint: Option<crate::style::Color>,
     /// A World's.
     pub world: WorldProps,
+    /// A MapAnchor's and a MapSide's.
+    pub map: MapProps,
     /// A Slot's name.
     pub slot: Option<Arc<str>>,
     /// A ModPage's: the mod whose settings page fills it (a Slot with `of`).
@@ -439,12 +441,18 @@ pub struct NodeProps {
     pub commit_on_release: bool,
     /// A Choice's options, a Tabs' titles.
     pub options: Arc<[Arc<str>]>,
+    /// A Keybind of the controller's (`pad`: true, or `"one"`).
     pub pad: bool,
+    /// A pad Keybind of one input (`pad: "one"`): its first input pressed is its value, named by its place on the
+    /// controller (`south`, `l`, never a face letter): a game control's input.
+    pub pad_one: bool,
     pub placeholder: Option<Arc<str>>,
     pub max_length: Option<u32>,
     pub multiline: bool,
     pub axis: Axis,
     pub follow_end: bool,
+    /// A List's (`clickSelectsFirst`): a click whose button went down on a row not selected only selects it (no press).
+    pub click_selects_first: bool,
     /// A Slider's unit, after its value.
     pub unit: Option<Arc<str>>,
     /// A Slider's value shown times this (`displayScale`), with as many decimals as it has (`0.1`: 40 shows as
@@ -460,6 +468,14 @@ pub struct NodeProps {
     pub width: Option<f32>,
     pub height: Option<f32>,
     pub resizable: bool,
+    /// A Window's `titleBar={false}`: no title bar (no title, close box or pop-out box), so the player does not drag
+    /// it; Back and its `closeOn` still close it.
+    pub no_title_bar: bool,
+    /// A Window's `popOut={true}`: its title bar has a pop-out box (left out, it stays in the game's picture).
+    pub pop_out: bool,
+    /// A Window's `popOutOnTop`: popped out, its system window is asked to stay above ordinary windows, as its mod's
+    /// author chose; else it is a window like any (the game's covers it when the game is in front).
+    pub pop_out_on_top: bool,
     pub dock: Option<Dock>,
     pub pass_input: bool,
     /// A Window's or a HUD root Box's `density`: everything in it at this scale (none: 1).
@@ -502,17 +518,22 @@ pub fn number(v: &Value, what: &str, lo: f64, hi: f64) -> R<f64> {
         .ok_or_else(|| format!("{what} is a number from {lo} to {hi}"))
 }
 
-/// The decimals a Slider's `scale` writes its value with: as many as it has (`0.1` one, `10` none), at most 4; `None`
-/// for one with more.
+/// The decimals a Slider's `displayScale` may have, at most: a setting's own 4, and 4 more for the Insert menu's whole
+/// numbers of a setting of fractional steps (api's `settings_host::per_unit`).
+pub const SCALE_DECIMALS: i32 = 8;
+
+/// The decimals a Slider's `scale` writes its value with: as many as it has (`0.1` one, `10` none), at most
+/// [`SCALE_DECIMALS`]; `None` for one with more.
 #[must_use]
 pub fn decimals(scale: f64) -> Option<usize> {
     if !(scale.is_finite() && scale > 0.0) {
         return None;
     }
-    (0..=4).find(|&d| {
-        let k = scale * [1.0, 10.0, 100.0, 1000.0, 10000.0][d];
-        (k - k.round()).abs() < 1e-9 * k.max(1.0)
-    })
+    let d = (0..=SCALE_DECIMALS).find(|&d| {
+        let k = scale * 10f64.powi(d);
+        k > 0.5 && (k - k.round()).abs() < 1e-9 * k
+    })?;
+    usize::try_from(d).ok()
 }
 
 fn boolean(v: &Value, what: &str) -> R<bool> {
@@ -528,20 +549,30 @@ pub fn text(v: &Value, what: &str, max: usize) -> R<Arc<str>> {
     }
 }
 
-fn texts(v: &Value, what: &str) -> R<Arc<[Arc<str>]>> {
-    let Some(a) = v.as_array().filter(|a| a.len() <= caps::OPTIONS) else {
-        return Err(format!("{what} is an array of at most {} texts", caps::OPTIONS));
+fn texts(v: &Value, what: &str, most: usize) -> R<Arc<[Arc<str>]>> {
+    let Some(a) = v.as_array().filter(|a| a.len() <= most) else {
+        return Err(format!("{what} is an array of at most {most} texts"));
     };
     a.iter().enumerate().map(|(i, x)| text(x, &format!("{what}[{i}]"), caps::OPTION_BYTES)).collect()
 }
 
-fn word<'a>(v: &'a Value, what: &str, words: &[&str]) -> R<&'a str> {
-    match v.as_str() {
-        Some(s) if words.contains(&s) => Ok(s),
-        _ => {
-            Err(format!("{what} is one of {}", words.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", ")))
-        }
-    }
+pub(crate) fn word<'a>(v: &'a Value, what: &str, words: &[&str]) -> R<&'a str> {
+    v.as_str().filter(|s| words.contains(s)).ok_or_else(|| one_of(what, words.iter().copied()))
+}
+
+/// The value of one of `words` (a word and its value each), by its word.
+pub(crate) fn pick<T: Copy>(v: &Value, what: &str, words: &[(&str, T)]) -> R<T> {
+    let found = v.as_str().and_then(|s| words.iter().find(|(w, _)| *w == s));
+    found.map(|(_, t)| *t).ok_or_else(|| one_of(what, words.iter().map(|(w, _)| *w)))
+}
+
+fn one_of<'a>(what: &str, words: impl Iterator<Item = &'a str>) -> String {
+    format!("{what} is one of {}", words.map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", "))
+}
+
+/// `read`'s value when `on` (a prop given, not null), else none.
+fn given<T>(on: bool, read: impl FnOnce() -> R<T>) -> R<Option<T>> {
+    if on { read().map(Some) } else { Ok(None) }
 }
 
 /// A style list: an id, or an array of them.
@@ -557,8 +588,38 @@ pub fn style_list(v: &Value) -> R<Arc<[u32]>> {
 /// The largest id.
 pub const MAX_ID: u32 = 0x7FFF_FFFF;
 
+/// The least and the most a Window's `width` and `height` take, virtual px (a size the player resizes it to is kept
+/// within them, so that the mod can write it back).
+pub const WINDOW_SIZE: [f32; 2] = [1.0, 8192.0];
+
 /// An Icon's `src` for the game's icon of an item: this, then the item's name (no path of a mod's file has a ':').
 pub const ITEM_PREFIX: &str = "item:";
+
+/// An Image's `src` for the game's map picture of an area (`<Image map>`): this, then the picture's name.
+pub const MAP_PREFIX: &str = "map:";
+
+/// An Icon's `src` for one of the game's map icons (`<Icon mapIcon>`): this, then the icon's name, then `/` and its
+/// `mapIconFrame`'s when it has one, then [`MAP_ICON_GREY`] when it is `grey`.
+pub const MAP_ICON_PREFIX: &str = "mapIcon:";
+
+/// The end of a map icon's `src` shown in grey (`<Icon mapIcon grey>`).
+pub const MAP_ICON_GREY: &str = "?grey";
+
+/// A map icon's `src`: [`MAP_ICON_PREFIX`], `icon`, `/` and `frame` when given, [`MAP_ICON_GREY`] when `grey`.
+fn map_icon_src(icon: &str, frame: Option<&str>, grey: bool) -> Arc<str> {
+    let grey = if grey { MAP_ICON_GREY } else { "" };
+    Arc::from(match frame {
+        Some(f) => format!("{MAP_ICON_PREFIX}{icon}/{f}{grey}"),
+        None => format!("{MAP_ICON_PREFIX}{icon}{grey}"),
+    })
+}
+
+/// The map icon's name a `src` shows (none: not a map icon's).
+fn map_icon_of(src: Option<&str>) -> Option<&str> {
+    let s = src?.strip_prefix(MAP_ICON_PREFIX)?;
+    let s = s.strip_suffix(MAP_ICON_GREY).unwrap_or(s);
+    Some(s.split_once('/').map_or(s, |(i, _)| i))
+}
 
 /// A slot's hash: its owner's mod id and its name (FNV-1a over both, a 0 between), what a slot's filler and the slot
 /// itself are matched by.
@@ -602,6 +663,30 @@ pub struct WorldProps {
     pub metres: f32,
 }
 
+/// A MapAnchor's spot (`mapPage`, `mapXz` or `mapPos`, `mapFloor`; or `mapLayer` and `mapMarker`), its `mapOffset`;
+/// a MapSide's `side` and `gap`. The main thread reads the spot each frame; the UI thread the rest.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MapProps {
+    /// The MapParam page its spot is on (`"Field"`, a dungeon's); none with `pos`: the page the point is on.
+    pub page: Option<Arc<str>>,
+    /// Its spot in the page's map space (`x`, `z`, metres on the game's map).
+    pub xz: Option<[f32; 2]>,
+    /// Its spot as a point of the world, metres: made the page's place by the main thread.
+    pub pos: Option<[f32; 3]>,
+    /// The floor it is on (none: every floor).
+    pub floor: Option<i32>,
+    /// A marker of one of its mod's own map layers it follows instead: the layer's name.
+    pub layer: Option<Arc<str>>,
+    /// That marker's id in the layer.
+    pub marker: Option<Arc<str>>,
+    /// Virtual px it is moved by from its spot (its box is centred on the spot).
+    pub offset: [f32; 2],
+    /// A MapSide's side of the map ([`crate::map::side`]).
+    pub side: u8,
+    /// A MapSide's room from the map's edge, virtual px (none: 24).
+    pub gap: Option<f32>,
+}
+
 impl Default for WorldProps {
     fn default() -> Self {
         Self { at: None, offset: [0.0; 3], max_distance: 30.0, fade: None, occlude: occlude::HIDE, metres: 0.0 }
@@ -629,10 +714,62 @@ fn vec3(v: &Value, what: &str) -> R<[f64; 3]> {
     Ok(out)
 }
 
+/// Two numbers from `lo` to `hi`: `[a, b]`.
+fn pair(v: &Value, what: &str, lo: f64, hi: f64) -> R<[f32; 2]> {
+    let bad = || format!("{what} is [x, y]: two numbers from {lo} to {hi}");
+    let a = v.as_array().filter(|a| a.len() == 2).ok_or_else(bad)?;
+    #[allow(clippy::cast_possible_truncation)]
+    let n = |x: &Value| number(x, what, lo, hi).map(|n| n as f32).map_err(|_| bad());
+    Ok([n(&a[0])?, n(&a[1])?])
+}
+
+/// A place in a map page's space: `[x, z]` or `{ x, z }`, metres on the game's map.
+fn xz(v: &Value, what: &str) -> R<[f32; 2]> {
+    if let Some(o) = v.as_object() {
+        let bad = || format!("{what} is [x, z] or {{ x, z }}, metres on the map");
+        #[allow(clippy::cast_possible_truncation)]
+        let n = |k: &str| o.get(k).ok_or_else(bad).and_then(|x| number(x, what, -1e7, 1e7)).map(|n| n as f32);
+        return Ok([n("x")?, n("z")?]);
+    }
+    pair(v, what, -1e7, 1e7)
+}
+
+/// The kinds that take the input props (`disabled`, `help`, `focusKey`, `autoFocus`, `onFocus`, `onBlur`, `onReset`).
+const INPUTS: &[Kind] =
+    &[Kind::Pressable, Kind::Slider, Kind::Choice, Kind::Keybind, Kind::TextInput, Kind::List, Kind::Compare];
+
+// (the props that are one of some words: each word and its value, in the order a refusal names them)
+const PARTS: [(&str, Part); 6] = [
+    ("track", Part::Track),
+    ("thumb", Part::Thumb),
+    ("fill", Part::Fill),
+    ("value", Part::Value),
+    ("step", Part::Step),
+    ("handle", Part::Handle),
+];
+const FITS: [(&str, Fit); 4] =
+    [("contain", Fit::Contain), ("cover", Fit::Cover), ("fill", Fit::Fill), ("none", Fit::None)];
+const OCCLUDES: [(&str, u8); 4] =
+    [("hide", occlude::HIDE), ("fade", occlude::FADE), ("none", occlude::NONE), ("depth", occlude::DEPTH)];
+const SIDES: [(&str, u8); 2] = [("right", crate::map::side::RIGHT), ("left", crate::map::side::LEFT)];
+const AXES: [(&str, Axis); 3] = [("block", Axis::Block), ("inline", Axis::Inline), ("both", Axis::Both)];
+const DOCKS: [(&str, Dock); 4] =
+    [("top", Dock::Top), ("bottom", Dock::Bottom), ("start", Dock::Start), ("end", Dock::End)];
+/// A ButtonPrompt's `action`s, then a hint's own `"grab"` (a `Key`).
+const ACTIONS: [(&str, Action); 8] = [
+    ("confirm", Action::Confirm),
+    ("back", Action::Back),
+    ("updown", Action::UpDown),
+    ("leftright", Action::LeftRight),
+    ("tabs", Action::Tabs),
+    ("key", Action::Key),
+    ("compact", Action::Compact),
+    ("grab", Action::Key),
+];
+
 /// Each `on*` prop's [`want`] bit and the kinds that take it (`None`: every kind).
 fn handler(k: &str) -> Option<(u32, Option<&'static [Kind]>)> {
     use Kind as K;
-    const INPUTS: &[Kind] = &[K::Pressable, K::Slider, K::Choice, K::Keybind, K::TextInput, K::List, K::Compare];
     Some(match k {
         "onLayout" => (want::LAYOUT, None),
         "onPress" => (want::PRESS, Some(&[K::Pressable, K::List])),
@@ -660,20 +797,45 @@ fn handler(k: &str) -> Option<(u32, Option<&'static [Kind]>)> {
 }
 
 impl NodeProps {
+    /// `src` as the prop `from` gives it: `None` (`from` taken off) takes `src` off only when it is `from`'s, since the
+    /// new prop of a switch (`src` to `map`, `item` to `mapIcon`, and back) may come before the old one's null.
+    fn set_src(&mut self, from: &'static str, s: Option<Arc<str>>) {
+        if s.is_some() || self.src_from == Some(from) {
+            self.src_from = s.is_some().then_some(from);
+            self.src = s;
+        }
+    }
+
+    /// The map icon's name `src` shows when its `mapIcon` gave it.
+    fn map_icon(&self) -> Option<&str> {
+        if self.src_from == Some("mapIcon") { map_icon_of(self.src.as_deref()) } else { None }
+    }
+
     /// `obj`'s props over these, for a node of `kind`: a prop set to null is taken off. `src` checks an Image's path
     /// (the caller's rule: a path of the mod's folder).
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     pub fn apply(&mut self, kind: Kind, obj: &Map<String, Value>, src: &dyn Fn(&str) -> R) -> R {
         use Kind as K;
+        // (what the pointer finds: the inputs, Tabs, Canvas, Scroll; the rest take no pointer)
+        const POINTED: &[Kind] = &[
+            K::Pressable,
+            K::Slider,
+            K::Choice,
+            K::Keybind,
+            K::TextInput,
+            K::List,
+            K::Compare,
+            K::Tabs,
+            K::Canvas,
+            K::Scroll,
+        ];
         for (k, v) in obj {
             let k = k.as_str();
             let off = v.is_null();
-            let only = |kinds: &[Kind]| -> R {
-                if kinds.contains(&kind) { Ok(()) } else { Err(format!("a {} takes no \"{k}\"", kind.name())) }
-            };
+            let not_taken = || format!("a {} takes no \"{k}\"", kind.name());
             if let Some((bit, kinds)) = handler(k) {
-                if let Some(kinds) = kinds {
-                    only(kinds)?;
+                if kinds.is_some_and(|kinds| !kinds.contains(&kind)) {
+                    return Err(not_taken());
                 }
                 if off || v == &Value::Bool(false) {
                     self.want &= !bit;
@@ -683,132 +845,48 @@ impl NodeProps {
                 }
                 continue;
             }
-            let input = || if kind.is_input() { Ok(()) } else { Err(format!("a {} takes no \"{k}\"", kind.name())) };
+            // (each prop below: the kinds that take it, then its value read and checked when given, not null)
+            let on = |kinds: &[Kind]| -> R<bool> { if kinds.contains(&kind) { Ok(!off) } else { Err(not_taken()) } };
+            let flag = |kinds: &[Kind]| -> R<bool> { Ok(on(kinds)? && boolean(v, k)?) };
+            let text_of = |kinds: &[Kind], max: usize| -> R<Option<Arc<str>>> { given(on(kinds)?, || text(v, k, max)) };
+            let int_of =
+                |kinds: &[Kind], lo: u32, hi: u32| -> R<Option<u32>> { given(on(kinds)?, || int(v, k, lo, hi)) };
+            let number_of =
+                |kinds: &[Kind], lo: f64, hi: f64| -> R<Option<f64>> { given(on(kinds)?, || number(v, k, lo, hi)) };
+            let f32_of = |kinds: &[Kind], lo: f64, hi: f64| -> R<Option<f32>> {
+                Ok(number_of(kinds, lo, hi)?.map(|n| n as f32))
+            };
+            let check = |s: Arc<str>| -> R<Arc<str>> { src(&s).map(|()| s).map_err(|e| format!("{k}: {e}")) };
+            // (a path of the mod's folder, or the game's picture of a name after its prefix)
+            let source = |kinds: &[Kind], prefix: &str, max: usize| -> R<Option<Arc<str>>> {
+                let s = text_of(kinds, max)?;
+                s.map(|s| check(if prefix.is_empty() { s } else { Arc::from(format!("{prefix}{s}")) })).transpose()
+            };
             match k {
-                "style" => self.style = if off { None } else { Some(style_list(v)?) },
-                "disabled" => {
-                    input()?;
-                    self.disabled = !off && boolean(v, k)?;
-                }
-                "help" => {
-                    input()?;
-                    self.help = if off { None } else { Some(text(v, k, 1024)?) };
-                }
-                "label" => {
-                    input()?;
-                    self.label = if off { None } else { Some(text(v, k, 256)?) };
-                }
-                "focusKey" => {
-                    input()?;
-                    self.focus_key = if off { None } else { Some(text(v, k, 128)?) };
-                }
-                "autoFocus" => {
-                    input()?;
-                    self.auto_focus = !off && boolean(v, k)?;
-                }
-                "hints" => {
-                    self.hints = if off { None } else { Some(hints(v, k)?) };
-                }
-                "banner" => {
-                    only(&[K::Choice])?;
-                    self.banner = !off && boolean(v, k)?;
-                }
-                "density" => {
-                    only(&[K::Window, K::Box])?;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let n = if off { None } else { Some(number(v, k, 0.5, 1.0)? as f32) };
-                    self.density = n;
-                }
-                "page" => {
-                    only(&[K::Box, K::Scroll])?;
-                    self.page = if off { None } else { Some(text(v, k, 128)?) };
-                }
-                "cursor" => {
-                    // (what the pointer finds: the inputs, Tabs, Canvas, Scroll; the rest take no pointer)
-                    only(&[
-                        K::Pressable,
-                        K::Slider,
-                        K::Choice,
-                        K::Keybind,
-                        K::TextInput,
-                        K::List,
-                        K::Compare,
-                        K::Tabs,
-                        K::Canvas,
-                        K::Scroll,
-                    ])?;
-                    self.cursor = if off {
-                        None
-                    } else {
-                        let names = crate::input::cursor::NAMES;
-                        let w = word(v, k, &names.map(|(n, _)| n))?;
-                        names.iter().find(|(n, _)| *n == w).map(|(_, c)| *c)
-                    };
-                }
-                "part" => {
-                    only(&[K::Box, K::Text])?;
-                    self.part = if off {
-                        None
-                    } else {
-                        Some(match word(v, k, &["track", "fill", "value", "handle"])? {
-                            "track" => Part::Track,
-                            "fill" => Part::Fill,
-                            "handle" => Part::Handle,
-                            _ => Part::Value,
-                        })
-                    };
-                }
-                "inert" => {
-                    only(&[K::Box])?;
-                    self.inert = !off && boolean(v, k)?;
-                }
-                "builtinTheme" => {
-                    only(&[K::Box])?;
-                    self.builtin_theme = !off && boolean(v, k)?;
-                }
-                "focusRow" => {
-                    // (a Pressable that is its own row: no edge under the pointer)
-                    only(&[K::Box, K::Pressable])?;
-                    self.focus_row = !off && boolean(v, k)?;
-                }
-                "selected" => {
-                    only(&[K::Pressable, K::List, K::Tabs, K::Scroll])?;
-                    if kind == K::Pressable {
-                        self.selected = !off && boolean(v, k)?;
-                    } else {
-                        self.selected_index = if off { None } else { Some(int(v, k, 0, caps::LIST_ITEMS)?) };
-                    }
-                }
-                "maxLines" => {
-                    only(&[K::Text])?;
-                    self.max_lines = if off { None } else { Some(int(v, k, 1, 1000)?) };
-                }
-                "src" => {
-                    only(&[K::Image])?;
-                    self.src = if off {
-                        None
-                    } else {
-                        let s = text(v, k, 256)?;
-                        src(&s).map_err(|e| format!("src: {e}"))?;
-                        Some(s)
-                    };
-                }
-                "fit" => {
-                    only(&[K::Image])?;
-                    self.fit = if off {
-                        Fit::Contain
-                    } else {
-                        match word(v, k, &["contain", "cover", "fill", "none"])? {
-                            "cover" => Fit::Cover,
-                            "fill" => Fit::Fill,
-                            "none" => Fit::None,
-                            _ => Fit::Contain,
-                        }
-                    };
-                }
+                "style" => self.style = given(!off, || style_list(v))?,
+                "disabled" => self.disabled = flag(INPUTS)?,
+                "help" => self.help = text_of(INPUTS, 1024)?,
+                "label" => self.label = text_of(INPUTS, 256)?,
+                "focusKey" => self.focus_key = text_of(INPUTS, 128)?,
+                "autoFocus" => self.auto_focus = flag(INPUTS)?,
+                "hints" => self.hints = given(!off, || hints(v, k))?,
+                "banner" => self.banner = flag(&[K::Choice, K::Box])?,
+                "density" => self.density = f32_of(&[K::Window, K::Box], 0.5, 1.5)?,
+                "page" => self.page = text_of(&[K::Box, K::Scroll], 128)?,
+                "cursor" => self.cursor = given(on(POINTED)?, || pick(v, k, &crate::input::cursor::NAMES))?,
+                "part" => self.part = given(on(&[K::Box, K::Text])?, || pick(v, k, &PARTS))?,
+                "inert" => self.inert = flag(&[K::Box])?,
+                "builtinTheme" => self.builtin_theme = flag(&[K::Box])?,
+                // (a Pressable that is its own row: no edge under the pointer)
+                "focusRow" => self.focus_row = flag(&[K::Box, K::Pressable])?,
+                "focusEnter" => self.focus_enter = flag(&[K::Box])?,
+                "selected" if kind == K::Pressable => self.selected = flag(&[K::Pressable])?,
+                "selected" => self.selected_index = int_of(&[K::List, K::Tabs, K::Scroll], 0, caps::LIST_ITEMS)?,
+                "maxLines" => self.max_lines = int_of(&[K::Text], 1, 1000)?,
+                "src" => self.set_src("src", source(&[K::Image], "", 256)?),
+                "fit" => self.fit = given(on(&[K::Image])?, || pick(v, k, &FITS))?.unwrap_or_default(),
                 "at" => {
-                    only(&[K::World])?;
-                    self.world.at = if off {
+                    self.world.at = if !on(&[K::World])? {
                         None
                     } else if let Some(a) = v.get("actor") {
                         let id = a.get("id").map_or(Err("at's actor is { id, generation }".to_string()), |x| {
@@ -824,101 +902,87 @@ impl NodeProps {
                     };
                 }
                 "offset" => {
-                    only(&[K::World])?;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let o = if off { [0.0; 3] } else { vec3(v, "offset")?.map(|x| x as f32) };
-                    self.world.offset = o;
+                    self.world.offset =
+                        given(on(&[K::World])?, || vec3(v, k))?.map_or([0.0; 3], |o| o.map(|x| x as f32))
                 }
-                "maxDistance" => {
-                    only(&[K::World])?;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let d = if off { 30.0 } else { number(v, k, 0.0, 1000.0)? as f32 };
-                    self.world.max_distance = d;
-                }
-                "fade" => {
-                    only(&[K::World])?;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let f = if off { None } else { Some(number(v, k, 0.0, 1000.0)? as f32) };
-                    self.world.fade = f;
-                }
+                "maxDistance" => self.world.max_distance = f32_of(&[K::World], 0.0, 1000.0)?.unwrap_or(30.0),
+                "fade" => self.world.fade = f32_of(&[K::World], 0.0, 1000.0)?,
                 "occlude" => {
-                    only(&[K::World])?;
+                    on(&[K::World])?;
                     self.world.occlude = match v {
                         Value::Null | Value::Bool(true) => occlude::HIDE,
                         Value::Bool(false) => occlude::NONE,
-                        _ => match word(v, k, &["hide", "fade", "none", "depth"])? {
-                            "fade" => occlude::FADE,
-                            "none" => occlude::NONE,
-                            "depth" => occlude::DEPTH,
-                            _ => occlude::HIDE,
-                        },
+                        _ => pick(v, k, &OCCLUDES)?,
                     };
                 }
-                "metres" => {
-                    only(&[K::World])?;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let m = if off { 0.0 } else { number(v, k, 0.05, 100.0)? as f32 };
-                    self.world.metres = m;
+                "metres" => self.world.metres = f32_of(&[K::World], 0.05, 100.0)?.unwrap_or(0.0),
+                "mapPage" => self.map.page = text_of(&[K::MapAnchor], 64)?,
+                "mapXz" => self.map.xz = given(on(&[K::MapAnchor])?, || xz(v, k))?,
+                "mapPos" => self.map.pos = given(on(&[K::MapAnchor])?, || vec3(v, k))?.map(|p| p.map(|x| x as f32)),
+                "mapFloor" => {
+                    let f = number_of(&[K::MapAnchor], -64.0, 64.0)?;
+                    if f.is_some_and(|f| f.fract() != 0.0) {
+                        return Err(format!("{k} is a whole number from -64 to 64"));
+                    }
+                    self.map.floor = f.map(|f| f as i32);
                 }
-                "name" if kind == K::Slot => {
-                    self.slot = if off { None } else { Some(text(v, k, 64)?) };
+                "mapLayer" => self.map.layer = text_of(&[K::MapAnchor], 64)?,
+                "mapMarker" => self.map.marker = text_of(&[K::MapAnchor], 128)?,
+                "mapOffset" => {
+                    self.map.offset = given(on(&[K::MapAnchor])?, || pair(v, k, -4096.0, 4096.0))?.unwrap_or_default();
                 }
-                "reorderSplit" => {
-                    only(&[K::Box])?;
-                    self.reorder_split = if off { None } else { Some(int(v, k, 0, u32::MAX)?) };
+                "side" => {
+                    self.map.side = given(on(&[K::MapSide])?, || pick(v, k, &SIDES))?.unwrap_or(crate::map::side::RIGHT)
                 }
-                "epoch" => {
-                    only(&[K::Slot])?;
-                    self.epoch = if off { 0 } else { int(v, k, 0, u32::MAX)? };
+                "gap" => self.map.gap = f32_of(&[K::MapSide], 0.0, 512.0)?,
+                "name" if kind == K::Slot => self.slot = text_of(&[K::Slot], 64)?,
+                "reorderSplit" => self.reorder_split = int_of(&[K::Box], 0, u32::MAX)?,
+                "epoch" => self.epoch = int_of(&[K::Slot], 0, u32::MAX)?.unwrap_or(0),
+                "of" => self.slot_of = text_of(&[K::Slot], 128)?,
+                // (the game's own icon of an item, an image the main thread reads: its src is "item:" and the name)
+                "item" => self.set_src("item", source(&[K::Icon], ITEM_PREFIX, 63)?),
+                // (the game's map picture of an area, read as an item's icon is: its src is "map:" and the name)
+                "map" => self.set_src("map", source(&[K::Image], MAP_PREFIX, 63)?),
+                "mapIcon" => {
+                    // (one of the game's map icons, read as an item's icon is: its src is "mapIcon:" and the name,
+                    // then "/" and its mapIconFrame's when it has one)
+                    let icon = text_of(&[K::Icon], 63)?;
+                    let s = icon.map(|i| check(map_icon_src(&i, self.map_icon_frame.as_deref(), self.map_icon_grey)));
+                    self.set_src("mapIcon", s.transpose()?);
                 }
-                "of" => {
-                    only(&[K::Slot])?;
-                    self.slot_of = if off { None } else { Some(text(v, k, 128)?) };
+                "mapIconFrame" => {
+                    // (kept, and put in the src of the mapIcon given before or after it, in this batch or a later one)
+                    let frame = text_of(&[K::Icon], 63)?;
+                    if let Some(icon) = self.map_icon() {
+                        self.src = Some(check(map_icon_src(icon, frame.as_deref(), self.map_icon_grey))?);
+                    }
+                    self.map_icon_frame = frame;
                 }
-                "item" => {
-                    // (the game's own icon of an item, an image the main thread reads: its src is "item:" and the name)
-                    only(&[K::Icon])?;
-                    self.src = if off {
-                        None
-                    } else {
-                        let s: Arc<str> = Arc::from(format!("{ITEM_PREFIX}{}", text(v, k, 63)?));
-                        src(&s).map_err(|e| format!("item: {e}"))?;
-                        Some(s)
-                    };
+                "grey" => {
+                    // (kept as mapIconFrame is: the mapIcon's src then ends "?grey", an image of its own)
+                    let grey = flag(&[K::Icon])?;
+                    if let Some(icon) = self.map_icon() {
+                        self.src = Some(check(map_icon_src(icon, self.map_icon_frame.as_deref(), grey))?);
+                    }
+                    self.map_icon_grey = grey;
                 }
                 "tint" => {
-                    only(&[K::Image, K::Icon])?;
-                    self.tint = if off {
-                        None
-                    } else {
-                        let t = v.as_str().ok_or("tint is a colour: \"#rrggbb\", \"#rrggbbaa\" or a token")?;
-                        Some(crate::style::parse_color(t)?)
-                    };
+                    self.tint = given(on(&[K::Image, K::Icon])?, || {
+                        crate::style::parse_color(
+                            v.as_str().ok_or("tint is a colour: \"#rrggbb\", \"#rrggbbaa\" or a token")?,
+                        )
+                    })?;
                 }
                 "name" => {
-                    only(&[K::Icon, K::Choice])?;
-                    self.icon = if off {
-                        None
-                    } else {
+                    self.icon = given(on(&[K::Icon, K::Choice])?, || {
                         let n = v.as_str().unwrap_or("");
                         let i = crate::icons::icon(n).ok_or_else(|| format!("\"{n}\" is no built-in icon"))?;
-                        Some(u16::try_from(i).unwrap_or(0))
-                    };
+                        Ok(u16::try_from(i).unwrap_or(0))
+                    })?;
                 }
-                "count" => {
-                    only(&[K::List])?;
-                    self.count = if off { 0 } else { int(v, k, 0, caps::LIST_ITEMS)? };
-                }
-                "itemSize" => {
-                    only(&[K::List])?;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let n = if off { 0.0 } else { number(v, k, 1.0, 4096.0)? as f32 };
-                    self.item_size = n;
-                }
-                "first" => {
-                    only(&[K::List])?;
-                    self.first = if off { 0 } else { int(v, k, 0, caps::LIST_ITEMS)? };
-                }
+                "count" => self.count = int_of(&[K::List], 0, caps::LIST_ITEMS)?.unwrap_or(0),
+                "itemSize" => self.item_size = f32_of(&[K::List], 1.0, 4096.0)?.unwrap_or(0.0),
+                "first" => self.first = int_of(&[K::List], 0, caps::LIST_ITEMS)?.unwrap_or(0),
                 "value" => match kind {
                     K::Slider => self.value = if off { 0.0 } else { number(v, k, -1e12, 1e12)? },
                     K::Compare => self.value = if off { 0.5 } else { number(v, k, 0.0, 1.0)? },
@@ -932,157 +996,74 @@ impl NodeProps {
                             f64::from(int(v, k, 0, 63)?)
                         };
                     }
-                    K::Keybind => self.text = if off { None } else { Some(text(v, k, 64)?) },
-                    K::TextInput => self.text = if off { None } else { Some(text(v, k, caps::TEXT_BYTES)?) },
-                    _ => return Err(format!("a {} takes no \"value\"", kind.name())),
+                    K::Keybind => self.text = text_of(&[K::Keybind], 64)?,
+                    K::TextInput => self.text = text_of(&[K::TextInput], caps::TEXT_BYTES)?,
+                    _ => return Err(not_taken()),
                 },
-                "min" | "max" | "step" => {
-                    only(&[K::Slider])?;
-                    let n = if off { 0.0 } else { number(v, k, -1e12, 1e12)? };
-                    match k {
-                        "min" => self.min = n,
-                        "max" => self.max = n,
-                        _ => self.step = n.max(0.0),
-                    }
+                "min" => self.min = number_of(&[K::Slider], -1e12, 1e12)?.unwrap_or(0.0),
+                "max" => self.max = number_of(&[K::Slider], -1e12, 1e12)?.unwrap_or(0.0),
+                "step" => self.step = number_of(&[K::Slider], -1e12, 1e12)?.unwrap_or(0.0).max(0.0),
+                "commitOnRelease" => self.commit_on_release = flag(&[K::Slider])?,
+                "options" => {
+                    self.options =
+                        given(on(&[K::Choice, K::Slider])?, || texts(v, k, caps::OPTIONS))?.unwrap_or_default()
                 }
-                "commitOnRelease" => {
-                    only(&[K::Slider])?;
-                    self.commit_on_release = !off && boolean(v, k)?;
-                }
-                "options" | "titles" => {
-                    only(if k == "options" { &[K::Choice, K::Slider] } else { &[K::Tabs] })?;
-                    self.options = if off { Arc::from([]) } else { texts(v, k)? };
-                }
+                "titles" => self.options = given(on(&[K::Tabs])?, || texts(v, k, caps::TITLES))?.unwrap_or_default(),
                 "pad" => {
-                    only(&[K::Keybind])?;
-                    self.pad = !off && boolean(v, k)?;
+                    let on = on(&[K::Keybind])?;
+                    self.pad_one = on && v.as_str() == Some("one");
+                    self.pad =
+                        self.pad_one || (on && boolean(v, k).map_err(|_| format!("{k} is true, false or \"one\""))?);
                 }
-                "placeholder" => {
-                    only(&[K::TextInput])?;
-                    self.placeholder = if off { None } else { Some(text(v, k, 1024)?) };
-                }
-                "maxLength" => {
-                    only(&[K::TextInput])?;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let most = caps::TEXT_BYTES as u32;
-                    self.max_length = if off { None } else { Some(int(v, k, 1, most)?) };
-                }
-                "multiline" => {
-                    only(&[K::TextInput])?;
-                    self.multiline = !off && boolean(v, k)?;
-                }
-                "axis" => {
-                    only(&[K::Scroll])?;
-                    self.axis = if off {
-                        Axis::Block
-                    } else {
-                        match word(v, k, &["block", "inline", "both"])? {
-                            "inline" => Axis::Inline,
-                            "both" => Axis::Both,
-                            _ => Axis::Block,
-                        }
-                    };
-                }
-                "unit" => {
-                    only(&[K::Slider])?;
-                    self.unit = if off { None } else { Some(text(v, k, 32)?) };
-                }
+                "placeholder" => self.placeholder = text_of(&[K::TextInput], 1024)?,
+                "maxLength" => self.max_length = int_of(&[K::TextInput], 1, caps::TEXT_BYTES as u32)?,
+                "multiline" => self.multiline = flag(&[K::TextInput])?,
+                "axis" => self.axis = given(on(&[K::Scroll])?, || pick(v, k, &AXES))?.unwrap_or_default(),
+                "unit" => self.unit = text_of(&[K::Slider], 32)?,
                 "displayScale" => {
-                    only(&[K::Slider])?;
-                    self.scale = if off {
-                        None
-                    } else {
-                        let n = number(v, k, 1e-4, 1e6)?;
-                        if decimals(n).is_none() {
-                            return Err(format!("{k}: a number with at most 4 decimals"));
-                        }
-                        Some(n)
-                    };
+                    let n = number_of(&[K::Slider], 1e-8, 1e6)?;
+                    if n.is_some_and(|n| decimals(n).is_none()) {
+                        return Err(format!("{k}: a number with at most {SCALE_DECIMALS} decimals"));
+                    }
+                    self.scale = n;
                 }
-                "fullscreen" => {
-                    only(&[K::Window])?;
-                    self.fullscreen = !off && boolean(v, k)?;
-                }
-                "follow" => {
-                    only(&[K::Scroll, K::List])?;
-                    self.follow_end = !off && word(v, k, &["none", "end"])? == "end";
-                }
+                "fullscreen" => self.fullscreen = flag(&[K::Window])?,
+                "follow" => self.follow_end = on(&[K::Scroll, K::List])? && word(v, k, &["none", "end"])? == "end",
+                "clickSelectsFirst" => self.click_selects_first = flag(&[K::List])?,
                 "action" => {
-                    only(&[K::ButtonPrompt])?;
-                    self.action = if off {
-                        Action::Confirm
-                    } else {
-                        match word(v, k, &["confirm", "back", "updown", "leftright", "tabs", "key", "compact"])? {
-                            "back" => Action::Back,
-                            "updown" => Action::UpDown,
-                            "leftright" => Action::LeftRight,
-                            "tabs" => Action::Tabs,
-                            "compact" => Action::Compact,
-                            "key" => Action::Key,
-                            _ => Action::Confirm,
-                        }
-                    };
+                    self.action = given(on(&[K::ButtonPrompt])?, || pick(v, k, &ACTIONS[..7]))?.unwrap_or_default()
                 }
-                "keyName" => {
-                    only(&[K::ButtonPrompt])?;
-                    self.key_name = if off { None } else { Some(text(v, k, 32)?) };
-                }
-                "title" => {
-                    only(&[K::Window])?;
-                    self.title = if off { None } else { Some(text(v, k, 256)?) };
-                }
-                "x" | "y" | "width" | "height" => {
-                    only(&[K::Window])?;
-                    let lo = if matches!(k, "x" | "y") { 0.0 } else { 1.0 };
-                    #[allow(clippy::cast_possible_truncation)]
-                    let n = if off { None } else { Some(number(v, k, lo, 8192.0)? as f32) };
-                    match k {
-                        "x" => self.x = n,
-                        "y" => self.y = n,
-                        "width" => self.width = n,
-                        _ => self.height = n,
-                    }
-                }
-                "resizable" | "passInput" => {
-                    only(&[K::Window])?;
-                    let b = !off && boolean(v, k)?;
-                    if k == "resizable" {
-                        self.resizable = b;
-                    } else {
-                        self.pass_input = b;
-                    }
-                }
-                "closeOn" => {
-                    only(&[K::Window])?;
-                    self.close_on = if off { None } else { Some(text(v, k, 64)?) };
-                }
-                "dock" => {
-                    only(&[K::Window])?;
-                    self.dock = if off {
-                        None
-                    } else {
-                        Some(match word(v, k, &["top", "bottom", "start", "end"])? {
-                            "top" => Dock::Top,
-                            "bottom" => Dock::Bottom,
-                            "start" => Dock::Start,
-                            _ => Dock::End,
-                        })
-                    };
-                }
-                _ => return Err(format!("a {} takes no \"{k}\"", kind.name())),
+                "keyName" => self.key_name = text_of(&[K::ButtonPrompt], 32)?,
+                "title" => self.title = text_of(&[K::Window], 256)?,
+                "x" => self.x = f32_of(&[K::Window], 0.0, 8192.0)?,
+                "y" => self.y = f32_of(&[K::Window], 0.0, 8192.0)?,
+                "width" => self.width = f32_of(&[K::Window], WINDOW_SIZE[0].into(), WINDOW_SIZE[1].into())?,
+                "height" => self.height = f32_of(&[K::Window], WINDOW_SIZE[0].into(), WINDOW_SIZE[1].into())?,
+                "resizable" => self.resizable = flag(&[K::Window])?,
+                "passInput" => self.pass_input = flag(&[K::Window])?,
+                "popOutOnTop" => self.pop_out_on_top = flag(&[K::Window])?,
+                // (on unless given false: a window has its title bar by default)
+                "titleBar" => self.no_title_bar = on(&[K::Window])? && !boolean(v, k)?,
+                // (off unless given true: a window pops out only when its mod opts in)
+                "popOut" => self.pop_out = flag(&[K::Window])?,
+                "closeOn" => self.close_on = text_of(&[K::Window], 64)?,
+                "dock" => self.dock = given(on(&[K::Window])?, || pick(v, k, &DOCKS))?,
+                _ => return Err(not_taken()),
             }
         }
         if kind == Kind::Slider && self.max < self.min {
             return Err("a Slider's max is at least its min".into());
         }
-        self.bytes = self.weigh();
+        self.bytes = self.weigh(kind);
         if self.bytes > caps::PROPS_BYTES {
             return Err(format!("its props are more than {} bytes", caps::PROPS_BYTES));
         }
         Ok(())
     }
 
-    fn weigh(&self) -> usize {
+    /// Its props' bytes as [`caps::PROPS_BYTES`] counts them: a Tabs' titles among them, a Choice's or a Slider's
+    /// options not (theirs is [`caps::OPTIONS`], each at most [`caps::OPTION_BYTES`]).
+    fn weigh(&self, kind: Kind) -> usize {
         let s = |o: &Option<Arc<str>>| o.as_ref().map_or(0, |s| s.len() + 16);
         s(&self.help)
             + s(&self.focus_key)
@@ -1093,7 +1074,7 @@ impl NodeProps {
             + s(&self.key_name)
             + s(&self.title)
             + s(&self.close_on)
-            + self.options.iter().map(|o| o.len() + 16).sum::<usize>()
+            + if kind == Kind::Tabs { self.options.iter().map(|o| o.len() + 16).sum::<usize>() } else { 0 }
             + self.style.as_ref().map_or(0, |l| 16 + 4 * l.len())
             + 16 * 8
     }
@@ -1180,11 +1161,17 @@ fn surface(name: &Value, opts: Option<&Value>) -> R<Surface> {
         Some(_) => return Err("its options are an object or null".into()),
     };
     let allowed: &[&str] = match name.as_str() {
-        Some("hud") => &["region", "hideWithGame", "id", "title", "anchor", "margin"],
+        Some("hud") => &["region", "hideWithGame", "id", "title", "anchor", "margin", "stack"],
         Some("window") => &["focus"],
         Some("settings" | "debug" | "world") => &[],
         Some("slot") => &["hash"],
-        _ => return Err("its surface is \"hud\", \"window\", \"settings\", \"debug\", \"world\" or \"slot\"".into()),
+        Some("map") => &["map"],
+        Some("pause") => &["id"],
+        _ => {
+            return Err(
+                "its surface is \"hud\", \"window\", \"settings\", \"debug\", \"pause\", \"world\", \"slot\" or \"map\"".into(),
+            );
+        }
     };
     if let Some(o) = o {
         for k in o.keys() {
@@ -1206,18 +1193,24 @@ fn surface(name: &Value, opts: Option<&Value>) -> R<Surface> {
             alone: get("hideWithGame").map(|v| boolean(v, "hideWithGame")).transpose()? == Some(false),
             anchor: match get("anchor") {
                 None | Some(Value::Null) => None,
-                Some(a) => Some(match word(a, "anchor", &["start", "center", "end"])? {
-                    "start" => 0,
-                    "center" => 1,
-                    _ => 2,
-                }),
+                Some(a) => Some(pick(a, "anchor", &[("start", 0), ("center", 1), ("end", 2)])?),
             },
+            stack: get("stack").map(|v| boolean(v, "stack")).transpose()?.unwrap_or(true),
             margin: match get("margin") {
                 None | Some(Value::Null) => 32,
                 Some(m) => u16::try_from(int(m, "margin", 0, 512)?).unwrap_or(32),
             },
         },
         Some("world") => Surface::World,
+        Some("map") => Surface::Map {
+            maps: match get("map") {
+                None | Some(Value::Null) => crate::map::maps::PAUSE,
+                Some(m) => {
+                    use crate::map::maps;
+                    pick(m, "map", &[("pause", maps::PAUSE), ("minimap", maps::MINIMAP), ("both", maps::BOTH)])?
+                }
+            },
+        },
         Some("slot") => Surface::Slot {
             // (the main thread's: the slot's owner and name made one number before the batch is checked)
             hash: get("hash")
@@ -1227,6 +1220,17 @@ fn surface(name: &Value, opts: Option<&Value>) -> R<Surface> {
         },
         Some("window") => {
             Surface::Window { focus: get("focus").map(|v| boolean(v, "focus")).transpose()?.unwrap_or(false) }
+        }
+        Some("pause") => {
+            let id = get("id")
+                .and_then(Value::as_str)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 48
+                        && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+                })
+                .ok_or("a pause mount needs a registered page id")?;
+            Surface::Pause { id: slot_hash("", id) }
         }
         Some("settings") => Surface::Settings,
         _ => Surface::Debug,
@@ -1419,13 +1423,36 @@ mod tests {
             ["mount", 2, "hud", {"region": "top-right"}]]);
         let ops = parse(&b).unwrap();
         assert_eq!(ops.len(), 4);
-        assert_eq!(ops[3], Op::Mount(2, Surface::Hud { region: 2, alone: false, anchor: None, margin: 32 }));
+        assert_eq!(
+            ops[3],
+            Op::Mount(2, Surface::Hud { region: 2, alone: false, anchor: None, margin: 32, stack: true })
+        );
+        let input = json!([["mount", 2, "hud", {"stack": false}]]);
+        let fixed = parse(&input).unwrap();
+        assert!(matches!(fixed[0], Op::Mount(2, Surface::Hud { stack: false, .. })));
         let bad = json!([["create", 1, "Box", null], ["create", 2, "Div", null]]);
         let e = parse(&bad).unwrap_err();
         assert_eq!((e.at, e.op), (1, "create"));
         assert!(e.why.contains("no kind"));
         assert!(parse(&json!([["mount", 1, "window", {"region": "top"}]])).is_err());
         assert!(parse(&json!([["text", 1]])).is_err());
+    }
+
+    #[test]
+    fn a_choice_takes_a_manifests_every_option_and_tabs_keep_their_cap() {
+        let long = |n: usize| (0..n).map(|i| format!("{i:0>128}")).collect::<Vec<_>>();
+        let mut c = NodeProps::default();
+        c.apply(Kind::Choice, json!({"options": long(caps::OPTIONS)}).as_object().unwrap(), &no_src).unwrap();
+        assert_eq!(c.options.len(), caps::OPTIONS, "options of the most bytes, apart from the props' cap");
+        let e = c.apply(Kind::Choice, json!({"options": long(caps::OPTIONS + 1)}).as_object().unwrap(), &no_src);
+        assert!(e.unwrap_err().contains(&format!("at most {} texts", caps::OPTIONS)));
+        let mut t = NodeProps::default();
+        let titles = (0..=caps::TITLES).map(|i| i.to_string()).collect::<Vec<_>>();
+        assert!(t.apply(Kind::Tabs, json!({"titles": titles}).as_object().unwrap(), &no_src).is_err());
+        assert!(
+            t.apply(Kind::Tabs, json!({"titles": long(caps::TITLES)}).as_object().unwrap(), &no_src).is_err(),
+            "a Tabs' titles count among its props' bytes"
+        );
     }
 
     #[test]
@@ -1444,6 +1471,132 @@ mod tests {
         assert!(!p.disabled);
         let mut s = NodeProps::default();
         assert!(s.apply(Kind::Slider, json!({"min": 5, "max": 1}).as_object().unwrap(), &no_src).is_err());
+    }
+
+    #[test]
+    fn an_images_map_and_an_icons_map_icon_are_srcs_checked_whole_with_their_prefix() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let check = |s: &str| -> R {
+            seen.borrow_mut().push(s.to_owned());
+            if s.contains(' ') { Err("not a name".into()) } else { Ok(()) }
+        };
+        let mut p = NodeProps::default();
+        p.apply(Kind::Image, json!({"map": "Meadow_Child_00"}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(p.src.as_deref(), Some("map:Meadow_Child_00"));
+        assert_eq!(seen.borrow().as_slice(), ["map:Meadow_Child_00"], "the src is checked whole, its prefix with it");
+        let e = p.apply(Kind::Image, json!({"map": "a b"}).as_object().unwrap(), &check).unwrap_err();
+        assert!(e.starts_with("map: not a name"), "{e}");
+        assert!(p.apply(Kind::Image, json!({"map": "x".repeat(64)}).as_object().unwrap(), &check).is_err());
+        p.apply(Kind::Image, json!({"map": null}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(p.src, None);
+        let e = NodeProps::default().apply(Kind::Icon, json!({"map": "M"}).as_object().unwrap(), &check).unwrap_err();
+        assert!(e.contains("takes no \"map\""), "{e}");
+        // (a map icon: an Icon's, with its own prefix)
+        let mut i = NodeProps::default();
+        i.apply(Kind::Icon, json!({"mapIcon": "MapIconChest_00"}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(i.src.as_deref(), Some("mapIcon:MapIconChest_00"));
+        assert!(
+            i.apply(Kind::Icon, json!({"mapIcon": "a b"}).as_object().unwrap(), &check)
+                .unwrap_err()
+                .starts_with("mapIcon: ")
+        );
+        let e =
+            NodeProps::default().apply(Kind::Image, json!({"mapIcon": "M"}).as_object().unwrap(), &check).unwrap_err();
+        assert!(e.contains("takes no \"mapIcon\""), "{e}");
+        // (its frame: in the src after a "/", whichever of the two comes first, and in a later batch alone)
+        let both = |props: [(&str, &str); 2]| {
+            let mut p = NodeProps::default();
+            for (k, v) in props {
+                let one: serde_json::Map<String, serde_json::Value> = [(k.to_owned(), json!(v))].into_iter().collect();
+                p.apply(Kind::Icon, &one, &check).unwrap();
+            }
+            p
+        };
+        let mut f = both([("mapIconFrame", "MapIconChest_00"), ("mapIcon", "MapIconChest_01")]);
+        assert_eq!(f.src.as_deref(), Some("mapIcon:MapIconChest_01/MapIconChest_00"));
+        let g = both([("mapIcon", "MapIconChest_01"), ("mapIconFrame", "MapIconChest_00")]);
+        assert_eq!(g.src, f.src);
+        f.apply(Kind::Icon, json!({"mapIcon": "MapIconChest_00"}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(f.src.as_deref(), Some("mapIcon:MapIconChest_00/MapIconChest_00"), "a new icon keeps its frame");
+        f.apply(Kind::Icon, json!({"mapIconFrame": null}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(f.src.as_deref(), Some("mapIcon:MapIconChest_00"));
+        let e = f.apply(Kind::Icon, json!({"mapIconFrame": "a b"}).as_object().unwrap(), &check).unwrap_err();
+        assert!(e.starts_with("mapIconFrame: not a name"), "{e}");
+        assert_eq!(
+            (f.src.as_deref(), f.map_icon_frame.as_deref()),
+            (Some("mapIcon:MapIconChest_00"), None),
+            "refused whole"
+        );
+        // (grey: "?grey" at the src's end, given before or after the icon and its frame, kept by a new icon)
+        let mut g = NodeProps::default();
+        g.apply(Kind::Icon, json!({"grey": true}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(g.src, None, "no icon yet");
+        g.apply(Kind::Icon, json!({"mapIcon": "MapIconChest_01"}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(g.src.as_deref(), Some("mapIcon:MapIconChest_01?grey"));
+        g.apply(Kind::Icon, json!({"mapIconFrame": "MapIconChest_00"}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(g.src.as_deref(), Some("mapIcon:MapIconChest_01/MapIconChest_00?grey"));
+        g.apply(Kind::Icon, json!({"mapIcon": "MapIconChest_00"}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(g.src.as_deref(), Some("mapIcon:MapIconChest_00/MapIconChest_00?grey"));
+        g.apply(Kind::Icon, json!({"grey": false}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(g.src.as_deref(), Some("mapIcon:MapIconChest_00/MapIconChest_00"));
+        g.apply(Kind::Icon, json!({"grey": true}).as_object().unwrap(), &check).unwrap();
+        g.apply(Kind::Icon, json!({"grey": null}).as_object().unwrap(), &check).unwrap();
+        assert_eq!(g.src.as_deref(), Some("mapIcon:MapIconChest_00/MapIconChest_00"), "off when taken away");
+        assert!(g.apply(Kind::Icon, json!({"grey": "yes"}).as_object().unwrap(), &check).is_err());
+        let e =
+            NodeProps::default().apply(Kind::Image, json!({"grey": true}).as_object().unwrap(), &check).unwrap_err();
+        assert!(e.contains("takes no \"grey\""), "{e}");
+    }
+
+    #[test]
+    fn switching_a_mounted_source_prop_keeps_the_new_src_whatever_the_order_of_the_old_ones_null() {
+        let ok = |_: &str| -> R { Ok(()) };
+        let up =
+            |p: &mut NodeProps, kind: Kind, o: serde_json::Value| p.apply(kind, o.as_object().unwrap(), &ok).unwrap();
+        // (one update holds the new prop and a null for the old, in either order: a Map's keys are in no order a test
+        // can lean on; a src may itself start as a map's does, which says nothing of the prop that gave it)
+        for (kind, from, to) in [
+            (Kind::Image, ("src", "a.png"), ("map", "Meadow")),
+            (Kind::Image, ("map", "Meadow"), ("src", "a.png")),
+            (Kind::Image, ("src", "map:Meadow"), ("map", "Other")),
+            (Kind::Image, ("map", "Meadow"), ("src", "map:Other")),
+            (Kind::Icon, ("item", "Sword"), ("mapIcon", "MapIconChest_00")),
+            (Kind::Icon, ("mapIcon", "MapIconChest_00"), ("item", "Sword")),
+        ] {
+            for new_first in [false, true] {
+                let mut p = NodeProps::default();
+                up(&mut p, kind, json!({ from.0: from.1 }));
+                let before = p.src.clone();
+                if new_first {
+                    up(&mut p, kind, json!({ to.0: to.1 }));
+                    up(&mut p, kind, json!({ from.0: null }));
+                } else {
+                    up(&mut p, kind, json!({ from.0: null }));
+                    up(&mut p, kind, json!({ to.0: to.1 }));
+                }
+                let mut want = NodeProps::default();
+                up(&mut want, kind, json!({ to.0: to.1 }));
+                assert_eq!(p.src, want.src, "{} to {}, the new one first: {new_first}", from.0, to.0);
+                assert_ne!(p.src, before);
+                up(&mut p, kind, json!({ to.0: null }));
+                assert_eq!(p.src, None, "{} taken off", to.0);
+            }
+        }
+    }
+
+    #[test]
+    fn pop_out_on_top_is_a_window_s_boolean_off_unless_given_true() {
+        let mut p = NodeProps::default();
+        assert!(!p.pop_out_on_top, "off by default: a popped-out window is one like any");
+        p.apply(Kind::Window, json!({"popOutOnTop": true}).as_object().unwrap(), &no_src).unwrap();
+        assert!(p.pop_out_on_top);
+        p.apply(Kind::Window, json!({"popOutOnTop": null}).as_object().unwrap(), &no_src).unwrap();
+        assert!(!p.pop_out_on_top, "taken away: off again");
+        assert!(p.apply(Kind::Window, json!({"popOutOnTop": "yes"}).as_object().unwrap(), &no_src).is_err());
+        let e = NodeProps::default()
+            .apply(Kind::Box, json!({"popOutOnTop": true}).as_object().unwrap(), &no_src)
+            .unwrap_err();
+        assert!(e.contains("popOutOnTop"), "{e}");
     }
 
     #[test]

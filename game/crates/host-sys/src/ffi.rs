@@ -41,6 +41,13 @@ unsafe extern "C" {
     pub fn hos_guest_tls_set(slot: u32, value: u64);
     /// Frees what the host allocated and handed the game side (`hos_romfs_read`'s, `hos_zs_read_romfs`'s buffers).
     pub fn hos_free(p: *mut c_void);
+    /// The end of the game side's wait for memory at the commit limit (host/mkw_glue.c): the out-of-memory line and notice
+    /// (waited for), then the game stops with a FATAL line that says out of memory. `n` is the bytes asked for (0: not known),
+    /// `what` names the allocations. Does not return.
+    pub fn hos_alloc_gave_up(n: usize, what: *const c_char);
+    /// hos_alloc_gave_up for the game's Rust allocations (game/crates/host-sys/src/alloc.rs): on Windows the same; on Linux the
+    /// line and the FATAL with no notice, as Linux's notice is shown through the game's Rust (host/mkw_glue.c). Does not return.
+    pub fn hos_alloc_gave_up_rust(n: usize, what: *const c_char);
     /// The claimed channel's ends handed to their one owner (host/builder_channel.c): 1 with `rd` and `wr` set, 0 none,
     /// -1 not a usable pair.
     pub fn bc_take(rd: *mut i64, wr: *mut i64) -> c_int;
@@ -64,6 +71,11 @@ unsafe extern "C" {
     pub fn hos_site_callee_get() -> u64;
     /// Sets the thread's `hos_site_callee`.
     pub fn hos_site_callee_set(callee: u64);
+    /// The guest address of a host call named `name` (host/hos_hostcall.c): made on the first request, the same address
+    /// after; a guest call to it runs `fn` with the caller's context and `user`.
+    pub fn hos_hostcall(name: *const c_char, fn_: unsafe extern "C" fn(c: *mut Ctx, user: *mut c_void), user: *mut c_void) -> u64;
+    /// The game module's indirect call (`rt/a64_rt.c`'s a64_icall, through the module's table: host/game_module.c).
+    pub fn hos_game_icall(c: *mut Ctx, target: u64);
 
     // ---- the lift's exact float helpers (a64.h, builder/rt/a64_fp.c) ----
     /// `addend + a * b` rounded once, single precision, as the lifted code computes it (FPCR's FZ and DN read from `c`,
@@ -133,6 +145,13 @@ unsafe extern "C" {
     pub fn hos_wait_on(word: *mut u32, expected: u32, ms: u32);
     /// Wakes every waiter on the host-memory word `word`.
     pub fn hos_wake_all(word: *mut u32);
+    /// Locks the guest nn::os mutex at `guest` as the game's LockMutex does (recursive for the calling thread), on a guest
+    /// thread, for a mutex the game initialised; `lr` the guest return address, for HOS_MUTEX_WATCH. 1 when its first attempt
+    /// found the mutex owned by another thread (the lock waited), 0 when not.
+    pub fn hos_guest_mutex_lock(guest: u64, lr: u64) -> c_int;
+    /// Unlocks the guest nn::os mutex at `guest` that the calling guest thread holds, as the game's UnlockMutex does; `lr` as
+    /// for the lock.
+    pub fn hos_guest_mutex_unlock(guest: u64, lr: u64);
     /// The calling guest thread gives its virtual core up for a block: 1 when it held one (then [`hos_vcore_back`]).
     pub fn hos_vcore_away() -> c_int;
     /// The calling guest thread takes a virtual core back after a block.
@@ -144,6 +163,18 @@ unsafe extern "C" {
     pub fn hos_chain_note(kind: c_int, key: u64, lr: u64);
     /// A guest sleep the host did not make itself, for the FPS counter's Breakdown.
     pub fn hos_note_slept(ns: i64);
+    /// The calling thread's spin before a wait sleeps, in nanoseconds (HOS_SPIN_US, HOS_SPIN_OTHER_US; host/hos_thread.c).
+    pub fn hos_spin_ns() -> i64;
+    /// A lock of the guest mutex `key` has waited 10 s: the log line naming the waiter and the holder `owner`
+    /// (host/nn_os_sync_native_hle.h). `owner` is any number: the host names it only when it is one of its live threads'
+    /// (hos_thread_name_live), and reads nothing through it until then.
+    pub fn hos_sync_native_stuck(key: u64, owner: u64, waiters: u32);
+    /// The mutex's number `id` stored in its guest word `word` and the word's page marked written
+    /// (host/nn_os_sync_native_hle.h). `word` is the pointer the host gave the lookup for this call.
+    pub fn hos_sync_native_store_word(word: *mut u32, id: u32);
+    /// An object was made here at the guest address `key`: host/nn_os_sync.c's own object there, a queue, a timer, a
+    /// multi-wait or a holder the game left without a Finalize, is ended (it takes that file's table lock).
+    pub fn hos_sync_native_drop_c(key: u64);
 
     // ---- the A/B within a run (host/hos_ab.c) and the control bridge (host/control.c) ----
     /// The A/B's side now: -1 none (or its warm-up), 0 the switches' normal values, 1 the A/B's.
@@ -190,6 +221,10 @@ unsafe extern "C" {
     pub fn hos_fs_save_root(out: *mut c_char, cap: usize) -> c_int;
     /// host/nn_fs.c: lets go of what `hos_fs_save_root` held.
     pub fn hos_fs_save_end();
+    /// host/nn_fs.c: the game's saves by number, one for each progress.sav opened for writing: the latest opened, the latest
+    /// committed with its caption (0 none), and when that was (hos_now_ns). Returns 1 while a progress.sav writer is open
+    /// or the host is processing its close, else 0.
+    pub fn hos_fs_save_progress(begun: *mut u32, done: *mut u32, done_ns: *mut i64) -> c_int;
     /// host/hos_mem.c: the class of guest memory `[addr, addr + size)` is wholly in (1 the image, 2 the system region,
     /// 3 the heap, 4 an address region), 0 when it is not wholly mapped.
     pub fn hos_mem_region(addr: u64, size: u64) -> c_int;
@@ -261,6 +296,9 @@ unsafe extern "C" {
     pub fn rx_clipboard_put(utf8: *const c_char, len: usize);
     /// The Output resolution's live preview, the game's op (version 76, `LS_PREVIEW_*`).
     pub fn rx_output_preview(op: c_int, width: u32, height: u32) -> c_int;
+    /// The game's window asked to show the 1024x576 output from the 1280x720 one before the player keeps it
+    /// (host/nvn_native.c), taken at the guest's next applet poll: 1 taken, 0 not (one under way, or another size).
+    pub fn nvn_output_preview_request(width: u32, height: u32) -> c_int;
     /// The start-up screen as the renderer has it now (version 78): 1 filled.
     pub fn rx_startup_view(out: *mut crate::settings_link::LsStartupView) -> c_int;
     /// The frame statistics a mod reads (version 79), measured from now at `detail` (`LS_STATS_*`): 1 filled.
@@ -331,6 +369,10 @@ unsafe extern "C" {
     pub fn hos_vk_take_key_press(key: c_int) -> c_int;
     /// The pads' and the controls' buttons now, by position (HOS_PAD_*).
     pub fn hos_pad_raw() -> u32;
+    /// What the mods' chords read, as the game's input took it at the last read: `*kind` 1, the pads' inputs (`HOS_PAD_*`)
+    /// while they were the game's input; 2, a replay's word given to the game (`HOS_SW_*` buttons); 0, none (an exclusive
+    /// source, or the pads not counting): the mods' controller read has the buttons then.
+    pub fn hos_pad_raw_player(kind: *mut c_int) -> u32;
     /// 1 when the Keyboard row (Auto, On, Off) lets this key count.
     pub fn hos_keyboard_counts(vk: c_int) -> c_int;
     /// The face of the prompts in use (HOS_PROMPT_*).
@@ -366,19 +408,22 @@ unsafe extern "C" {
     pub fn hos_input_movie_active() -> c_int;
     /// 1 while a recording is played (started, not over).
     pub fn hos_input_movie_playing() -> c_int;
+    /// Record one Back handled by a pause page's editor or binding listener.
+    pub fn hos_input_movie_pause_cancel();
     /// The Debug tools' action to take at Link's update, given the live one (0 none); `*dropped` 1 when a playback took
     /// the live one away.
     pub fn hos_input_movie_action(live: c_int, dropped: *mut c_int) -> c_int;
     /// The action the game took, recorded (0 none).
     pub fn hos_input_movie_action_taken(a: c_int);
-    /// Link's position after his update: 1 with `to` when he is to be put back there.
-    pub fn hos_input_movie_link(pos: *const f32, to: *mut f32) -> c_int;
+    /// Link's position and facing (radians, atan2 of his facing's x and z; NaN when not read) after his update: 1 with
+    /// `to` when he is to be put there, and `*to_face` the facing to turn him to (NaN: left as it is).
+    pub fn hos_input_movie_link(pos: *const f32, face: f32, vel: *const f32, to: *mut f32, to_face: *mut f32, to_vel: *mut f32, exact: *mut c_int) -> c_int;
     /// The game clock in 60ths while a recording runs, else -1 (hos.h).
     pub fn hos_input_movie_clock() -> c_double;
-    /// Recording: a menu choice of the mouse's (kind 1 a focus change, `button`; 2 an item choice, `key`).
+    /// Recording: a menu choice (kind 1 a focus change, `button`; 2 an item or pause tab, `key`).
     pub fn hos_input_movie_menu(kind: c_int, screen: u64, button: u64, key: *const c_char);
-    /// Playing: the next of the recording's menu choices for this screen at this frame (1, `*out`), else 0.
-    pub fn hos_input_movie_menu_take(screen: u64, out: *mut MovieMenu) -> c_int;
+    /// Playing: the next choice for this screen at this frame (1, `*out`), else 0. Tabs require `pause`, other choices the recorded screen address.
+    pub fn hos_input_movie_menu_take(screen: u64, pause: c_int, out: *mut MovieMenu) -> c_int;
     /// Whether the choice taken was given (1) or not met (0).
     pub fn hos_input_movie_menu_done(met: c_int);
     /// At each player camera update: -1 nothing recorded or played; 0 recording (`c.n` set); 1 playing (`c` the
@@ -386,6 +431,25 @@ unsafe extern "C" {
     pub fn hos_input_movie_cam_begin(c: *mut MovieCam, block: *mut u32, inputs: *mut u32) -> c_int;
     /// The camera update's decisions, recorded (after a `hos_input_movie_cam_begin` that gave 0 or 1).
     pub fn hos_input_movie_cam_end(c: *const MovieCam);
+    /// What is recorded or played now, `*out` filled whole: the Insert menu's rows and the control bridge's status.
+    pub fn hos_input_movie_status(out: *mut HosInputMovieStatus);
+    /// The `i`th newest file of the player's recordings folder, its path written into `out` (`cap` bytes): 1, or 0 past
+    /// the last.
+    pub fn hos_input_recording_at(i: c_int, out: *mut c_char, cap: usize) -> c_int;
+    /// A recording from Link's next update, to `path` (null: the folder's new file); `route`: no guest words. 1 started, 0
+    /// something is recorded or played already.
+    pub fn hos_input_record_start(path: *const c_char, route: c_int) -> c_int;
+    /// The recording stopped (nothing when none is recorded).
+    pub fn hos_input_record_stop();
+    /// A playback of `path` (null: the last recording made) from Link's next update, put back at every `sync`th update
+    /// while within `sync_max` metres (`sync` 0: never). 1 started; 0 something is recorded or played already; -1 no such
+    /// file, or not a recording; -2 the recording starts on a map no teleport goes to.
+    pub fn hos_input_play_start(path: *const c_char, sync: c_int, sync_max: f32) -> c_int;
+    /// A playback of `path` in Follow, whatever HOS_INPUT_VERIFY says (the benchmark's route); as `hos_input_play_start`
+    /// otherwise.
+    pub fn hos_input_play_follow(path: *const c_char) -> c_int;
+    /// The playback stopped (nothing when none plays).
+    pub fn hos_input_play_stop();
 
     // ---- the RomFS the host indexes (host/romfs.c, host/zs.c) ----
     /// 1 once the host's RomFS index is read.
@@ -435,9 +499,10 @@ unsafe extern "C" {
     // ---- files (host/nn_fs.c, host/game_host.c) ----
     /// A file written whole or not at all (`<path>.hosnew` written, flushed and moved over `path`): 1, or 0.
     pub fn hos_write_whole(path: *const c_char, data: *const c_void, size: usize) -> c_int;
-    /// A change of the trust file asked of the builder (a confined game cannot write it): 1 kept, 0
-    /// refused or failed, -1 no builder.
-    pub fn hos_trust_set(id: *const c_char, key: *const c_char, value: *const c_char) -> c_int;
+    /// A change of the trust file asked of the builder (a confined game cannot write it), for the copy of the mod `from`
+    /// names (its "from"; NULL none, the builder's own): 1 kept, 0 refused or failed (also when the profile has no copy of
+    /// the mod), 2 not made, the builder finding another copy of the mod in the profile, -1 no builder.
+    pub fn hos_trust_set(id: *const c_char, key: *const c_char, value: *const c_char, from: *const c_char) -> c_int;
     /// host/control.h: a control bridge client the builder handed over (an fd or a handle), the bridge's: 1 taken.
     pub fn hos_control_adopt(h: isize) -> c_int;
     /// A host path's part under the RomFS folder (a pointer into `path`), null when it is not in it.
@@ -450,21 +515,40 @@ unsafe extern "C" {
     /// The button prompts' file for a RomFS path by its key (lower case, '/'), written into `out` (`cap` bytes, UTF-8,
     /// NUL-ended): 1 with one, 0 none. `mod_file`: a mod's file for the path (UTF-8), or null.
     pub fn hos_prompts_romfs(key: *const c_char, mod_file: *const c_char, out: *mut c_char, cap: usize) -> c_int;
+    /// The launch's accepted Guide resource, if this exact RomFS key belongs to it.
+    pub fn hos_prompts_startup_file(key: *const c_char, out: *mut c_char, cap: usize) -> c_int;
     /// The entry the button prompts' font needs in a size table whose entry for the game's font is `entry`: `entry`
     /// when that fits, 0 when no prompts' font is served.
     pub fn hos_prompts_font_entry(entry: u32) -> u32;
+    /// The System page's Guide for this launch (host/prompt_guides.c), laid out from the controls' `geometry` (`size` bytes)
+    /// and their 16 bindings (`bind`, HOS_SW_* order): its placement written to `result` and its pictures drawn into the
+    /// five `textures` (`lengths` bytes each; `gobs` their blocks' heights in GOBs). 1 when a page was made; the solver
+    /// keeps none of the pointers.
+    pub fn pg_prepare_startup(geometry: *const u8, size: usize, bind: *const c_int, result: *mut PgStartupPlacement, textures: *const *mut u8, lengths: *const usize, gobs: *const c_int) -> c_int;
 
-    // ---- the mouse in the game's own menus (host/display.c): Windows only, as the game's menus' mouse is (game-core's menus.rs has it under `_WIN32`; host/posix's display has none of it). ----
+    // ---- textures the host makes for the game's own 2D UI to bind (host/nvn_native.c, beside its memory pools and textures): a mod's PNG as a map marker's picture (game_core::map) ----
+    /// Slot `slot`'s texture (256 slots, each one texture at a time) made again of `width` x `height` pixels (each side 1
+    /// to 256), rows top first: `format` 0 RGBA8 in sRGB (4 bytes a pixel), 1 one channel (R8, 1 byte: a shadow, as the
+    /// game's own are). Its storage is guest memory of the slot's own, which the renderer reads as any game texture's, and
+    /// it is registered in the game's texture pool past the game's own descriptors. The texture's id there (the handle the
+    /// game's UI binds) once made; 0 when it cannot be (no texture pool yet, a slot or a size out of range, no guest
+    /// memory). A slot made again keeps its id while the game's pool does; its texture before is released.
+    pub fn hos_ui_texture_make(slot: u32, format: u32, width: u32, height: u32, pixels: *const u8) -> u32;
+    /// The item carousel ran a frame (host/nn_hid.c): the mouse's motion is no right stick meanwhile, but steps it.
+    pub fn hos_mouse_item_choice_shown();
+    /// The wheel's notches over the item carousel (host/nn_hid.c presses the row with them), positive away from the player.
+    pub fn hos_mouse_item_wheel(notches: c_int);
+
+    // ---- the mouse in the game's own menus (host/display.c; on Linux host/posix/display_sdl.c, which has no pointing in them: only a game screen up or gone). The rest is Windows only, as the game's menus' pointing is (game-core's menus.rs MOUSE_MENUS). ----
+    /// One of the game's menus is open this frame: the free mouse is its (Windows: its pointer; Linux: a mod window's clicks,
+    /// its buttons the game's controls, host/posix/display_sdl.c). Every platform.
+    pub fn hos_mouse_game_menu();
+    /// Frames go on with none of the game's menus open. Every platform.
+    pub fn hos_mouse_game_menu_gone();
 }
 
 #[cfg(windows)]
 unsafe extern "C" {
-    /// One of the game's menus is open this frame: the free mouse is its.
-    pub fn hos_mouse_game_menu();
-    /// Frames go on with none of the game's menus open.
-    pub fn hos_mouse_game_menu_gone();
-    /// The item carousel ran a frame (host/nn_hid.c): the mouse's motion steers nothing meanwhile.
-    pub fn hos_mouse_item_choice_shown();
     /// The wheel's notches since the last call, for a screen that takes only the wheel.
     pub fn hos_mouse_wheel_take() -> c_int;
     /// The free mouse over the game's menus: 1 shown, 2 hidden (the wheel only), 0 not the game's (and nothing).
@@ -488,6 +572,8 @@ unsafe extern "C" {
     pub static hos_fixed_scale_bits: AtomicU32;
     /// The 3D's resolution object (`f_831f3200`'s, whose +0xe5c is the 3D's scale), as `render.fixedScaleFlags` saw it.
     pub static hos_res_module: AtomicU64;
+    /// Mark the native pause header's first NVN draw with the page displayed in this guest frame.
+    pub fn hos_nvn_pause_body_before(frame: u64, page: u64);
 
     // ---- the present's and the output preview's C site callbacks (`game_host.h`; host/nvn_native.c, which keeps their state, and host/hos_thread.c for the poll's sleep), which the core installs as the engine's callbacks on their sites. ----
     /// `present.eventPoll and present.eventPollLoop`, the game's present poll answered at once with the render thread, else
@@ -498,6 +584,8 @@ unsafe extern "C" {
     pub fn hos_site_frame_limiter_wait(c: *mut Ctx) -> c_int;
     /// `present.pollSleep`, the next sleep counted as the present poll's.
     pub fn hos_site_present_poll_sleep(c: *mut Ctx) -> c_int;
+    /// `shadow.characterSide`, a character's shadow map side rounded up to a multiple of 64 (HOS_SHADOW_SIDE).
+    pub fn hos_site_shadow_character_side(c: *mut Ctx) -> c_int;
     /// `present.queueWait`, the presentation thread's idle wait watched.
     pub fn hos_site_present_queue_wait(c: *mut Ctx) -> c_int;
     /// `present.preAcquire`, the preview window published or swapped back.
@@ -543,6 +631,9 @@ unsafe extern "C" {
     /// (host/prompts.c, any thread) The kind of controller the player plays with, `HOS_PROMPT_*`: 0 Switch, 1 Xbox,
     /// 2 PlayStation 4, 3 PlayStation 5, 4 Steam Deck, 5 keyboard.
     pub fn hos_pad_device() -> c_int;
+    /// (host/pad_sdl.c, any thread) 1 when the controller used last is a Switch 2 Pro Controller: the Controls page names
+    /// the back buttons for it.
+    pub fn hos_sdl_pad_used_is_switch2_pro() -> c_int;
 
     // ---- the run's switches, the quit and background threads, and the mods' network and local IPC (`host/game_host.h`: `host/game_host.c`, `host/hos_close.c`, `host/hos_thread.c`, `host/net_link.c`). ----
     /// An environment switch set for the rest of the run: the host's main thread at the start. 1 set, 0 refused.
@@ -572,4 +663,267 @@ unsafe extern "C" {
     pub fn mod_watch_hash(dir: *const c_char, entry_top: *const c_char, limit: c_int) -> u64;
     /// A file's size and time of writing as one number, 0 when it is not there.
     pub fn mod_watch_file_sig(path: *const c_char) -> u64;
+
+    // ---- the game's own exports host-sys calls back by their C names (`game/game.h`, `longshot-game`'s) ----
+    /// Moves on when the bindings change: `game_binds_read` again. Any thread.
+    pub fn game_binds_generation() -> u32;
+    /// The bindings now, copied into `out`. Any thread.
+    /// # Safety
+    /// `out` is null or writable.
+    pub fn game_binds_read(out: *mut GameBinds);
+    /// A control's slot (0 or 1): `set` 0 the gamepad's input (-1 none), 1 the key (0 none); `set` 2, Sprint's layout
+    /// moves (`sprint_auto_bind`, button and slot unused). Any thread.
+    pub fn game_binding(set: c_int, button: c_int, slot: c_int) -> c_int;
+    /// A control's slot set as an edit sets it (-1 or 0 clears it).
+    pub fn game_bind(set: c_int, button: c_int, slot: c_int, code: c_int);
+    /// A rebind that asks first (`binds::Table::rebind`): 1 when it bound, `conflicts` the controls that use the input.
+    /// # Safety
+    /// `conflicts` is null or writable.
+    pub fn game_rebind_control(set: c_int, button: c_int, slot: c_int, code: c_int, approved: u64, conflicts: *mut u64) -> c_int;
+    /// Whether a control's inputs are its defaults, with Sprint as it is now.
+    pub fn game_binding_is_default(button: c_int) -> c_int;
+    /// One control's inputs back to its defaults.
+    pub fn game_binding_reset(button: c_int);
+}
+
+/// The stand-in host's answer to each function above (the feature `fake`): nothing done, 0 or null back. `fake::host`
+/// puts its own in place of those it plays. A global and a variadic function have none.
+#[cfg(feature = "fake")]
+#[allow(dead_code, reason = "the stand-in's own and the functions no wrapper calls")]
+pub(crate) mod stub {
+    use super::*;
+
+    pub unsafe extern "C" fn hos_guest_bytes(_: u64, _: u64) -> *mut c_void { core::ptr::null_mut() }
+    pub unsafe extern "C" fn hos_guest_end() -> u64 { 0 }
+    pub unsafe extern "C" fn hos_guest_word(_: u64, _: c_uint) -> *mut c_void { core::ptr::null_mut() }
+    pub unsafe extern "C" fn hos_guest_mark(_: u64, _: c_uint) {}
+    pub unsafe extern "C" fn hos_mem_copy_out(_: u64, _: *mut c_void, _: u64) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_guest_wait32(_: u64, _: u32, _: u32) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_guest_wake32(_: u64, _: c_int) {}
+    pub unsafe extern "C" fn hos_sys_alloc(_: u64, _: u64) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_guest_tls_get(_: u32) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_guest_tls_set(_: u32, _: u64) {}
+    pub unsafe extern "C" fn hos_free(_: *mut c_void) {}
+    pub unsafe extern "C" fn hos_alloc_gave_up(_: usize, _: *const c_char) {}
+    pub unsafe extern "C" fn hos_alloc_gave_up_rust(_: usize, _: *const c_char) {}
+    pub unsafe extern "C" fn bc_take(_: *mut i64, _: *mut i64) -> c_int { 0 }
+    pub unsafe extern "C" fn game_has(_: u64) -> c_int { 0 }
+    pub unsafe extern "C" fn game_call(_: *mut Ctx, _: u64, _: u64, _: c_int, _: *const u64, _: *mut u64) -> c_int { 0 }
+    pub unsafe extern "C" fn game_call_more(_: *mut Ctx, _: u64, _: u64, _: c_int, _: *const u64, _: *mut u64, _: *const GameCallMore) -> c_int { 0 }
+    pub unsafe extern "C" fn game_run(_: *mut Ctx, _: u64) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_ctx() -> *mut Ctx { core::ptr::null_mut() }
+    pub unsafe extern "C" fn hos_site_callee_get() -> u64 { 0 }
+    pub unsafe extern "C" fn hos_site_callee_set(_: u64) {}
+    pub unsafe extern "C" fn hos_hostcall(_: *const c_char, _: unsafe extern "C" fn(c: *mut Ctx, user: *mut c_void), _: *mut c_void) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_game_icall(_: *mut Ctx, _: u64) {}
+    pub unsafe extern "C" fn recomp_fpe_fma32(_: *mut Ctx, _: u64, _: u64, _: u64) -> u64 { 0 }
+    pub unsafe extern "C" fn recomp_fpe_div32(_: *mut Ctx, _: u64, _: u64) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_locations_resolved(_: *mut *const u64) -> *const *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_mouse_cam_on() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mouse_cam_invert(_: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mouse_cam_away() {}
+    pub unsafe extern "C" fn hos_mouse_cam_ran(_: i32) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mouse_cam_free() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mouse_cam_held() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mouse_cam_take(_: *mut i32, _: *mut i32) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mouse_cam_nodes_free() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mouse_cam_aim_ran() {}
+    pub unsafe extern "C" fn hos_mouse_cam_turn_ran() {}
+    pub unsafe extern "C" fn hos_mouse_cam_aim_scale() -> c_double { 0.0 }
+    pub unsafe extern "C" fn hos_mouse_cam_debug() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mouse_sensitivity() -> c_double { 0.0 }
+    pub unsafe extern "C" fn hos_dlss_jitter_clip(_: u64, _: *mut f32) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mod_screenshot(_: *const c_char) -> i64 { 0 }
+    pub unsafe extern "C" fn hos_mod_screenshot_state(_: i64) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_output_size(_: c_int) -> u32 { 0 }
+    pub unsafe extern "C" fn hos_rt_pool_size(_: u64) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_zstd_stream(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_zstd_frames(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_wait_bound() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_wait_on(_: *mut u32, _: u32, _: u32) {}
+    pub unsafe extern "C" fn hos_wake_all(_: *mut u32) {}
+    pub unsafe extern "C" fn hos_guest_mutex_lock(_: u64, _: u64) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_guest_mutex_unlock(_: u64, _: u64) {}
+    pub unsafe extern "C" fn hos_vcore_away() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_vcore_back() {}
+    pub unsafe extern "C" fn hos_chain_note(_: c_int, _: u64, _: u64) {}
+    pub unsafe extern "C" fn hos_note_slept(_: i64) {}
+    pub unsafe extern "C" fn hos_spin_ns() -> i64 { 0 }
+    pub unsafe extern "C" fn hos_sync_native_stuck(_: u64, _: u64, _: u32) {}
+    pub unsafe extern "C" fn hos_sync_native_store_word(_: *mut u32, _: u32) {}
+    pub unsafe extern "C" fn hos_sync_native_drop_c(_: u64) {}
+    pub unsafe extern "C" fn hos_ab_value_at(_: *const c_char, _: c_int, _: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_now_ns() -> i64 { 0 }
+    pub unsafe extern "C" fn hos_start_mark(_: *const c_char) {}
+    pub unsafe extern "C" fn hos_thread_cpu_ns() -> i64 { 0 }
+    pub unsafe extern "C" fn hos_thread_major_faults() -> i64 { 0 }
+    pub unsafe extern "C" fn hos_thread_user_ns() -> i64 { 0 }
+    pub unsafe extern "C" fn hos_thread_usage(_: *mut i64) {}
+    pub unsafe extern "C" fn hos_version() -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_build_stamp() -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_zs_read(_: *const c_char, _: *mut usize, _: usize) -> *mut u8 { core::ptr::null_mut() }
+    pub unsafe extern "C" fn hos_zs_content_size(_: *const c_char) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_zs_write(_: *const c_char, _: *const u8, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_fs_save_root(_: *mut c_char, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_fs_save_end() {}
+    pub unsafe extern "C" fn hos_fs_save_progress(_: *mut u32, _: *mut u32, _: *mut i64) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mem_region(_: u64, _: u64) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_game_language() -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_game_language_id() -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_game_language_chosen() -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_movie_stats(_: *mut i64) {}
+    pub unsafe extern "C" fn hos_game_folder() -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_saves_root() -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_saves_profile(_: *const c_char) {}
+    pub unsafe extern "C" fn hos_switch(_: *const c_char) -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_options_file() -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn rx_option_set(_: c_int, _: c_int) {}
+    pub unsafe extern "C" fn rx_settings_apply(_: *const crate::settings_abi::LsSettings, _: *const crate::settings_abi::LsSettings) -> c_int { 0 }
+    pub unsafe extern "C" fn rx_capabilities(_: *mut crate::settings_link::LsCapabilities) -> c_int { 0 }
+    pub unsafe extern "C" fn game_settings() -> *const crate::settings_abi::LsSettings { core::ptr::null() }
+    pub unsafe extern "C" fn rx_renderer_status(_: *mut crate::settings_link::LsRendererStatus) -> c_int { 0 }
+    pub unsafe extern "C" fn rx_renderer_action(_: *const crate::settings_link::LsRendererAction) -> c_int { 0 }
+    pub unsafe extern "C" fn rx_pipeline_list(_: *mut crate::settings_link::LsPipelineList) -> c_int { 0 }
+    pub unsafe extern "C" fn rx_clipboard_put(_: *const c_char, _: usize) {}
+    pub unsafe extern "C" fn rx_output_preview(_: c_int, _: u32, _: u32) -> c_int { 0 }
+    pub unsafe extern "C" fn nvn_output_preview_request(_: u32, _: u32) -> c_int { 0 }
+    pub unsafe extern "C" fn rx_startup_view(_: *mut crate::settings_link::LsStartupView) -> c_int { 0 }
+    pub unsafe extern "C" fn rx_frame_stats(_: *mut crate::settings_link::LsFrameStats, _: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn rx_frame_samples(_: *mut crate::settings_link::LsStatsColumn, _: c_int, _: i64) -> c_int { 0 }
+    pub unsafe extern "C" fn rx_renderer_effects(_: *const c_char, _: *mut crate::settings_link::LsEffectStatus, _: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_audio_output_count() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_audio_output_info(_: c_int, _: *mut c_char, _: c_int, _: *mut c_char, _: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_audio_output_select(_: *const c_char) {}
+    pub unsafe extern "C" fn hos_mic_count() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_mic_name(_: c_int) -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_mic_select(_: c_int, _: *const c_char, _: c_int) {}
+    pub unsafe extern "C" fn hos_mic_test(_: c_int, _: c_int, _: *mut c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_monitor_count() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_monitor_get(_: c_int, _: *mut c_char, _: c_int, _: *mut c_char, _: c_int, _: *mut c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_monitor_screen_size(_: *mut c_int, _: *mut c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_screen_primary(_: *mut c_int, _: *mut c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_screen_mode(_: c_int, _: *mut c_int, _: *mut c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_monitor_select(_: *const c_char) {}
+    pub unsafe extern "C" fn hos_nfc_count() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_nfc_name(_: c_int) -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_nfc_tap(_: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_nfc_scan(_: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_nfc_scan_name() -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_sdl_rumble_test() {}
+    pub unsafe extern "C" fn hos_vibration_status() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_window_focused() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_window_restart() {}
+    pub unsafe extern "C" fn hos_window_quit() {}
+    pub unsafe extern "C" fn hos_window_menu_mouse(_: c_int, _: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_vk_take_key_press(_: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_pad_raw() -> u32 { 0 }
+    pub unsafe extern "C" fn hos_pad_raw_player(_: *mut c_int) -> u32 { 0 }
+    pub unsafe extern "C" fn hos_keyboard_counts(_: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_prompts_face() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_hid_tap(_: *const c_char) {}
+    pub unsafe extern "C" fn hos_input_taken() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_key_down(_: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_key_held(_: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_key_take_presses(_: *mut u8) {}
+    pub unsafe extern "C" fn hos_flight_input() -> u64 { 0 }
+    pub unsafe extern "C" fn hos_free_camera_input(_: *mut c_int) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_move_stick_held() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_hid_stick(_: c_int, _: c_int, _: c_int, _: c_int, _: c_int) {}
+    pub unsafe extern "C" fn hos_hid_drag(_: c_int, _: c_int, _: c_int) {}
+    pub unsafe extern "C" fn hos_input_clear_toggles() {}
+    pub unsafe extern "C" fn hos_input_movie_active() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_movie_playing() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_movie_pause_cancel() {}
+    pub unsafe extern "C" fn hos_input_movie_action(_: c_int, _: *mut c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_movie_action_taken(_: c_int) {}
+    pub unsafe extern "C" fn hos_input_movie_link(_: *const f32, _: f32, _: *const f32, _: *mut f32, _: *mut f32, _: *mut f32, _: *mut c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_movie_clock() -> c_double { 0.0 }
+    pub unsafe extern "C" fn hos_input_movie_menu(_: c_int, _: u64, _: u64, _: *const c_char) {}
+    pub unsafe extern "C" fn hos_input_movie_menu_take(_: u64, _: c_int, _: *mut MovieMenu) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_movie_menu_done(_: c_int) {}
+    pub unsafe extern "C" fn hos_input_movie_cam_begin(_: *mut MovieCam, _: *mut u32, _: *mut u32) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_movie_cam_end(_: *const MovieCam) {}
+    pub unsafe extern "C" fn hos_input_movie_status(_: *mut HosInputMovieStatus) {}
+    pub unsafe extern "C" fn hos_input_recording_at(_: c_int, _: *mut c_char, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_record_start(_: *const c_char, _: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_record_stop() {}
+    pub unsafe extern "C" fn hos_input_play_start(_: *const c_char, _: c_int, _: f32) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_play_follow(_: *const c_char) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_input_play_stop() {}
+    pub unsafe extern "C" fn hos_romfs_ready() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_romfs_stat(_: *const c_char, _: *mut u64) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_romfs_read(_: *const c_char, _: *mut usize, _: usize) -> *mut u8 { core::ptr::null_mut() }
+    pub unsafe extern "C" fn hos_romfs_list(_: *const c_char, _: HosRomfsVisit, _: *mut c_void) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_romfs_open(_: *const c_char) -> *mut HosRomfsFile { core::ptr::null_mut() }
+    pub unsafe extern "C" fn hos_romfs_file_size(_: *const HosRomfsFile) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_romfs_file_read(_: *mut HosRomfsFile, _: u64, _: *mut c_void, _: u64) -> i64 { 0 }
+    pub unsafe extern "C" fn hos_romfs_file_close(_: *mut HosRomfsFile) {}
+    pub unsafe extern "C" fn hos_romfs_head(_: *const c_char, _: *mut c_void, _: usize, _: *mut u64) -> i64 { 0 }
+    pub unsafe extern "C" fn hos_zs_read_romfs(_: *const c_char, _: *mut usize, _: usize) -> *mut u8 { core::ptr::null_mut() }
+    pub unsafe extern "C" fn hos_zs_read_romfs_named(_: *const c_char, _: *mut usize, _: usize, _: *const c_char) -> *mut u8 { core::ptr::null_mut() }
+    pub unsafe extern "C" fn hos_zs_decode_named(_: *const u8, _: usize, _: *mut usize, _: usize, _: *const c_char) -> *mut u8 { core::ptr::null_mut() }
+    pub unsafe extern "C" fn hos_zs_romfs_content_size(_: *const c_char) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_zs_romfs_stream(_: *const c_char, _: unsafe extern "C" fn(arg: *mut c_void, p: *const u8, n: usize) -> c_int, _: *mut c_void) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_texture_decode(_: u32, _: u32, _: u32, _: u32, _: *const c_void, _: u64, _: *mut u8) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_romfs_case(_: *const c_char, _: *mut c_char, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_write_whole(_: *const c_char, _: *const c_void, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_trust_set(_: *const c_char, _: *const c_char, _: *const c_char, _: *const c_char) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_control_adopt(_: isize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_fs_romfs_rel(_: *const c_char) -> *const c_char { core::ptr::null() }
+    pub unsafe extern "C" fn hos_fs_resolve_read(_: *const c_char, _: *mut c_char, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_prompts_romfs(_: *const c_char, _: *const c_char, _: *mut c_char, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_prompts_startup_file(_: *const c_char, _: *mut c_char, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_prompts_font_entry(_: u32) -> u32 { 0 }
+    pub unsafe extern "C" fn pg_prepare_startup(_: *const u8, _: usize, _: *const c_int, _: *mut PgStartupPlacement, _: *const *mut u8, _: *const usize, _: *const c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_ui_texture_make(_: u32, _: u32, _: u32, _: u32, _: *const u8) -> u32 { 0 }
+    pub unsafe extern "C" fn hos_mouse_item_choice_shown() {}
+    pub unsafe extern "C" fn hos_mouse_item_wheel(_: c_int) {}
+    pub unsafe extern "C" fn hos_mouse_game_menu() {}
+    pub unsafe extern "C" fn hos_mouse_game_menu_gone() {}
+    #[cfg(windows)] pub unsafe extern "C" fn hos_mouse_wheel_take() -> c_int { 0 }
+    #[cfg(windows)] pub unsafe extern "C" fn hos_mouse_game_pointer(_: *mut c_int, _: *mut c_int, _: *mut c_int, _: *mut c_int, _: *mut u32, _: *mut c_int) -> c_int { 0 }
+    #[cfg(windows)] pub unsafe extern "C" fn hos_mouse_left_held() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_nvn_pause_body_before(_: u64, _: u64) {}
+    pub unsafe extern "C" fn hos_site_present_event_poll(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_site_frame_limiter_wait(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_site_present_poll_sleep(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_site_shadow_character_side(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_site_present_queue_wait(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_site_present_pre_acquire(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_site_present_window_made(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_defer_native_output_rebuild(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_pad_item_use(_: c_int) {}
+    pub unsafe extern "C" fn hos_pad_menu_button(_: c_int) {}
+    pub unsafe extern "C" fn hos_pad_menu_presses(_: c_int) -> u32 { 0 }
+    pub unsafe extern "C" fn hos_pad_watch(_: c_int) {}
+    pub unsafe extern "C" fn hos_pad_last(_: *mut HosPad) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_pad_set(_: c_int, _: *const HosPad, _: u32) {}
+    pub unsafe extern "C" fn hos_pad_press(_: c_int, _: i64) {}
+    pub unsafe extern "C" fn hos_pad_press_set(_: c_int, _: i64) {}
+    pub unsafe extern "C" fn hos_pointer_hold(_: c_int) {}
+    pub unsafe extern "C" fn hos_pointer_motion(_: *mut c_double, _: *mut c_double) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_rumble_mod(_: c_double, _: c_int) {}
+    pub unsafe extern "C" fn hos_pad_motion(_: *mut f32, _: *mut f32) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_sdl_gyro_status() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_pad_device() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_sdl_pad_used_is_switch2_pro() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_switch_set(_: *const c_char, _: *const c_char) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_quit(_: c_int) {}
+    pub unsafe extern "C" fn hos_thread_background() {}
+    pub unsafe extern "C" fn hos_net_available(_: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_net_grant(_: u32, _: *const c_char, _: c_int, _: c_int, _: *const *const c_char, _: c_int, _: *const *const c_char, _: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_net_open(_: u32, _: u32, _: c_int, _: *const c_char, _: *const c_char, _: *const c_char, _: *const c_char, _: *const u8, _: usize, _: u32) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_net_send(_: u32, _: c_int, _: *const u8, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_net_close(_: u32, _: c_int, _: *const c_char) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_net_poll(_: *mut HosNetEvent) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_net_event_free(_: *mut HosNetEvent) {}
+    pub unsafe extern "C" fn mod_watch_hash(_: *const c_char, _: *const c_char, _: c_int) -> u64 { 0 }
+    pub unsafe extern "C" fn mod_watch_file_sig(_: *const c_char) -> u64 { 0 }
+    pub unsafe extern "C" fn game_binds_generation() -> u32 { 0 }
+    pub unsafe extern "C" fn game_binds_read(_: *mut GameBinds) {}
+    pub unsafe extern "C" fn game_binding(_: c_int, _: c_int, _: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn game_bind(_: c_int, _: c_int, _: c_int, _: c_int) {}
+    pub unsafe extern "C" fn game_rebind_control(_: c_int, _: c_int, _: c_int, _: c_int, _: u64, _: *mut u64) -> c_int { 0 }
+    pub unsafe extern "C" fn game_binding_is_default(_: c_int) -> c_int { 0 }
+    pub unsafe extern "C" fn game_binding_reset(_: c_int) {}
 }

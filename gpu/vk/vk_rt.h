@@ -35,7 +35,7 @@ namespace rt {
 /// vk_draw.cpp's checkpoint_kind 'R'; the marker's key is the name's index in a table, never the pointer). `name` is a
 /// string literal: the table keeps it, and the report prints it after the frame that set it. Recorded through
 /// vk_work.h, as the work after it: before the boundary of a call that records into cmd itself. Nothing is recorded
-/// while the checkpoints are off (tests/test_rt_checkpoints.py: every dispatch and build here has a marker)
+/// while the checkpoints are off (gpu/vk/tests/rt/rt_checkpoints.cpp: every dispatch and build here has a marker)
 template <size_t N> inline void rt_mark(VkCommandBuffer cmd, const char (&name)[N]) {
     checkpoint_name_mark(cmd, name);
 }
@@ -91,7 +91,7 @@ struct TempSetLayout {
     TempSetLayout() = default;
     TempSetLayout(const TempSetLayout&) = delete;
     TempSetLayout& operator=(const TempSetLayout&) = delete;
-    ~TempSetLayout();   // (vk_rt_scene.cpp: a header calls no vkDestroy*, tests/test_recorder_sync.py)
+    ~TempSetLayout();   // (vk_rt_scene.cpp: a header calls no vkDestroy*, gpu/vk/tests/recorder/recorder_sync.cpp)
 };
 /// What a part's maker made before a later step failed, destroyed, each handle set back to none (vk_rt_scene.cpp)
 void unmake(VkPipeline& p);
@@ -197,6 +197,19 @@ VkShaderModule scene_xfb_module(const Program& p);
 bool scene_xfb_begin(VkCommandBuffer cmd);
 void scene_xfb_end(VkCommandBuffer cmd);
 void scene_xfb_drop();
+/// (longshot, #1449) The temporal chain's motion capture (vk_temporal.h temporal_capture_take) takes the same capture into a
+/// buffer of its own: whether the device's transform feedback was made (asked for with the ray tracing extensions), and its
+/// begin and end around a draw recorded in an open pass, with the recorder's boundaries scene_xfb_begin has. The pass stays
+/// open: the positions are read at the upscale
+bool xfb_available();
+/// scene_xfb_module by a program's key and variant: a ray tracing lit variant (vk_rt_lit.cpp make: its variant number is the
+/// plain program's XOR 0x5254000000000000 | bits << 48 | 0x4c49) has the plain program's vertex stage, which the program cache keeps
+/// extra 1: the module that also captures the stage's outputs at Locations 6, 8 and 10 (64 bytes a vertex: the motion
+/// capture's flow-map water, vk_temporal.h CaptureFlow); extra 2: the one that also captures its output at Location 6 (32 bytes a
+/// vertex: a fragment-stage scroll, CaptureScroll)
+VkShaderModule scene_xfb_module_of(uint64_t key, uint64_t variant, int extra = 0);
+void xfb_capture_begin(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size);
+void xfb_capture_end(VkCommandBuffer cmd);
 /// vk_main.cpp create_device, unless RX_VK_RT=0: the ray tracing extensions asked for when the device lists them all
 /// (VK_KHR_acceleration_structure, VK_KHR_ray_query, VK_KHR_deferred_host_operations), their feature structures chained for the
 /// query and the device, what is not used of them turned off after the query, and their functions loaded once the device is made

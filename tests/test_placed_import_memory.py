@@ -24,8 +24,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import between, block   # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent / "py"))   # (tests/py/support.py: python -I leaves this folder off the path)
+from support import between, block   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
 RUN_ALL_SKIP = {"windows": "memfd and mmap over the guest window: Linux only, as the placements are"}
@@ -56,6 +56,7 @@ def actual(src):
         block(src, "void placed_unback("),
         block(src, "bool placed_import("),
         after,
+        block(src, "template<class T> void destroy_import("),
         block(src, "void reap_mirrors() {"),
         give_back,
     ])

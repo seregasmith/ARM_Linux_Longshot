@@ -4,7 +4,7 @@
 //! the profile's `longshot_env.txt`, else the game folder's (`config/` first): a player's file, which players pass
 //! around, gives the game's switches alone and no path ([`crate::env_line::line_allowed`]). The environment goes first:
 //! a switch set for one launch beats the same name in the file; the file's later lines replace its earlier ones.
-//! `HOS_START_SLOT` is the profile's `profile.json` `start_slot` alone (one the environment or the file brought is
+//! `HOS_START_SLOT` comes from the pack's modpack.json or the profile's profile.json (one the environment or the file brought is
 //! taken away). A value that is not the number its switch's row takes ([`switches`], gpu/vk/switches.def) is said and
 //! left out, and every name the game is started with is checked against the table ([`strangers`]: a removed switch, an
 //! `RX_`/`HOS_` name that is none): said, never fatal. The notes go to the game's log.
@@ -197,12 +197,20 @@ pub fn refused(name: &str, value: &str, any: bool) -> Option<&'static str> {
     refused_on(name, value, any, cfg!(windows))
 }
 
+/// The benchmark's switches (game/crates/api/src/benchmark.rs): the builder's to give, for one start, never a file's.
+pub const BENCHMARK_NAMES: [&str; 3] = ["LONGSHOT_BENCHMARK", "LONGSHOT_BENCHMARK_PASSES", "LONGSHOT_BENCHMARK_PRESET"];
+
 fn refused_on(name: &str, value: &str, any: bool, case_blind: bool) -> Option<&'static str> {
     if case_blind && name.bytes().any(|c| c.is_ascii_lowercase()) {
         return Some("Windows' names are case-blind: a file gives them in capitals");
     }
     if name.starts_with("LD_") || name == "LONGSHOT_GAME_MODULE" {
         return Some("it loads code into the game: from the real environment only");
+    }
+    // (the benchmark's: the builder arms them for one start alone, from `play --benchmark` or the menu's request; a
+    // file's would start one at every start, restarts included)
+    if BENCHMARK_NAMES.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        return Some("the builder starts the benchmark itself (play --benchmark): never from a file");
     }
     if crate::env_own::own_on(name, case_blind) {
         return Some("the sandbox's switches come from the real environment only");
@@ -243,8 +251,27 @@ pub fn resolve_text(get: &dyn Fn(&str) -> Option<OsString>, text: Option<(&str, 
         }
     }
     env.unset.push("HOS_START_SLOT".into());
-    if let Some(file) = profile.map(|p| p.join(launcher_profile::FILE)).filter(|f| f.is_file()) {
-        match launcher_profile::Profile::read(&file).map(|f| f.start_slot()) {
+    // A pack has its own slot, even when unset. The parent's env file and all other launch options still apply.
+    let pack = get("LONGSHOT_MODPACK").filter(|p| !p.is_empty()).map(PathBuf::from);
+    let file = match &pack {
+        Some(dir) => Some(dir.join("modpack.json")),
+        None => profile.map(|p| p.join(launcher_profile::FILE)),
+    };
+    if let Some(file) = file.filter(|f| f.is_file()) {
+        match launcher_profile::Profile::read(&file).map(|f| {
+            if pack.is_some()
+                && let Some(name) = f.name()
+            {
+                // Both the menu and the startup screen show this line below the version. Keep the queue's label.
+                let mut label: String = name.chars().filter(|c| !c.is_control()).collect();
+                if let Some(job) = get("LONGSHOT_BUILD_NAME").filter(|v| !v.is_empty()) {
+                    label.push_str(" · ");
+                    label.push_str(&job.to_string_lossy());
+                }
+                env.put("LONGSHOT_BUILD_NAME", &label[..label.floor_char_boundary(95)]);
+            }
+            f.start_slot()
+        }) {
             Ok(Some(Ok(slot))) => {
                 env.put("HOS_START_SLOT", &slot.to_string());
                 env.notes.push(format!("profile: its start slot slot_{slot:02} (HOS_START_SLOT={slot})"));

@@ -465,6 +465,11 @@ pub enum ProgramHookKind {
         /// Its key.
         program: u64,
     },
+    /// Omit a program's graphics draws while the hook is live.
+    SkipDraws {
+        /// Its key.
+        program: u64,
+    },
     /// A depth bias on the draws it matches (`gfx.programs.overridePipeline`): Vulkan's constant, slope and clamp
     /// factors, added to the game's or (`replace`) in their place.
     Pipeline {
@@ -627,6 +632,14 @@ pub enum ReadJob {
         /// With its tags.
         tags: bool,
     },
+    /// What the game shows of an item ([`content::read::item`]'s shape): its name under its alias, its icon, its
+    /// alias and what it bundles, from its pack.
+    Item {
+        /// The name's language, as for a text.
+        language: Option<String>,
+        /// The item's actor.
+        actor: String,
+    },
     /// A map's place name.
     MapName {
         /// The language.
@@ -651,7 +664,21 @@ pub enum ReadJob {
         param: Option<String>,
         /// Only this actor's.
         actor: Option<String>,
+        /// Every one asked for or none ([`content::read::PlacementQuery::whole`]): the Progress catalogue's ranks.
+        whole: bool,
     },
+    /// What a map's picture on the map screen shows of the world ([`content::read::map_frame`]).
+    MapFrame {
+        /// The map.
+        map: String,
+    },
+    /// A page of the maps files ([`content::read::map_param_in`]).
+    MapParam {
+        /// The page (a map's name).
+        page: String,
+    },
+    /// Every page of the maps files, with each one's file, place and capture ([`super::served::map_pages`]).
+    MapPages,
 }
 
 /// The bytes of a part of an answer a reader sends in parts, about (a part ends after the member that passes them).
@@ -684,6 +711,27 @@ pub trait ContentReader: Send + Sync {
     /// that language) or a `HostError` for a file that cannot be read.
     fn read(&self, job: &ReadJob) -> Result<Option<String>, (crate::error::ErrorClass, String)>;
 
+    /// Whether `table` (`RSDB/<table>`, as the layers serve it) has a row of `key`, its value not read: `Some(false)`
+    /// only when the table was read and has none; `None` when that cannot be told (no such table, its file cannot be
+    /// read, a reader that does not say). The item service's grants ask it (`items.rs`, `pouch_content`), where a
+    /// "none" drops a grant: a table that could not be read must never answer it.
+    fn has_row(&self, table: &str, key: &str) -> Option<bool> {
+        let _ = (table, key);
+        None
+    }
+
+    /// The revision of what it serves beyond the mods' layers (`content::layers::LAYERS`, whose publish count tells
+    /// of theirs): a fake game's data that a test replaced. It only grows. An answer kept of an earlier revision (the
+    /// item service's of [`ContentReader::has_row`]) is asked again. 0: it serves nothing of its own.
+    fn revision(&self) -> u64 {
+        0
+    }
+
+    /// The language a read with none reads in (the game's own): one of `content.read.version`'s parts.
+    fn language(&self) -> String {
+        host_sys::info::game_language()
+    }
+
     /// The read's answer sent in parts through `out`, for a job whose answer is an array it makes in parts (a map's
     /// placements): `Some(Ok(true))` sent (its last part, or stopped as `out` said), `Some(Ok(false))` nothing of that
     /// name (null), `Some(Err(..))` why it failed (the parts before it dropped); `None` when it reads that job whole
@@ -698,6 +746,24 @@ pub trait ContentReader: Send + Sync {
     }
 }
 
+/// What the content module's sync reads (`read.placementsSync`, `rowSync`, `mapParamSync`, `mapPagesSync`) read
+/// with, at the call:
+/// the loader's ordered view in the game (`crate::loader::view`, the game's files with the changes of the mods above
+/// the running one), a fake game's data in a mod's tests ([`ReaderStage`]). On the thread the stage runs on.
+pub trait StageReader {
+    /// The read's answer, as [`ContentReader::read`] gives it: the value's JSON text, `None` for null, or why not.
+    fn read(&self, job: &ReadJob) -> Result<Option<String>, (crate::error::ErrorClass, String)>;
+}
+
+/// A [`ContentReader`] as the content module's sync reads' reader: it answers them as it answers the entry's reads.
+pub struct ReaderStage(pub Arc<dyn ContentReader>);
+
+impl StageReader for ReaderStage {
+    fn read(&self, job: &ReadJob) -> Result<Option<String>, (crate::error::ErrorClass, String)> {
+        self.0.read(job)
+    }
+}
+
 /// A mod's serial hook site reached on the game's main thread, told there and then (game/DESIGN.md, "Serial in-place
 /// listeners and engine rows"): `longshot-game` takes the main thread's token from `phase::in_place` and the runtime
 /// without waiting, and calls [`super::Services::visit_now`]. Called on the thread that reached the site, once the
@@ -705,17 +771,29 @@ pub trait ContentReader: Send + Sync {
 pub trait InPlace: Send + Sync {
     /// Row `row`'s visit (a slot's first row: its whole chain) told now: the site's answer, `visit` holding the values
     /// to write back and the answer passed on. `None`: missed (inside the phase's run, inside another visit, or the
-    /// runtime in use further up this thread: a script's host call reached the game's code), not told, answering 0.
+    /// runtime in use further up this thread: a script's host call reached the game's code), not told: the caller
+    /// decides the site's answer (at a slot: its rules', else what leaves the game's code as it was; at one of the
+    /// game's sites: the rest of its chain's).
     fn visit(&self, row: usize, visit: &mut super::hooks::HookVisit) -> Option<game_sites::modsite::Answer>;
 }
 
-/// The game's own item icons, for `<Icon item>` (`images.rs`): an item's icon in the pause menu's textures, a mod's
-/// new item's too (the file the game is served), made RGBA8 by the renderer's decoder. Called on the images' thread;
-/// the pixels go to the renderer alone, never to a script.
+/// The game's own UI pictures (`images.rs`): for `<Icon item>` an item's icon in the pause menu's textures, a mod's
+/// new item's too, for `<Image map>` the map screen's picture of an area and for `<Icon mapIcon>` one of the map
+/// screen's icons; each from the files the game is served, made RGBA8 by the renderer's decoder. Called on the images'
+/// thread; the pixels go to the renderer alone, never to a script.
 pub trait ItemIcons: Send + Sync {
     /// The icon of the item `item` (an actor's name, checked by the caller): its width, height and RGBA8 pixels, or
     /// why there is none.
     fn icon(&self, item: &str) -> Result<(u32, u32, Vec<u8>), String>;
+
+    /// The map picture `name` (an area's `UI/CustomTex/Map/Field/<name>.bntx.zs`, else a dungeon's
+    /// `UI/CustomTex/Map/Dungeon/<name>.bntx.zs`, the name checked by the caller): its width, height and RGBA8 pixels
+    /// as decoded, whatever their size (the caller halves a picture larger than an image may be), or why there is none.
+    fn map_picture(&self, name: &str) -> Result<(u32, u32, Vec<u8>), String>;
+
+    /// The map screen's icon `name` (a `MapIcon*` texture of the UI layouts' common textures, the name checked by the
+    /// caller): its width, height and RGBA8 pixels, or why there is none.
+    fn map_icon(&self, name: &str) -> Result<(u32, u32, Vec<u8>), String>;
 }
 
 /// What the renderer draws of what mods ask of it. A feature it does not draw is absent (`has()` false, its calls
@@ -734,6 +812,9 @@ pub struct Drawn {
     pub models: bool,
     /// The renderer applies the program hooks (`game_program_hooks`, `game_programs_seen`): `gfx.programs`.
     pub programs: bool,
+    /// A stand-in draws the map screens ([`Hosts::map`], the fake game's): `longshot/map` and `longshot/navi` are here
+    /// whatever map sites the build places. The game's own map is `game_core::map`'s to say (false here).
+    pub map: bool,
 }
 
 /// One cheat a folder brings, as the Mods tab lists it (the cheats system mod's list).
@@ -772,6 +853,10 @@ pub trait ModsTabHost: Send + Sync {
     fn cheats(&self) -> Vec<CheatLine>;
     /// A data cheat switched, at the cheats mod's next frame.
     fn cheat_set(&self, index: usize, on: bool);
+    /// The game's logs folder opened by the builder (the benchmark's Open logs), not waited for: false with no builder.
+    fn open_logs(&self) -> bool {
+        false
+    }
 }
 
 /// The host's parts the services use, each optional.
@@ -801,7 +886,7 @@ pub struct Hosts {
     pub in_place: Option<Arc<dyn InPlace>>,
     /// Where UI goes (none: no UI thread, `longshot/ui` not available).
     pub ui: Option<Arc<dyn super::ui::UiSink>>,
-    /// The game's item icons, for `<Icon item>`.
+    /// The game's item icons, map pictures and map icons, for `<Icon item>`, `<Image map>` and `<Icon mapIcon>`.
     pub icons: Option<Arc<dyn ItemIcons>>,
     /// What the renderer draws of the mods' asks (nothing: [`Drawn::default`]).
     pub drawn: Drawn,
@@ -812,6 +897,8 @@ pub struct Hosts {
     pub shaders: Option<Arc<dyn ShaderCompiler>>,
     /// The settings as this run started with them (none: the start's are taken to be today's).
     pub at_start: Option<Arc<dyn SettingsAtStart>>,
+    /// A stand-in for the game's map screens (`mod test`'s fake map; none: the game's own, `game_core::map`).
+    pub map: Option<Arc<dyn super::map::MapGame>>,
 }
 
 /// The game's settings as this run started with them, beside today's (`longshot-game`'s snapshots): what a setting
@@ -862,7 +949,11 @@ pub trait SettingsAtStart: Send + Sync {
     fn fog_area_loaded(&self) -> bool {
         false
     }
-    /// A fog layer's Reset pressed. True if this is a fog reset button the game owns.
+    /// Restore Auto or Original on the view distance page.
+    fn reset_view_distance(&self, _key: &str) -> bool {
+        false
+    }
+    /// Reset one layer of the fog page.
     fn reset_fog_layer(&self, _key: &str) -> bool {
         false
     }
@@ -880,10 +971,11 @@ impl super::Services {
     /// The host's parts, given once at start by `longshot-game`.
     pub fn set_hosts(&self, hosts: Hosts) {
         self.perms.borrow_mut().set_prompts_drawn(hosts.drawn.prompts);
-        *self.hosts.borrow_mut() = hosts;
+        *self.hosts.borrow_mut() = std::rc::Rc::new(hosts);
+        self.features_changed();
     }
 
-    pub(crate) fn hosts(&self) -> Hosts {
-        self.hosts.borrow().clone()
+    pub(crate) fn hosts(&self) -> std::rc::Rc<Hosts> {
+        std::rc::Rc::clone(&self.hosts.borrow())
     }
 }

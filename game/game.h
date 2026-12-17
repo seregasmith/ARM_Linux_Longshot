@@ -216,6 +216,13 @@ struct MkwUiOutput;
 // A program's first colour target blended with its own last result.
 #define GAME_HOOK_HISTORY 5
 
+// Which program is the world's lighting composite (`system/scene`'s), by which the renderer's ray tracing knows the
+// opaque world is lit.
+#define GAME_HOOK_WORLD 6
+
+// A program's graphics draws omitted.
+#define GAME_HOOK_SKIP_DRAWS 7
+
 // A `GameTargetShape` field that matches anything.
 #define GAME_HOOK_ANY 4294967295
 
@@ -319,6 +326,12 @@ typedef struct GameBinds {
     // Sprint's Toggle: 1 on.
     uint8_t sprint_toggle;
 } GameBinds;
+
+// The native buttons and whether the pause body owns the left stick for this read.
+typedef struct GameMenuInput {
+    uint64_t buttons;
+    int consume_left;
+} GameMenuInput;
 
 // `GameSettingRow` of `game.h`.
 typedef struct GameSettingRow {
@@ -710,13 +723,16 @@ int game_builder_message_box(const char *title, const char *text);
 int game_builder_clip_cursor(int on);
 
 // The builder's `trust` (build_driver::game_ops: kept only when it narrows the profile's `trust.json`, a grant taken
-// back): 1 kept, 0 not, -1 when the game has no channel to a builder. `host/game_host.h` `hos_trust_set`, any thread
-// but a frame's (it waits for the answer).
+// back, in the entry of the copy `from`, the one the game loaded): 1 kept, 0 not (refused, failed, or no copy of the
+// mod in the profile at all), 2 not made because the builder finds another copy of the mod in the profile (replaced
+// since), -1 when the game has no channel to a builder. `from` null: the request names no copy, and the builder binds
+// it to its own (an older game's). `host/game_host.h` `hos_trust_set`, any thread but a frame's (it waits for the
+// answer).
 //
 // # Safety
 //
-// `id`, `key` and `value` are each null or a NUL-terminated string.
-int game_builder_trust(const char *id, const char *key, const char *value);
+// `id`, `key`, `value` and `from` are each null or a NUL-terminated string.
+int game_builder_trust(const char *id, const char *key, const char *value, const char *from);
 
 // The builder's `perf_send` (build_driver::game_ops: a summary of the game folder's `perf_pending/` posted to the
 // stamp's address): the HTTP status, 0 none (refused, busy or no answer), -1 when the game has no channel to a builder
@@ -1074,8 +1090,19 @@ void game_set_sandbox_note(const char *note);
 // `pcm` null or writable for `frames * channels` samples.
 void game_audio_mix(int16_t *pcm, size_t frames, int channels);
 
-// Whether the Debug tab's flight shortcut may act now (Link in play).
+// Whether the Debug tab's flight shortcut may act now: Link in play, no event and none of the game's menus up
+// (`game_core::debug::flight_shortcut_ready`).
 int game_flight_shortcut_ready(void);
+
+// Whether a screen of the game's menus is up, 1 or 0: its pause menu or a panel's page updated within 200 ms
+// ([`game_core::menus::up_now`]). There the flight cheat takes no buttons (`host/nn_hid.c` `flight_takes_input`) and
+// the free camera neither L, R nor the sticks (`npad_states`): the menu's Back (B with the game's Swap Jump Controls
+// on), page turns and stick are its own. Any thread.
+int game_menu_screen_up(void);
+
+// The game's Jump button in the controller word (host/nn_hid.c's flight cheat): X, or B with the game's own Swap Jump
+// Controls on (`game_core::controls`). Any thread.
+uint64_t game_jump_button(void);
 
 // The ocarina's note wait as the game's sites left it, for the note controls (`host/nn_hid.c`): 0 none, 1 for the
 // note buttons, 2 another way (the game's own). Any thread.
@@ -1093,10 +1120,13 @@ int game_note_kind(void);
 // game reads, and whether the game listens on the microphone now ([`game_core::ocarina::notes`]). The input thread.
 void game_ocarina_notes(uint64_t held, int mic);
 
-// The buttons the game reads, each controller read (`host/nn_hid.c` `npad_states`): the presses that close the panel of
-// Key Items, Threads of Time and the Map drop a page turn the mouse's wheel has waiting
-// ([`game_core::menus::buttons`]). The input thread.
-void game_menu_input(uint64_t buttons);
+// Check a keyboard chord before the host translates Space to its ordinary controller binding.
+int game_pause_page_interactive(void);
+
+// On the input thread, cancel pending wheel turns when a panel closes and route pause controls to
+// the active page. A playback cancellation can precede this pad, follow it, or both.
+// The stick direction uses the corresponding D-pad bit without changing the native button word.
+struct GameMenuInput game_menu_input(uint64_t buttons, int playback, int pause_cancel, uint64_t left, int reorder);
 
 // The host's `GetSystemTick` was called (`host/hos_thread.c`), returning to `lr` with `x19` as the caller left it:
 // the game side finds its graphics module at that module's frame-end clock read, for the real-time step. Any game
@@ -1110,13 +1140,19 @@ uint64_t game_clock_read_lr(void);
 // (`host/nn_vi.c`'s `fps_refresh`) counts a movie as playing for a quarter second after it. Any thread.
 int64_t game_movie_seen_ns(void);
 
-// Whether a menu of the game's is up, 1 or 0: the title screen or the file select, the pause menu or the game over
-// screen. The host runs and presents them at the display's refresh (`host/nn_vi.c`'s `fps_refresh`). Any thread.
-int game_menu_up(void);
+// Whether a menu of the game's is up, 1 or 0: the title screen or the file select ([`game_core::menus::title_up`]),
+// the pause menu or the game over screen ([`game_core::pause::MENU_TYPES`]). The host runs and presents the pause menu
+// and game over at the cap, 60 at least, the display's refresh at most (`host/nn_vi.c`'s `fps_refresh`). Any thread.
+int32_t game_menu_up(void);
 
-// Whether a loading screen is up, 1 or 0: a map loads (`Sequence_IsLoadingBanc`) and the title screen, on which the flag
-// stays set, is not up. The host presents it at 60 a second at most (`host/nn_vi.c`'s `present_period`). Any thread.
-int game_loading(void);
+// Whether the title screen or the file select is up, 1 or 0 ([`game_core::menus::title_up`]): a movie plays behind it,
+// so the host presents it at 60 a second under any cap (`host/nn_vi.c`'s `fps_refresh`). Any thread.
+int32_t game_title_up(void);
+
+// Whether a loading screen is up, 1 or 0: a map loads ([`game_core::session::loading`]) and the title screen is not up,
+// on which the game's flag stays set. The host presents a loading screen at 60 a second at most (`host/nn_vi.c`'s
+// `present_period`). Any thread.
+int32_t game_loading(void);
 
 // The fast-forward multiplier the host wants this frame, in percent: 100 when the Fast-forward trigger is off or not
 // held, else the Fast-forward speed setting (150 to 400). The host calls it once per present, just before
@@ -1164,7 +1200,8 @@ const struct GameSettingRow *game_control_setting_row(int i);
 // Row `i`, NULL past the last; valid until the generation has changed twice.
 const struct GameSettingRow *game_setting_row(int i);
 
-// A row's value now as an int (a toggle 0 or 1, a choice's index, a slider's value); 0 for no such row.
+// A row's value now as an int (a toggle 0 or 1, a choice's index, a slider's value, a number's in the menu's whole
+// numbers of it, as the row's range is); 0 for no such row.
 //
 // # Safety
 //
@@ -1193,6 +1230,9 @@ void game_setting_text(const char *key, int value, char *out, size_t cap);
 // `out` writable for `cap` bytes.
 void game_settings_changed(char *out, size_t cap);
 
+// Whether the Insert menu is open, 1 or 0. Any thread.
+int game_insert_menu_open(void);
+
 // A present's start, before the renderer takes the UI's keys: the menu's keys and buttons taken and acted on
 // (`flags`: `MKW_UI_BEGIN_*`). `MKW_UI_SHELL_*`; `reserved`: eight words, a bit a virtual-key code that is the game's
 // this present.
@@ -1201,9 +1241,6 @@ void game_settings_changed(char *out, size_t cap);
 //
 // `reserved` null or writable for eight words. The renderer's presents, one at a time.
 uint32_t game_ui_begin(uint32_t flags, uint32_t *reserved);
-
-// Whether the Insert menu is open, 1 or 0. Any thread.
-int game_insert_menu_open(void);
 
 // What is up, for the control bridge's status: a JSON object into `out` (`cap` bytes; `{}` when it does not fit), its
 // length. Any thread.
@@ -1326,6 +1363,46 @@ const struct GameProgramHookList *game_program_hooks(void);
 //
 // `programs` and `ago` null or readable for `n` values each.
 void game_programs_seen(const uint64_t *programs, const int64_t *ago, uint32_t n);
+
+// Prepare one session's layout and line textures from the Builder's metadata and the startup bindings.
+//
+// # Safety
+// `layout` and `textures` obey [`base_of`]'s contract. `metadata` and `geometry` hold their given lengths. `bind`
+// holds the 16 logical pad positions. `lock_path` is null or a NUL-terminated UTF-8 cache ownership path.
+// All inputs are borrowed for this call. The result owns its bytes and cache lease until freed.
+const void *game_prompts_guide_prepare(const void *layout,
+                                       const void *textures,
+                                       const uint8_t *metadata,
+                                       size_t metadata_size,
+                                       const uint8_t *geometry,
+                                       size_t geometry_size,
+                                       const int32_t *bind,
+                                       const char *lock_path);
+
+// The count of Guide runs, and when `out` is supplied, append them in priority order after other prompt runs.
+//
+// # Safety
+// `guide` is null or a live result of [`game_prompts_guide_prepare`]. `out` is null or writable for `cap` runs.
+// The copied pointers remain valid while that guide lives.
+size_t game_prompts_guide_runs(const void *guide, int layout, struct GamePromptsRun *out, size_t cap, uint32_t first);
+
+// Whether a standard prompt run would write bytes reserved for the startup Guide.
+//
+// # Safety
+// `guide` is null or a live result of [`game_prompts_guide_prepare`].
+int game_prompts_guide_intersects(const void *guide, int layout, uint32_t off, uint32_t len);
+
+// Free a rejected or no longer needed Guide preparation.
+//
+// # Safety
+// `guide` is null or from [`game_prompts_guide_prepare`] and all users have finished borrowing its bytes.
+void game_prompts_guide_free(const void *guide);
+
+// Write a locale archive whose Guide icons come from the startup binding snapshot.
+//
+// # Safety
+// `key` and `out` are NUL-terminated. `bind` holds 16 readable pad positions for the duration of the call.
+int game_prompts_guide_texts(const char *key, const char *out, int face, const int32_t *bind);
 
 // `n` bytes at `bytes` read as a `.base` (copied): the base, or null when they are not one.
 //
@@ -1457,6 +1534,11 @@ int game_prompts_font_bind(uint8_t *otf, size_t n, int face, const int *bind);
 // close of the window for a restart (`host/hos_close.c`), any thread.
 int game_restart_via_builder(void);
 
+#if defined(_WIN32)
+// Windows window close: -1 when refused, 0 when accepted without a foreground handoff, else the builder's PID.
+int64_t game_restart_window(int foreground);
+#endif
+
 // The ReShade presets installed now, the caller's own until [`game_reshade_release`]. Any thread, after the game's
 // start.
 const struct GameReshadeList *game_reshade_presets(void);
@@ -1489,6 +1571,13 @@ int hos_mods_romfs(const char *rel, char *out, size_t cap);
 //
 // As `hos_mods_romfs`.
 int hos_mods_file(const char *rel, char *out, size_t cap);
+
+// Whether the same published mod layer table replaces any of the supplied files.
+//
+// # Safety
+//
+// `paths` is null or points to `n` valid path arguments, as in [`arg`].
+int hos_mods_replaces_any(const char *const *paths, size_t n);
 
 // Each entry the mods' layers have directly in the RomFS folder `rel`, given to `visit` by the name its mod spells it:
 // every one (`all` 1, a folder only mods have), or only those the game's own folder does not list (`all` 0). How
@@ -1526,6 +1615,9 @@ const LsSettings *game_settings(void);
 // Valid for the run. Any thread.
 const LsSettings *game_settings_at_start(void);
 
+// First controller's mapped buttons before Toggle. Save a new choice only on a completed hold.
+uint64_t game_minimap_input(uint64_t buttons, int enabled, int mode, int source);
+
 // One read of the controllers (`host/nn_hid.c`'s, on its thread): the buttons the game gets, with Sprint's dash held,
 // toggled or let go. `on` the Sprint row with its bindings laid out; `down` Sprint's key or gamepad input held; `l3`
 // that input is the left stick's press alone; `toggle` Sprint's Toggle; `reset` a toggled sprint ends; `blocked`
@@ -1556,14 +1648,22 @@ int game_shadow_res_switch(const char *text);
 // (host/shadow_res.h): the Shadows mod's [`sysmod_shadows::wide::res_wide`].
 uint32_t game_shadow_res_wide(uint32_t w, uint32_t h);
 
-// The picture for a screen of ratio `want` (0: none known) at the Output resolution `output_w` x `output_h`, at most
-// `HOS_WIDE_MAX_PX` pixels: 1 with `*out` filled and the widescreen sites given it, 0 for 16:9 (the game's own
-// picture). Once, at the start, before the game makes its render targets; logs the picture as the C's boot did.
+// The picture for a screen of shape `want_w` : `want_h` (a monitor's width and height, or `HOS_ASPECT`'s `a:b`; 0 : 0
+// none known) at the Output resolution `output_w` x `output_h`, at most `HOS_WIDE_MAX_PX` pixels: 1 with `*out`
+// filled and the widescreen sites given it, 0 for 16:9 (the game's own picture). Once, at the start, before the game
+// makes its render targets; logs the picture as the C's boot did. The shape is two whole numbers, never a float, so
+// the picture is the Insert menu's to the pixel (`wide_size`). `headset`: the VR Headset row as the run started (not
+// 0: on), which lets the picture be narrower than 5:4, an eye's shape.
 //
 // # Safety
 //
 // `out` null or writable.
-int game_wide_picture(double want, uint32_t output_w, uint32_t output_h, struct GameWidePicture *out);
+int game_wide_picture(uint32_t want_w,
+                      uint32_t want_h,
+                      uint32_t output_w,
+                      uint32_t output_h,
+                      int headset,
+                      struct GameWidePicture *out);
 
 // Each present (`host/rx_backend.c`'s `host_wide_sides`, on the presenting thread): the widescreen mod's tick, the
 // HUD's layout planned for the picture's shape, and the menu sides it gives the renderer in `*out`, with the scene
@@ -1651,7 +1751,8 @@ const struct MkwUiFrame *game_ui_present(const struct MkwUiInput *input,
 // then the mods'). Any thread.
 void game_ui_theme(int theme);
 
-// A font the renderer has, for the UI's fallbacks; the bytes copied. Any thread.
+// A font the renderer has (the game's menu font), for the UI's fallbacks and the style's font "game"; the bytes
+// copied. Any thread.
 //
 // # Safety
 //

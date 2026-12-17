@@ -1,6 +1,7 @@
 //! The Debug tab's game access: the actions taken at Link's update (teleports, the age switch, the Inventory page's
-//! edits, the pouch edits, the hour, Mark and Return), the flight, the free camera and Movement speed; and Link's
-//! update itself, where they all run.
+//! edits, the pouch edits, the hour, Mark and Return), the flight, the free camera and Movement speed (with the mods'
+//! speed rates, `player.setSpeedRate`, and Link's gait, `player.state().gait`); and Link's update itself, where they
+//! all run.
 //!
 //! The Debug tab's page, the window and the input devices stay the host's: the menu sets the knobs below, and the
 //! host's input reaches here through `host_sys::input`.
@@ -13,8 +14,8 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, TryLockError};
 
 use game_sites::SiteCx;
 use guest::GuestCtx;
@@ -25,6 +26,7 @@ use crate::flags::GameData;
 use crate::layout::debug as layout;
 use crate::layout::travel::SEQ_IS_CHILDHOOD;
 use crate::locations::Location;
+use crate::lock;
 use crate::mem;
 use crate::travel::{self, Ask, Outcome, Refusal, Ticket, Traveller};
 
@@ -38,6 +40,8 @@ static FREE_CAMERA: AtomicBool = AtomicBool::new(false);
 static SPEED_PERCENT: AtomicI32 = AtomicI32::new(100);
 /// Heart protection (`HOS_OPT_CHEAT_HEARTS`, or the test runs' switch when the menu has none). Off by default.
 static HEART_PROTECTION: AtomicBool = AtomicBool::new(false);
+/// The benchmark's heart protection ([`set_benchmark_hearts`]), over the row's. Off by default.
+static BENCHMARK_HEARTS: AtomicBool = AtomicBool::new(false);
 /// Invincible (the Cheats mod's row): Link takes no hit at all (`crate::invincible`). Off by default.
 static INVINCIBLE: AtomicBool = AtomicBool::new(false);
 /// The Debug tab's action waiting for Link's next update (`HOS_OPT_CHEAT_ACTION`'s take), 0 none.
@@ -89,15 +93,146 @@ pub fn speed_percent() -> i32 {
     if (100..=400).contains(&percent) { percent } else { 100 }
 }
 
+/// The slowest a mod's speed rate (`player.setSpeedRate`), and Link's speed with it, may be: a quarter of his own.
+pub const SPEED_RATE_MIN: f32 = 0.25;
+/// The fastest a mod's speed rate, and Link's speed with Movement speed and it together, may be: 4 times his own, as
+/// Movement speed's own top (400%).
+pub const SPEED_RATE_MAX: f32 = 4.0;
+
+/// Link's gait, as the speed sites class the speed the game sets on his character controller ([`gait_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gait {
+    /// Slower than [`GAIT_RUN_FROM`] of his run.
+    Walk,
+    /// From [`GAIT_RUN_FROM`] of his run to [`GAIT_SPRINT_FROM`].
+    Run,
+    /// From [`GAIT_SPRINT_FROM`] of his run.
+    Sprint,
+}
+
+impl Gait {
+    /// Every gait, in the order of [`set_mod_speed_rates`]' rates.
+    pub const ALL: [Self; 3] = [Self::Walk, Self::Run, Self::Sprint];
+
+    /// Its name in the API (`player.state().gait`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Walk => "walk",
+            Self::Run => "run",
+            Self::Sprint => "sprint",
+        }
+    }
+
+    /// Its index in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The mods' speed rates (`player.setSpeedRate`), as f32 bits, each 1 (none) by default: on every path (all gaits),
+/// then while he walks, runs and sprints. Each is the product of the rates the mods hold for it.
+static MOD_SPEED_RATES: [AtomicU32; 4] = [const { AtomicU32::new(1.0_f32.to_bits()) }; 4];
+
+/// The least the mods' rates together need be: below it Link's speed is the least anyway, Movement speed being at most
+/// [`SPEED_RATE_MAX`] (the mods' product is kept from this to [`SPEED_RATE_MAX`], [`mod_rate_of_logs`]).
+pub const MOD_RATES_MIN: f32 = SPEED_RATE_MIN / SPEED_RATE_MAX;
+
+/// The mods' rates together from the sum of their natural logarithms (each rate's `ln`): the product, kept from
+/// [`MOD_RATES_MIN`] to [`SPEED_RATE_MAX`], past which Movement speed (1 to 4 times) cannot bring Link's speed back
+/// inside the bounds. A sum never overflows as a product of many rates would (64 holds of 4x is 4^64), and rates that
+/// cancel (4x on every path, 0.25x for a gait) cancel exactly before the bounds.
+#[must_use]
+pub fn mod_rate_of_logs(sum: f64) -> f32 {
+    let (lo, hi) = (f64::from(MOD_RATES_MIN).ln(), f64::from(SPEED_RATE_MAX).ln());
+    if sum.is_nan() {
+        return 1.0;
+    }
+    #[allow(clippy::cast_possible_truncation, reason = "from 1/16 to 4")]
+    let rate = sum.clamp(lo, hi).exp() as f32;
+    rate.clamp(MOD_RATES_MIN, SPEED_RATE_MAX)
+}
+
+/// Holds the mods' speed rates (`player.setSpeedRate`), multiplied into Movement speed's at Link's next update: `all`
+/// on every path (when his gait is not classed), and `gaits` while his gait is that one (walk, run, sprint,
+/// [`Gait::ALL`]'s order), each the whole of the mods' rates then: those on every path times those for the gait. The
+/// API makes them from the rates each mod holds ([`mod_rate_of_logs`]); one that is not a finite number above 0 is 1
+/// (none). The product with Movement speed is kept within the bounds at the update.
+pub fn set_mod_speed_rates(all: f32, gaits: [f32; 3]) {
+    let ok = |r: f32| if r.is_finite() && r > 0.0 { r } else { 1.0 };
+    MOD_SPEED_RATES[0].store(ok(all).to_bits(), Ordering::Relaxed);
+    for (slot, r) in MOD_SPEED_RATES[1..].iter().zip(gaits) {
+        slot.store(ok(r).to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// The mods' speed rates held: on every path, and by gait ([`set_mod_speed_rates`]; 1: none).
+#[must_use]
+pub fn mod_speed_rates() -> (f32, [f32; 3]) {
+    let at = |i: usize| f32::from_bits(MOD_SPEED_RATES[i].load(Ordering::Relaxed));
+    (at(0), [at(1), at(2), at(3)])
+}
+
+/// Link's speed rate from Movement speed's `percent` and the mods' `rate`: their product, from [`SPEED_RATE_MIN`] to
+/// [`SPEED_RATE_MAX`] (Movement speed alone, 100 to 400%, is never changed by the bounds).
+#[must_use]
+#[allow(clippy::float_cmp, reason = "1 exactly is no mod's rate, as set_mod_speed_rates stores it")]
+pub fn combined_speed_rate(percent: i32, rate: f32) -> f32 {
+    // (the default, Movement speed at 100% and no mod's rate: his own speed, nothing worked out)
+    if percent == 100 && rate == 1.0 {
+        return 1.0;
+    }
+    #[allow(clippy::cast_precision_loss, reason = "a percent from 100 to 400")]
+    let cheat = percent as f32 / 100.0;
+    (cheat * rate).clamp(SPEED_RATE_MIN, SPEED_RATE_MAX)
+}
+
+/// Link's speed rates from Movement speed's `percent` and the mods' rates (`all`, and by gait, as
+/// [`set_mod_speed_rates`] takes them): with no gait (not classed, or this build's speeds not known) first, then while
+/// he walks, runs and sprints, each within the bounds.
+#[must_use]
+pub fn speed_rates(percent: i32, all: f32, gaits: [f32; 3]) -> [f32; 4] {
+    [
+        combined_speed_rate(percent, all),
+        combined_speed_rate(percent, gaits[0]),
+        combined_speed_rate(percent, gaits[1]),
+        combined_speed_rate(percent, gaits[2]),
+    ]
+}
+
+/// Link's speed rate as his update takes it while his gait is `gait`: Movement speed's (an input movie's while one
+/// holds it) times the mods' then.
+#[must_use]
+pub fn speed_rate_for(gait: Option<Gait>) -> f32 {
+    let (all, gaits) = mod_speed_rates();
+    speed_rates(speed_percent(), all, gaits)[gait.map_or(0, |g| g.index() + 1)]
+}
+
+/// Link's speed rate as his update takes it with his gait now ([`gait_now`]).
+#[must_use]
+pub fn speed_rate() -> f32 {
+    speed_rate_for(gait_now())
+}
+
 /// Sets heart protection (default off): Link takes no damage (read by the damage's site, `hos_game_hearts_enabled`).
 pub fn set_heart_protection(on: bool) {
     HEART_PROTECTION.store(on, Ordering::Relaxed);
 }
 
-/// Whether heart protection is on (`hos_game_hearts_enabled`): an input movie's, while one plays and holds it, else
-/// the row's.
+/// Sets the benchmark's own heart protection (`api::benchmark`, for a whole benchmark run): Link takes no damage
+/// whatever the Cheats row says, so nothing ends a run early. Off by default.
+pub fn set_benchmark_hearts(on: bool) {
+    BENCHMARK_HEARTS.store(on, Ordering::Relaxed);
+}
+
+/// Whether heart protection is on (`hos_game_hearts_enabled`): the benchmark's, else an input movie's while one plays
+/// and holds it, else the row's.
 #[must_use]
 pub fn hearts_protected() -> bool {
+    if BENCHMARK_HEARTS.load(Ordering::Relaxed) {
+        return true;
+    }
     match movie::get(movie::Knob::Hearts) {
         Some(v) if v >= 0 => v != 0,
         _ => HEART_PROTECTION.load(Ordering::Relaxed), // (-1: the recording left it untouched)
@@ -213,11 +348,12 @@ pub fn give_live_action(code: i32) {
     LIVE_ACTION.store(code, Ordering::Relaxed);
 }
 
-/// Whether the flight's double-jump shortcut may work: Link is in play and no event (a cutscene, a map change) plays
-/// (`hos_game_flight_shortcut_ready`).
+/// Whether the flight's double-jump shortcut may work: Link is in play, no event (a cutscene, a map change) plays and
+/// none of the game's menus is up (its pause menu, a panel's page: two presses of Back there, B with the game's Swap
+/// Jump Controls on, are the menu's) (`hos_game_flight_shortcut_ready`).
 #[must_use]
 pub fn flight_shortcut_ready() -> bool {
-    crate::session::player_seen() && !travel::event_playing()
+    crate::session::player_seen() && !travel::event_playing() && !crate::menus::up_now()
 }
 
 // ---- the actions ----
@@ -232,8 +368,15 @@ pub const INVENTORY_ACTION: i32 = 3000;
 pub const POUCH_ACTION: i32 = 200;
 /// The hour's first action code: hour `h` is this plus `h`.
 pub const HOUR_ACTION: i32 = 100;
-/// The Inventory page's operation that unlocks (adds one) or relocks (removes all).
+/// The Inventory page's operation that unlocks (adds one) or relocks (removes all), by what Link holds when the game
+/// takes it.
 pub const INVENTORY_TOGGLE: u32 = 200;
+/// The Inventory page's operation that unlocks (adds one) unless Link holds it when the game takes it: the menu's, so
+/// that an edit worked out before an earlier one was made (a Bow, which comes with its Quiver, then the Quiver) asks for
+/// what the player asked, not the opposite of what Link then holds (#2980).
+pub const INVENTORY_UNLOCK: u32 = 201;
+/// The Inventory page's operation that relocks (removes all) if Link holds it when the game takes it.
+pub const INVENTORY_RELOCK: u32 = 202;
 
 /// One of the Debug tab's actions, as the menu, the live input file, the control bridge and the input movie name it
 /// (an action code, recorded by the input movie as it is).
@@ -252,7 +395,7 @@ pub enum Action {
     /// A teleport to the destination of that number.
     Teleport(usize),
     /// An Inventory page edit: the item's place in [`travel::INVENTORY_ITEMS`], and the operation (0 to 127 adds
-    /// `op - 64`; [`INVENTORY_TOGGLE`] unlocks or relocks).
+    /// `op - 64`; [`INVENTORY_TOGGLE`] unlocks or relocks; [`INVENTORY_UNLOCK`] and [`INVENTORY_RELOCK`] do the one).
     Inventory {
         /// The item.
         item: usize,
@@ -303,10 +446,6 @@ impl Action {
 
 // ---- Link's update ----
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The flight's and Mark's state, kept between Link's updates.
 #[derive(Debug)]
 struct Flight {
@@ -322,12 +461,14 @@ struct Flight {
     yaw: f32,
 }
 
-/// What Link's update's tools keep: travel's, the flight's, and the last Movement speed logged.
+/// What Link's update's tools keep: travel's, the flight's, and the last Movement speed and gait logged.
 #[derive(Debug)]
 struct Tools {
     travel: Traveller,
     flight: Flight,
     speed_logged: i32,
+    gait_logged: Option<Gait>,
+    gait_logged_ns: i64,
 }
 
 impl Tools {
@@ -346,6 +487,8 @@ impl Tools {
                 yaw: 0.0,
             },
             speed_logged: 100,
+            gait_logged: None,
+            gait_logged_ns: 0,
         }
     }
 }
@@ -406,6 +549,7 @@ pub fn player_update(g: &mut GuestCtx<'_>, actor: u64) {
     crate::fixes::high_fps::note_link(components);
     crate::spawn::link_update(g);
     crate::invincible::link_update(g, components);
+    crate::player::lock_on_link_update(g, actor, components);
 
     let mut tools = match TOOLS.try_lock() {
         Ok(t) => t,
@@ -418,8 +562,12 @@ pub fn player_update(g: &mut GuestCtx<'_>, actor: u64) {
     // read with nothing recorded or played
     if host_sys::movie::active() {
         let pos = read_vec3_f32(actor, layout::ACTOR_POS).unwrap_or([0.0; 3]);
-        if let Some(to) = host_sys::movie::link(pos)
-            && !put_link(g, components, to)
+        let face = link_facing(actor);
+        if let Some(put) = host_sys::movie::link(pos, face, crate::player::vel(actor))
+            && !match put.vel {
+                Some(vel) => pin_link(g, actor, put.to, vel),
+                None => put_link(g, actor, components, put.to, put.face),
+            }
             && !SYNC_SAID.swap(true, Ordering::Relaxed)
         {
             log::info("input: HOS_INPUT_SYNC: Link's character controller was not found: he is not put back");
@@ -527,14 +675,38 @@ impl Tools {
         }
     }
 
-    /// Movement speed (`game_player_speed`): Link's controller and the percent for [`cct_speed`], which scales the
-    /// forward speed the game sets on it. (The controller's speed rate beside it, +476, is no use: the game sets it
-    /// again before each step.)
+    /// Movement speed, the mods' speed rates and his gait (`game_player_speed`): Link's controller, the rates and his
+    /// run for [`cct_speed`], which classes his gait and scales the forward speed the game sets on the controller.
+    /// (The controller's speed rate beside it, +476, is no use: the game sets it again before each step.)
+    /// (The mods' rates are not logged here: a mod may change its own every frame; the API logs its hold and release.)
+    #[allow(clippy::float_cmp, reason = "1 exactly is his own speed")]
     fn player_speed(&mut self, components: u64) {
         let percent = speed_percent();
-        let controller = if percent > 100 { player_controller(components).unwrap_or(0) } else { 0 };
+        let (all, gaits) = mod_speed_rates();
+        let rates = speed_rates(percent, all, gaits);
+        let run = run_for_gait(gait_wanted(), own_speeds);
+        let controller =
+            if run > 0.0 || rates.iter().any(|&r| r != 1.0) { player_controller(components).unwrap_or(0) } else { 0 };
         SPEED_CONTROLLER.store(controller, Ordering::Relaxed);
-        SPEED_NOW.store(percent, Ordering::Relaxed);
+        for (slot, r) in SPEED_NOW.iter().zip(rates) {
+            slot.store(r.to_bits(), Ordering::Relaxed);
+        }
+        RUN_NOW.store(run.to_bits(), Ordering::Relaxed);
+        // (the gait his last update classed, told when it changes, at most 4 times a second (a stick held at a
+        //  threshold can flip it each update): the thresholds as the game's speeds meet them)
+        if run > 0.0 {
+            let gait = gait_now();
+            let now = host_sys::time::now_ns();
+            if gait != self.gait_logged && now - self.gait_logged_ns >= 250_000_000 {
+                let speed = f32::from_bits(GAIT_SPEED.load(Ordering::Relaxed));
+                let name = gait.map_or("none", Gait::name);
+                let share = speed / run;
+                log::debug(&format!("player: gait {name} at {speed:.2} m/s, {share:.3} of his run ({run} m/s)"));
+                self.gait_logged = gait;
+                self.gait_logged_ns = now;
+            }
+        }
+        LINK_UPDATES.fetch_add(1, Ordering::Relaxed);
         if percent != self.speed_logged {
             log::info(&format!("cheats: movement speed {percent}%"));
         }
@@ -726,10 +898,47 @@ fn controller_moves() -> bool {
         .is_some_and(|f| mem::read::<u64>(layout::CONTROLLER_VTABLE, layout::CONTROLLER_MOVE_SLOT) == Some(f.0))
 }
 
+/// Link's facing (`actor` his): `atan2` of his facing's x and z in radians, 0 toward +z, as the flight takes it; `None`
+/// when not read or not a number.
+fn link_facing(actor: u64) -> Option<f32> {
+    let x = layout::ACTOR_FACING_X.read(actor)?;
+    let z = layout::ACTOR_FACING_Z.read(actor)?;
+    let yaw = x.atan2(z);
+    (yaw.is_finite() && (x != 0.0 || z != 0.0)).then_some(yaw)
+}
+
+/// A replay's Follow pin: Link set at `pos` by the actor's own direct set (`SeqOneShotSetPlayerPos`'s: no sweep, shown two
+/// updates on), and his velocity set to `vel` on his controller and its body: left to the controller, a fall's speed
+/// grew at every update while he was set back.
+fn pin_link(g: &mut GuestCtx<'_>, actor: u64, pos: [f32; 3], vel: [f32; 3]) -> bool {
+    let arg = g.sp().wrapping_sub(layout::PUT_GAP);
+    if !write_position(arg, pos) || crate::call::actors::set_position_direct(g, actor, arg).is_err() {
+        return false;
+    }
+    let controller = crate::actors::controller_with(
+        actor,
+        crate::layout::actors::CCT_SET_VELOCITY_SLOT,
+        Location::actors_cctSetVelocity,
+    );
+    if let Some(c) = controller
+        && write_position(arg, vel)
+    {
+        let _ = crate::call::actors::cct_set_velocity(g, c, arg);
+    }
+    if let Some(body) = crate::player::cct_body(actor)
+        && write_position(arg, vel)
+    {
+        let _ = crate::call::actors::body_set_velocity(g, body, arg);
+    }
+    true
+}
+
 /// (issue 1113, `HOS_INPUT_SYNC`) Link put at `pos` through the game's own move of his character controller, as
 /// Mark and Return do, so his physics body moves with him (`game_put_link`); `false` when the controller or the move is
 /// not there.
-pub fn put_link(g: &mut GuestCtx<'_>, components: u64, pos: [f32; 3]) -> bool {
+/// With `face`, Link (`actor`) is turned to it as the flight turns him: the rotation the move gives his controller
+/// ([`flight_rotation`]) and his pose once ([`flight_pose`]) are that yaw.
+pub fn put_link(g: &mut GuestCtx<'_>, actor: u64, components: u64, pos: [f32; 3], face: Option<f32>) -> bool {
     let Some(controller) = player_controller(components) else { return false };
     if !controller_moves() {
         return false;
@@ -738,12 +947,15 @@ pub fn put_link(g: &mut GuestCtx<'_>, components: u64, pos: [f32; 3]) -> bool {
     if !write_position(arg, pos) {
         return false;
     }
+    let turn = face.filter(|f| f.is_finite() && actor != 0);
     set_hold(|h| {
-        h.pose_actor = 0;
-        h.controller = 0;
+        h.pose_actor = if turn.is_some() { actor } else { 0 };
+        h.controller = if turn.is_some() { controller } else { 0 };
+        h.yaw = turn.unwrap_or(h.yaw);
     });
     let lr = g.lr();
     let _ = calls::cct_change_position(g, controller, arg, lr);
+    set_hold(|h| h.controller = 0);
     true
 }
 
@@ -783,10 +995,120 @@ pub fn flight_pose(actor: u64, matrix: u64) {
 
 // ---- Movement speed ----
 
-/// Link's controller while Movement speed is above 1x (0: none), as his last update saw it.
+/// Link's controller while a speed rate of his (Movement speed's times the mods') is not 1x or his gait is classed
+/// (0: none), as his last update saw it.
 static SPEED_CONTROLLER: AtomicU64 = AtomicU64::new(0);
-/// The percent his last update saw.
-static SPEED_NOW: AtomicI32 = AtomicI32::new(100);
+/// The speed rates his last update saw, as f32 bits: with no gait, then walking, running, sprinting ([`speed_rates`]).
+static SPEED_NOW: [AtomicU32; 4] = [const { AtomicU32::new(1.0_f32.to_bits()) }; 4];
+/// His own run for his age as his last update saw it, in metres a second, as f32 bits: 0 when not known (another
+/// build, no flags), and his gait is not classed then.
+static RUN_NOW: AtomicU32 = AtomicU32::new(0);
+/// Link's updates counted (each one's [`Tools::player_speed`]): the age of the gait in [`GAIT_SEEN`].
+static LINK_UPDATES: AtomicU64 = AtomicU64::new(0);
+/// His gait as a speed site last classed it: the update it was classed in ([`LINK_UPDATES`]) shifted left 2, and the
+/// gait (0 none, 1 + [`Gait::index`]); [`GAIT_NEVER`] before the first.
+static GAIT_SEEN: AtomicU64 = AtomicU64::new(GAIT_NEVER);
+const GAIT_NEVER: u64 = u64::MAX;
+/// The speed [`GAIT_SEEN`]'s gait was classed from, in metres a second, as f32 bits (for the log).
+static GAIT_SPEED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a mod wants Link's gait (the API's [`set_gait_wanted`]): only then is it classed, his age read and his
+/// controller found for it at his update. Off by default.
+static GAIT_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether a mod wants Link's gait (default no): a mod requires `player.state.gait` or holds a rate for a gait
+/// (`api::services::actors`). While none does, his update reads nothing for it and the speed sites class nothing.
+pub fn set_gait_wanted(wanted: bool) {
+    GAIT_WANTED.store(wanted, Ordering::Relaxed);
+}
+
+/// Whether a mod wants Link's gait ([`set_gait_wanted`]).
+#[must_use]
+pub fn gait_wanted() -> bool {
+    GAIT_WANTED.load(Ordering::Relaxed)
+}
+
+/// Link's run for the speed sites to class his gait against at his update: `own`'s (his own speeds, [`own_speeds`])
+/// while his gait is `wanted`, else 0 (nothing classed) with `own` not read.
+fn run_for_gait(wanted: bool, own: impl FnOnce() -> Option<(f32, f32)>) -> f32 {
+    if wanted { own().map_or(0.0, |(run, _)| run) } else { 0.0 }
+}
+
+/// Below this speed, in metres a second, Link is not moving (no gait).
+pub const GAIT_STILL: f32 = 0.05;
+/// From this share of his run on, he runs (below it he walks).
+pub const GAIT_RUN_FROM: f32 = 0.8;
+/// From this share of his run on, he sprints: between his run (1) and the game's sprint (1.18 his run).
+pub const GAIT_SPRINT_FROM: f32 = 1.09;
+
+/// Whether this is the build whose speeds Longshot knows (`layout::SPEEDS_BUILD`): on another, his gait is not classed
+/// and [`own_speeds`] is `None`.
+#[must_use]
+pub fn speeds_known() -> bool {
+    host_sys::info::build_id() == layout::SPEEDS_BUILD
+}
+
+/// Link's own run and sprint for his age now, in metres a second, before Movement speed and any mod's rate: `None` on
+/// another build, or when his age cannot be read (no flags yet).
+#[must_use]
+pub fn own_speeds() -> Option<(f32, f32)> {
+    if !speeds_known() {
+        return None;
+    }
+    let child = crate::state::child(GameData::current()?)?;
+    let run = if child { layout::RUN_CHILD } else { layout::RUN_ADULT };
+    Some((run, run * layout::SPRINT_OF_RUN))
+}
+
+/// Link's gait at a speed of `per_second` (metres a second, either way) given his own `run` and whether the player
+/// steers him: `None` when not steered, slower than [`GAIT_STILL`], faster than [`SPEED_SCALED_MAX`] (a ledge climb's
+/// frame), not a number, or with no run known; else by its share of his run ([`GAIT_RUN_FROM`], [`GAIT_SPRINT_FROM`]).
+#[must_use]
+pub fn gait_of(per_second: f32, run: f32, steering: bool) -> Option<Gait> {
+    let speed = per_second.abs();
+    // (NaN is in no range)
+    if !steering || run.is_nan() || run <= 0.0 || !(GAIT_STILL..=SPEED_SCALED_MAX).contains(&speed) {
+        return None;
+    }
+    let share = speed / run;
+    Some(if share < GAIT_RUN_FROM {
+        Gait::Walk
+    } else if share < GAIT_SPRINT_FROM {
+        Gait::Run
+    } else {
+        Gait::Sprint
+    })
+}
+
+/// [`GAIT_SEEN`]'s value for `gait` classed at Link's update `update`.
+fn gait_word(update: u64, gait: Option<Gait>) -> u64 {
+    (update << 2) | gait.map_or(0, |g| g.index() as u64 + 1)
+}
+
+/// Link's gait now: as a speed site classed it in his last update or the one before, `None` when not moving or not
+/// steered (or none classed in those two: in the air, a ledge's climb, a cutscene, no Link), and always `None` while
+/// no mod wants it ([`gait_wanted`]) or on a build whose speeds are not known ([`speeds_known`]).
+#[must_use]
+pub fn gait_now() -> Option<Gait> {
+    let seen = GAIT_SEEN.load(Ordering::Relaxed);
+    if seen == GAIT_NEVER || !gait_wanted() || !speeds_known() {
+        return None;
+    }
+    if LINK_UPDATES.load(Ordering::Relaxed).wrapping_sub(seen >> 2) > 1 {
+        return None;
+    }
+    match seen & 3 {
+        0 => None,
+        n => Gait::ALL.get(usize::try_from(n - 1).ok()?).copied(),
+    }
+}
+
+/// The fake game's Link moving at `gait` from now (`game.setGait` in a mod's test): [`gait_now`] answers it until
+/// Link's next updates, which the fake game never makes.
+#[cfg(any(test, feature = "fake"))]
+pub fn set_gait_for_test(gait: Option<Gait>) {
+    GAIT_SEEN.store(gait_word(LINK_UPDATES.load(Ordering::Relaxed), gait), Ordering::Relaxed);
+}
 
 /// How a speed site gives its speed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -801,28 +1123,47 @@ pub enum SpeedUnit {
 /// scaled threw him past the ledge.
 pub const SPEED_SCALED_MAX: f32 = 15.0;
 
-/// A speed scaled by Movement speed: `None` (left as it is) above [`SPEED_SCALED_MAX`] or not a number.
+/// A speed scaled by Link's speed rate: `None` (left as it is) above [`SPEED_SCALED_MAX`] or not a number.
 #[must_use]
-pub fn scaled_speed(speed: f32, percent: i32, unit: SpeedUnit) -> Option<f32> {
-    let per_second = speed.abs() * if unit == SpeedUnit::PerFrame { 60.0 } else { 1.0 };
+pub fn scaled_speed(speed: f32, rate: f32, unit: SpeedUnit) -> Option<f32> {
     // (NaN is not <= anything: left alone)
-    (per_second <= SPEED_SCALED_MAX).then(|| speed * (percent as f32 / 100.0))
+    (per_second(speed, unit).abs() <= SPEED_SCALED_MAX).then_some(speed * rate)
 }
 
-/// A character controller's forward speed being set (`hos_game_cct_speed`, s0): Link's scaled by Movement speed while
-/// it is above 1x and the player steers him (a scene's walk, as the one into a map, keeps its pace), the physics step
-/// moving him by it with its collisions. Every other controller as it is.
+/// A character controller's forward speed being set (`hos_game_cct_speed`, s0): for Link's, his gait classed from the
+/// game's own speed (before any scaling, on the build whose speeds are known: [`gait_of`]) and kept for [`gait_now`];
+/// then the speed scaled by his speed rate for that gait (Movement speed's times the mods' on every path and the mods'
+/// for the gait) while it is not 1x and the player steers him (a scene's walk, as the one into a map, keeps its pace),
+/// the physics step moving him by it with its collisions. The gait and its rate come from the same speed, so a rate
+/// for a gait is on his speed from the call that classes him so. Every other controller as it is.
+#[allow(clippy::float_cmp, reason = "1 exactly is his own speed")]
 pub fn cct_speed(g: &mut GuestCtx<'_>, controller: u64, unit: SpeedUnit) {
     if controller == 0 || controller != SPEED_CONTROLLER.load(Ordering::Relaxed) {
         return;
     }
-    let percent = SPEED_NOW.load(Ordering::Relaxed);
-    if percent <= 100 || percent > 400 || !host_sys::input::move_stick_held() {
+    let speed = g.vreg_f32(0);
+    let steering = host_sys::input::move_stick_held();
+    let run = f32::from_bits(RUN_NOW.load(Ordering::Relaxed));
+    let gait = if run > 0.0 {
+        let gait = gait_of(per_second(speed, unit), run, steering);
+        GAIT_SPEED.store(per_second(speed, unit).abs().to_bits(), Ordering::Relaxed);
+        GAIT_SEEN.store(gait_word(LINK_UPDATES.load(Ordering::Relaxed), gait), Ordering::Relaxed);
+        gait
+    } else {
+        None
+    };
+    let rate = f32::from_bits(SPEED_NOW[gait.map_or(0, |g| g.index() + 1)].load(Ordering::Relaxed));
+    if rate == 1.0 || !(SPEED_RATE_MIN..=SPEED_RATE_MAX).contains(&rate) || !steering {
         return;
     }
-    if let Some(s) = scaled_speed(g.vreg_f32(0), percent, unit) {
+    if let Some(s) = scaled_speed(speed, rate, unit) {
         g.set_vreg_f32(0, s);
     }
+}
+
+/// A speed site's speed in metres a second (a frame is 1/60 s, as [`scaled_speed`] takes it).
+fn per_second(speed: f32, unit: SpeedUnit) -> f32 {
+    speed * if unit == SpeedUnit::PerFrame { 60.0 } else { 1.0 }
 }
 
 // ---- the gameplay camera and the free camera ----
@@ -1041,20 +1382,22 @@ pub fn edit_pouch(g: &mut GuestCtx<'_>, code: i32) {
 }
 
 /// An Inventory page edit (`game_inventory_edit`): a song learned or forgotten (its saved flag; songs have no
-/// quantity), an item unlocked (one) or relocked (all), or a quantity changed. A mask returns whichever mask is in
+/// quantity), an item unlocked (one) or relocked (all), or a quantity changed. An unlock of a thing Link holds, or a
+/// relock of one he holds not, does nothing. A mask returns whichever mask is in
 /// the shared slot first, and is added as `Item_Mask_X`, as the shop does, and removed under whichever spelling holds
 /// it.
 pub fn inventory_edit(g: &mut GuestCtx<'_>, item: usize, op: u32) {
     let Some(&name) = travel::INVENTORY_ITEMS.get(item) else { return };
-    let have = travel::item_count(g, name);
-    let n = |v: Option<i32>| v.unwrap_or(-1);
     if name == travel::RUPEE_ITEM {
-        let Some(have) = have.filter(|_| op < 128) else { return };
-        let Some(cap) = travel::rupee_cap(g) else { return };
-        let delta = op as i32 - 64;
-        if delta == 0 {
+        if op >= 128 || op == 64 {
             return;
         }
+        let Some(cap) = travel::rupee_cap() else {
+            log::info("cheats: rupees: the wallet's size isn't set yet (PlayerStatus.MaxRupee), edit refused");
+            return;
+        };
+        let Some(have) = travel::rupee_balance() else { return };
+        let delta = op as i32 - 64;
         let target = (have + delta).clamp(0, cap);
         if target == have {
             return;
@@ -1069,8 +1412,15 @@ pub fn inventory_edit(g: &mut GuestCtx<'_>, item: usize, op: u32) {
         log::info(&format!("cheats: inventory {name} {delta:+} (had {have}, target {target})"));
         return;
     }
+    let have = travel::item_count(g, name);
+    let n = |v: Option<i32>| v.unwrap_or(-1);
     if let Some(song) = travel::song_flag(name) {
-        let Some(have) = have.filter(|_| op == INVENTORY_TOGGLE) else { return };
+        let Some(have) = have.filter(|_| matches!(op, INVENTORY_TOGGLE | INVENTORY_UNLOCK | INVENTORY_RELOCK)) else {
+            return;
+        };
+        if (op == INVENTORY_UNLOCK && have != 0) || (op == INVENTORY_RELOCK && have == 0) {
+            return;
+        }
         let mgr = GameData::current();
         // the game's own setter alone, which queues the value in play and the save's copy for its next update: with the
         // value in play written here first, the game would drop the queued change and the save's copy with it
@@ -1088,6 +1438,10 @@ pub fn inventory_edit(g: &mut GuestCtx<'_>, item: usize, op: u32) {
     let Some(have) = have else { return };
     let mut delta = if op == INVENTORY_TOGGLE {
         if have > 0 { -have } else { 1 }
+    } else if op == INVENTORY_UNLOCK {
+        i32::from(have <= 0)
+    } else if op == INVENTORY_RELOCK {
+        -have.max(0)
     } else if op < 128 {
         op as i32 - 64
     } else {
@@ -1199,6 +1553,25 @@ mod tests {
 
     const MEM: u64 = 0x8000_0000;
 
+    /// The flight's double-tap waits while the game's pause menu is up: there B (Back, the flight's Jump with the
+    /// game's Swap Jump Controls on) is the menu's, and two presses of it must not take off.
+    #[test]
+    fn the_flight_waits_out_the_game_s_menus() {
+        let _menus = lock(&crate::menus::PAUSE_TESTS);
+        crate::menus::forget_screens();
+        fake::reset();
+        crate::locations::fake::reset();
+        fake::set_now(1);
+        crate::session::note_player_seen();
+        assert!(flight_shortcut_ready(), "Link in play");
+        crate::menus::note_screen(crate::layout::menus::PAUSE_SCREEN_VTABLE);
+        assert!(!flight_shortcut_ready(), "the pause menu up");
+        fake::advance(220_000_000);
+        crate::session::note_player_seen();
+        assert!(flight_shortcut_ready(), "the pause menu closed");
+        crate::menus::forget_screens();
+    }
+
     #[test]
     fn action_codes_round_trip_in_the_cs_order() {
         for a in [
@@ -1251,11 +1624,175 @@ mod tests {
 
     #[test]
     fn movement_speed_scales_only_walking_speeds() {
-        assert_eq!(scaled_speed(4.5, 200, SpeedUnit::PerSecond), Some(9.0));
-        assert_eq!(scaled_speed(55.0, 200, SpeedUnit::PerSecond), None, "a ledge climb's frame");
-        assert_eq!(scaled_speed(0.2, 150, SpeedUnit::PerFrame), Some(0.3));
-        assert_eq!(scaled_speed(0.3, 150, SpeedUnit::PerFrame), None, "18 m/s");
-        assert_eq!(scaled_speed(f32::NAN, 200, SpeedUnit::PerSecond), None);
+        assert_eq!(scaled_speed(4.5, 2.0, SpeedUnit::PerSecond), Some(9.0));
+        assert_eq!(scaled_speed(55.0, 2.0, SpeedUnit::PerSecond), None, "a ledge climb's frame");
+        assert_eq!(scaled_speed(0.2, 1.5, SpeedUnit::PerFrame), Some(0.3));
+        assert_eq!(scaled_speed(0.3, 1.5, SpeedUnit::PerFrame), None, "18 m/s");
+        assert_eq!(scaled_speed(f32::NAN, 2.0, SpeedUnit::PerSecond), None);
+        assert_eq!(scaled_speed(4.5, 0.5, SpeedUnit::PerSecond), Some(2.25), "a mod's rate below 1 slows him");
+    }
+
+    /// The speed rates' statics are the process's: the tests that set them take turns.
+    fn speed_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        lock(&LOCK)
+    }
+
+    /// The mods' speed rates multiply Movement speed's, all of them together kept from a quarter to 4 times his own;
+    /// Movement speed alone is as it was (100 to 400%), and a rate that is not a finite number above 0, or none, is 1.
+    #[test]
+    fn a_mods_speed_rate_multiplies_movement_speed_within_the_bounds() {
+        let _turn = speed_lock();
+        for percent in [100, 125, 150, 200, 300, 400] {
+            assert_eq!(combined_speed_rate(percent, 1.0), percent as f32 / 100.0, "Movement speed alone, {percent}%");
+        }
+        assert_eq!(combined_speed_rate(100, 1.5), 1.5);
+        assert_eq!(combined_speed_rate(200, 1.5), 3.0, "multiplied");
+        assert_eq!(combined_speed_rate(300, 2.0), SPEED_RATE_MAX, "6x capped at 4x");
+        assert_eq!(combined_speed_rate(200, 0.5), 1.0, "a slowing rate takes Movement speed back to his own");
+        assert_eq!(combined_speed_rate(100, 0.25), SPEED_RATE_MIN);
+        assert_eq!(combined_speed_rate(100, 0.25 * 0.5), SPEED_RATE_MIN, "two mods' slowing rates: a quarter at least");
+        set_mod_speed_rates(2.5, [1.0, 1.5, 2.0]);
+        assert_eq!(mod_speed_rates(), (2.5, [1.0, 1.5, 2.0]));
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            set_mod_speed_rates(bad, [bad, 2.0, bad]);
+            assert_eq!(mod_speed_rates(), (1.0, [1.0, 2.0, 1.0]), "{bad} is none");
+        }
+        // (with no gait first, then each gait's: the mods' whole rate then)
+        assert_eq!(speed_rates(100, 1.5, [1.5, 3.0, 0.75]), [1.5, 1.5, 3.0, 0.75]);
+        assert_eq!(speed_rates(200, 1.5, [1.5, 3.0, 0.75]), [3.0, 3.0, SPEED_RATE_MAX, 1.5]);
+        // (the mods' rates together from their logarithms: kept from 1/16 to 4, whatever their count)
+        let ln = |r: f64, n: u32| r.ln() * f64::from(n);
+        assert_eq!(mod_rate_of_logs(0.0), 1.0);
+        assert_eq!(mod_rate_of_logs(ln(4.0, 64)), SPEED_RATE_MAX, "64 holds of 4x: 4x, no overflow");
+        assert_eq!(mod_rate_of_logs(ln(0.25, 64)), MOD_RATES_MIN, "64 of 0.25x: no underflow");
+        assert_eq!(mod_rate_of_logs(ln(4.0, 64) + ln(0.25, 64)), 1.0, "4x on every path, 0.25x for a gait: cancel");
+        assert_eq!(mod_rate_of_logs(f64::NAN), 1.0);
+        assert!((mod_rate_of_logs(2.0_f64.ln() + 1.5_f64.ln()) - 3.0).abs() < 1e-6);
+        assert_eq!(combined_speed_rate(400, MOD_RATES_MIN), SPEED_RATE_MIN, "the least that matters at 400%");
+        assert_eq!(speed_rates(100, 1.0, [1.0; 3]), [1.0; 4]);
+        set_mod_speed_rates(1.0, [1.0; 3]);
+        assert_eq!(mod_speed_rates(), (1.0, [1.0; 3]), "released");
+    }
+
+    /// Link's gait by the share of his run the game's speed is: a walk below 0.8, a run to 1.09, a sprint from there
+    /// (the game's sprint is 1.18 his run); none when not steered, nearly still, past 15 m/s or with no run known.
+    #[test]
+    fn links_gait_is_classed_by_the_share_of_his_run() {
+        let (child, adult) = (layout::RUN_CHILD, layout::RUN_ADULT);
+        assert_eq!(gait_of(1.5, child, true), Some(Gait::Walk), "a slow walk");
+        assert_eq!(gait_of(3.59, child, true), Some(Gait::Walk), "just below 0.8 of the child's run");
+        assert_eq!(gait_of(3.61, child, true), Some(Gait::Run), "0.8 of it");
+        assert_eq!(gait_of(child, child, true), Some(Gait::Run), "his run");
+        assert_eq!(gait_of(child * 1.08, child, true), Some(Gait::Run));
+        assert_eq!(gait_of(child * layout::SPRINT_OF_RUN, child, true), Some(Gait::Sprint), "the game's sprint");
+        assert_eq!(gait_of(4.0, adult, true), Some(Gait::Walk), "below 0.8 of the adult's run");
+        assert_eq!(gait_of(4.0, child, true), Some(Gait::Run), "0.89 of the child's");
+        assert_eq!(gait_of(adult, adult, true), Some(Gait::Run));
+        assert_eq!(gait_of(adult * layout::SPRINT_OF_RUN, adult, true), Some(Gait::Sprint));
+        assert_eq!(gait_of(-adult, adult, true), Some(Gait::Run), "a speed backward is a speed");
+        assert_eq!(gait_of(adult, adult, false), None, "not steered (a scene's walk)");
+        assert_eq!(gait_of(0.04, adult, true), None, "still");
+        assert_eq!(gait_of(0.0, adult, true), None);
+        assert_eq!(gait_of(55.0, adult, true), None, "a ledge climb's frame");
+        assert_eq!(gait_of(f32::NAN, adult, true), None);
+        assert_eq!(gait_of(adult, 0.0, true), None, "no run known");
+        assert_eq!(Gait::ALL.map(Gait::name), ["walk", "run", "sprint"]);
+    }
+
+    /// A speed site of Link's controller classes his gait from the game's own speed and scales that speed by the rate
+    /// for that gait in the same call (no frame late); not steered, his speed is his own and he has no gait; another
+    /// controller is left alone; a gait two updates old is none; on another build nothing is classed.
+    #[test]
+    fn a_speed_site_classes_links_gait_and_scales_by_its_rate_in_the_same_call() {
+        let _turn = speed_lock();
+        const CCT: u64 = 0x8100_0000;
+        fake::reset();
+        fake::set_build("test", layout::SPEEDS_BUILD);
+        set_gait_wanted(true);
+        let run = layout::RUN_CHILD;
+        SPEED_CONTROLLER.store(CCT, Ordering::Relaxed);
+        RUN_NOW.store(run.to_bits(), Ordering::Relaxed);
+        // (Movement speed at 100%, no mod's rate on every path; 1.5 while he runs, 2 while he sprints)
+        for (slot, r) in SPEED_NOW.iter().zip(speed_rates(100, 1.0, [1.0, 1.5, 2.0])) {
+            slot.store(r.to_bits(), Ordering::Relaxed);
+        }
+        let site = |controller: u64, speed: f32, unit: SpeedUnit, held: bool| {
+            fake::set_move_stick_held(held);
+            let mut raw = guest::Ctx::zeroed();
+            let mut g = GuestCtx::new(&mut raw);
+            g.set_vreg_f32(0, speed);
+            cct_speed(&mut g, controller, unit);
+            (g.vreg_f32(0), gait_now())
+        };
+        assert_eq!(site(CCT, 2.0, SpeedUnit::PerSecond, true), (2.0, Some(Gait::Walk)), "a walk: no rate for it");
+        assert_eq!(site(CCT, run, SpeedUnit::PerSecond, true), (run * 1.5, Some(Gait::Run)), "the run's rate at once");
+        let sprint = run * layout::SPRINT_OF_RUN;
+        assert_eq!(site(CCT, sprint, SpeedUnit::PerSecond, true), (sprint * 2.0, Some(Gait::Sprint)));
+        assert_eq!(site(CCT, run / 60.0, SpeedUnit::PerFrame, true), (run / 60.0 * 1.5, Some(Gait::Run)), "a frame's");
+        assert_eq!(site(CCT, run, SpeedUnit::PerSecond, false), (run, None), "not steered: his own, no gait");
+        assert_eq!(site(CCT, 0.01, SpeedUnit::PerSecond, true), (0.01, None), "still");
+        site(CCT, run, SpeedUnit::PerSecond, true);
+        assert_eq!(site(CCT + 8, 2.0, SpeedUnit::PerSecond, true), (2.0, Some(Gait::Run)), "another's: left alone");
+        // (an update with no speed set: the gait still his last update's; two: none)
+        LINK_UPDATES.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(gait_now(), Some(Gait::Run), "from the update before");
+        LINK_UPDATES.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(gait_now(), None, "two updates old");
+        // (a rate on every path is on with no gait too)
+        for (slot, r) in SPEED_NOW.iter().zip(speed_rates(100, 0.5, [0.5, 0.75, 1.0])) {
+            slot.store(r.to_bits(), Ordering::Relaxed);
+        }
+        assert_eq!(site(CCT, 2.0, SpeedUnit::PerSecond, true), (1.0, Some(Gait::Walk)));
+        assert_eq!(site(CCT, run, SpeedUnit::PerSecond, true), (run * 0.75, Some(Gait::Run)), "0.5 x 1.5");
+        // (another build: his run is not known there, nothing classed, the rate on every path alone)
+        RUN_NOW.store(0, Ordering::Relaxed);
+        LINK_UPDATES.fetch_add(2, Ordering::Relaxed);
+        assert_eq!(site(CCT, run, SpeedUnit::PerSecond, true), (run * 0.5, None));
+        set_gait_for_test(Some(Gait::Sprint));
+        assert_eq!(gait_now(), Some(Gait::Sprint));
+        fake::set_build("test", "0000000000000000000000000000000000000000");
+        assert_eq!(gait_now(), None, "never a gait on another build");
+        assert_eq!(own_speeds(), None);
+        SPEED_CONTROLLER.store(0, Ordering::Relaxed);
+        for slot in &SPEED_NOW {
+            slot.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        }
+        GAIT_SEEN.store(GAIT_NEVER, Ordering::Relaxed);
+        set_gait_wanted(false);
+    }
+
+    /// While no mod wants Link's gait, his update reads nothing for it (his run 0, his age not read) and the speed
+    /// sites class nothing; a gait classed before reads none.
+    #[test]
+    fn nothing_is_classed_while_no_mod_wants_the_gait() {
+        let _turn = speed_lock();
+        fake::reset();
+        fake::set_build("test", layout::SPEEDS_BUILD);
+        assert!(!gait_wanted(), "off by default");
+        assert_eq!(run_for_gait(false, || panic!("his age read with no mod wanting his gait")), 0.0);
+        assert_eq!(run_for_gait(true, || Some((layout::RUN_ADULT, 6.0))), layout::RUN_ADULT);
+        assert_eq!(run_for_gait(true, || None), 0.0, "his age not known");
+        // (his update saw no run: the site of his controller classes nothing and leaves the speed)
+        const CCT: u64 = 0x8200_0000;
+        SPEED_CONTROLLER.store(CCT, Ordering::Relaxed);
+        RUN_NOW.store(0, Ordering::Relaxed);
+        GAIT_SEEN.store(GAIT_NEVER, Ordering::Relaxed);
+        fake::set_move_stick_held(true);
+        let mut raw = guest::Ctx::zeroed();
+        let mut g = GuestCtx::new(&mut raw);
+        g.set_vreg_f32(0, layout::RUN_CHILD);
+        cct_speed(&mut g, CCT, SpeedUnit::PerSecond);
+        assert_eq!(g.vreg_f32(0), layout::RUN_CHILD);
+        assert_eq!(GAIT_SEEN.load(Ordering::Relaxed), GAIT_NEVER, "nothing classed");
+        // (a gait classed while wanted reads none once no mod wants it)
+        set_gait_wanted(true);
+        set_gait_for_test(Some(Gait::Run));
+        assert_eq!(gait_now(), Some(Gait::Run));
+        set_gait_wanted(false);
+        assert_eq!(gait_now(), None);
+        SPEED_CONTROLLER.store(0, Ordering::Relaxed);
+        GAIT_SEEN.store(GAIT_NEVER, Ordering::Relaxed);
     }
 
     #[test]
@@ -1375,9 +1912,13 @@ mod tests {
         }
 
         fn toggle(&self) {
+            self.edit(INVENTORY_TOGGLE);
+        }
+
+        fn edit(&self, op: u32) {
             let mut raw = guest::Ctx::zeroed();
             raw.x[31] = 0x8400_8000;
-            inventory_edit(&mut GuestCtx::new(&mut raw), self.item, INVENTORY_TOGGLE);
+            inventory_edit(&mut GuestCtx::new(&mut raw), self.item, op);
         }
 
         /// The game's update of its data: a waiting change is made, in play and in the save's copy, unless the value
@@ -1409,6 +1950,22 @@ mod tests {
     }
 
     #[test]
+    fn a_songs_unlock_or_relock_asks_for_that_whatever_it_finds() {
+        // (the menu's edits: worked out before the game took an earlier one, they never ask the opposite: #2980)
+        for (op, learned, after) in [
+            (INVENTORY_UNLOCK, false, true),
+            (INVENTORY_UNLOCK, true, true),
+            (INVENTORY_RELOCK, true, false),
+            (INVENTORY_RELOCK, false, false),
+        ] {
+            let game = SongGame::new("Item_Melody_EponaSong", learned, true);
+            game.edit(op);
+            game.update();
+            assert_eq!(game.learned(), (after, after), "op {op}, learned {learned}");
+        }
+    }
+
+    #[test]
     fn a_song_edit_the_save_would_not_keep_is_refused() {
         // (a game build without the setter)
         for learned in [false, true] {
@@ -1425,18 +1982,19 @@ mod tests {
         queued_delta: std::rc::Rc<Cell<Option<i32>>>,
     }
 
+    const WALLET_UNAVAILABLE: &str =
+        "cheats: rupees: the wallet's size isn't set yet (PlayerStatus.MaxRupee), edit refused";
+
     impl RupeeGame {
-        fn new(rupees: i32, medium_wallet: Option<i32>, large_wallet: Option<i32>, has_adder: bool) -> Self {
+        fn new(rupees: i32, wallet_cap: Option<i32>, has_adder: bool) -> Self {
             const MEM: u64 = 0x8000_0000;
             const TABLE: u64 = 0x8001_0000;
             const ENTRIES: u64 = 0x8002_0000;
             const HOLDERS: u64 = 0x8003_0000;
             const ADDER: u64 = 0x8004_0000;
-            const POUCH_FN: u64 = 0x8005_0000;
-            const POUCH_MGR: u64 = 0x8006_0000;
             fake::reset();
             crate::locations::fake::reset();
-            for at in [MEM, TABLE, ENTRIES, HOLDERS, POUCH_MGR] {
+            for at in [MEM, TABLE, ENTRIES, HOLDERS] {
                 fake::map(at, 0x2000);
             }
             fake::map(0x8400_0000, 0x1_0000);
@@ -1446,33 +2004,22 @@ mod tests {
 
             let hash = crate::layout::player::FLAG_RUPEES;
             let c = FlagKind::Int.container();
-            fake::write_u32(MEM + c.at + 8, 1);
+            fake::write_u32(MEM + c.at + 8, if wallet_cap.is_some() { 2 } else { 1 });
             fake::write_u64(MEM + c.at + 16, ENTRIES);
             fake::write_u64(MEM + c.at + 24, TABLE);
             fake::write_u32(MEM + c.at + 36, 4);
-            fake::write_u32(TABLE + u64::from(hash % 4) * 8, hash);
+            let rupees_slot = hash % 4;
+            fake::write_u32(TABLE + u64::from(rupees_slot) * 8, hash);
             fake::write_u32(ENTRIES + c.value, rupees.cast_unsigned());
-
-            if medium_wallet.is_some() && large_wallet.is_some() {
-                fake::write_u64(HOLDERS + 0x200, POUCH_MGR);
-                crate::locations::fake::set(Location::items_pouchManager, HOLDERS + 0x200);
-                let med = medium_wallet.unwrap_or(0);
-                let lrg = large_wallet.unwrap_or(0);
-                fake::add_function(POUCH_FN, move |a| {
-                    // call::items::pouch_count passes (manager, frame) where [frame..frame+8] holds the name pointer.
-                    let ptr_bytes: [u8; 8] = fake::read(a[1], 8).try_into().unwrap();
-                    let name_ptr = u64::from_le_bytes(ptr_bytes);
-                    let bytes = fake::read(name_ptr, 32);
-                    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-                    let s = std::str::from_utf8(&bytes[..end]).unwrap_or("");
-                    let count = match s {
-                        "Item_Wallet_Large" => lrg,
-                        "Item_Wallet_Medium" => med,
-                        _ => 0,
-                    };
-                    host_sys::call::CallResult { x0: count as u64, ..Default::default() }
-                });
-                crate::locations::fake::set(Location::items_pouchCount, POUCH_FN);
+            if let Some(cap) = wallet_cap {
+                // The wallet's size as the game sets it (`PlayerStatus.MaxRupee`, #3475), entry 1: its slot follows
+                // the rupees' when the two hashes land on the same one.
+                let cap_hash = crate::layout::player::FLAG_MAX_RUPEES;
+                let start = cap_hash % 4;
+                let cap_slot = if start == rupees_slot { (start + 1) % 4 } else { start };
+                fake::write_u32(TABLE + u64::from(cap_slot) * 8, cap_hash);
+                fake::write_u32(TABLE + u64::from(cap_slot) * 8 + 4, 1);
+                fake::write_u32(ENTRIES + c.stride + c.value, cap.cast_unsigned());
             }
 
             let queued_delta = std::rc::Rc::new(Cell::new(None));
@@ -1502,25 +2049,50 @@ mod tests {
 
     #[test]
     fn rupee_edits_respect_wallet_caps_and_refuse_failed_lookups() {
-        // Failed wallet lookup must return None and refuse the edit without calling flags.addInt.
-        let missing = RupeeGame::new(350, None, None, true);
+        // The wallet's size flag being absent must return None and refuse the edit without calling flags.addInt.
+        let missing = RupeeGame::new(350, None, true);
         let mut raw = guest::Ctx::zeroed();
         raw.x[31] = 0x8400_8000;
-        assert_eq!(travel::rupee_cap(&mut GuestCtx::new(&mut raw)), None);
+        assert_eq!(travel::rupee_cap(), None);
         assert_eq!(travel::item_count(&mut GuestCtx::new(&mut raw), travel::RUPEE_ITEM), None);
         missing.edit(10);
         assert_eq!(missing.queued_delta.get(), None);
+        assert!(fake::log_lines().iter().any(|(_, line)| line == WALLET_UNAVAILABLE));
 
-        // Wallet caps: 99 (none), 200 (medium), 500 (large), clamped to [0, cap].
-        for (med, lrg, start, delta, expected) in [
-            (0, 0, 80, 50, Some(19)),   // 80 + 50 -> clamped to 99 (+19)
-            (1, 0, 180, 50, Some(20)),  // 180 + 50 -> clamped to 200 (+20)
-            (1, 1, 480, 50, Some(20)),  // 480 + 50 -> clamped to 500 (+20)
-            (1, 1, 10, -50, Some(-10)), // 10 - 50 -> clamped to 0 (-10)
+        // Wallet caps as the game sets them (the old release's 99 / 200 / 500), clamped to [0, cap].
+        for (cap, start, delta, expected) in [
+            (99, 80, 50, Some(19)),    // 80 + 50 -> clamped to 99 (+19)
+            (200, 180, 50, Some(20)),  // 180 + 50 -> clamped to 200 (+20)
+            (500, 480, 50, Some(20)),  // 480 + 50 -> clamped to 500 (+20)
+            (500, 10, -50, Some(-10)), // 10 - 50 -> clamped to 0 (-10)
         ] {
-            let g = RupeeGame::new(start, Some(med), Some(lrg), true);
+            let g = RupeeGame::new(start, Some(cap), true);
             g.edit(delta);
             assert_eq!(g.queued_delta.get(), expected);
+        }
+    }
+
+    #[test]
+    fn rupee_edits_reach_the_wallet_the_game_gives() {
+        // The Switch 2 release's Giant's Wallet holds 1000 (#3475: the HUD reads 1000/1000 and the item's own text
+        // says so), where the N64 and 3DS releases' table said 500; the game's own `PlayerStatus.MaxRupee` flag is
+        // the wallet's size, set when the game gives the wallet. 980 + 50 reaches 1000 (+20), not the old 500 (-480).
+        for (wallet, cap, start, delta, expected) in [
+            ("Giant's", 1000, 980, 50, Some(20)),
+            ("Adult's", 500, 480, 50, Some(20)),
+            ("starting", 200, 180, 50, Some(20)),
+        ] {
+            let g = RupeeGame::new(start, Some(cap), true);
+            g.edit(delta);
+            assert_eq!(g.queued_delta.get(), expected, "{wallet} wallet: cap {cap}");
+        }
+
+        // The wallet's size not set (0, as before the game gives one) or unreadable: refuse rather than guess a cap.
+        for cap in [None, Some(0)] {
+            let g = RupeeGame::new(100, cap, true);
+            g.edit(50);
+            assert_eq!(g.queued_delta.get(), None, "cap {cap:?}: the edit is refused");
+            assert!(fake::log_lines().iter().any(|(_, line)| line == WALLET_UNAVAILABLE), "cap {cap:?}");
         }
     }
 }

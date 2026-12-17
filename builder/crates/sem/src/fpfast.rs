@@ -130,16 +130,43 @@ impl Sem<'_> {
                 Fast::Convert(to) => to.elem().bits() < self.ty(ops[0]).elem().bits(),
                 Fast::MinMax { .. } | Fast::Sqrt | Fast::Rint(_) | Fast::ToInt { .. } => false,
             };
+        // (an operand whose flush cannot change the result is not tested, each case exact for every input and FPCR:
+        // - a conversion to an integer towards zero or to nearest: a subnormal, even times 2^64, is below one half in
+        //   magnitude, so it gives the integer 0 flushed or not (floor and ceil of one do not: −1 and 1);
+        // - an integral value towards zero or to nearest: a subnormal gives the zero of its own sign, as its flush does;
+        // - a narrowing conversion, to half precision too: a subnormal is below half the narrower type's smallest
+        //   subnormal, so it gives the zero of its own sign, as its flush does)
+        let operand_tested = match kind {
+            Fast::ToInt { round, .. } => matches!(round, Some(FUnOp::Floor | FUnOp::Ceil)),
+            Fast::Rint(op) => matches!(op, FUnOp::Floor | FUnOp::Ceil),
+            Fast::Convert(to) => to.elem().bits() > self.ty(ops[0]).elem().bits(),
+            Fast::Arith(_) | Fast::MulX | Fast::MulAdd | Fast::MinMax { .. } | Fast::Sqrt | Fast::Step { .. } => true,
+        };
         let mut tests = Vec::new();
-        for &x in ops {
-            if flushable(self, x) {
-                tests.push(self.op(Op::FClass(FClass::Subnormal, x)));
+        match kind {
+            // (FPMax, FPMin and their Num forms: the result alone. A NaN operand gives a NaN (IEEE's maximum and
+            // minimum), two subnormal ones a subnormal. One subnormal s and a result c that is neither: c won over s,
+            // and wins over s's flush (a zero of s's sign) too, a zero c of the other sign included (FPMax's +0 of a
+            // +0 and a −0, FPMin's −0). Half precision, which FZ leaves alone: its NaN alone, below)
+            Fast::MinMax { .. } if flushable(self, fast) => {
+                tests.push(self.op(Op::FClass(FClass::NanOrSubnormal, fast)))
             }
-        }
-        if result_flushed {
-            tests.push(self.op(Op::FClass(FClass::NanOrSubnormal, fast)));
-        } else if self.ty(fast).is_float() {
-            tests.push(self.op(Op::FCmp(FPred::Uno, fast, fast)));
+            // (a widening conversion of a single or a double: its result is a NaN when its operand is one, so one test)
+            Fast::Convert(_) if operand_tested && flushable(self, ops[0]) => {
+                tests.push(self.op(Op::FClass(FClass::NanOrSubnormal, ops[0])))
+            }
+            _ => {
+                for &x in ops {
+                    if operand_tested && flushable(self, x) {
+                        tests.push(self.op(Op::FClass(FClass::Subnormal, x)));
+                    }
+                }
+                if result_flushed {
+                    tests.push(self.op(Op::FClass(FClass::NanOrSubnormal, fast)));
+                } else if self.ty(fast).is_float() {
+                    tests.push(self.op(Op::FCmp(FPred::Uno, fast, fast)));
+                }
+            }
         }
         let Some((&first, rest)) = tests.split_first() else { return fast };
         let mut any = first;
@@ -266,7 +293,7 @@ impl std::ops::AddAssign for NativeStats {
 /// NaN result's encoding (x86's default NaN is negative, it does not follow FPCR.DN, and which operand's NaN an
 /// operation passes on can differ). The other float operations (min and max, conversions, roundings, FMULX, the
 /// reciprocal steps) keep their check: their values, not only their NaNs, differ on x86; it still sends a subnormal
-/// operand to the exact semantics, and a result FTZ flushes is one FZ flushes too. tests/test_lifter_semantics.py runs
+/// operand to the exact semantics, and a result FTZ flushes is one FZ flushes too. tests/py/test_lifter_semantics.py runs
 /// both under the MXCSR this gives (`--fp-native`, and its fixed NaN cases always). Nothing else of `f` changes; the helpers no fast path calls any more are left for the
 /// compiler to drop.
 pub fn native(f: &mut Function) -> NativeStats {
@@ -343,7 +370,7 @@ pub fn nan_mid(f: &mut Function) -> NanMidStats {
     give_mid(f, false)
 }
 
-/// [`nan_mid`] with a wrong test, for tests/test_lifter_semantics.py's negative control only: the operands' lanes are
+/// [`nan_mid`] with a wrong test, for tests/py/test_lifter_semantics.py's negative control only: the operands' lanes are
 /// not tested, the fast value's alone, so a subnormal operand beside a NaN lane takes the middle path and is not
 /// flushed under FZ.
 #[doc(hidden)]

@@ -47,6 +47,9 @@ locations! {
     items_addOrRemove = "items.addOrRemove",
     /// The pouch's count of an item (the manager, a frame, 0, 0).
     items_pouchCount = "items.pouchCount",
+    /// The most of an item Link can hold now, which the pouch's add cuts its count to (the manager, a frame, 0, 0, as
+    /// the count's): his largest bag's for ammunition, 0 with none.
+    items_pouchMax = "items.pouchMax",
     /// The pouch itself.
     items_pouch = "items.pouch",
     /// The pouch's state.
@@ -59,6 +62,61 @@ locations! {
     items_pouchManager = "items.pouchManager",
     /// The script that names why an item was given.
     items_reasonScript = "items.reasonScript",
+    /// The event function that asks the pickup window to show an item (the window the game shows over Link when he
+    /// picks one up: the item's picture and how many he has).
+    items_pickUpWindow = "items.pickUpWindow",
+    /// The manager's look-up of one of its screens by its key (the manager, the key).
+    items_uiScreen = "items.uiScreen",
+    /// Screen manager lookup by the screen name hash.
+    minimap_find = "minimap.find",
+    /// The map screen vtable shared by the minimap and the pause map.
+    minimap_class = "minimap.class",
+    /// Gets the native array of usable-item or equipment candidate groups.
+    items_shortcutGroups = "items.shortcutGroups",
+    /// Resolves a candidate group in the native list for the current player.
+    items_shortcutEntry = "items.shortcutEntry",
+    /// Gets a candidate's resolved actor name.
+    items_shortcutName = "items.shortcutName",
+    /// The game's list predicate on a resolved candidate.
+    items_shortcutAllowed = "items.shortcutAllowed",
+    /// Resolves an actor name to a native usable-item ID.
+    items_shortcutId = "items.shortcutId",
+    /// Reads the current native item selection.
+    items_shortcutCurrent = "items.shortcutCurrent",
+    /// The native usable-item assignment routine.
+    items_shortcutSelect = "items.shortcutSelect",
+    /// The wheel's caller of the shared list builder.
+    items_shortcutWheelQuery = "items.shortcutWheelQuery",
+    /// The HUD's initial Quick Select rebuild.
+    items_shortcutWheelOpen = "items.shortcutWheelOpen",
+    /// Quick Select's rebuild when its active screen updates.
+    items_shortcutWheelRefresh = "items.shortcutWheelRefresh",
+    /// The Quick Select sort toggle rebuilds the list in the new order.
+    items_shortcutWheelSort = "items.shortcutWheelSort",
+    /// Reads the authoritative equipment name in the pouch's player context.
+    items_readEquipment = "items.readEquipment",
+    /// Reads the live wear state of an assigned accessory.
+    items_accessoryWorn = "items.accessoryWorn",
+    /// Assigns an equipment actor by name.
+    items_equipByName = "items.equipByName",
+    /// Clears the slot of the named equipped actor.
+    items_clearEquipment = "items.clearEquipment",
+    /// Detaches the live actor in a player equipment slot.
+    items_clearLiveEquipment = "items.clearLiveEquipment",
+    /// Notifies listeners of a native equipment change.
+    items_equipmentChanged = "items.equipmentChanged",
+    /// Sets whether Link wears the assigned accessory, without clearing the slot.
+    items_setAccessoryWorn = "items.setAccessoryWorn",
+    /// Reads a magic value in the pouch's player context.
+    magic_readValue = "magic.readValue",
+    /// Writes a magic value in the pouch's player context.
+    magic_writeValue = "magic.writeValue",
+    /// Gets the live magic component from Link's actor.
+    magic_component = "magic.component",
+    /// The component's native type identifier.
+    magic_componentVtable = "magic.componentVtable",
+    /// Begins the native meter refill animation.
+    magic_refill = "magic.refill",
 
     // ---- the actors (crate::actors) and Link (crate::player) ----
     /// The GameActor method the game calls once per actor each frame (the actors.update site's function).
@@ -79,8 +137,16 @@ locations! {
     anim_graphParts = "anim.graphParts",
     /// GameActor's vtable: an actor is a GameActor when its first word is this.
     actors_vtable = "actors.vtable",
+    /// A model unit's material visibility setter (its virtual +0x1c8): the unit, the material's index, shown.
+    actors_materialSetVisible = "actors.materialSetVisible",
     /// The character controller's position change.
     actors_cctChangePosition = "actors.cctChangePosition",
+    /// The actor's own position set (SeqOneShotSetPlayerPos's), direct with flag 0.
+    actors_setPositionDirect = "actors.setPositionDirect",
+    /// An actor handle's slot released: (slot, 1), the slot cleared when the handle is freed; 1 when it was.
+    actors_handleRelease = "actors.handleRelease",
+    /// The owned horse manager's (OwnedHorseMgr's) vtable: owned.horseWait acts on that manager only.
+    actors_ownedHorseVtable = "actors.ownedHorseVtable",
     /// The character controller's rotation change.
     actors_cctChangeRotation = "actors.cctChangeRotation",
     /// The character controller's velocity set.
@@ -91,6 +157,9 @@ locations! {
     actors_bodySetTransform = "actors.bodySetTransform",
     /// An actor's damage registration.
     actors_registerDamage = "actors.registerDamage",
+    /// An actor's sound event played by its key (its sound object, a cell holding the key's text, the mode; x8 a 16-byte
+    /// handle back): crate::sounds.
+    actors_soundPlay = "actors.soundPlay",
     /// The shootable state.
     actors_shootableState = "actors.shootableState",
     /// The behaviour-tree node's verb name.
@@ -150,6 +219,10 @@ locations! {
     // ---- the rewards and the rules (crate::rewards, crate::rules) ----
     /// Where a placement's drop is read.
     rewards_dropRead = "rewards.dropRead",
+    /// An item-get message's builder (out, &name): its label made from the name and looked up.
+    rewards_messageLabel = "rewards.messageLabel",
+    /// An item-get caption's builder (out, &name, second): as the message's.
+    rewards_captionLabel = "rewards.captionLabel",
     /// The life component's apply.
     rules_lifeApply = "rules.lifeApply",
     /// The life component's vtable.
@@ -158,6 +231,19 @@ locations! {
     rules_lifeInit = "rules.lifeInit",
     /// Adds or takes off a name in a life component's no-reaction invincibility list (crate::invincible).
     player_lifeInvincible = "player.lifeInvincible",
+    /// The variable holding the attention system, whose link names what Link is locked on to (crate::player::target).
+    player_attention = "player.attention",
+    /// Empties an attention component's list of candidates under its mutex (crate::player::lock_on_link_update).
+    player_attentionClear = "player.attentionClear",
+    /// The attention component's vtable: tells Link's attention component (crate::player::lock_on_link_update).
+    player_attentionClass = "player.attentionClass",
+    /// The attention system's update, where the site player.lockOnPick is: tells a build that has it
+    /// (crate::player::prefer_target).
+    player_attentionUpdate = "player.attentionUpdate",
+    /// The variable holding the object Navi is found from (crate::player::attention).
+    player_naviOwner = "player.naviOwner",
+    /// Slot 0 of Navi's part's vtable: tells her part (crate::player::attention).
+    player_naviClass = "player.naviClass",
     /// Where a shop's price is read.
     rules_priceRead = "rules.priceRead",
     /// A heal pickup.
@@ -282,6 +368,12 @@ locations! {
     /// The turf resource's class: a resource is the turf when its first word is this.
     turf_resourceVtable = "turf.resourceVtable",
 
+    // ---- the fluid effects system mod (game/mods/fluid-effects) ----
+    /// The slot of the root holding the game's effects.
+    fluidEffects_root = "fluidEffects.root",
+    /// The fluid manager's class, checked before changing its enabled flag.
+    fluidEffects_managerVtable = "fluidEffects.managerVtable",
+
     // ---- the save slots mod's access (game/mods/save-slots: its README says what each is for) ----
     /// The save manager's slot (as Save_ChooseSlot reads it).
     saves_manager = "saves.manager",
@@ -291,6 +383,8 @@ locations! {
     saves_noticeOwner = "saves.noticeOwner",
     /// The save and load list screen's vtable.
     saves_listScreenVtable = "saves.listScreenVtable",
+    /// The title's button wait node's vtable.
+    title_waitNodeVtable = "title.waitNodeVtable",
     /// The list's button wait node's vtable.
     saves_waitNodeVtable = "saves.waitNodeVtable",
     /// The app menu overlay's vtable.
@@ -351,6 +445,39 @@ locations! {
     saves_pauseGuides = "saves.pauseGuides",
     /// One pause overlay guide's key and label.
     saves_pauseGuide = "saves.pauseGuide",
+    /// The pointer to what holds the save manager.
+    saves_managerHolder = "saves.managerHolder",
+    /// The save manager.
+    saves_managerOf = "saves.managerOf",
+    /// An autosave asked of the save manager.
+    saves_request = "saves.request",
+    // ---- the map screens (crate::map) ----
+    /// Plays one of Navi's voice lines (her voice object, a cell holding the line's name, the mode; x8 a 16-byte
+    /// handle back).
+    navi_voicePlay = "navi.voicePlay",
+    /// A layout part's root pane (the map markers' pictures).
+    map_paneRoot = "map.paneRoot",
+    /// A pane under a pane, by name.
+    map_paneFind = "map.paneFind",
+    /// A picture pane's textures' holder.
+    map_paneTextures = "map.paneTextures",
+    /// A texture bound to a picture pane's textures.
+    map_paneBind = "map.paneBind",
+    /// A pane's scale set.
+    map_paneScale = "map.paneScale",
+    /// A pane shown or hidden.
+    map_paneVisible = "map.paneVisible",
+    /// The pause map's floor change asked (the floor's picture loaded, then the icons, the tabs and the picture moved).
+    map_floorRequest = "map.floorRequest",
+    /// A floor tab of the pause map shown chosen or not.
+    map_floorTab = "map.floorTab",
+    // ---- the HUD's heart gauge (crate::heart_gauge) ----
+    /// The directory's lookup.
+    hud_find = "hud.find",
+    /// The heart gauge's sync with Link's life and heart containers.
+    hud_heartGaugeSync = "hud.heartGaugeSync",
+    /// The enter's second call.
+    hud_heartGaugeShow = "hud.heartGaugeShow",
 }
 
 /// How many named locations there are.

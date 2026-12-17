@@ -163,7 +163,7 @@ pub fn nowhere() -> bool {
 }
 
 /// `path` opened to append to, not through a link, and only a plain file.
-fn append_plain(path: &Path) -> std::io::Result<File> {
+pub fn append_plain(path: &Path) -> std::io::Result<File> {
     let mut o = std::fs::OpenOptions::new();
     o.append(true);
     #[cfg(unix)]
@@ -290,6 +290,30 @@ impl StderrTee {
             .ok()?;
         Some(StderrTee { saved, writer: Some(writer), done: Some(done), sink, redact })
     }
+
+    /// From now, every line relayed that starts with `prefix` (after its redaction) also kept, in the order they
+    /// came: this start's own lines, read from its own stream (a log file can be another start's by the time it is
+    /// read: two profiles share a game folder's logs). The lines so far, read any time; whole once the tee is dropped.
+    #[must_use]
+    pub fn keep_lines(&self, prefix: &'static [u8]) -> Kept {
+        let kept = Kept::default();
+        if let Some(s) = self.sink.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            s.kept = Some((prefix, kept.clone()));
+        }
+        kept
+    }
+}
+
+/// The lines a relay kept ([`StderrTee::keep_lines`], [`relay_keeping`]).
+#[derive(Clone, Default)]
+pub struct Kept(Arc<Mutex<Vec<u8>>>);
+
+impl Kept {
+    /// The lines kept so far, as text.
+    #[must_use]
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
 }
 
 /// Chunks of the game's output waiting for the copy (8 KiB each at most: 1 MiB in all).
@@ -330,6 +354,8 @@ pub struct Sink {
     copy: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     dropped: u64,
     held: Vec<u8>,
+    /// The lines starting with a prefix, kept too.
+    kept: Option<(&'static [u8], Kept)>,
 }
 
 impl Sink {
@@ -352,7 +378,7 @@ impl Sink {
                 .ok()
                 .map(|_| tx)
         });
-        Sink { log, copy, dropped: 0, held: Vec::new() }
+        Sink { log, copy, dropped: 0, held: Vec::new(), kept: None }
     }
 
     fn send(&mut self, lines: Vec<u8>) {
@@ -360,6 +386,15 @@ impl Sink {
             return;
         }
         let n = lines.len() as u64;
+        if let Some((prefix, kept)) = &self.kept {
+            let mut k = kept.0.lock().unwrap_or_else(PoisonError::into_inner);
+            for line in lines.split_inclusive(|&b| b == b'\n').filter(|l| l.starts_with(prefix)) {
+                k.extend_from_slice(line);
+                if !line.ends_with(b"\n") {
+                    k.push(b'\n');
+                }
+            }
+        }
         if let Some(log) = self.log.as_mut() {
             log.write(&lines);
         }
@@ -437,6 +472,21 @@ pub fn relay(
     pump(game, &Mutex::new(Some(Sink::new(log, copy_to))), redact);
 }
 
+/// [`relay`], the lines starting with `prefix` kept too ([`StderrTee::keep_lines`]'s, for tests).
+pub fn relay_keeping(
+    game: impl std::io::Read,
+    log: Option<Capped>,
+    copy_to: Option<impl std::io::Write + Send + 'static>,
+    redact: &dyn Fn(&[u8]) -> Vec<u8>,
+    prefix: &'static [u8],
+) -> Kept {
+    let kept = Kept::default();
+    let mut sink = Sink::new(log, copy_to);
+    sink.kept = Some((prefix, kept.clone()));
+    pump(game, &Mutex::new(Some(sink)), redact);
+    kept
+}
+
 impl Drop for StderrTee {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
@@ -486,6 +536,20 @@ pub fn open_plain(path: &Path) -> std::io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_is_never_appended_through_a_link() {
+        let d = std::env::temp_dir().join(format!("build-core-append-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("elsewhere"), "kept").unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("log")).unwrap();
+        assert!(append_plain(&d.join("log")).is_err());
+        assert_eq!(std::fs::read_to_string(d.join("elsewhere")).unwrap(), "kept");
+        assert!(append_plain(&d.join("elsewhere")).is_ok());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn the_runs_before_turn_over_and_the_last_is_redacted() {

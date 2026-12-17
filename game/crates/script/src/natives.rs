@@ -151,6 +151,16 @@ pub static NATIVES: &[NativeSpec] = &[
     ui(NativeGroup::Ui, "showGameHud", 1, show_game_hud),
     NativeSpec {
         group: NativeGroup::Ui,
+        name: "setHudVisibility",
+        length: 2,
+        call: set_hud_visibility,
+        undo: Some("releaseHudVisibility"),
+        rejects: false,
+    },
+    ui(NativeGroup::Ui, "releaseHudVisibility", 1, release_hud_visibility),
+    ui(NativeGroup::Ui, "dpadIconAnchor", 1, dpad_icon_anchor),
+    NativeSpec {
+        group: NativeGroup::Ui,
         name: "showActionPrompt",
         length: 2,
         call: show_action_prompt,
@@ -162,6 +172,8 @@ pub static NATIVES: &[NativeSpec] = &[
     ui(NativeGroup::Ui, "frameCpuMs", 0, frame_cpu_ms),
     // (the inspector and the loader's switches, a system mod's: api::services::inspect)
     tg("inspect", 0, false, inspect),
+    tg("inspectPause", 0, false, inspect_pause),
+    tg("selectPausePage", 1, false, select_pause_page),
     tg("logs", 1, false, logs),
     tg("restart", 1, false, restart),
     tg("setEnabled", 2, false, set_enabled),
@@ -267,6 +279,14 @@ fn inspect(s: &Services, cx: &mut CallCx<'_>, _args: &[Value]) -> ApiResult<Valu
     s.inspect_value(cx)
 }
 
+fn inspect_pause(s: &Services, cx: &mut CallCx<'_>, _args: &[Value]) -> ApiResult<Value> {
+    s.inspect_pause(cx)
+}
+
+fn select_pause_page(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
+    s.inspect_select_pause_page(cx, args)
+}
+
 /// `logs(id)`: a mod's last lines.
 fn logs(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
     s.inspect_logs(cx, args)
@@ -361,6 +381,38 @@ fn hide_game_hud(s: &Services, cx: &mut CallCx<'_>, _args: &[Value]) -> ApiResul
         return Err(ApiError::not_available("ui.hideGameHud"));
     }
     s.hud_hide(cx.main()?, cx.mod_id).map(Value::Handle)
+}
+
+fn set_hud_visibility(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
+    require(s, cx, "ui.hud")?;
+    let [Value::String(name), Value::Bool(visible)] = args else {
+        return Err(ApiError::argument("setHudVisibility(element, visible): expected a string and a boolean"));
+    };
+    let element = match name.as_str() {
+        "minimap" => api::services::camera::HudElement::Minimap,
+        "lockOn" => api::services::camera::HudElement::LockOn,
+        name => api::services::camera::DpadHudDirection::parse(name)
+            .map(api::services::camera::HudElement::Dpad)
+            .ok_or_else(|| ApiError::argument("unknown HUD element"))?,
+    };
+    s.hud_element(cx.main()?, cx.mod_id, element, *visible).map(Value::Handle)
+}
+
+fn dpad_icon_anchor(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
+    require(s, cx, "ui.hud")?;
+    let name = text_arg(args, 0, "the D-pad HUD element")?;
+    let direction = api::services::camera::DpadHudDirection::parse(name)
+        .ok_or_else(|| ApiError::argument("unknown D-pad HUD element"))?;
+    let Some([x, y]) = api::services::camera::dpad_icon_anchor(direction) else {
+        return Ok(Value::Null);
+    };
+    Ok(Value::Record(vec![("x".into(), Value::Number(f64::from(x))), ("y".into(), Value::Number(f64::from(y)))]))
+}
+
+fn release_hud_visibility(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
+    let Some(Value::Handle(h)) = args.first() else { return Err(ApiError::argument("expected a HUD handle")) };
+    s.hud_element_release(cx.mod_id, *h);
+    Ok(Value::Null)
 }
 
 /// `showGameHud(hide)`: a hide given back (a stale one does nothing).
@@ -605,6 +657,21 @@ fn define_settings(m: &ModState, native: &Val) -> JsResult<()> {
         cx.string(&json)
     })?;
     cx.define(&s, "spec", spec, JS_PROP_ENUMERABLE)?;
+    // (`<SettingRow id>`'s state now, beside its help: its option's line, why it is locked and the value it shows then,
+    // as JSON text; the kit reads it each frame through useFrame)
+    let w = m.weak();
+    let state = cx.new_function("state", 1, move |cx, _this, args| {
+        let Some(m) = w.upgrade() else { return cx.string("null") };
+        let id = match args.first().filter(|a| cx.is_string(a)) {
+            Some(a) => cx.to_text(a)?.ok(),
+            None => None,
+        };
+        let json = id
+            .and_then(|id| m.shared.full.with(|s| s.and_then(|s| s.setting_state_json(m.id.as_str(), &id))))
+            .unwrap_or_else(|| "null".to_owned());
+        cx.string(&json)
+    })?;
+    cx.define(&s, "state", state, JS_PROP_ENUMERABLE)?;
     cx.define(&s, "get", cx.get(&ns, "get")?, JS_PROP_ENUMERABLE)?;
     cx.define(&s, "set", cx.get(&ns, "set")?, JS_PROP_ENUMERABLE)?;
     cx.freeze(&s)?;
@@ -612,7 +679,7 @@ fn define_settings(m: &ModState, native: &Val) -> JsResult<()> {
 }
 
 /// A declared setting of the manifest as `<SettingRow>` reads it (`native.settings.spec`): `{id, type, label, help,
-/// options, min, max, step, unit, maxLength, secret, restart}` as JSON (a field the type has not is null); `None` for an
+/// options, min, max, step, unit, displayScale, maxLength, secret, restart}` as JSON (a field the type has not is null); `None` for an
 /// id the manifest does not declare (or a native mod's button, which has no row).
 #[must_use]
 pub fn setting_spec_json(man: &api::manifest::ModManifest, id: &str) -> Option<String> {
@@ -634,7 +701,8 @@ pub fn setting_spec_json(man: &api::manifest::ModManifest, id: &str) -> Option<S
     Some(
         json!({
             "id": s.id, "type": kind, "label": s.label, "help": s.help, "options": options, "min": min, "max": max,
-            "step": step, "unit": unit, "maxLength": max_length, "secret": s.secret(), "restart": s.restart,
+            "step": step, "unit": unit, "displayScale": s.display_scale, "maxLength": max_length, "secret": s.secret(),
+            "restart": s.restart,
         })
         .to_string(),
     )
@@ -801,6 +869,9 @@ mod tests {
             "screen",
             "hideGameHud",
             "showGameHud",
+            "setHudVisibility",
+            "releaseHudVisibility",
+            "dpadIconAnchor",
         ] {
             assert!(ui.contains(&name), "{name}");
         }
@@ -815,6 +886,8 @@ mod tests {
             {"id": "loud", "type": "toggle", "label": "Loud"},
             {"id": "corner", "type": "choice", "label": "Corner", "options": ["Left", "Right"]},
             {"id": "scale", "type": "slider", "label": "Size", "min": 50, "max": 200, "step": 10, "unit": "%"},
+            {"id": "speed", "type": "slider", "label": "Speed", "min": 5, "max": 20, "step": 1, "unit": "x",
+             "displayScale": 0.1},
             {"id": "token", "type": "text", "label": "Token", "secret": true, "maxLength": 32, "restart": true},
             {"id": "open", "type": "keybind", "label": "Open"}]}"##;
         let man = api::manifest::parse(text.as_bytes(), api::manifest::Reader::Player).expect("a manifest");
@@ -831,6 +904,8 @@ mod tests {
             (Some(50.0), Some(200.0), Some(10.0))
         );
         assert_eq!(scale["unit"].as_str(), Some("%"));
+        assert!(scale["displayScale"].is_null(), "its value itself");
+        assert_eq!(spec("speed")["displayScale"].as_f64(), Some(0.1), "shown in tenths");
         let token = spec("token");
         assert_eq!(
             (token["secret"].as_bool(), token["restart"].as_bool(), token["maxLength"].as_u64()),
@@ -855,7 +930,6 @@ mod tests {
         let shared = crate::runtime::Shared::new(
             crate::bind::tables::fake::tables(Vec::new(), Vec::new()),
             &[],
-            Box::new(crate::runtime::ServiceHooks),
             std::sync::Arc::new(api::call::Settlements::default()),
         );
         let dir = std::path::PathBuf::from("/nonexistent/longshot-script-test");
@@ -924,6 +998,8 @@ mod tests {
         assert_eq!(ui_commit(&s, &mut cx, &[Value::Int(1)]).map_err(|e| e.class), Err(ErrorClass::Argument));
         // (a player's mod never holds mods.inspect or mods.control)
         assert_eq!(inspect(&s, &mut cx, &[]).map_err(|e| e.class), Err(ErrorClass::Permission));
+        assert_eq!(inspect_pause(&s, &mut cx, &[]).map_err(|e| e.class), Err(ErrorClass::Permission));
+        assert_eq!(select_pause_page(&s, &mut cx, &[]).map_err(|e| e.class), Err(ErrorClass::Permission));
         let id = [Value::String("me/b".into())];
         assert_eq!(restart(&s, &mut cx, &id).map_err(|e| e.class), Err(ErrorClass::Permission));
         assert_eq!(reload(&s, &mut cx, &id).map_err(|e| e.class), Err(ErrorClass::Permission));
@@ -946,6 +1022,7 @@ mod tests {
         // (without the permissions: refused)
         let origin = [Value::Int(0), Value::Int(0), Value::Int(0)];
         assert_eq!(project(&s, &mut cx, &origin).map_err(|e| e.class), Err(ErrorClass::Permission));
+        assert_eq!(set_hud_visibility(&s, &mut cx, &[]).map_err(|e| e.class), Err(ErrorClass::Permission));
         assert_eq!(hide_game_hud(&s, &mut cx, &[]).map_err(|e| e.class), Err(ErrorClass::Permission));
     }
 }

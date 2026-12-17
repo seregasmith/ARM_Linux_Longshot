@@ -56,7 +56,7 @@
 //! with this one's name and key, its frame decompressed to these raw bytes, is taken as it is, the bytes compressing
 //! them again would give, and the rest are compressed.
 
-use build_core::{Error, IoContext, Result, fsx};
+use build_base::{Error, IoContext, Result, fsx};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -323,6 +323,36 @@ pub fn unpack_embedded(cache: &Path) -> Result<Unpacked> {
     Ok(u)
 }
 
+/// Whether `dir` is the tree the program carries, unpacked by it ([`unpack`]: its complete record names the carried
+/// pack's tree), wherever and by whichever run: a release's `dev sources` folder named back with `--root`.
+pub fn is_carried(dir: &Path) -> bool {
+    unpacked_from(embedded(), dir)
+}
+
+/// Whether `dir` is `pack`'s tree, unpacked whole ([`unpack`]: its complete record names the pack's tree hash).
+fn unpacked_from(pack: &[u8], dir: &Path) -> bool {
+    !pack.is_empty() && members(pack).is_ok_and(|all| unpacked_as(dir, &tree_hash(&all)))
+}
+
+/// Whether `dir` holds a tree unpacked whole whose pack's tree hash is `hash` (its complete record).
+fn unpacked_as(dir: &Path, hash: &str) -> bool {
+    std::fs::read_to_string(dir.join(COMPLETE)).ok().is_some_and(|n| n.split_whitespace().next() == Some(hash))
+}
+
+/// The tree the program carries, once [`unpack_embedded`] unpacked it; `None` before, or in a program that carries none.
+pub fn carried_tree() -> Option<&'static Path> {
+    CARRIED_TREE.get().map(PathBuf::as_path)
+}
+
+/// The tree the program carries, for a build of `root`: `root` itself where the program unpacked it, in this run or an
+/// earlier one ([`is_carried`]: named back with `--root`), else the one this run unpacked, if any.
+pub fn carried_for(root: &Path) -> Option<PathBuf> {
+    if is_carried(root) {
+        return Some(root.to_path_buf());
+    }
+    carried_tree().map(Path::to_path_buf)
+}
+
 /// Where the tree a release carries holds the game's Rust built from it for `target`'s platform:
 /// `longshot-rs/prebuilt/<platform>/<library>` (the release adds it to the pack: `longshot-packager release sources
 /// --add`). A checkout never has it.
@@ -331,11 +361,11 @@ pub fn carried_rust_path(target: build_compile::rust::Target) -> PathBuf {
 }
 
 /// The game's Rust the program carries, for a compile of `root`: when `root` is the tree the program carries
-/// (unpacked by [`unpack_embedded`]) and that tree holds the library for this system's platform
-/// ([`carried_rust_path`]), that file; else `None`, and cargo builds the tree's (build-compile's `rust`).
+/// ([`carried_for`]) and that tree holds the library for this system's platform ([`carried_rust_path`]), that file; else
+/// `None`, and cargo builds the tree's (build-compile's `rust`).
 pub fn carried_rust(root: &Path) -> Option<build_compile::rust::Carried> {
     let target = build_compile::rust::Target::this_system();
-    if let Some(carried) = carried_rust_of(target, CARRIED_TREE.get().map(PathBuf::as_path), root) {
+    if let Some(carried) = carried_rust_of(target, carried_for(root).as_deref(), root) {
         return Some(carried);
     }
     // The Setup AppImage puts its sources and matching library beside its own usr/bin/longshot-builder.
@@ -363,7 +393,7 @@ pub fn tool_dir(name: &str) -> Option<PathBuf> {
     TOOLS.lock().unwrap_or_else(|p| p.into_inner()).get(name).cloned()
 }
 
-use build_core::key::to_hex as hex;
+use build_base::key::to_hex as hex;
 
 /// An unpacked pack.
 #[derive(Clone, Debug)]
@@ -390,7 +420,7 @@ fn bad(why: impl Into<String>) -> Error {
     )
 }
 
-use build_core::fsx::{link_inside, relative_ok as path_ok, through_link};
+use build_base::fsx::{link_inside, relative_ok as path_ok, through_link};
 
 fn read_exact(r: &mut impl Read, n: usize) -> Result<Vec<u8>> {
     let mut b = vec![0; n];
@@ -545,6 +575,13 @@ pub fn carried_release(pack: &[u8]) -> Option<(String, String)> {
     }
 }
 
+/// The release this program carries (`v4.1.0`, `nightly-70-...`): none for a developer's build, which carries no
+/// sources.
+#[must_use]
+pub fn carried_version() -> Option<String> {
+    carried_release(embedded()).map(|(release, _)| release)
+}
+
 /// `pack` unpacked into the cache: its tree into `<cache>/sources/<hash>/` with each tool at `tools/<name>/` in it,
 /// hard-linked from `<cache>/tools/<name>-<hash>/`, each folder unpacked only when it is not there already. Two
 /// builders at once each unpack into a folder of their own and the first rename wins; a stopped one leaves a folder
@@ -568,9 +605,7 @@ pub fn unpack(pack: &[u8], cache: &Path) -> Result<Unpacked> {
         })
         .collect();
     // (each tool once in the cache: the tree links its files)
-    let complete_tree = std::fs::read_to_string(dir.join(COMPLETE))
-        .ok()
-        .is_some_and(|n| n.split_whitespace().next() == Some(hash.as_str()));
+    let complete_tree = unpacked_as(&dir, &hash);
     if !complete_tree {
         // (the carried pack hashed whole, once: a download cut short or damaged is said as such)
         if !pack.is_empty() && std::ptr::eq(pack.as_ptr(), embedded().as_ptr()) {
@@ -708,7 +743,7 @@ fn write_files(m: &Member<'_>, dir: &Path) -> Result<u64> {
 /// library the program carries beside the pack: [`carried_rust`]), the
 /// third-party code it compiles and the licences the game folder gets, the assets the finish makes its files from, and
 /// the SDK's mod tools the game folder carries (`sdk/tools/`: `sdk.rs`).
-pub const TREE: [&str; 18] = [
+pub const TREE: [&str; 23] = [
     "Cargo.toml",
     "Cargo.lock",
     "longshot-rs",
@@ -724,6 +759,11 @@ pub const TREE: [&str; 18] = [
     "assets/longshot-window.png",
     "assets/longshot-window.ico",
     "assets/longshot-desktop.ico",
+    "assets/branding/longshot-hero.png",
+    "assets/branding/longshot-standalone.png",
+    "builder/crates/ui/fonts/LongshotDisplay-Black.ttf",
+    "builder/crates/ui/fonts/LongshotDisplay-OFL.txt",
+    "builder/crates/ui/fonts/LongshotDisplay-SOURCE.md",
     "assets/addresses.ini",
     "LICENSE",
     "tools.lock",
@@ -852,6 +892,11 @@ pub fn tree_entries(
     tree_entries_leaving(root, tracked, version, "release", objects, add, &LEFT_OUT)
 }
 
+/// The Rust crates' licence notices, which a release makes in its tree before it packs it (`scripts/longshot_builder.py
+/// game-rust` runs `scripts/rust_notices.py`): untracked, in the pack when the tree has the file (a release's always;
+/// a developer's builder, none), and the game folder gets them as `data/licenses/rust-crates.txt`.
+pub const RUST_NOTICES: &str = "assets/licenses/rust-crates.txt";
+
 /// The compiled shaders' folder (the `gen-shaders` crate's): its `STAMP` and the built-in mods' effects.
 pub const GEN_SHADERS: &str = "gen/shaders";
 
@@ -911,6 +956,10 @@ pub fn tree_entries_leaving(
     }
     for (rel, full) in generated_shaders(root, tracked)? {
         put(rel, 0, Body::File(full));
+    }
+    let notices = root.join(RUST_NOTICES);
+    if notices.is_file() {
+        put(RUST_NOTICES.into(), 0, Body::File(notices));
     }
     put("VERSION".into(), 0, Body::Bytes(format!("{version}\n").into_bytes()));
     put("BUILD_ORIGIN".into(), 0, Body::Bytes(format!("{origin}\n").into_bytes()));
@@ -1406,6 +1455,23 @@ mod tests {
     }
 
     #[test]
+    fn a_pack_s_unpacked_tree_is_known_as_its_own_wherever_it_is_named_and_no_other_is() {
+        let _one = serial();
+        let cache = scratch("known");
+        let one = pack(&[("tree/host", member(&[("host/a.c", b"int a;")]))]);
+        let two = pack(&[("tree/host", member(&[("host/a.c", b"int b;")]))]);
+        let u = unpack(&one, &cache).unwrap();
+        assert!(unpacked_from(&one, &u.dir), "its own unpacked tree");
+        assert!(unpacked_from(&one, &u.dir.join(".").join("host").join("..")), "named another way");
+        assert!(!unpacked_from(&two, &u.dir), "another pack's");
+        assert!(!unpacked_from(&[], &u.dir), "a program that carries no pack");
+        assert!(!unpacked_from(&one, &cache), "a folder that is not the tree");
+        std::fs::remove_file(u.dir.join(COMPLETE)).unwrap();
+        assert!(!unpacked_from(&one, &u.dir), "a tree not unpacked whole");
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
     fn a_pack_unpacked_before_is_not_hashed_again() {
         let _one = serial();
         let cache = scratch("unhashed");
@@ -1547,6 +1613,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The tree packed into members as `write` groups them, and the pack unpacked: its folder.
+    fn packed_and_unpacked(d: &Path, tracked: &[String], cache: &Path) -> PathBuf {
+        let mut members: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+        for e in tree_entries(d, tracked, "v", None, &[]).unwrap() {
+            members.entry(group(&e.path)).or_default().push(e);
+        }
+        let members: Vec<(String, Vec<u8>)> =
+            members.into_iter().map(|(n, es)| (n, fast_zstd("", &member_bytes(&es).unwrap()).unwrap())).collect();
+        unpack(&pack_bytes(&members), cache).unwrap().dir
+    }
+
+    #[test]
+    fn a_release_tree_carries_its_rust_notices_and_one_without_them_still_packs() {
+        let _one = serial();
+        let d = scratch("rust-notices");
+        let tracked = checkout(&d, true);
+        let cache = scratch("rust-notices-cache");
+        // (a developer's tree: none, and its pack still unpacks)
+        assert!(!packed_and_unpacked(&d, &tracked, &cache).join(RUST_NOTICES).exists());
+        // (a release's: made in the tree before it is packed, untracked, its bytes unpacked as they were)
+        let notices = b"Rust crates in Longshot\n\nserde 1.0.0\n  licence: MIT\n".to_vec();
+        std::fs::create_dir_all(d.join("assets/licenses")).unwrap();
+        std::fs::write(d.join(RUST_NOTICES), &notices).unwrap();
+        assert!(!tracked.iter().any(|t| t == RUST_NOTICES));
+        assert_eq!(std::fs::read(packed_and_unpacked(&d, &tracked, &cache).join(RUST_NOTICES)).unwrap(), notices);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
     #[test]
     fn the_tree_carries_the_pipeline_state_lists_and_its_version() {
         let d = scratch("tree-entries");
@@ -1564,6 +1659,28 @@ mod tests {
         assert_eq!(names, sorted);
         assert!(tree_entries(&d, &tracked, "v", Some(&d.join("no-objects")), &[]).is_err(), "no set.json");
         assert!(tree_entries(&d, &tracked, "v", None, &["host/b.c".into()]).is_err(), "not <path>=<file>");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_tree_carries_the_game_brand_assets_and_font_notice() {
+        let d = scratch("tree-branding");
+        checkout(&d, true);
+        let branding = [
+            "assets/branding/longshot-hero.png",
+            "assets/branding/longshot-standalone.png",
+            "builder/crates/ui/fonts/LongshotDisplay-Black.ttf",
+            "builder/crates/ui/fonts/LongshotDisplay-OFL.txt",
+            "builder/crates/ui/fonts/LongshotDisplay-SOURCE.md",
+        ];
+        for file in branding {
+            let path = d.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, file).unwrap();
+        }
+        let tracked = listed(&d, &TREE).unwrap();
+        let entries = tree_entries(&d, &tracked, "v", None, &[]).unwrap();
+        assert!(branding.iter().all(|file| entries.iter().any(|entry| entry.path == *file)));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1748,10 +1865,10 @@ mod tests {
         }
         let _one = serial();
         let d = scratch("rsyncable");
-        // (several times zstd's least block: words of a small alphabet in a pseudo-random order, so it compresses and
-        // its content cuts it)
+        // (several times zstd's least block (eight of RSYNCABLE_ZSTD's 256 KB blocks; each MB is some 0.2 s of zstd -19 a
+        // pack): words of a small alphabet in a pseudo-random order, so it compresses and its content cuts it)
         let mut x = 0x2545_F491u32;
-        let library: Vec<u8> = (0..6 << 20)
+        let library: Vec<u8> = (0..2 << 20)
             .map(|_| {
                 x ^= x << 13;
                 x ^= x >> 17;

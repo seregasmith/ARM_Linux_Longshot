@@ -22,8 +22,8 @@ use game_sites::MainThread;
 use crate::bindings::{
     ActorDamage, ActorEvent, ActorGuard, ActorInfo, ActorLiftEvent, ActorQuery, ActorSpawn, ActorsApi, AnimPlayOptions,
     AnimRateOptions, AnimSlots, AnimationRule, AnimationSlot, AnswerFilter, AttachMode, AttachOptions, BehaviourQuery,
-    BonePose, BoneState, DamageSourceKind, DamageType, DespawnOptions, DropKind, EventId, GameMode, GuardReaction,
-    HandleType, LiftState, Permission, Rotation, Vec3,
+    BonePose, BoneState, DamageSourceKind, DamageType, DespawnOptions, DropKind, EventId, Gait, GameMode,
+    GuardReaction, HandleType, LiftState, MaterialState, Permission, PlayerAttention, PositionOptions, Rotation, Vec3,
 };
 use crate::call::{CallCx, ModId, Promise};
 use crate::error::{ApiError, ApiResult, ErrorClass};
@@ -32,6 +32,7 @@ use crate::script::ScriptHost;
 use crate::value::{CallbackId, Handle, Json, ToValue, Value};
 
 use game_core::actors::{Actor, ActorWrite, Hit, WriteTarget};
+use game_core::sounds::Found;
 
 use super::Services;
 
@@ -39,6 +40,10 @@ use super::Services;
 pub const QUERIES: usize = 16;
 /// Writes one mod queues a frame.
 pub const WRITES_PER_MOD: usize = 64;
+/// Sounds one mod plays (`playSound`) in [`SOUND_WINDOW_NS`].
+pub const SOUNDS_A_SECOND: usize = 8;
+/// The window [`SOUNDS_A_SECOND`] counts in: a second.
+pub const SOUND_WINDOW_NS: i64 = 1_000_000_000;
 /// Metres from the origin a position may be, on each axis.
 pub const POSITION_LIMIT: f64 = 1e6;
 /// Degrees an angle may be.
@@ -50,11 +55,15 @@ pub const ATTACH_PER_MOD: usize = 16;
 /// Metres from the bone an offset may be, on each axis.
 pub const OFFSET_LIMIT: f64 = 1000.0;
 /// A mod's answer hooks at once.
-pub const HOOKS_PER_MOD: usize = 8;
+pub const HOOKS_PER_MOD: usize = 16;
 /// Every mod's together.
-pub const HOOKS_MAX: usize = 64;
+pub const HOOKS_MAX: usize = 128;
 /// Actors a hook is asked about a frame.
 pub const ANSWER_ACTORS: usize = 32;
+/// Actors one query's answers hold a frame, every hook's together (the game's table,
+/// [`game_core::queries::ANSWERS_MAX`]): room for every hook answering all its actors, so none goes unasked.
+pub const ANSWERS_A_QUERY: usize = game_core::queries::ANSWERS_MAX;
+const _: () = assert!(HOOKS_MAX * ANSWER_ACTORS <= ANSWERS_A_QUERY, "the answer table holds every hook's answers");
 /// A mod's actors spawned or waiting at once.
 pub const SPAWN_PER_MOD: usize = 64;
 /// Spawns a mod asks for ...
@@ -70,7 +79,7 @@ pub(crate) fn handle_of(a: &Actor) -> Handle {
     Handle { ty: HandleType::Actor as u16, id: a.handle.id, generation: a.handle.generation }
 }
 
-fn game_handle(h: Handle) -> game_core::actors::Handle {
+pub(super) fn game_handle(h: Handle) -> game_core::actors::Handle {
     game_core::actors::Handle { id: h.id, generation: h.generation }
 }
 
@@ -105,7 +114,7 @@ fn finite_within(v: f64, limit: f64) -> bool {
 struct Queued {
     owner: ModId,
     /// The permission the write needs when it is made: `actors.write`, or `state.write` for Link's own.
-    perm: &'static str,
+    perm: Permission,
     w: ActorWrite,
 }
 
@@ -222,12 +231,41 @@ pub(crate) struct ActorsService {
     answer_lines: u32,
     spawned: Vec<Spawned>,
     spawn_asked: BTreeMap<ModId, Vec<i64>>,
+    /// When each mod's sounds were queued (`playSound`), in the last [`SOUND_WINDOW_NS`].
+    sound_asked: BTreeMap<ModId, Vec<i64>>,
     despawned: Vec<(ModId, u64, u32)>,
     told_writes: bool,
     told_despawn: bool,
     pub(crate) posings: Vec<super::poses::Posing>,
     pub(crate) holdings: Vec<super::poses::Holding>,
+    pub(crate) hidings: Vec<super::materials::Hiding>,
     pub(crate) anims: super::animations::Anims,
+    /// Link's speed rates held (`player.setSpeedRate`): each mod's own, at most one on every path and one for each
+    /// gait a mod, multiplied together into the core's ([`Services::speed_rates_publish`]).
+    speed_holds: Vec<SpeedHold>,
+    /// Link's lock-on blocked (`player.blockLockOn`): every mod's blocks.
+    pub(crate) lock_on: super::lock_on::LockOn,
+}
+
+/// A mod's hold on one of Link's speed rates (`player.setSpeedRate`): on every path (`gait` none) or for one gait.
+struct SpeedHold {
+    owner: ModId,
+    gait: Option<Gait>,
+    rate: f32,
+    live: LiveKey,
+}
+
+/// The feature a mod requires to have Link's gait classed (`player.state().gait`), beside holding a rate for a gait.
+const GAIT_FEATURE: &str = "player.state.gait";
+
+/// A speed rate's gait in the log and the live effect's name: `" while he runs"`, or nothing for every path.
+fn of_gait(gait: Option<Gait>) -> &'static str {
+    match gait {
+        None => "",
+        Some(Gait::Walk) => " while he walks",
+        Some(Gait::Run) => " while he runs",
+        Some(Gait::Sprint) => " while he sprints",
+    }
 }
 
 /// What a poll saw, gathered so the events fire with no borrow held.
@@ -303,6 +341,38 @@ impl Services {
         }
     }
 
+    /// Link's own actor (`player.actor`): the list's snapshot of him while he is present (null while he is not, or the
+    /// list does not have him yet: his first frame after a load).
+    pub(crate) fn player_actor(&self, cx: &mut CallCx<'_>) -> ApiResult<Option<ActorInfo>> {
+        let main = cx.main()?;
+        Ok(game_core::player::actor()
+            .and_then(|link| game_core::actors::by_address(main, link, 0))
+            .map(|a| self.actor_info(main, &a)))
+    }
+
+    /// What Link is locked on to (`player.target`): the attention system's lock-on, the list's snapshot of it (null
+    /// for an actor the list does not have).
+    pub(crate) fn player_target(&self, cx: &mut CallCx<'_>) -> ApiResult<Option<ActorInfo>> {
+        let main = cx.main()?;
+        Ok(game_core::player::target()
+            .and_then(|r| game_core::actors::by_address(main, r.address, r.serial))
+            .map(|a| self.actor_info(main, &a)))
+    }
+
+    /// What Navi attends to (`player.attention`): her attention link's actor, the list's snapshot of it (null for an
+    /// actor the list does not have), and the game's kind for it.
+    pub(crate) fn player_attention(&self, cx: &mut CallCx<'_>) -> ApiResult<Option<PlayerAttention>> {
+        let main = cx.main()?;
+        Ok(game_core::player::attention().and_then(|at| {
+            let a = game_core::actors::by_address(main, at.target.address, at.target.serial)?;
+            Some(PlayerAttention {
+                frame: self.frame_no(),
+                target: self.actor_info(main, &a),
+                kind: i64::from(at.kind),
+            })
+        }))
+    }
+
     fn lift_event(&self, main: &MainThread, a: &Actor) -> ActorLiftEvent {
         let lifter =
             a.lifter.and_then(|r| game_core::actors::by_address(main, r.address, r.serial)).map(|t| handle_of(&t));
@@ -341,22 +411,35 @@ impl Services {
 
     /// Link's life written by `player.set` or `game.flags.set`: the same value to his life component, at his next
     /// update (the flag alone does not hold: the game copies his component into it each frame).
-    pub(crate) fn actor_player_life(&self, id: &ModId, life: i64) {
-        let Some(link) = game_core::player::actor() else { return };
-        if !game_core::actors::features().contains(game_core::actors::Features::LIFE) {
-            return;
-        }
-        let mut s = self.actors.borrow_mut();
-        if s.queued.len() >= game_core::actors::WRITES_MAX / 2 {
-            return;
+    pub(crate) fn actor_player_life(&self, main: &MainThread, id: &ModId, life: i64) -> bool {
+        let Some(link) = game_core::player::actor() else { return false };
+        if !self.actor_player_life_ready(main, id, 1) {
+            return false;
         }
         let mut w = ActorWrite::new(WriteTarget::Address(link));
         w.life = Some(life.clamp(0, i64::from(i32::MAX)) as i32);
-        s.queued.push(Queued { owner: id.clone(), perm: "state.write", w });
+        self.actors.borrow_mut().queued.push(Queued { owner: id.clone(), perm: Permission::StateWrite, w });
+        true
     }
 
-    /// `player.setPosition`: Link moved by his character controller at his next update.
-    pub(crate) fn actor_write_position(&self, cx: &CallCx<'_>, link: u64, p: &Vec3) -> ApiResult<bool> {
+    /// Whether `writes` writes of Link's (his life, [`Self::actor_player_life`], or his defeat, [`Self::kill_link`])
+    /// can be queued for him by `id` now: he is there, the build writes life, and the frame's queue, the mod's part of
+    /// it and the game's table of writes waiting for their actors all have room for them. A write of the flag alone the
+    /// game would copy back over.
+    pub(crate) fn actor_player_life_ready(&self, main: &MainThread, id: &ModId, writes: usize) -> bool {
+        let s = self.actors.borrow();
+        let mine = s.queued.iter().filter(|q| &q.owner == id).count();
+        let all = s.queued.len() + writes;
+        game_core::player::actor().is_some()
+            && game_core::actors::features().contains(game_core::actors::Features::LIFE)
+            && mine + writes <= WRITES_PER_MOD
+            && all <= game_core::actors::WRITES_MAX / 2
+            && all <= game_core::actors::writes_room(main)
+    }
+
+    /// `player.setPosition`: Link moved by his character controller at his next update, or set there by his own direct
+    /// set (`exact`).
+    pub(crate) fn actor_write_position(&self, cx: &CallCx<'_>, link: u64, p: &Vec3, exact: bool) -> ApiResult<bool> {
         let main = cx.main()?;
         if ![p.x, p.y, p.z].iter().all(|v| finite_within(*v, POSITION_LIMIT)) {
             return Err(ApiError::argument(format!(
@@ -365,19 +448,25 @@ impl Services {
         }
         if self.game_mode() != GameMode::Play
             || !game_core::actors::features().contains(game_core::actors::Features::WRITE_POS)
+            || (exact && !game_core::actors::features().contains(game_core::actors::Features::WRITE_POS_EXACT))
             || game_core::actors::controller(link).is_none()
         {
             return Ok(false);
         }
         let mut w = ActorWrite::new(WriteTarget::Address(link));
         w.pos = Some([p.x as f32, p.y as f32, p.z as f32]);
-        self.queue_write(main, cx.mod_id, "state.write", w)
+        w.exact = exact;
+        self.queue_write(main, cx.mod_id, Permission::StateWrite, w)
     }
 
     /// `player.kill`: Link's own defeat, a deadly hit from himself through the game's damage path, queued for his next
     /// update and made again until his life is 0 (`player_kill_next`).
     pub(crate) fn player_kill(&self, cx: &CallCx<'_>) -> ApiResult<bool> {
-        let main = cx.main()?;
+        self.kill_link(cx.main()?, cx.mod_id)
+    }
+
+    /// [`Self::player_kill`] for the mod `id`: also what a write of his life to 0 makes.
+    pub(crate) fn kill_link(&self, main: &MainThread, id: &ModId) -> ApiResult<bool> {
         let Some(link) = game_core::player::actor() else { return Ok(false) };
         if self.game_mode() != GameMode::Play
             || !game_core::actors::life_now(link).is_some_and(|l| l >= 1)
@@ -386,7 +475,7 @@ impl Services {
         {
             return Ok(false);
         }
-        if self.actors.borrow().pending_kills.iter().any(|k| &k.owner == cx.mod_id && k.link == link) {
+        if self.actors.borrow().pending_kills.iter().any(|k| &k.owner == id && k.link == link) {
             // (this mod's defeat of him is still being made: the one asked for goes on)
             return Ok(true);
         }
@@ -396,10 +485,10 @@ impl Services {
             s.kill_tag = s.kill_tag.wrapping_add(1).max(1);
             s.kill_tag
         };
-        let taken = self.queue_write(main, cx.mod_id, "state.write", player_kill_write(link, tag))?;
+        let taken = self.queue_write(main, id, Permission::StateWrite, player_kill_write(link, tag))?;
         if taken {
             self.actors.borrow_mut().pending_kills.push(PlayerKill {
-                owner: cx.mod_id.clone(),
+                owner: id.clone(),
                 tag,
                 link,
                 wait: PLAYER_KILL_EVERY,
@@ -409,14 +498,148 @@ impl Services {
         Ok(taken)
     }
 
-    /// A write queued for the frame, merged into one queued before for the same actor by the same mod (never a hit).
-    fn queue_write(&self, main: &MainThread, id: &ModId, perm: &'static str, w: ActorWrite) -> ApiResult<bool> {
+    /// `player.resetAirPeak`: Link's air peak set to his y at his next update, on his own thread (the site
+    /// `actors.write`), before his update reads it; in play, with his air peak read.
+    pub(crate) fn player_reset_air_peak(&self, cx: &CallCx<'_>) -> ApiResult<bool> {
+        let main = cx.main()?;
+        let Some(link) = game_core::player::actor() else { return Ok(false) };
+        if self.game_mode() != GameMode::Play || game_core::player::air_peak(link).is_none() {
+            return Ok(false);
+        }
+        let mut w = ActorWrite::new(WriteTarget::Address(link));
+        w.air_peak = true;
+        self.queue_write(main, cx.mod_id, Permission::StateWrite, w)
+    }
+
+    /// `player.setSpeedRate`: one of Link's speed rates held by this mod (on every path, or for `gait`), multiplied
+    /// with the other mods' into the core's, taken in play only.
+    pub(crate) fn player_set_speed_rate(&self, cx: &CallCx<'_>, rate: f64, gait: Option<Gait>) -> ApiResult<bool> {
+        let main = cx.main()?;
+        let play = self.game_mode() == GameMode::Play;
+        self.speed_rate_take(main, cx.mod_id, rate, gait, play)
+    }
+
+    /// [`Self::player_set_speed_rate`] with whether the game is in play given: the rate's bounds, then play (false
+    /// outside it), then a gait where none is classed (false); the same mod's call for the same gait changes its rate.
+    fn speed_rate_take(
+        &self,
+        main: &MainThread,
+        id: &ModId,
+        rate: f64,
+        gait: Option<Gait>,
+        play: bool,
+    ) -> ApiResult<bool> {
+        let (lo, hi) = (game_core::debug::SPEED_RATE_MIN, game_core::debug::SPEED_RATE_MAX);
+        if !(f64::from(lo)..=f64::from(hi)).contains(&rate) {
+            return Err(ApiError::argument(format!("the speed rate is from {lo} to {hi}, given {rate}")));
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "0.25 to 4, checked above")]
+        let rate = rate as f32;
+        if !play || (gait.is_some() && !game_core::debug::speeds_known()) {
+            return Ok(false);
+        }
+        let mine = |h: &SpeedHold| &h.owner == id && h.gait == gait;
+        let held = match self.actors.borrow_mut().speed_holds.iter_mut().find(|h| mine(h)) {
+            // (this mod's own hold: its rate changed, its live effect stands)
+            Some(h) => {
+                h.rate = rate;
+                true
+            }
+            None => false,
+        };
+        if !held {
+            let owner = id.clone();
+            let what = format!("Link's speed rate{} (player.setSpeedRate)", of_gait(gait));
+            let live = self.live_add(main, id, what, move |s, _| {
+                s.speed_rate_drop(&owner, gait);
+            });
+            self.actors.borrow_mut().speed_holds.push(SpeedHold { owner: id.clone(), gait, rate, live });
+            host_sys::log::info(&format!("mods: {id}: holds Link's speed rate{} ({rate}x)", of_gait(gait)));
+        }
+        self.speed_rates_publish();
+        Ok(true)
+    }
+
+    /// The mods' speed rates together, on every path and for each gait (those on every path times the gait's), handed
+    /// to the core with whether a mod wants his gait. Each is made from the sum of the rates' logarithms
+    /// ([`game_core::debug::mod_rate_of_logs`]), so no product of many holds overflows or underflows before the bounds,
+    /// and rates on every path and for a gait that cancel do so exactly.
+    fn speed_rates_publish(&self) {
+        {
+            let s = self.actors.borrow();
+            let logs = |gait: Option<Gait>| -> f64 {
+                s.speed_holds.iter().filter(|h| h.gait == gait).map(|h| f64::from(h.rate).ln()).sum()
+            };
+            let all = logs(None);
+            let of = game_core::debug::mod_rate_of_logs;
+            let gaits = [Gait::Walk, Gait::Run, Gait::Sprint].map(|g| of(all + logs(Some(g))));
+            game_core::debug::set_mod_speed_rates(of(all), gaits);
+        }
+        self.gait_wanted_publish();
+    }
+
+    /// Whether a mod wants Link's gait, handed to the core (each frame, and as the holds change): one holds a rate for
+    /// a gait, or a mod that runs requires `player.state.gait`. While none does, the core reads nothing for it at his
+    /// update and `player.state().gait` is null.
+    pub(crate) fn gait_wanted_publish(&self) {
+        let held = self.actors.borrow().speed_holds.iter().any(|h| h.gait.is_some());
+        let wanted = held || {
+            let manifests = self.manifests.borrow();
+            self.running
+                .borrow()
+                .keys()
+                .any(|id| manifests.get(id).is_some_and(|m| m.requires.iter().any(|r| r == GAIT_FEATURE)))
+        };
+        game_core::debug::set_gait_wanted(wanted);
+    }
+
+    /// This mod's hold on Link's speed rate for `gait` (none: on every path) ended, the core's rates made again
+    /// without it: its live effect's key, if it held one.
+    fn speed_rate_drop(&self, id: &ModId, gait: Option<Gait>) -> Option<LiveKey> {
+        let h = {
+            let mut s = self.actors.borrow_mut();
+            let i = s.speed_holds.iter().position(|h| &h.owner == id && h.gait == gait)?;
+            s.speed_holds.remove(i)
+        };
+        self.speed_rates_publish();
+        host_sys::log::info(&format!("mods: {id}: lets go of Link's speed rate{}", of_gait(gait)));
+        Some(h.live)
+    }
+
+    /// `player.clearSpeedRate`: this mod's hold on Link's speed rate for `gait` ended, or with none every hold of its;
+    /// true when it held one.
+    pub(crate) fn player_clear_speed_rate(&self, cx: &CallCx<'_>, gait: Option<Gait>) -> bool {
+        self.speed_rates_clear(cx.mod_id, gait)
+    }
+
+    /// [`Self::player_clear_speed_rate`] for the mod `id`.
+    fn speed_rates_clear(&self, id: &ModId, gait: Option<Gait>) -> bool {
+        let gaits = match gait {
+            Some(g) => vec![Some(g)],
+            None => vec![None, Some(Gait::Walk), Some(Gait::Run), Some(Gait::Sprint)],
+        };
+        let mut any = false;
+        for g in gaits {
+            any |= self.live_end(self.speed_rate_drop(id, g));
+        }
+        any
+    }
+
+    /// A write queued for the frame, merged into one queued before for the same actor by the same mod (never a hit, an
+    /// air peak reset or a sound: each a write of its own; a second reset of the frame is the first).
+    fn queue_write(&self, main: &MainThread, id: &ModId, perm: Permission, w: ActorWrite) -> ApiResult<bool> {
         let mut s = self.actors.borrow_mut();
         let frame_max = game_core::actors::WRITES_MAX / 2;
         let mine = s.queued.iter().filter(|q| &q.owner == id).count();
-        if let Some(q) = s.queued.iter_mut().find(|q| {
-            &q.owner == id && q.perm == perm && q.w.target == w.target && q.w.damage.is_none() && w.damage.is_none()
-        }) {
+        let alone = |w: &ActorWrite| w.damage.is_some() || w.air_peak || w.sound.is_some();
+        if w.air_peak && s.queued.iter().any(|q| &q.owner == id && q.w.target == w.target && q.w.air_peak) {
+            return Ok(true);
+        }
+        if let Some(q) = s
+            .queued
+            .iter_mut()
+            .find(|q| &q.owner == id && q.perm == perm && q.w.target == w.target && !alone(&q.w) && !alone(&w))
+        {
             q.w.life = w.life.or(q.w.life);
             q.w.pos = w.pos.or(q.w.pos);
             q.w.rot = w.rot.or(q.w.rot);
@@ -440,6 +663,11 @@ impl Services {
 
     /// The common checks of a listed actor's write: in play, listed and able to take it now; then queued.
     fn queue_checked(&self, cx: &CallCx<'_>, actor: Handle, w: ActorWrite) -> ApiResult<bool> {
+        self.queue_checked_as(cx, actor, w, Permission::ActorsWrite)
+    }
+
+    /// [`Self::queue_checked`] under the permission `perm` (the queued write is made while the mod holds it).
+    fn queue_checked_as(&self, cx: &CallCx<'_>, actor: Handle, w: ActorWrite, perm: Permission) -> ApiResult<bool> {
         let main = cx.main()?;
         let h = game_handle(actor);
         if game_core::actors::find(main, h).is_none()
@@ -448,17 +676,58 @@ impl Services {
         {
             return Ok(false);
         }
-        self.queue_write(main, cx.mod_id, "actors.write", w)
+        self.queue_write(main, cx.mod_id, perm, w)
+    }
+
+    /// `playSound`: the actor's event of that key, checked against its live table, queued as a sound write of its own
+    /// under `actors.sound`, at most [`SOUNDS_A_SECOND`] a second a mod.
+    fn play_sound_of(&self, cx: &CallCx<'_>, actor: Handle, key: &str) -> ApiResult<bool> {
+        let main = cx.main()?;
+        let Some(a) = game_core::actors::find(main, game_handle(actor)) else { return Ok(false) };
+        // (Link's sounds are read only: false before any search, whatever the key, as the writes refuse him)
+        if self.game_mode() != GameMode::Play || a.type_name == "Player" {
+            return Ok(false);
+        }
+        // (the rate before the table's search: a mod past it pays no search)
+        let now = host_sys::time::now_ns();
+        {
+            let mut s = self.actors.borrow_mut();
+            let v = s.sound_asked.entry(cx.mod_id.clone()).or_default();
+            v.retain(|t| now - *t < SOUND_WINDOW_NS);
+            if v.len() >= SOUNDS_A_SECOND {
+                return Ok(false);
+            }
+        }
+        // (one pass over the table: a key it has not is told without its keys copied)
+        let k = match game_core::sounds::find(a.address, key) {
+            Found::Key(k) => k,
+            Found::NotIn => {
+                return Err(ApiError::argument(format!(
+                    "the actor has no sound event {key:?}: `sounds(actor)` lists its keys"
+                )));
+            }
+            // (no sound user, or a table not set up or empty: nothing to play now)
+            Found::NoEvents => return Ok(false),
+        };
+        let mut w = ActorWrite::new(WriteTarget::Listed(game_handle(actor)));
+        w.sound = Some(k);
+        let queued = self.queue_checked_as(cx, actor, w, Permission::ActorsSound)?;
+        if queued {
+            self.actors.borrow_mut().sound_asked.entry(cx.mod_id.clone()).or_default().push(now);
+        }
+        Ok(queued)
     }
 
     /// The actors' frame, after the items' events: the list watched and polled, its events fired; spawns followed.
     pub(crate) fn actors_step(&mut self, main: &MainThread, scripts: &mut dyn ScriptHost) {
+        // (whether a mod wants Link's gait: a mod that requires it may have started or stopped)
+        self.gait_wanted_publish();
         let mut read = self.held_by_any_p(Permission::ActorsRead);
         {
             let s = self.actors.get_mut();
             read |= s.spawned.iter().any(|x| x.owner.is_some() && x.key.is_none() && !x.removing);
             read |= !s.attachments.is_empty() || !s.hooks.is_empty();
-            read |= !s.posings.is_empty() || !s.holdings.is_empty();
+            read |= !s.posings.is_empty() || !s.holdings.is_empty() || !s.hidings.is_empty();
             read |= !s.anims.is_empty();
         }
         let f = game_core::actors::features();
@@ -498,6 +767,7 @@ impl Services {
                     EventId::ActorsRemoved => {
                         self.attach_actor_gone(main, handle_of(&a), false);
                         self.poses_actor_gone(main, handle_of(&a));
+                        self.materials_actor_gone(main, handle_of(&a));
                         self.anims_actor_gone(main, handle_of(&a));
                     }
                     EventId::ActorsDied => self.attach_actor_gone(main, handle_of(&a), true),
@@ -583,6 +853,8 @@ impl Services {
             let n = g.len();
             for block in g {
                 let Some(a) = game_core::actors::by_life(main, block.target) else { continue };
+                let src = game_core::actors::by_address(main, block.source, block.source_serial);
+                let own = game_core::actors::by_address(main, block.owner, block.owner_serial);
                 let e = ActorGuard {
                     actor: handle_of(&a),
                     key: key_of(&a),
@@ -590,6 +862,14 @@ impl Services {
                     file: a.file.clone(),
                     reaction: game_core::guard::reaction_name(block.guard_type).and_then(GuardReaction::by_name),
                     nayrus_love: block.nayrus_love,
+                    source_kind: block.from.map(|k| match k {
+                        game_core::rules::SourceKind::Player => DamageSourceKind::Player,
+                        game_core::rules::SourceKind::Other => DamageSourceKind::Other,
+                    }),
+                    source_key: src.as_ref().map(key_of),
+                    source_type: src.as_ref().map(|s| s.type_name.clone()),
+                    owner_key: own.as_ref().map(key_of),
+                    owner_type: own.as_ref().map(|s| s.type_name.clone()),
                     frame: self.frame_no(),
                 };
                 scripts.fire(main, self, EventId::ActorsGuarded as u16, &e.to_value(), None);
@@ -612,7 +892,7 @@ impl Services {
         game_core::actors::lights_frame(main);
         let queued = std::mem::take(&mut self.actors.get_mut().queued);
         let w: Vec<ActorWrite> =
-            queued.into_iter().filter(|q| self.runs(&q.owner) && self.holds(&q.owner, q.perm)).map(|q| q.w).collect();
+            queued.into_iter().filter(|q| self.runs(&q.owner) && self.holds_p(&q.owner, q.perm)).map(|q| q.w).collect();
         let s = self.actors.get_mut();
         if !w.is_empty() && !s.told_writes {
             s.told_writes = true;
@@ -671,7 +951,7 @@ impl Services {
                     if game_core::actors::writes_room(main) > s.queued.len() {
                         s.queued.push(Queued {
                             owner: k.owner.clone(),
-                            perm: "state.write",
+                            perm: Permission::StateWrite,
                             w: player_kill_write(k.link, k.tag),
                         });
                         k.hits += 1;
@@ -704,6 +984,7 @@ impl Services {
         s.cancel_kills.extend(gone);
         s.lights.retain(|(m, _)| m != id);
         s.spawn_asked.remove(id);
+        s.sound_asked.remove(id);
     }
 
     // ---- attachments ----
@@ -811,11 +1092,16 @@ impl Services {
                         .collect::<Vec<_>>()
                 })
                 .collect();
+            let mut unasked = 0;
             for (owner, cb, f) in hooks {
                 hooked += 1;
+                if got.len() >= ANSWERS_A_QUERY {
+                    unasked += 1;
+                    continue;
+                }
                 let mut asked = 0;
                 for i in 0..n {
-                    if asked >= ANSWER_ACTORS || got.len() >= game_core::queries::ANSWERS_MAX {
+                    if asked >= ANSWER_ACTORS || got.len() >= ANSWERS_A_QUERY {
                         break;
                     }
                     let Some(a) = game_core::actors::at(main, i) else { continue };
@@ -849,6 +1135,13 @@ impl Services {
             let published = game_core::queries::set(main, q, &got);
             any |= published > 0;
             let s = self.actors.get_mut();
+            if unasked > 0 && s.answer_lines < TOLD_MAX {
+                s.answer_lines += 1;
+                host_sys::log::warn(&format!(
+                    "mods: answers: {}: the {ANSWERS_A_QUERY} answers a frame are taken: {unasked} of {hooked} hook(s) were not asked",
+                    query_name(q)
+                ));
+            }
             if hooked > 0 && s.answer_lines < TOLD_MAX && !got.is_empty() {
                 s.answer_lines += 1;
                 host_sys::log::info(&format!(
@@ -1062,7 +1355,13 @@ impl ActorsApi for Services {
         self.queue_checked(cx, actor, w)
     }
 
-    fn set_position(&self, cx: &mut CallCx<'_>, actor: Handle, position: &Vec3) -> ApiResult<bool> {
+    fn set_position(
+        &self,
+        cx: &mut CallCx<'_>,
+        actor: Handle,
+        position: &Vec3,
+        options: &PositionOptions,
+    ) -> ApiResult<bool> {
         let p = [position.x, position.y, position.z];
         if !p.iter().all(|v| finite_within(*v, POSITION_LIMIT)) {
             return Err(ApiError::argument(format!(
@@ -1071,6 +1370,7 @@ impl ActorsApi for Services {
         }
         let mut w = ActorWrite::new(WriteTarget::Listed(game_handle(actor)));
         w.pos = Some(p.map(|v| v as f32));
+        w.exact = options.exact.unwrap_or(false);
         self.queue_checked(cx, actor, w)
     }
 
@@ -1369,8 +1669,8 @@ impl ActorsApi for Services {
             AttachMode::Scaled => game_core::attach::AttachMode::Scaled,
             AttachMode::PositionScaled => game_core::attach::AttachMode::PositionScaled,
         };
-        if again && let Some(k) = self.attach_drop(main, &id, child) {
-            self.live_end(k);
+        if again {
+            self.live_end(self.attach_drop(main, &id, child));
         }
         let ask =
             game_core::attach::AttachAsk { child: c.address, parent: pa.address, bone: bone.to_owned(), mode, offset };
@@ -1405,13 +1705,7 @@ impl ActorsApi for Services {
 
     fn detach(&self, cx: &mut CallCx<'_>, child: Handle) -> ApiResult<bool> {
         let main = cx.main()?;
-        match self.attach_drop(main, cx.mod_id, child) {
-            Some(k) => {
-                self.live_end(k);
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        Ok(self.live_end(self.attach_drop(main, cx.mod_id, child)))
     }
 
     fn attached(&self, cx: &mut CallCx<'_>, child: Handle) -> ApiResult<bool> {
@@ -1446,6 +1740,20 @@ impl ActorsApi for Services {
         self.pose_freeze(cx, actor, frozen)
     }
 
+    fn materials(&self, cx: &mut CallCx<'_>, actor: Handle) -> ApiResult<Option<Vec<MaterialState>>> {
+        self.materials_read(cx, actor)
+    }
+
+    fn set_material_visible(
+        &self,
+        cx: &mut CallCx<'_>,
+        actor: Handle,
+        material: &str,
+        visible: bool,
+    ) -> ApiResult<bool> {
+        self.material_set_visible(cx, actor, material, visible)
+    }
+
     fn anim_slots(&self, _cx: &mut CallCx<'_>) -> ApiResult<AnimSlots> {
         Ok(Self::anim_slots_value())
     }
@@ -1456,6 +1764,15 @@ impl ActorsApi for Services {
 
     fn face_names(&self, cx: &mut CallCx<'_>, actor: Handle) -> ApiResult<Option<Vec<String>>> {
         self.anim_face_names(cx, actor)
+    }
+
+    fn sounds(&self, cx: &mut CallCx<'_>, actor: Handle) -> ApiResult<Option<Vec<String>>> {
+        let main = cx.main()?;
+        Ok(game_core::actors::find(main, game_handle(actor)).and_then(|a| game_core::sounds::keys(a.address)))
+    }
+
+    fn play_sound(&self, cx: &mut CallCx<'_>, actor: Handle, key: &str) -> ApiResult<bool> {
+        self.play_sound_of(cx, actor, key)
     }
 
     fn play(
@@ -1579,6 +1896,88 @@ impl ActorsApi for Services {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `player.setSpeedRate`: 0.25 to 4; outside play false; each mod holds its own rates (one on every path, one a
+    /// gait) and the core is given their products; a mod's call again changes its rate; its clear (of a gait, or of
+    /// all) or its stop takes its rates out and leaves the others'; a gait where none is classed (another build) is
+    /// false.
+    #[test]
+    fn links_speed_rates_are_each_mods_own_and_multiply() {
+        let main = MainThread::for_tests();
+        let mut s = crate::services::Services::for_tests(std::sync::Arc::new(crate::disk::MemDisk::new()));
+        let (a, b) = (ModId::new("local/a"), ModId::new("local/b"));
+        let rates = game_core::debug::mod_speed_rates;
+        host_sys::fake::set_build("t", game_core::layout::debug::SPEEDS_BUILD);
+        game_core::debug::set_mod_speed_rates(1.0, [1.0; 3]);
+        for bad in [0.2, 4.5, f64::NAN, f64::INFINITY, -1.0] {
+            let e = s.speed_rate_take(&main, &a, bad, None, true).expect_err("out of bounds");
+            assert_eq!(e.class, ErrorClass::Argument, "{bad}");
+        }
+        assert!(!s.speed_rate_take(&main, &a, 2.0, None, false).unwrap(), "outside play: false");
+        assert_eq!(rates(), (1.0, [1.0; 3]), "nothing held outside play");
+        assert!(s.speed_rate_take(&main, &a, 2.0, None, true).unwrap());
+        assert!(s.speed_rate_take(&main, &b, 0.5, None, true).unwrap(), "another mod's rate: no error");
+        assert!(s.speed_rate_take(&main, &b, 1.5, Some(Gait::Sprint), true).unwrap(), "b's sprint");
+        assert!(s.speed_rate_take(&main, &a, 2.0, Some(Gait::Sprint), true).unwrap(), "a's sprint");
+        assert_eq!(rates(), (1.0, [1.0, 1.0, 3.0]), "2 x 0.5 on every path, 1.5 x 2 while he sprints");
+        assert!(s.speed_rate_take(&main, &a, 4.0, None, true).unwrap(), "a's call again changes its rate");
+        assert_eq!(rates().0, 2.0);
+        assert_eq!(s.actors.borrow().speed_holds.len(), 4, "a hold a mod and a gait");
+        // (a load: false, as any call outside play; the holds stay)
+        assert!(!s.speed_rate_take(&main, &b, 3.0, None, false).unwrap());
+        // (by gait the whole of the mods' rates: every path's 2 times the gait's, 4 at most)
+        assert_eq!(rates(), (2.0, [2.0, 2.0, 4.0]), "the holds survive the load");
+        assert!(game_core::debug::gait_wanted(), "a mod holds a rate for a gait");
+        assert!(s.speed_rates_clear(&a, Some(Gait::Sprint)), "a's sprint cleared");
+        assert!(!s.speed_rates_clear(&a, Some(Gait::Walk)), "a holds no walk's rate");
+        assert_eq!(rates(), (2.0, [2.0, 2.0, 3.0]), "b's sprint left");
+        assert!(s.speed_rate_take(&main, &a, 0.5, Some(Gait::Run), true).unwrap());
+        assert!(s.speed_rates_clear(&a, None), "all of a's");
+        assert_eq!(rates(), (0.5, [0.5, 0.5, 0.75]), "b's alone");
+        assert!(!s.speed_rates_clear(&a, None), "nothing left of a's");
+        assert!(s.speed_rate_take(&main, &a, 2.0, Some(Gait::Walk), true).unwrap());
+        s.mod_stopped(&main, &a);
+        assert_eq!(rates(), (0.5, [0.5, 0.5, 0.75]), "a's stop takes its rates out, b's stay");
+        s.mod_stopped(&main, &b);
+        assert_eq!(rates(), (1.0, [1.0; 3]), "b's stop lets go of the rest");
+        assert!(s.actors.borrow().speed_holds.is_empty());
+        assert!(!game_core::debug::gait_wanted(), "no rate for a gait, no mod requiring it: nothing classed");
+        // (many mods' rates: 64 holds of 4x are 4x, not an overflow back to 1x; 64 of 4x on every path and 64 of 0.25x
+        //  for the run cancel while he runs)
+        let many: Vec<ModId> = (0..64).map(|i| ModId::new(format!("local/m{i}"))).collect();
+        for id in &many {
+            assert!(s.speed_rate_take(&main, id, 4.0, None, true).unwrap());
+        }
+        assert_eq!(rates(), (4.0, [4.0; 3]), "64 x 4x");
+        for id in &many {
+            assert!(s.speed_rate_take(&main, id, 0.25, Some(Gait::Run), true).unwrap());
+        }
+        assert_eq!(rates(), (4.0, [4.0, 1.0, 4.0]), "the run's cancel the ones on every path");
+        for id in &many {
+            s.mod_stopped(&main, id);
+        }
+        assert_eq!(rates(), (1.0, [1.0; 3]));
+        // (a running mod that requires the gait wants it; once it stops, none does)
+        let reader = ModId::new("local/reader");
+        let m = crate::manifest::parse(
+            br#"{"id":"local/reader","name":"R","version":"1.0.0","requires":["player.state.gait"]}"#,
+            crate::manifest::Reader::Player,
+        )
+        .unwrap();
+        s.set_manifest(&reader, Some(std::sync::Arc::new(m)));
+        s.running.borrow_mut().insert(reader.clone(), false);
+        s.gait_wanted_publish();
+        assert!(game_core::debug::gait_wanted(), "a mod requires player.state.gait");
+        s.running.borrow_mut().remove(&reader);
+        s.gait_wanted_publish();
+        assert!(!game_core::debug::gait_wanted());
+        // (another build: no gait is classed there, so a rate for one is false; one on every path is taken)
+        host_sys::fake::set_build("t", "00112233445566778899aabbccddeeff00112233");
+        assert!(!s.speed_rate_take(&main, &a, 2.0, Some(Gait::Run), true).unwrap());
+        assert!(s.speed_rate_take(&main, &a, 2.0, None, true).unwrap());
+        s.mod_stopped(&main, &a);
+        assert_eq!(rates(), (1.0, [1.0; 3]));
+    }
 
     #[test]
     fn a_stopped_mods_kill_is_dropped_and_only_its_tag_taken_back() {

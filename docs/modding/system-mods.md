@@ -11,7 +11,7 @@ The first one is [`system/mod-inspector`](#the-mod-inspector), a debugger and pr
 (docs/dev/reference/settings-declarations.md): plain UI code that reads the game with `useHost` (`longshot/ui`), again
 when the engine says something it shows changed; the engine compares, caches and slices the rendering, so a system mod
 never polls or counts frames. So are the CRT filter (`system/crt`) and Colour vision
-(`system/colour-vision`), each an output effect of `longshot/gfx` with its shaders in `effects/`, and Area names
+(`system/colour-vision`), and Picture adjustment (`system/colour-adjust`: brightness, contrast, saturation and gamma), each an output effect of `longshot/gfx` with its shaders in `effects/`, and Area names
 (`system/area-names`), a HUD banner over `longshot/game`'s state: their settings keep the Insert menu's keys and rows
 (`store = "options"` and a `"place"`, as any mod's may: [settings](settings.md#the-options-file)). A built-in mod is
 TypeScript unless it truly needs native code ([Built-in Rust mods](#built-in-rust-mods) says which do, and why).
@@ -35,7 +35,7 @@ The button on the game's pause menu that opens the Insert menu is `system/menu-b
 | Where it is | the profile's `mods/` (a folder or a package), or the builder's mod store | in the program itself, read at `<game folder>/system_mods/<name>/`, a folder in no disk; never `mods/` |
 | Id | `owner/name`, `local/...` | `system/<name>`. A mod the player installs that names a `system/` id is refused |
 | The profile's `profile.json` | its entry: order, switch, version, grants | its switch only, and only once the player changes it. Its files are never named there |
-| Permissions | asked for at the prompt | granted without a prompt: everything its manifest lists |
+| Permissions | asked for at the prompt (none for a mod of low-risk ones with no way off the PC) | granted without a prompt: everything its manifest lists |
 | System-only permissions | never | `mods.inspect`, `mods.control`, `ipc` |
 | Order | the player's | first, before every mod of the player's. It cannot be moved |
 | Uninstalling | the player's | not possible. It can be switched off unless it is `required` |
@@ -279,13 +279,14 @@ the 4 ms all of them may take, red past it) and over a second with a mod's most 
 one), the mods running and those stopped, the faults and the frames over the 2 ms warning, and the mods' heap together.
 Every label is one line, cut with an ellipsis where its column is narrower; the table's numbers are right-aligned in
 columns of their own. The focus runs from the header to the tabs, the table and the mod beside it, and the table has it as
-the window opens. Three tabs:
+the window opens. The inspector has three regular tabs and an additional one in developer mode.
 
 | Tab | Shows |
 |---|---|
-| **Mods** | every mod in a table: its name, its state (running, starting, waiting for permissions, stopped by faults, did not start, off, not loaded), its script's time this frame, over a second and the most, a bar of the frame's budget it used, its faults / frames over the 2 ms warning, its heap; a totals row (the mods' time against the 4 ms all of them may take). A column's header sorts by it, the most first (a name: A first), an arrow beside its title saying which way; again turns the order round; again is the load order. Beside the table, the mod chosen in it (moving the table's selection with the arrows or the D-pad shows each in turn): its state and why, **Restart** for a mod stopped by its faults, **Turn off** or **Turn on** (not the inspector's own, nor a required system mod off), **Reload** for a folder mod; its last fault; its numbers as tiles (this frame, over a second, the most, the budget used, heap, collector, faults, slow frames: over the warning); a graph of its last 120 frames, a bar each, amber past the 2 ms warning and red past the 5 ms a callback may, with the warning, the callback's and the 8 ms fault's lines; a click on the graph marks the frame under it; for the keyboard and the controller, **Frames ago** (a slider), **Slowest** and **Newest** mark a frame and say its time; its subscriptions, UI nodes and ops, claims and switch; its native code's time (a native mod); its last slow frame (`lastSlow`: over the warning or a fault for time) as bars: each of the API's costliest calls by name, the API's other calls, the collector, its own JavaScript, with its CPU and wall-clock time and major page faults; its log, level-coloured, with **Show** (everything, info and up, warnings and errors, errors) |
+| **Mods** | every mod in a table: its name, its state (running, starting, waiting for permissions, stopped by faults, did not start, off, not loaded), its script's time this frame, over a second and the most, a bar of the frame's budget it used, its faults / frames over the 2 ms warning, its heap; a totals row (the mods' time against the 4 ms all of them may take). A column's header sorts by it, the most first (a name: A first), an arrow beside its title saying which way; again turns the order round; again is the load order. Beside the table, the mod chosen in it (moving the table's selection with the arrows or the D-pad shows each in turn): its state and why, **Restart** for a mod stopped by its faults, **Turn off** or **Turn on** (not the inspector's own, nor a required system mod off), **Reload** for a folder mod; its last fault; its numbers as tiles (this frame, over a second, the most, the budget used, heap, collector, faults, slow frames: over the warning); a graph of its last 120 frames, a bar each, amber past the 2 ms warning and red past the 50 ms a callback may, with the warning and the 50 ms callback/fault lines; a click on the graph marks the frame under it; for the keyboard and the controller, **Frames ago** (a slider), **Slowest** and **Newest** mark a frame and say its time; its subscriptions, UI nodes and ops, claims and switch; its native code's time (a native mod); its last slow frame (`lastSlow`: over the warning or a fault for time) as bars: each of the API's costliest calls by name, the API's other calls, the collector, its own JavaScript, with its CPU and wall-clock time and major page faults; its log, level-coloured, with **Show** (everything, info and up, warnings and errors, errors) |
 | **Log** | every mod's last lines together by frame (the newest 200; each mod keeps its last 50), with **Mod** and **Show** filters |
 | **Frame** | every mod's last 120 frames stacked across the screen, the six of the most time over a second by name and the rest together, with the 4 ms all-mods warning; a click or **Frames ago** marks a frame, and beside the graph the marked frame's total and each mod's time in it |
+| **Pause** (developer mode) | [Pause menu pages](pause-menu.md#checking-a-page-in-the-game) in order, including hidden registrations and each mod's footer actions. Selecting a row inspects it. **Jump** requests a turn in the open pause menu and closes the inspector when accepted. See [`inspectPause()` and `selectPausePage(key)`](mods-together.md#pause-menu-inspection). |
 
 It remembers its tab, sort, the mod chosen and the filters, in its own `storage.global` (the key `view`).
 
@@ -319,7 +320,7 @@ the PC itself, over [`longshot/ipc`](ipc.md):
 
 | | Where | What |
 |---|---|---|
-| What the status says | `src/status.ts` | the place: `game.state().map`'s name as the player's game names it (`src/main.ts` reads it with `read.mapName`, the map's own name until then), the age, `player.state()`'s `life`, `maxLife`, `rupees`, `skulltulas` and `heartPieces`, `longshot.version.longshot`, the player's templates (its settings); Link "in a map" while he was seen in the last 90 s (the pause menu, a cutscene and a load keep him out a while) |
+| What the status says | `src/status.ts` | the place: `game.state().map`'s name as the player's game names it (`src/main.ts` reads it with `read.mapName`, the map's own name until then), the age, `player.state()`'s `life`, `maxLife`, `rupees`, `skulltulas` and `heartPieces`, `longshot.version.longshot`, the player's templates (its settings); Link "in a map" while he was seen in the last 90 s, the status's own rule on `player.state()` (`IN_MAP_MS`: the pause menu, a cutscene and a load keep him out a while); the game's own `state().mode` stays paused, not the title, for as long as a pause holds the game, and up to 2 s after it lets go, while Link starts again; the title's screen seen since Link's last update overrides both of those exceptions to the 90-second cutoff — a long hold, and the wait after it lets go — so back at the title from the game over screen it reads Title at once |
 | Discord's protocol | `src/discord.ts`, `src/main.ts` | frames of `<op u32 LE><length u32 LE><JSON>`; the handshake `{"v":1,"client_id":<appId>}` answered by a frame (Ready) within 2 s; `SET_ACTIVITY` with a nonce and the game's process id (`ipc.pid`); a Ping answered by a Pong of its payload; a Close ends it. Discord's rules: a line cut to 128 bytes at a whole letter and left out under 2, a picture that is an art asset's key, never a link (else `longshot`), the JSON made by `JSON.stringify` |
 | Where Discord is | `src/main.ts`, mod.toml's `"ipc"` | `discord-ipc-0` to `9` (and Flatpak's `app/com.discordapp.Discord/`, Snap's `snap.discord/`) in the first of `$XDG_RUNTIME_DIR`, `$TMPDIR` and `/tmp` that is set, as the engine's C chose; `pipe:discord-ipc-0` to `9` on Windows. The broker opens them when the game is confined |
 | The rate | `src/main.ts` | a change sent at once, but never sooner than 15 s after the last send (then when those 15 s are up); the last again every 60 s (the keep-alive). A send that fails, or Discord closing, ends the connection |
@@ -344,7 +345,7 @@ switch decides and the line is not looked at.
 | `modsMaySet`, Let mods set my Discord status | off | (new: [other mods](#other-mods-and-the-discord-status)) |
 
 The old lines are not read: a player's texts from before the mod start again at their defaults. The Insert menu's row
-is gone: its key `discord_status` is retired, never reused (`tests/test_menu_ini_keys.py`'s `RETIRED`). It has no menu
+is gone: its key `discord_status` is retired, never reused (`game/crates/api/tests/settings_keys.rs`'s `RETIRED`). It has no menu
 row and no place:
 the Mods tab switches the mod (`game/mods/discord/README.md`). `HOS_SYSTEM_MODS_OFF=discord` keeps the mod off for the run, and
 `LONGSHOT_SET=system/discord:appId=<id>` sets the application id for the run, over the `appId` setting.
@@ -457,7 +458,7 @@ core's site through its manifest's `sites`, and the shared game access stays in 
 | `camera.lens` | the camera API (Field of view, TypeScript, is its `setFovScale`) | The core's engine callback there is the camera API's lens (`game_core::camera::lens`): it applies every mod's field-of-view factor, tells a mod's camera the angle and puts an override's in place. No mod has a handler there |
 | `player.lifeHit`, `player.lifeWrite` | heart protection (the Cheats mod's Debug row, input movies, the test runs' switch); the mods' last damage rules (Damage taken, TypeScript, is one) | The core's engine callbacks there are heart protection, and at `player.lifeWrite` Link's last rules (`rules.damageTaken`'s `last`). `rules.lifeHit`, the mods' damage rules at the same instruction, is the core's too. No mod has a handler there |
 
-A built-in mod may declare as many settings as it has (a player's mod at most 64). A built-in mod's settings are any mod's ([settings](settings.md)): `store` (`"options"`: kept in the player's `settings.toml`
+A built-in mod may declare as many settings as it has (a player's mod at most 512). A built-in mod's settings are any mod's ([settings](settings.md)): `store` (`"options"`: kept in the player's `settings.toml`
 under its id, which never changes; `"run"`: never kept), `place`, `presetExempt`, `shownIf`, `lockedBy`, `defaultText` and `hints`
 are fields every mod's setting may have, and a script mod's and a Rust mod's are read and kept by the same code. What a
 built-in mod's alone may have is a `"button"`, `hidden = true` (no row anywhere, neither in the Insert menu nor on the

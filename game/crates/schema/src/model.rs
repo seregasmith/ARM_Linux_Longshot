@@ -15,7 +15,8 @@ pub struct Schema {
     pub root: PathBuf,
     /// The API's version, `major.minor` (`0.1`).
     pub version: String,
-    /// The SHA-256 of the schema's files, hex: what every output names (see [`crate::schema_hash`]).
+    /// The SHA-256 of the schema's files, hex: what the Rust bindings and the TypeScript declarations name; the
+    /// committed Markdown does not, so two schema changes do not conflict on it (see [`crate::schema_hash`]).
     pub hash: String,
     /// The modules a script imports, `longshot` first.
     pub modules: Vec<Module>,
@@ -320,8 +321,17 @@ pub struct Record {
     pub doc: String,
     /// Its fields, in order.
     pub fields: Vec<Field>,
-    /// An options record: an argument whose every field may be left out.
+    /// An options record is an argument whose fields are optional by default.
     pub options: bool,
+    /// The caller can supply at most one of the fields.
+    pub exclusive: bool,
+}
+
+impl Record {
+    /// Whether an omitted argument can be read as an empty options record.
+    pub fn all_optional(&self) -> bool {
+        self.options && self.fields.iter().all(|f| f.optional)
+    }
 }
 
 /// A field of a record.
@@ -331,6 +341,8 @@ pub struct Field {
     pub name: String,
     /// Its type.
     pub ty: Type,
+    /// Whether an argument can omit the field. This is separate from accepting null.
+    pub optional: bool,
     /// What it holds.
     pub doc: String,
     /// The API version it arrived in (its record's when not its own).

@@ -28,21 +28,24 @@ import, it cannot reach.
 | Module | What it is | Guide |
 |---|---|---|
 | `longshot` | The API itself: `version`, `has()`, the error classes, the shared types, and `stopping`, before the player's switch stops the mod | [Features](#features-has-and-notavailableerror), [Errors](#errors), [When the player turns your mod off](scripting.md#when-the-player-turns-your-mod-off) |
-| `longshot/game` | The game: `state()`, its flags, the frame's events (`frame`, `update`), its moments (`mapLoaded`, `saveWriting`, `flagChanged`, `paused`), `pause()` and game-time `after()` | [Scripting](scripting.md#the-api), [The game's moments](game-events.md), [Writes](writes.md) |
+| `longshot/game` | `state()`, flags, frame events (`frame`, `update`), game events (`mapLoaded`, `saveWriting`, `flagChanged`, `flagsChanged`, `paused`), `pause()`, game-time `after()` and `pauseMenu` for System buttons and native page registrations | [Scripting](scripting.md#the-api), [The game's moments](game-events.md), [Writes](writes.md), [Pause menu](pause-menu.md#feature-index) |
 | `longshot/player` | Link: `state()` (position, velocity, life, rupees), `set()`, `setPosition()`, `setAge()` | [Scripting](scripting.md#reading-the-games-state), [Writes](writes.md) |
 | `longshot/log` | The mod's log: `debug`, `info`, `warn`, `error` | [Scripting](scripting.md#logging) |
 | `longshot/storage` | The mod's own data, in three scopes: `global`, `profile`, `save` | [Storage](storage.md) |
 | `longshot/items` | The places Link checks, the items that reach him, and items a mod gives | [Items](items.md) |
+| `longshot/progress` | The Progress catalogue (what there is to do, each line with a named id) and each line's state in the save | [Progress](progress.md) |
 | `longshot/actors` | The game's live actors: a frozen list each frame, handles, their events, writes, actors a mod spawns or attaches to another's bone, and answers to their behaviour's questions | [Actors](actors.md) |
 | `longshot/rules` | Data rules: damage taken and dealt, an actor's life at spawn, what a chest gives, cutscenes skipped | [Rules](rules.md) |
 | `longshot/input` | The controller: the mod's actions, the pad as the game reads it, a filter on it, presses, rumble, the mouse | [Input](input.md) |
 | `longshot/camera` | The camera: its view each frame, and an override | [Camera](camera.md) |
-| `longshot/ui` | The mod's UI in TSX: the HUD, windows, a settings page, labels over the world, slots | [Mods' UI](ui.md) |
+| `longshot/map` | The map screens: what they show, the mod's marker layers on them, the game's own icons, points on the screen, the map cursor | [The map](map.md) |
+| `longshot/navi` | Navi's voice lines, played at the mod's ask | [The map](map.md#navi) |
+| `longshot/ui` | TSX components for the HUD, map overlays, windows, settings, world labels and slots. Use `createPausePage()` for a pause tab, its body and footer. | [Mods' UI](ui.md), [Pause pages](pause-menu.md#adding-a-page) |
 | `longshot/settings` | The settings `mod.toml` declares: `get`, `set`, `changed` | [Settings](settings.md) |
 | `longshot/permissions` | What the player granted, and asking for an optional permission | [Permissions](#permissions-and-optional-permissions) |
 | `longshot/time` | Real-time timers: `after`, `every`, and when the game started (`gameStarted`) | [Dev mode](dev.md#timers) |
 | `longshot/dev` | Values kept across a hot reload, and `reloading` | [Dev mode](dev.md) |
-| `longshot/mods` | Other mods: their exports, events between mods, registries, claims | [Mods together](mods-together.md) |
+| `longshot/mods` | Other mods' exports, events between mods, registries, claims and system-only inspection tools | [Mods together](mods-together.md), [Pause inspection](mods-together.md#pause-menu-inspection) |
 | `longshot/net` | WebSockets and HTTPS to the servers `mod.toml` declares and the player grants | [The network](net.md) |
 | `longshot/worker` | Heavy work on a thread of its own, by messages | [Workers](workers.md) |
 | `longshot/gfx` | Screen effects (GLSL shaders) and shapes drawn inside the 3D scene | [Screen effects](gfx.md), [World drawing](world.md) |
@@ -243,9 +246,9 @@ API's work for its calls on that thread is its time too, a service's work on ano
 
 | Limit | Past it |
 |---|---|
-| 5 ms a callback | Interrupted: a fault |
+| 50 ms a callback | Interrupted: a fault |
 | 2 ms of one mod in a frame | A warning in the log |
-| 8 ms of one mod in a frame | A fault |
+| 50 ms of one mod in a frame | A fault |
 | 64 MB of heap | Out of memory: the callback faults |
 | 1,024 subscriptions | `LimitError` |
 | 100 log lines a second | The rest are dropped and counted |
@@ -256,7 +259,7 @@ says where the time went (the API's calls, the garbage collector, the mod's own 
 from a busy PC:
 
 ```text
-script runtime: local/enemy-names: fault in longshot/game update listener: it ran 6.1 ms of CPU, over the 5 ms a callback may (...)
+script runtime: local/enemy-names: fault in longshot/game update listener: it ran 56.1 ms of CPU, over the 50 ms a callback may (...)
 ```
 
 Ask the API for less rather than filtering in script: `actors.list({ typePrefix: "Enemy_", limit: 8 })` makes 8 objects,
@@ -267,7 +270,11 @@ not 500. The [mod inspector](system-mods.md#the-mod-inspector) (F8) shows each m
 
 A call without its permission throws `PermissionError`, whose `permission` names it. `mod.toml` lists what the mod needs
 (`permissions`: the player is asked for these when turning it on) and what it may ask for while it runs
-(`optionalPermissions`: asked only when a feature of the mod needs it).
+(`optionalPermissions`: asked only when a feature of the mod needs it). A mod whose `permissions` are all of the low
+risk, and that names no way off the PC (`net`, `net.lan`, `ipc`, `discord.status`), is never asked: it is granted
+them as it is turned on, and a low optional one as it requests it
+([the permission prompt](scripting.md#the-permission-prompt)). Its own keys need no permission at all
+([actions](input.md#actions-keys-and-buttons-the-player-binds)).
 
 ```toml
 permissions = ["state.read"]
@@ -286,7 +293,8 @@ showBadge();
 permissions.changed.on(({ permission, granted }) => { /* taken back in the Mods tab, or granted */ });
 ```
 
-`request()` shows the game's prompt and settles at a later frame with the player's answer; the player can take an
+`request()` shows the game's prompt (none for this low `ui.hud` of a mod of low-risk permissions) and settles at a
+later frame with the player's answer; the player can take an
 optional permission back at any time on the mod's Permissions page. Logging, `has`, `version`, the `frame` event,
 settings, `longshot/permissions`, `longshot/dev`, `longshot/time` and `longshot`'s `stopping` need no permission. Ask for as little as you can:
 `Longshot.exe mod check` warns about a permission declared and never used. More: [scripting](scripting.md#permissions),

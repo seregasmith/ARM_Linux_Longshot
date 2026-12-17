@@ -43,7 +43,7 @@ from tours.memory import proc_mb  # noqa: E402
 
 DEFAULT_DESTS = "13,1,2,3,0,7,9,11"
 # (the renderer's pools by the ledger they can be in, as gpu/vk/vk_texture.cpp and vk_memory.cpp register them:
-# tests/test_mem_account.py checks that every registered name is here)
+# gpu/vk/tests/memory/mem_account.cpp checks that every registered name is here)
 BUDGET_VRAM = ["textures", "sparse textures", "target pool", "dead images", "dead buffers", "reaper", "other images",
                "blocks free", "mirrors", "shadows", "staging", "captures", "capture spares", "imports", "retired imports", "other buffers"]
 BUDGET_RAM = ["imports", "retired imports", "retired records", "captures", "capture spares", "capture staging spares",
@@ -119,6 +119,35 @@ class BudgetLog:
         return self.last
 
 
+GAME_EXE = "longshot-game"
+
+
+def game_pid(pid, proc="/proc"):
+    """The game's own process: `pid` itself when it is the game, else the first of its descendants that is (the session's
+    pid is the builder's, which starts the game as its child and holds a few MB). `pid` while there is no game yet"""
+    def comm(p):
+        try:
+            return Path(f"{proc}/{p}/comm").read_text().strip()
+        except OSError:
+            return ""
+    if comm(pid) == GAME_EXE:
+        return pid
+    parent = {}
+    for d in os.listdir(proc):
+        if d.isdigit():
+            try:   # (stat: "pid (comm) state ppid ...", comm may hold spaces and parentheses: read after the last ")")
+                parent[int(d)] = int(Path(f"{proc}/{d}/stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, IndexError, ValueError):
+                pass
+    for p in sorted(parent):
+        q, seen = p, 0
+        while q in parent and q != pid and seen < 64:
+            q, seen = parent[q], seen + 1
+        if q == pid and p != pid and comm(p) == GAME_EXE:
+            return p
+    return pid
+
+
 class Sampler(threading.Thread):
     """Writes a row to `path` every `interval` seconds until stopped or the process is gone. `log`: the game's log,
     for the budget columns (none: they stay empty)"""
@@ -136,7 +165,7 @@ class Sampler(threading.Thread):
             w.writerow(COLUMNS)
             while not self.stop_event.is_set():
                 now = time.time()
-                row = sample(self.pid, self.proc)
+                row = sample(game_pid(self.pid, self.proc), self.proc)
                 if row is None and not os.path.isdir(f"{self.proc}/{self.pid}"):
                     break
                 if row:

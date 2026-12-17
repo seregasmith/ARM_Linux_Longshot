@@ -1,12 +1,27 @@
-# The module "longshot/player": Link: read (state.read), and his life and rupees written (state.write). set() writes the
+# The module "longshot/player": Link: read (state.read), and his life and rupees written (state.write). His air peak
+# (resetAirPeak) is set by the site actors.write too, on his own thread before his update reads it (game_core::player's
+# reset_air_peak_of). set() writes the
 # flag each field of its record is (game.flags.toml's [[range]] names it) with the same checks as game.flags.set. His
 # position (setPosition) goes through his character controller's own method, a request it applies at its next step, made on
 # his own thread by the site actors.write as longshot/actors' setPosition is (game_core::actors; docs/dev/reference/actors.md).
+# His speed rates (setSpeedRate) are each mod's own, multiplied together by the API into game_core::debug's mod speed
+# rates (every path's and each gait's), multiplied into the Cheats mod's Movement speed at his update and applied where
+# the game sets his controller's speed (the sites player.speedMove and player.speedSet, game_core::debug::cct_speed),
+# which also class his gait (state().gait) from that speed against his run (speeds(): game_core::layout::debug's
+# speeds, build e0f3ccfa's). What he is locked on to (target) is the attention system's lock-on link
+# (game_core::player::target, the named location player.attention), mapped to the actors list's handle; what Navi
+# attends to (attention) is her part's attention link and kind (game_core::player::attention, the named locations
+# player.naviOwner and player.naviClass). His lock-on blocked (blockLockOn) is game_core::player::lock_on_link_update,
+# made by Link's own update (the site player.update) while the main thread publishes a block after the update
+# listeners (hold_lock_on_block), through the game's own clear (the named locations player.attentionClear and
+# player.attentionClass). The target he prefers (preferTarget) is game_core::player's prefer_target, published by the
+# same step as a table for the site player.lockOnPick, where the attention system takes his first candidate
+# (game_core::player::site_pick).
 
 [namespace]
 name = "player"
 since = "0.1"
-doc = "Link: position, velocity, health and rupees."
+doc = "Link: position, velocity, health, rupees, the highest point of his jump, his gait and movement speed, his own actor, what he is Z-targeting (and keeping him from it) and what Navi points out."
 
 [[function]]
 name = "state"
@@ -20,16 +35,134 @@ more than a quarter of a second ago, or he is not there. The record is frozen, a
 returns = { type = "PlayerState?", doc = "Link in this frame, or null." }
 
 [[function]]
+name = "actor"
+since = "0.1"
+permission = "actors.read"
+contexts = ["mod"]
+doc = """Link's own actor: his snapshot, as `actors.info()` gives it (its `actor` handle, `onGround`, `behaviour`, \
+`rotation` and the rest, beside `state()`'s fields), or null while he is not in play or the actor list does not have \
+him yet. Read at each call and named through the actor list as it is then, so a mod need not keep his handle (a map's \
+load ends it) nor list the actors to find him."""
+returns = { type = "ActorInfo?", doc = "Link now, or null." }
+
+[[function]]
+name = "target"
+since = "0.1"
+permission = "actors.read"
+contexts = ["mod"]
+doc = """What Link is locked on to with Z-targeting (the target button held on something he can target): that actor's \
+snapshot, as `actors.info()` gives it (its `actor` to ask again later), or null: locked on to nothing (the button not \
+held, or held with nothing to lock on to), no Link in play, or an actor `actors.list()` does not have. The game's own \
+lock-on, read from its attention system at each call and named through the actor list as it is then, as \
+`actors.info()` is (an actor spawned this frame is there from its `spawned` event on); the system updates on the \
+game's own threads, so a change may show a frame late. Preview: the lock-on and its end seen in runs on Kokiri, Saria, a sign and Peahat \
+larvae (switching between two; lost out of range with the button held; killed while locked on, null from the frame \
+after its life read 0); an enemy removed (not killed) while locked on not yet."""
+returns = { type = "ActorInfo?", doc = "The actor he is locked on to now, or null." }
+
+[[function]]
+name = "attention"
+since = "0.1"
+permission = "actors.read"
+contexts = ["mod"]
+doc = """What Navi attends to: the actor she flies to when Link comes near something he can Z-target, before the \
+target button is held (what it would lock on to), and what he is locked on to while it is; with the game's kind for \
+it. Null: she attends to nothing, no Link in play, or an actor `actors.list()` does not have. Read from her own state \
+at each call, as the game's QueryNaviGetAttentionActorLink and QueryNaviAttentionType read it, and named through the \
+actor list as it is then, as `actors.info()` is (a change may show a frame late). Preview: seen in runs on Kokiri, Saria, a sign and Peahat larvae as Link came near and \
+went away; with the button held, null in the same frame as `target()` when the game dropped an out-of-range \
+lock-on; a larva killed while locked on read null from the frame its life read 0."""
+returns = { type = "PlayerAttention?", doc = "What she attends to now, or null." }
+
+[[function]]
+name = "blockLockOn"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Keeps Link from locking on with Z-targeting while the block stands: the target button locks on to nothing, a \
+lock-on that stood ends, and Navi attends to nothing (`attention()` reads null). The button still does what it does \
+with nothing to lock on to: Link takes his Z-target stance, so a mod can have the stance without the lock-on. The \
+game's own way, as its behaviour-tree action OneShotSetTimerInvalidAttentionLockOn does it: in each of Link's own updates from the \
+next frame, his lock-on candidates are emptied through the game's own function and his lock-on kept invalid. Every mod's blocks stand together: lock-on is the game's again from the frame after the last one is released \
+(its `release()`, a `using` block's end, the mod's stop), and a time the game blocked it for itself meanwhile runs on \
+to its end. The game locks on when the button is pressed, so a button held through the release locks on at its next \
+press. It holds across maps and loads. At most 16 at once for a mod, and 256 for all mods together (LimitError past \
+either). Seen in a game: the button held 90 frames beside Saria, no lock-on; a lock-on that stood ended in the frame after the \
+block; a press in the frame after the release locked on in 5 frames, as with no block; the stance the same with and \
+without the block. Among three Deku Babas Inside the Deku Tree: a block taken in Kokiri Forest still held after the \
+map change, and one taken while locked on to one ended the lock-on in the next frame."""
+returns = { type = "LockOnBlock", doc = "The block, standing until it is released or the mod stops." }
+throws = ["LimitError"]
+
+[[function]]
+name = "preferTarget"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Which actor Link locks on to when the game gives him a choice. The game picks his Z-targeting target again in \
+every frame the button is held: it takes this actor if it is among its own candidates in that frame (those it would \
+lock on to: near enough, in front of him), and its own first otherwise. So a lock-on that stands moves to an actor \
+preferred since while the game still counts it a candidate (target swapping). Once he is locked on, the game's \
+candidates narrow to what is in front of him: an actor off to his side is soon none, so a swap to it may not happen, \
+or may go back to the one in front within a few frames while it is still preferred. It never locks him on to \
+anything the game would not, and never starts a lock-on: the button still does. Who to prefer is the mod's (the nearest enemy: `actors.list()`, `state()` and `target()` have what \
+it needs). The preference stands until the mod names another, calls `clearPreferredTarget()`, or stops; an actor \
+gone from the list is preferred no more, and so is an actor whose memory another actor takes (told by the game's own \
+number for it, read when the mod names it). An actor not in the list when named (gone), or whose number cannot be \
+read then, is not taken: the call answers false and changes nothing. Every mod's \
+together: the first in the mods' load order that is a candidate wins. At most 64 mods prefer a target at once (LimitError past \
+that; naming another or the same actor again is not one more). Made where the game picks, on its own thread, from what the mods named by the frame's end. Seen in a game, \
+between two Deku Babas: a press locked on to the preferred one, not the game's own first; a held lock-on moved to \
+the other one in the frame after it was preferred; preferred back, it moved for 1 to 4 frames, then the game's \
+candidates held only the one in front of him and the lock-on went back to it. Between three in front of him, each \
+preferred in turn was locked on to, at a fresh press and while the button was held."""
+params = [{ name = "actor", type = "Actor", doc = "The actor to prefer (from `longshot/actors`)." }]
+returns = { type = "bool", doc = "True when it is this mod's preferred target from now; false when the actor is not in the list now (gone) or its number cannot be read: nothing changes, an earlier preference of the mod stands." }
+throws = ["LimitError"]
+
+[[function]]
+name = "clearPreferredTarget"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Clears this mod's preferred target (`preferTarget`); other mods' preferences stand. The first remaining \
+mod in load order whose preferred target is a candidate wins; if no remaining preference matches a candidate, the \
+game takes its own first candidate. Nothing preferred by this mod: nothing done."""
+
+[[function]]
+name = "magic"
+since = "0.1"
+permission = "state.read"
+contexts = ["mod"]
+doc = "Reads Link's live magic meter in the game's own units."
+returns = { type = "MagicMeter?", doc = "The meter in gameplay, or null when the game cannot read it." }
+
+[[function]]
+name = "refillMagic"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = "Refills an acquired meter to capacity in gameplay through its native refill path. The game keeps its animation and may refuse while it is handling another transition. Longshot journals the refill after the meter confirms it."
+returns = { type = "bool", doc = "True when refill was accepted or the meter was already full." }
+
+[[function]]
+name = "setFullMagicHighlight"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = "Requests the native highlight when the magic meter is full. The game's own highlights continue normally. The request belongs to this mod until released, revoked, or the mod stops."
+params = [{ name = "enabled", type = "bool", doc = "True to request the full-meter highlight, false to release the request." }]
+
+[[function]]
 name = "set"
 since = "0.1"
 permission = "state.write"
 contexts = ["mod"]
-doc = """Changes Link's life and rupees, each the flag its field is (the reference's Writes, Ranges), with the same \
+doc = """Changes Link's heart containers (`maxLife`), life and rupees, each the flag its field is (the reference's Writes, Ranges), with the same \
 checks as `flags.set`: in play only (outside play nothing is written and the call returns false), and a value outside \
 its range is refused, not clamped. Every field given is checked first, and all are written or none. The writes are \
 made after this frame's `update` listeners: `state()` keeps this frame's values, and the next frame's has the new \
-ones. A life of 0 leaves him at 1 (a quarter heart): his life is written as the game writes it, which leaves a defeat \
-to the game's own hit. To defeat him, `kill()`."""
+ones. A life of 0 defeats him, as `kill()` does, and is not undone. Setting `maxLife` below his life lowers his life to it too."""
 params = [{ name = "changes", type = "PlayerChanges", doc = "The fields to change; a field left out is not changed." }]
 returns = { type = "bool", doc = "True when the writes are taken (made after this frame's update); false when the game is not in play now." }
 throws = ["WriteRefusedError"]
@@ -44,9 +177,14 @@ Return): his character controller is asked to go there at his next update, on th
 him there at its next step. Where he stands then is the game's: a point inside a wall or over a drop is the game's to \
 resolve. `state()` shows it from a frame or two after. In play only: outside play, with no Link, or when his controller \
 is not the game's, nothing is written and the call returns false. A point more than 1,000 km from the origin, or not \
-finite, is refused. A later call in the frame wins, and a move he does not take within three frames is dropped. Not a \
-change of map: that is the game's own event's."""
-params = [{ name = "position", type = "Vec3", doc = "Where he goes, in metres." }]
+finite, is refused. A later write to him wins, in the frame or while an earlier one still waits for him: it joins that \
+write, made with it. A move he does not take within three frames is dropped; a later write that joins it \
+starts the three frames again for the whole write, so its earlier fields wait longer too. Not a change of \
+map: that is the game's own event's."""
+params = [
+  { name = "position", type = "Vec3", doc = "Where he goes, in metres." },
+  { name = "options", type = "PositionOptions", optional = true, doc = "How: `exact` sets him there at once, with no collision; left out, his controller's move." },
+]
 returns = { type = "bool", doc = "True when the move is taken (made at his next update); false when it cannot be now." }
 
 [[function]]
@@ -66,6 +204,74 @@ when its mod stops, its hits still waiting are taken back. The mods' damage rule
 to any hit. Seen in a game: his death, then a fairy or the game over; heart protection keeping him."""
 returns = { type = "bool", doc = "True when the hit is asked for (made at his next update); false when it cannot be now." }
 throws = ["LimitError"]
+
+[[function]]
+name = "resetAirPeak"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Sets the highest point of Link's jump (`state().airPeakY`) to where he is now, as the game does each frame \
+he stands on the ground: a jump after it peaks from here, and a fall is measured from here, for his fall damage too. \
+For a practice tool that measures each try from the same start. Made at his next update, on the game's own thread \
+for him, with his y then (before that update moves him): `state()` shows it from a frame or two after. In play only: \
+outside play, with no Link, or when his air peak cannot be read (`state().airPeakY` null), nothing is queued and it \
+returns false. True means the reset was accepted into the queue, not that it was made: one he does not take within \
+three frames (frozen, gone) is dropped. A write of its own, never joined to the mod's other writes to him (a move \
+that cannot be made does not hold it back); a second call in the frame is the first. It counts toward the writes to \
+actors a mod may make each frame (64; LimitError past them, or when the game's table of waiting writes is full)."""
+returns = { type = "bool", doc = "True when the reset is accepted into the queue (made at his next update, unless he does not take it within three frames); false when it cannot be now." }
+throws = ["LimitError"]
+
+[[function]]
+name = "speeds"
+since = "0.1"
+permission = "state.read"
+contexts = ["mod"]
+doc = """Link's own run and sprint for his age now, in metres a second: the speeds the game gives his character \
+controller, before the Cheats mod's Movement speed and any mod's rate (`setSpeedRate`). What `state().gait` is \
+classed against. Null while there is no Link in play (as `state()`), and on a game build whose speeds Longshot does \
+not know (the feature absent)."""
+returns = { type = "PlayerSpeeds?", doc = "His run and sprint now, or null." }
+
+[[function]]
+name = "setSpeedRate"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Holds Link's movement speed at `rate` times his own while the player steers him (1 normal, 0.5 half, 2 \
+double): his walk, run and swim, the speeds the game gives his character controller, scaled as the Cheats mod's \
+Movement speed scales them, from his next update until `clearSpeedRate` or the mod stopping (a reload too). With \
+`options.gait`, only while his gait (`state().gait`) is that one: the gait is classed from the game's own speed and \
+the rate applied to that speed in the same step, so a sprint's rate is on his sprint from its first frame. Each mod \
+holds its own rates, one on every path and one for each gait: Movement speed, every mod's rate on every path and \
+every mod's rate for his gait now multiply, all together kept from 0.25 to 4 times his own (Movement speed at 300% \
+and a rate of 2 make 4). Only while the player steers him (the left stick, or the movement keys, as the player holds \
+them: a stick only a mod's `input.pad.intercept` filter pushes does not count; while an input recording plays, or \
+for a recorded frame's later reads, the recorded stick counts, which is the stick after the mods' filters): a \
+scene's walk, a cutscene's and a ledge climb keep their pace, as does any one speed above 15 m/s; his animations \
+keep theirs (`setAnimRate`). An input recording keeps Movement speed's percent, not the mods' rates: a mod holds them \
+again in a replay as it does live. 0.25 to 4. Taken in play only: false outside it. A call again from the same mod \
+for the same gait (or with none) changes that rate. With a gait on a game build whose speeds Longshot does not know \
+(`has("player.state.gait")` false), false: no gait is classed there. Once taken it holds across maps and loads."""
+params = [
+  { name = "rate", type = "number", doc = "The speed factor, 0.25 to 4." },
+  { name = "options", type = "SpeedRateOptions", optional = true, doc = "The gait it is for; left out, every path." },
+]
+returns = { type = "bool", doc = "True when the rate is held from Link's next update; false outside play, or with a gait where none is classed." }
+throws = ["ArgumentError"]
+
+[[function]]
+name = "clearSpeedRate"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Ends this mod's held speed rate for `options.gait`; with no gait, every rate this mod holds (on every path and \
+for each gait). Link's speed is what the other mods' rates and Movement speed make it from his next update. (To end \
+only the rate on every path, hold 1 there: `setSpeedRate(1)`.)"""
+params = [
+  { name = "options", type = "SpeedRateOptions", optional = true, doc = "The gait whose rate ends; left out, every rate this mod holds." },
+]
+returns = { type = "bool", doc = "True when this mod held one to end." }
 
 [[function]]
 name = "setAge"

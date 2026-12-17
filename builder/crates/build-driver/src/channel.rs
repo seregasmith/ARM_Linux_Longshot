@@ -1,5 +1,5 @@
 //! The game's channel to its builder, the builder's side (docs/dev/reference/build.md, "The game's channel to its
-//! builder"): JSON messages, each in `build_core::frame`'s `BUILDER_JSON` frames (a run of them past 16 KiB), over the
+//! builder"): JSON messages, each in `wire::frame`'s `BUILDER_JSON` frames (a run of them past 16 KiB), over the
 //! link `build_core::channel` gives the game it starts.
 //!
 //! Everything the game sends may be forged (it runs mod code, some of it native), so the channel does only what typed ops
@@ -32,7 +32,6 @@
 //! before the next reply.
 
 use crate::modhook::{BuilderCx, Confirmation, Output};
-use build_core::frame;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -42,6 +41,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use wire::frame;
 
 /// The protocol's version.
 pub const VERSION: u64 = build_core::channel::VERSION;
@@ -247,24 +247,28 @@ pub enum Restart {
     Build,
 }
 
+/// The accepted request for the next game process.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RestartRequest {
+    /// Whether to start the game again, and whether to build it first.
+    pub action: Restart,
+    /// Whether the game intends to pass Windows foreground permission to the builder.
+    pub foreground: bool,
+}
+
 /// The game's `restart`, shared by the serving thread and the caller that waits for the game.
 #[derive(Clone, Debug, Default)]
-pub struct RestartAsk(Arc<std::sync::atomic::AtomicU8>);
+pub struct RestartAsk(Arc<Mutex<RestartRequest>>);
 
 impl RestartAsk {
-    /// The game asked `r`.
-    pub fn set(&self, r: Restart) {
-        self.0.store(r as u8, Ordering::SeqCst);
+    fn set(&self, r: RestartRequest) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = r;
     }
 
     /// What the game asked last.
     #[must_use]
-    pub fn get(&self) -> Restart {
-        match self.0.load(Ordering::SeqCst) {
-            x if x == Restart::Build as u8 => Restart::Build,
-            x if x == Restart::Start as u8 => Restart::Start,
-            _ => Restart::No,
-        }
+    pub fn get(&self) -> RestartRequest {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -292,6 +296,10 @@ struct Shared {
     mods_watching: AtomicBool,
     /// A net channel is served (one at a time).
     net_serving: Arc<AtomicBool>,
+    /// (longshot, macOS) The served net channel's own end (-1 none), shut down when the game's channel ends: a
+    /// datagram pair's reader is not woken when its peer goes. Held locked while the net thread closes it.
+    #[cfg(unix)]
+    net_fd: Arc<Mutex<i32>>,
     /// The net grants' bounds, made at the first net channel and read again after `mods_changed`.
     net_bounds: std::sync::OnceLock<Arc<crate::net::Bounds>>,
     /// The builder's own copy of the profile's `profile.json`: taken when the game started, changed only by the
@@ -303,6 +311,7 @@ struct Shared {
     mods_list_before: Mutex<Option<Vec<u8>>>,
     /// `settings_write`'s file, coalesced ([`SETTINGS_EVERY`]).
     settings: Arc<Coalesced>,
+    pack_settings: Option<Arc<Coalesced>>,
     /// The message boxes shown this run (`message_box`, [`build_core::message_box::MAX`] at most).
     message_boxes: std::sync::atomic::AtomicU32,
     cfg: Config,
@@ -516,22 +525,14 @@ pub fn serve_with(
         mods_watching: AtomicBool::new(false),
         message_boxes: std::sync::atomic::AtomicU32::new(0),
         net_serving: Arc::new(AtomicBool::new(false)),
+        #[cfg(unix)]
+        net_fd: Arc::new(Mutex::new(-1)),
         net_bounds: std::sync::OnceLock::new(),
         mods_list: Arc::new(Mutex::new(std::fs::read(cfg.profile.join(launcher_profile::FILE)).ok())),
         net_ask: std::sync::OnceLock::new(),
         mods_list_before: Mutex::new(None),
-        settings: {
-            let profile = cfg.profile.clone();
-            Coalesced::new(SETTINGS_EVERY, move |text| {
-                if let Err(e) = settings_put(&profile, text) {
-                    tracing::warn!(
-                        "settings_write: {} not written ({})",
-                        launcher_profile::Layout::new(&profile).settings().display(),
-                        e.text
-                    );
-                }
-            })
-        },
+        settings: settings_writer(modtool::packs::parent(&cfg.profile).unwrap_or(&cfg.profile)),
+        pack_settings: modtool::packs::parent(&cfg.profile).map(|_| settings_writer(&cfg.profile)),
         cfg,
     });
     shared.rebase();
@@ -629,8 +630,10 @@ pub fn serve_with(
                 shared.send(&r.line(Some(id)));
             }
             "trust" => {
-                // (bound to the copy the builder finds itself, never one the game names)
-                let from_of = |id: &str| mod_from(&shared, id);
+                // (bound to the copy the builder finds itself, never one the game names: the game's `from` can only
+                // stop the change, `stale`. Read from the profile's list as it is now, under the trust op's lock: the
+                // launcher may have replaced the mod since the start, and the confined game cannot write that file)
+                let from_of = |id: &str| mods_reading(&shared.cfg, |cx| modtool::trust_from(cx, id));
                 let r = Reply::of(shared.ops.trust(&shared.cfg.profile, &args, &from_of));
                 shared.send(&r.line(Some(id)));
             }
@@ -667,7 +670,21 @@ pub fn serve_with(
             }
             "reconnect" => reconnect(&shared, id, &args),
             "settings_write" => {
-                let r = Reply::of(settings_write(&shared.cfg.profile, &args, &shared.settings));
+                let r = Reply::of(if args.get("pack") == Some(&Value::Bool(true)) {
+                    if let Some(writer) = &shared.pack_settings {
+                        let mut payload = args.clone();
+                        payload.as_object_mut().unwrap().remove("pack");
+                        settings_write(&shared.cfg.profile, &payload, writer)
+                    } else {
+                        Err(OpError::new("bad_args", "no active mod pack"))
+                    }
+                } else {
+                    settings_write(
+                        modtool::packs::parent(&shared.cfg.profile).unwrap_or(&shared.cfg.profile),
+                        &args,
+                        &shared.settings,
+                    )
+                });
                 shared.send(&r.line(Some(id)));
             }
             "save_download" => {
@@ -725,6 +742,11 @@ pub fn serve_with(
                     shared.send(&Reply::err("bad_args", "restart's build is true or false").line(Some(id)));
                     continue;
                 };
+                let Some(foreground) = args.get("foreground").map_or(Some(false), Value::as_bool) else {
+                    shared.send(&Reply::err("bad_args", "restart's foreground is true or false").line(Some(id)));
+                    continue;
+                };
+                let foreground = cfg!(windows) && foreground;
                 // (`longshot-builder game` builds nothing: a build asked there is a start again as it is, its answer
                 // `build: false` and said, so the game says the change waits for a play)
                 let build = asked && !shared.cfg.any_stamp;
@@ -734,8 +756,13 @@ pub fn serve_with(
                          is (start it with play to apply the change)"
                     );
                 }
-                shared.restart.set(if build { Restart::Build } else { Restart::Start });
-                shared.send(&Reply::Ok(json!({ "build": build })).line(Some(id)));
+                let action = if build { Restart::Build } else { Restart::Start };
+                shared.restart.set(RestartRequest { action, foreground });
+                let mut result = json!({ "build": build });
+                if foreground {
+                    result["builder_pid"] = json!(std::process::id());
+                }
+                shared.send(&Reply::Ok(result).line(Some(id)));
             }
             "cancel" => {
                 let flag = args
@@ -786,10 +813,37 @@ pub fn serve_with(
         }
     }
     shared.closed.store(true, Ordering::SeqCst);
+    #[cfg(unix)]
+    {
+        let fd = shared.net_fd.lock().unwrap_or_else(|p| p.into_inner());
+        if *fd >= 0 {
+            // SAFETY: a descriptor the net thread owns and closes only under this lock.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::shutdown(*fd, libc::SHUT_RDWR);
+            }
+        }
+    }
     // (a clip the builder held for the game let go: the game is gone, crashed or not)
     build_core::cursor_clip::release();
     shared.settings.flush();
-    Served { restart: shared.restart.get(), requests }
+    if let Some(writer) = &shared.pack_settings {
+        writer.flush();
+    }
+    Served { restart: shared.restart.get().action, requests }
+}
+
+fn settings_writer(dir: &std::path::Path) -> Arc<Coalesced> {
+    let profile = dir.to_path_buf();
+    Coalesced::new(SETTINGS_EVERY, move |text| {
+        if let Err(e) = settings_put(&profile, text) {
+            tracing::warn!(
+                "settings_write: {} not written ({})",
+                launcher_profile::Layout::new(&profile).settings().display(),
+                e.text
+            );
+        }
+    })
 }
 
 /// The most bytes of the settings file `settings_write` takes (longshot-game builder_link.rs `SETTINGS_MAX`).
@@ -806,7 +860,7 @@ fn settings_write(profile: &std::path::Path, args: &Value, file: &Arc<Coalesced>
         file.flush();
         let path = launcher_profile::Layout::new(profile).settings();
         let bytes = std::fs::read(&path).map_err(|e| OpError::new("failed", e.to_string()))?;
-        build_core::fsx::write_atomic(&path.with_extension("toml.unreadable"), &bytes)
+        build_base::fsx::write_atomic(&path.with_extension("toml.unreadable"), &bytes)
             .map_err(|e| OpError::new("failed", e.to_string()))?;
         return Ok(json!({}));
     }
@@ -827,7 +881,7 @@ fn settings_put(profile: &std::path::Path, text: &str) -> Result<(), OpError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| OpError::new("failed", e.to_string()))?;
     }
-    build_core::fsx::write_atomic(&path, text.as_bytes()).map_err(|e| OpError::new("failed", e.to_string()))
+    build_base::fsx::write_atomic(&path, text.as_bytes()).map_err(|e| OpError::new("failed", e.to_string()))
 }
 
 /// `reconnect`: a new connection for the game's pads (every start's) or files (a confined one's) (`args.slot`), whose last one dropped: Windows
@@ -897,8 +951,7 @@ fn net_channel(shared: &Arc<Shared>, id: u64) -> Result<(), OpError> {
         let mut sv = [-1i32; 2];
         // SAFETY: socketpair writes two new descriptors, owned below.
         #[allow(unsafe_code)]
-        let r =
-            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) };
+        let r = build_core::channel::message_socketpair(&mut sv);
         if r != 0 {
             return Err(failed(std::io::Error::last_os_error().to_string()));
         }
@@ -917,25 +970,47 @@ fn net_channel(shared: &Arc<Shared>, id: u64) -> Result<(), OpError> {
         #[cfg_attr(windows, allow(unused_mut))]
         let mut w = writer.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(unix)]
-        let r = std::io::Write::write_all(&mut *w, f);
+        let r = build_core::channel::write_message_datagram(&mut *w, f);
         #[cfg(windows)]
         let r = w.write(f);
         r.is_ok()
     });
     let serving = shared.net_serving.clone();
+    // (the registration is held, locked, across the spawn: a spawn that fails drops the closure, which closes `ours`,
+    // and the registration is cleared before anyone can shut down a descriptor that number may name next)
+    #[cfg(unix)]
+    let net_fd = shared.net_fd.clone();
+    #[cfg(unix)]
+    let mut registered = {
+        use std::os::fd::AsRawFd;
+        let mut fd = shared.net_fd.lock().unwrap_or_else(|p| p.into_inner());
+        *fd = ours.as_raw_fd();
+        fd
+    };
     #[cfg_attr(windows, allow(unused_mut))]
     let mut reader = ours;
-    std::thread::Builder::new()
-        .name("net-channel".into())
-        .spawn(move || {
-            #[cfg(unix)]
-            let read = |b: &mut [u8]| std::io::Read::read(&mut reader, b);
-            #[cfg(windows)]
-            let read = |b: &mut [u8]| reader.read(b);
-            crate::net::serve(cfg, read, put);
-            serving.store(false, Ordering::SeqCst);
-        })
-        .map_err(|e| failed(e.to_string()))?;
+    let spawned = std::thread::Builder::new().name("net-channel".into()).spawn(move || {
+        #[cfg(unix)]
+        let read = |b: &mut [u8]| std::io::Read::read(&mut reader, b);
+        #[cfg(windows)]
+        let read = |b: &mut [u8]| reader.read(b);
+        crate::net::serve(cfg, read, put);
+        #[cfg(unix)]
+        {
+            let mut fd = net_fd.lock().unwrap_or_else(|p| p.into_inner());
+            *fd = -1;
+            drop(reader);
+        }
+        serving.store(false, Ordering::SeqCst);
+    });
+    #[cfg(unix)]
+    {
+        if spawned.is_err() {
+            *registered = -1;
+        }
+        drop(registered);
+    }
+    spawned.map_err(|e| failed(e.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
@@ -960,14 +1035,19 @@ fn profile_reply(cfg: &Config) -> Reply {
         Err(e) => return Reply::err("refused", e.to_string()),
     };
     let mods: Value = p.raw("mods").and_then(|m| serde_json::from_str(m.get()).ok()).unwrap_or(Value::Null);
+    let parent = modtool::packs::parent(&cfg.profile);
+    let shared = parent.and_then(|dir| launcher_profile::Layout::new(dir).read().ok());
+    let pack = parent.and_then(|_| launcher_profile::Profile::read(&cfg.profile.join("modpack.json")).ok());
+    let settings = shared.as_ref().unwrap_or(&p);
+    let active = pack.as_ref().unwrap_or(&p);
     Reply::Ok(json!({
         "dir": layout.dir(),
-        "name": p.name(),
-        "color": p.color(),
-        "version": p.version(),
-        "game": p.game(),
-        "start_slot": p.start_slot().and_then(Result::ok),
-        "upscalers": p.upscaler_names(),
+        "name": active.name(),
+        "color": settings.color(),
+        "version": active.version(),
+        "game": settings.game(),
+        "start_slot": active.start_slot().and_then(Result::ok),
+        "upscalers": settings.upscaler_names(),
         "mods": mods,
     }))
 }
@@ -1021,19 +1101,14 @@ fn mods_reading<R>(c: &crate::channel::Config, f: impl FnOnce(&modtool::BuilderC
         profile_dir: Some(c.profile.clone()),
         game_input: None,
         version_dir: Some(c.version.clone()).filter(|v| v.is_dir()),
+        builds_dir: Some(crate::play::builds_dir(&c.version)),
+        release: crate::sources::carried_version(),
         cache_dir: c.cache.clone(),
         output: modtool::OutputMode::Text,
         play: &play,
         confirm: &no,
     };
     f(&cx)
-}
-
-/// The `"from"` of the profile's copy of `id` as the builder reads it itself (`modtool::trust_from`, the builder's own
-/// copy of the list), `None` when the profile has none: what its changes of the trust file are bound to.
-fn mod_from(s: &Arc<Shared>, id: &str) -> Option<String> {
-    let list = s.mods_list.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    mods_reading(&s.cfg, |cx| modtool::trust_from(cx, list, id))
 }
 
 /// The network permissions (`net:*`, `net.lan`, `net:<origin>`) `id`'s manifest requires that the trust file's
@@ -1131,12 +1206,23 @@ fn net_ask_one(s: &Arc<Shared>, id: &str) -> crate::net_ask::Answer {
     if !(c.confirm)(&ask) {
         return Answer::No;
     }
-    let _lock = launcher_profile::EditGuard::take(&c.profile, EDIT_WAIT);
+    // (written only under the profile's edit lock, held through the write and its putting back: another program's change
+    // of the file in between would be undone. The lock not taken: the yes did not stick, so it is asked again later in
+    // the run. The write failing: said, and not asked again this run, as a failure that lasts would ask each time)
+    let _lock = match launcher_profile::EditGuard::take(&c.profile, EDIT_WAIT) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("network: {id}: the yes was not kept ({e}): asked again later");
+            return Answer::Nothing;
+        }
+    };
     let text = std::fs::read(&trust).ok();
-    if let Some(out) = net_confirm_text(text.as_deref(), id, &from, &need)
-        && launcher_profile::write_in_place(&trust, out.as_bytes()).is_ok()
-        && let Some(b) = s.net_bounds.get()
-    {
+    let Some(out) = net_confirm_text(text.as_deref(), id, &from, &need) else { return Answer::Yes };
+    if let Err(e) = launcher_profile::write_in_place(&trust, out.as_bytes()) {
+        eprintln!("network: {id}: the trust file could not be written ({e}): the yes was not kept");
+        return Answer::Yes;
+    }
+    if let Some(b) = s.net_bounds.get() {
         b.stale();
     }
     Answer::Yes

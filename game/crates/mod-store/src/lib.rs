@@ -31,8 +31,10 @@ pub use files::{FolderFiles, ModFile, ModFiles, PackageFiles, RecordFiles};
 pub use gc::{GRACE, GcReport, Ref, Removed};
 pub use record::{FileRef, GitRef, Record, Source, rfc3339, unix_secs};
 
-/// The most files one mod may have.
-pub const FILES_MAX: usize = 50_000;
+/// The most files one mod may have: a large emulator-layout mod of the player's disk (a randomizer replacing whole
+/// game files) can hold over 100,000. A package's archive holds at most `content::archive::MAX_ENTRIES`, so this
+/// bounds folders: what a walk lists and keeps in memory (a path and a digest each). The launcher keeps the same.
+pub const FILES_MAX: usize = 500_000;
 /// The deepest folder a mod's folder is walked into.
 pub const DEPTH_MAX: usize = 32;
 /// The largest file a mod may have (an archive's entry's own limit).
@@ -99,12 +101,19 @@ impl Error {
         Error::Io { path: path.as_ref().to_path_buf(), source }
     }
 
-    /// The short code a front end reports (mod-ops.md's errors: `hash_mismatch`, `not_found`, else `failed`).
+    /// The short code a front end reports (mod-ops.md's errors: `hash_mismatch`, `not_found`, `no_space` for a disk
+    /// that filled as the files were written, else `failed`).
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
             Error::HashMismatch { .. } | Error::Blob(blobstore::Error::Mismatch { .. }) => "hash_mismatch",
             Error::NotFound(_) | Error::Blob(blobstore::Error::Missing(_)) => "not_found",
+            // (the disk full as a file or a blob was written: said as such, not as any failure)
+            Error::Io { source, .. } | Error::Blob(blobstore::Error::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::StorageFull =>
+            {
+                "no_space"
+            }
             _ => "failed",
         }
     }
@@ -185,7 +194,7 @@ pub fn safe_name(s: &str) -> Result<String> {
         }
     }
     if out.len() > 120 {
-        return Ok(format!("~{}", blobstore::sha256_hex(s.as_bytes())));
+        return Ok(format!("~{}", build_base::key::sha256_hex(s.as_bytes())));
     }
     Ok(out)
 }
@@ -352,8 +361,8 @@ impl Store {
         let path = self.record_path(&record.id, &record.version)?;
         let text = serde_json::to_string_pretty(record)
             .map_err(|e| Error::Record { path: path.clone(), why: e.to_string() })?;
-        build_core::fsx::write_atomic(&path, format!("{text}\n").as_bytes()).map_err(|e| match e {
-            build_core::Error::Io { path, source } => Error::Io { path, source },
+        build_base::fsx::write_atomic(&path, format!("{text}\n").as_bytes()).map_err(|e| match e {
+            build_base::Error::Io { path, source } => Error::Io { path, source },
             other => Error::io(&path, std::io::Error::other(other.to_string())),
         })
     }

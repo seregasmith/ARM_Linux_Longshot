@@ -18,8 +18,8 @@
 //!   returns `ApiResult<()>` (settle it with `resolve::<function>`); one that returns a subscription returns
 //!   `ApiResult<()>` (the engine makes the Subscription of its callback). A record constant is a method of its
 //!   namespace's trait that takes nothing.
-//! - **Services.** `ApiServices`: `granted(mod, permission)`, `has(feature)`, and one accessor for each trait, its
-//!   item's snake-case name (`game_flags()`, `store()`, `action()`), returning `&dyn <Trait>`.
+//! - **Services.** `ApiServices`: `granted(mod, permission)` and `has(feature)`, with every trait above as a supertrait:
+//!   a thunk calls its method on the services as `<Trait>::<method>(svc, ...)` (`GameFlagsApi::get(svc, cx, a0)`).
 //! - **Thunks.** `FUNCTIONS[i].call(services, cx, args)` checks, in the C thunks' order: the context, the
 //!   permission (`granted`), the feature (`has`), for a handle's method the handle the engine puts first, the count
 //!   of arguments, each argument (and every field of a record argument), then calls the service, fills an
@@ -206,15 +206,14 @@ fn scalar_read(t: &Type) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// The trait a function's service method is in, and the accessor of `ApiServices` that gives it.
-fn service_of(f: &Function, ns: Option<&Namespace>) -> (String, String) {
+/// The trait a function's service method is in.
+fn service_of(f: &Function, ns: Option<&Namespace>) -> String {
     if let Some(h) = &f.handle {
-        (format!("{h}Api"), rust_ident(h))
+        format!("{h}Api")
     } else if let Some(i) = &f.interface {
-        (format!("{i}Api"), rust_ident(i))
+        format!("{i}Api")
     } else {
-        let n = ns.map_or(ROOT_NS, |n| n.name.as_str());
-        (format!("{}Api", camel(n)), rust_ident(n))
+        format!("{}Api", camel(ns.map_or(ROOT_NS, |n| n.name.as_str())))
     }
 }
 
@@ -459,7 +458,7 @@ pub fn rust(s: &Schema) -> String {
     let _ = writeln!(o, "/// The API version's minor number.\npub const API_VERSION_MINOR: u16 = {minor};");
     let _ = writeln!(
         o,
-        "/// The SHA-256 of the schema's files, which every output names.\npub const SCHEMA_SHA256: &str = {};\n",
+        "/// The SHA-256 of the schema's files, which the bindings and the TypeScript declarations name (not the Markdown).\npub const SCHEMA_SHA256: &str = {};\n",
         lit(&s.hash)
     );
 
@@ -780,7 +779,15 @@ pub fn rust(s: &Schema) -> String {
         let _ = writeln!(o, "}}\n");
     }
     let _ = writeln!(o, "/// Every service, as the thunks reach them (`crate::services::Services` implements it).");
-    let _ = writeln!(o, "pub trait ApiServices {{");
+    let supers: Vec<String> = s
+        .namespaces
+        .iter()
+        .filter(|n| has_own_trait(n))
+        .map(|n| format!("{}Api", camel(&n.name)))
+        .chain(s.interfaces.iter().map(|it| format!("{}Api", it.name)))
+        .chain(s.handles.iter().filter(|h| !h.functions.is_empty()).map(|h| format!("{}Api", h.name)))
+        .collect();
+    let _ = writeln!(o, "pub trait ApiServices: {} {{", supers.join(" + "));
     let _ = writeln!(o, "    /// Whether the player granted the mod the permission.");
     let _ = writeln!(o, "    fn granted(&self, mod_id: &crate::call::ModId, permission: Permission) -> bool;\n");
     let _ = writeln!(
@@ -788,33 +795,6 @@ pub fn rust(s: &Schema) -> String {
         "    /// Whether this game build has the feature. A member's feature is false whenever its namespace's is."
     );
     let _ = writeln!(o, "    fn has(&self, feature: Feature) -> bool;\n");
-    for n in s.namespaces.iter().filter(|n| has_own_trait(n)) {
-        let _ = writeln!(
-            o,
-            "    /// `{}`'s services.\n    fn {}(&self) -> &dyn {}Api;\n",
-            n.name,
-            rust_ident(&n.name),
-            camel(&n.name)
-        );
-    }
-    for it in &s.interfaces {
-        let _ = writeln!(
-            o,
-            "    /// The interface {}'s services.\n    fn {}(&self) -> &dyn {}Api;\n",
-            it.name,
-            rust_ident(&it.name),
-            it.name
-        );
-    }
-    for h in s.handles.iter().filter(|h| !h.functions.is_empty()) {
-        let _ = writeln!(
-            o,
-            "    /// The handle {}'s methods.\n    fn {}(&self) -> &dyn {}Api;\n",
-            h.name,
-            rust_ident(&h.name),
-            h.name
-        );
-    }
     let _ = writeln!(o, "}}\n");
 
     rt_module(&mut o, s);
@@ -826,7 +806,7 @@ pub fn rust(s: &Schema) -> String {
 fn record(o: &mut String, s: &Schema, r: &Record, reads: bool) {
     let n = &r.name;
     doc(o, &format!("{} Since {}.", r.doc, r.since), "");
-    if r.options {
+    if r.all_optional() {
         let _ = writeln!(o, "///\n/// An options record: every field may be left out (`None`).");
         let _ = writeln!(o, "#[derive(Debug, Clone, PartialEq, Default)]");
     } else {
@@ -839,7 +819,7 @@ fn record(o: &mut String, s: &Schema, r: &Record, reads: bool) {
             let _ = write!(d, " Feature `{feat}` (null on a build without it).");
         }
         doc(o, &d, "    ");
-        let ty = if r.options { format!("Option<{}>", owned_type(&f.ty)) } else { owned_type(&f.ty) };
+        let ty = if f.optional { format!("Option<{}>", owned_type(&f.ty)) } else { owned_type(&f.ty) };
         let _ = writeln!(o, "    pub {}: {ty},", rust_ident(&f.name));
     }
     let _ = writeln!(o, "}}\n");
@@ -851,6 +831,11 @@ fn record(o: &mut String, s: &Schema, r: &Record, reads: bool) {
         );
         let _ = writeln!(o, "        let mut fields: Vec<(String, crate::value::Value)> = Vec::new();");
         for f in &r.fields {
+            if !f.optional {
+                let v = to_value(s, &f.ty, &format!("(&self.{})", rust_ident(&f.name)), "&|_| true");
+                let _ = writeln!(o, "        fields.push(({}.to_owned(), {v}));", lit(&f.name));
+                continue;
+            }
             let _ = writeln!(
                 o,
                 "        if let Some(x) = &self.{} {{\n            fields.push(({}.to_owned(), {}));\n        }}",
@@ -912,6 +897,13 @@ fn record_from_value(o: &mut String, s: &Schema, r: &Record) {
         o,
         "            return Err(crate::error::ApiError::argument(format!(\"{{what}} is not a {n} (an object of its fields)\")));\n        }};"
     );
+    if r.exclusive {
+        let names = r.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(
+            o,
+            "        if given.len() > 1 {{\n            return Err(crate::error::ApiError::argument(format!(\"{{what}} accepts at most one field ({names})\")));\n        }}"
+        );
+    }
     for f in &r.fields {
         let _ = writeln!(o, "        let mut f_{}: Option<{}> = None;", c_ident(&f.name), owned_type(&f.ty));
     }
@@ -956,6 +948,19 @@ fn record_from_value(o: &mut String, s: &Schema, r: &Record) {
                     f.name
                 );
             }
+            // (a list of scalars: a filter's `flags`, each item read as the scalar is)
+            Type::List(of) => {
+                let (read, want) = scalar_read(of).unwrap_or(("rt::string_owned", "well-formed text"));
+                let _ = writeln!(
+                    o,
+                    "                    let (None, crate::value::Value::List(items)) = (&{var}, x) else {{\n                        \
+                     return Err(crate::error::ApiError::argument(format!(\"{{what}} has a field {} that is not a list, or has it twice\")));\n                    }};\n                    \
+                     let Some(read) = items.iter().map({read}).collect::<Option<Vec<_>>>() else {{\n                        \
+                     return Err(crate::error::ApiError::argument(format!(\"{{what}} has a field {} with an item that is not {want}\")));\n                    }};\n                    \
+                     {var} = Some(read);",
+                    f.name, f.name
+                );
+            }
             t => {
                 let (read, want) = scalar_read(t).unwrap_or(("rt::string_owned", "well-formed text"));
                 let _ = writeln!(
@@ -976,6 +981,14 @@ fn record_from_value(o: &mut String, s: &Schema, r: &Record) {
         s.version
     );
     if r.options {
+        for f in r.fields.iter().filter(|f| !f.optional) {
+            let var = format!("f_{}", c_ident(&f.name));
+            let _ = writeln!(
+                o,
+                "        let {var} = {var}.ok_or_else(|| crate::error::ApiError::argument(format!(\"{{what}} needs field {}\")))?;",
+                f.name
+            );
+        }
         let fields: Vec<String> =
             r.fields.iter().map(|f| format!("{}: f_{}", rust_ident(&f.name), c_ident(&f.name))).collect();
         let _ = writeln!(o, "        Ok(Self {{ {} }})", fields.join(", "));
@@ -1043,13 +1056,13 @@ mod rt {{
             return Err(ApiError::context(format!("{{path}} cannot be called from {{from}}")));
         }}
         if let Some(p) = permission
-            && !svc.granted(cx.mod_id, p)
+            && !ApiServices::granted(svc, cx.mod_id, p)
         {{
             let e = ApiError::permission(p.name());
             return Err({perm});
         }}
         if let Some(f) = feature
-            && !svc.has(f)
+            && !ApiServices::has(svc, f)
         {{
             let e = ApiError::not_available(f.name());
             return Err({feat});
@@ -1220,7 +1233,7 @@ fn thunk(o: &mut String, s: &Schema, ns: Option<&Namespace>, f: &Function) {
         );
     }
     let mut call: Vec<String> = vec!["cx".into()];
-    let (_, accessor) = service_of(f, ns);
+    let service = service_of(f, ns);
     if f.handle.is_some() {
         call.push("this".into());
     }
@@ -1288,7 +1301,7 @@ fn thunk(o: &mut String, s: &Schema, ns: Option<&Namespace>, f: &Function) {
         let _ = writeln!(o, "    let promise = cx.host.promise();");
         call.push("promise".into());
     }
-    let mut invoke = format!("svc.{accessor}().{}({})", rust_ident(&f.name), call.join(", "));
+    let mut invoke = format!("{service}::{}(svc, {})", rust_ident(&f.name), call.join(", "));
     if let Some(u) = &f.unknown_name {
         let _ = write!(invoke, ".map_err(|e| rt::unknown(e, {}, a{}))", lit(&u.list), u.index);
     }
@@ -1298,7 +1311,7 @@ fn thunk(o: &mut String, s: &Schema, ns: Option<&Namespace>, f: &Function) {
             if let Some(check) = valid(&r.ty, "(&r)") {
                 let _ = writeln!(o, "    if !({check}) {{\n        return Err(rt::bad_result({}));\n    }}", lit(path));
             }
-            let _ = writeln!(o, "    Ok({})", to_value(s, &r.ty, "(&r)", "&|f| svc.has(f)"));
+            let _ = writeln!(o, "    Ok({})", to_value(s, &r.ty, "(&r)", "&|f| ApiServices::has(svc, f)"));
         }
         _ => {
             let _ = writeln!(o, "    {invoke}?;\n    Ok(crate::value::Value::Null)");
@@ -1605,15 +1618,15 @@ fn tables(o: &mut String, s: &Schema) {
         let _ = writeln!(
             o,
             "#[allow(clippy::all)]\nfn const_{}(svc: &dyn ApiServices, cx: &mut crate::call::CallCx<'_>) -> crate::error::ApiResult<crate::value::Value> {{\n    \
-             let r = svc.{}().{}(cx)?;",
+             let r = {}Api::{}(svc, cx)?;",
             c_ident(&c.path),
-            rust_ident(&n.name),
+            camel(&n.name),
             rust_ident(&c.name)
         );
         if let Some(check) = valid(&c.ty, "(&r)") {
             let _ = writeln!(o, "    if !({check}) {{\n        return Err(rt::bad_result({}));\n    }}", lit(&c.path));
         }
-        let _ = writeln!(o, "    Ok({})\n}}\n", to_value(s, &c.ty, "(&r)", "&|f| svc.has(f)"));
+        let _ = writeln!(o, "    Ok({})\n}}\n", to_value(s, &c.ty, "(&r)", "&|f| ApiServices::has(svc, f)"));
     }
     let _ = writeln!(
         o,

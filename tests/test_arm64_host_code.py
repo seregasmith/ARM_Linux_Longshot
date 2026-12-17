@@ -174,8 +174,8 @@ def main():
     posix_c = read("host/posix/win32_posix.c")
     prof_c = read("host/posix/prof.c")
     # (hos_setjmp.c's assembly, every system's but Windows: the cut includes no header)
-    sj = between(setjmp_c, "#ifdef _WIN32\n", "\nvoid **recomp_sj_push(", "host/hos_setjmp.c recomp_sj_setjmp")
-    yp = between(windows_h, "#define _ReadWriteBarrier()", "\n\n/* ---- locks", "host/posix/windows.h YieldProcessor")
+    sj = between(setjmp_c, "#if !defined(__APPLE__) || !defined(__aarch64__)\n", "\nvoid **recomp_sj_push(", "host/hos_setjmp.c recomp_sj_setjmp")
+    yp = between(windows_h, "#define _ReadWriteBarrier()", "\n\n#if defined(__APPLE__)\n/* SRW storage", "host/posix/windows.h YieldProcessor")
     yp = yp[yp.index("\n") + 1:]
     context = between(windows_h, "typedef struct {\n    DWORD64 Rax", "#define CONTEXT_DEBUG_REGISTERS", "host/posix/windows.h CONTEXT")
     context += between(windows_h, "#define CONTEXT_FULL", "\n", "host/posix/windows.h CONTEXT_FULL") + "\n"

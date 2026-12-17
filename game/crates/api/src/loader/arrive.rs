@@ -22,7 +22,8 @@ use crate::services::Services;
 
 /// The folders of a mod that say what it brings: with its manifest's bytes, what a late row that does not load is
 /// compared by, so a copy still being made when it was first seen is read again.
-const PARTS: [&str; 8] = ["romfs", "patches", "textures", "reshade", "exefs", "cheats", "native", "sites.toml"];
+const PARTS: [&str; 10] =
+    ["romfs", "romfslite", "romfs_ext", "patches", "textures", "reshade", "exefs", "cheats", "native", "sites.toml"];
 
 impl Loader {
     /// What keeps the row's mod from joining or leaving a running game (`None`: nothing does).
@@ -46,7 +47,7 @@ impl Loader {
             Some("it adds a game language")
         } else if self.data_only(r, &m) {
             None
-        } else if r.files || m.content.is_some() || has("romfs") || has("patches") {
+        } else if r.files || m.content.is_some() || super::ROMFS_PARTS.into_iter().any(has) || has("patches") {
             Some("it changes the game's files")
         } else if m.lists(Permission::GfxTextures) && self.has_recipe(r) {
             Some("its recipe sizes what the game's start makes")
@@ -62,8 +63,8 @@ impl Loader {
     /// A manifest row's pin, grants and parts, from the profile's entry of it and the trust file.
     pub(super) fn listed_state(&mut self, i: usize, entry: Option<&ListMod>) {
         let id = self.rows[i].id.clone();
-        let mut granted =
-            trust::granted(entry.and_then(|e| e.raw("granted")), self.trusted(&id).and_then(|e| e.raw("granted")));
+        let saved = self.saved_unsafe(&id);
+        let mut granted = trust::granted(entry.and_then(|e| e.raw("granted")), saved.as_deref());
         let r = &mut self.rows[i];
         r.version = entry.and_then(|e| e.string("version")).flatten();
         if r.system {
@@ -77,9 +78,7 @@ impl Loader {
         if self.tests_on() && !self.rows[i].system {
             // (a mod tested is granted what its manifest lists, as the run asks; of the unsafe tier only what the
             // player's trust file grants it)
-            let trusted = trust::names(
-                &trust::granted(None, self.trusted(&id).and_then(|e| e.raw("granted"))).unwrap_or_default(),
-            );
+            let trusted = trust::names(&trust::granted(None, saved.as_deref()).unwrap_or_default());
             granted = self.manifest(&id).map(|m| {
                 let names: Vec<String> = m
                     .all_permissions()
@@ -92,12 +91,25 @@ impl Loader {
                 format!("[{}]", names.join(","))
             });
         }
+        // (the grants given unasked and the ones taken back, #4048: a system mod's and a tested one's are its manifest's)
+        let extras = if self.rows[i].system || self.tests_on() {
+            crate::perms::GrantExtras::default()
+        } else {
+            crate::perms::GrantExtras {
+                unasked: entry.and_then(|e| e.raw("unasked")).map(str::to_owned),
+                taken_back: entry.and_then(|e| e.raw("takenBack")).map(str::to_owned),
+            }
+        };
         let r = &mut self.rows[i];
-        r.had_granted = granted.is_some();
+        // (granted before, by the player or without asking: a new version that asks for more is an update)
+        r.had_granted = granted.is_some() || extras.unasked.is_some();
         r.listed_granted = granted;
+        r.listed_extras = extras;
         let path = r.path.clone();
         if matches!(r.kind, RowKind::Manifest { package: false })
-            && [path.join("romfs"), path.join("patches")].iter().any(|p| self.cfg.disk.kind(p) == Some(EntryKind::Dir))
+            && [path.join("romfs"), path.join("romfslite"), path.join("romfs_ext"), path.join("patches")]
+                .iter()
+                .any(|p| self.cfg.disk.kind(p) == Some(EntryKind::Dir))
         {
             self.rows[i].files = true;
         }
@@ -168,7 +180,7 @@ impl Loader {
         }
         let Some(path) = self.cfg.list_path() else { return };
         let list = self.cfg.disk.read(&path, super::list::LIST_MAX - 1).ok().and_then(|t| ModsList::parse(&t).ok());
-        self.read_trust();
+        self.reread_trust();
         let Some((candidates, copies)) = self.look() else { return };
         self.leave(list.as_ref());
         self.retire(services);
@@ -317,6 +329,8 @@ impl Loader {
         }
         for i in new.clone() {
             self.rows[i].from = self.copy_from(i);
+            // (bound now, with the trust file as the loader holds it: what a change of its entry may take over)
+            self.rows[i].bound_from = self.entry_from(i);
             let entry = list.entry(&self.rows[i].id).cloned();
             if let Some(e) = &entry {
                 self.rows[i].enabled = e.enabled;
@@ -334,6 +348,9 @@ impl Loader {
                 let mut granting = entry;
                 if let Some((id, g)) = self.granted_now.iter().find(|(id, _)| *id == self.rows[i].id) {
                     granting.get_or_insert_with(|| ListMod::new(id.clone(), false)).set_raw("granted", g.clone());
+                }
+                if let Some((id, e)) = self.extras_now.iter().find(|(id, _)| *id == self.rows[i].id) {
+                    super::put_extras(granting.get_or_insert_with(|| ListMod::new(id.clone(), false)), e);
                 }
                 self.listed_state(i, granting.as_ref());
             }
@@ -385,6 +402,8 @@ impl Loader {
             let manifest = self.row_manifest(&self.rows[i]);
             if self.rows[i].is_manifest() {
                 services.perms.get_mut().listed(&id, self.rows[i].listed_granted.as_deref(), false);
+                let e = &self.rows[i].listed_extras;
+                services.perms.get_mut().listed_extras(&id, e.unasked.as_deref(), e.taken_back.as_deref());
                 services.set_manifest(&ModId::new(id.as_str()), manifest.clone());
             }
             let r = &mut self.rows[i];

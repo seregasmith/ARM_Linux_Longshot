@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use content::fnv::{SEED as FNV, mix};
 use game_sites::MainThread;
 use host_sys::watch::Notice;
 
@@ -282,19 +283,9 @@ pub trait Walk: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostWalk;
 
-/// FNV-1a over `bytes`, from `h`.
-fn mix(mut h: u64, bytes: &[u8]) -> u64 {
-    for b in bytes {
-        h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-const FNV: u64 = 0xcbf2_9ce4_8422_2325;
-
 impl HostWalk {
     fn shape_walk(&self, dir: &Path, name: &str, depth: usize, h: &mut u64) {
-        const MARKS: [&str; 4] = ["mod.toml", "romfs", "exefs", "cheats"];
+        const MARKS: [&str; 6] = ["mod.toml", "romfs", "romfslite", "romfs_ext", "exefs", "cheats"];
         if depth > 0 && MARKS.iter().any(|m| dir.join(m).exists()) {
             // (a mod: its start parts, which a rescan reads; its served files are the layers' and its scripts the
             // reloads')
@@ -306,7 +297,7 @@ impl HostWalk {
                 e = mix(e, &self.hash(&dir.join(part), None, WALK_FILES).to_le_bytes());
             }
             // (which of these are there: a copy still being made when the mod was first read)
-            for part in ["romfs", "patches", "textures", "reshade"] {
+            for part in ["romfs", "romfslite", "romfs_ext", "patches", "textures", "reshade"] {
                 e = mix(e, &[u8::from(dir.join(part).exists())]);
             }
             *h = h.wrapping_add(e);
@@ -690,7 +681,8 @@ impl Table {
         let made_by_start = found.is_none_or(|(i, sub)| {
             sub.is_empty()
                 || start_part(sub)
-                || (self.folders[i].bare && ["romfs", "patches", "textures"].iter().any(|d| first_is(sub, d)))
+                || (self.folders[i].bare
+                    && ["romfs", "romfslite", "romfs_ext", "patches", "textures"].iter().any(|d| first_is(sub, d)))
         });
         if made_by_start {
             self.root_at = Some(now);
@@ -703,7 +695,7 @@ impl Table {
         }
         if f.content
             && (sub.is_empty()
-                || first_is(&sub, "romfs")
+                || ["romfs", "romfslite", "romfs_ext"].iter().any(|d| first_is(&sub, d))
                 || first_is(&sub, "patches")
                 || (f.content_module && !start_part(&sub)))
         {
@@ -1289,6 +1281,11 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn the_shapes_hash_stays_fnv_1a() {
+        assert_eq!(mix(FNV, b"abc"), 0xe71f_a219_0541_574b);
+    }
 
     /// A disk whose hashes the test sets.
     #[derive(Default)]

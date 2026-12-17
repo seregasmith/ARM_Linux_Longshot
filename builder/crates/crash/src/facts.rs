@@ -53,6 +53,9 @@ impl NoGpu {
 pub struct LogFacts {
     /// A map line (host/hos_main.c: a save loaded).
     pub map: bool,
+    /// Frame generation was set for the run alone (`--set`, `--settings`, `LONGSHOT_SET`, `RX_VK_FRAMEGEN=0`): the
+    /// settings file's rows are not what it ran with.
+    pub framegen_for_run: bool,
     /// The shaders' preparation began.
     pub preparing: bool,
     /// The shaders' preparation ended.
@@ -67,6 +70,8 @@ pub struct LogFacts {
     pub reserve: bool,
     /// Out of memory.
     pub memory: bool,
+    /// The graphics driver refused for want of graphics memory (not the PC's RAM or page file).
+    pub gpu_memory: bool,
     /// The start warned of low memory.
     pub low_memory: bool,
     /// The device was lost.
@@ -195,6 +200,12 @@ impl LogFacts {
         if has("] map: ") {
             self.map = true;
         }
+        if after("] game: settings this run from --set, --settings or LONGSHOT_SET, not saved: ").is_some_and(|keys| {
+            keys.split(", ").any(|k| matches!(k.trim(), "frame_generation" | "frame_generation_multiplier"))
+        }) || after("] vk: switches set (").is_some_and(|s| s.contains("RX_VK_FRAMEGEN=0"))
+        {
+            self.framegen_for_run = true;
+        }
         if has("] vk: start-up: the shaders took") {
             self.prepared = true;
         } else if has("] vk: start-up: ")
@@ -238,9 +249,21 @@ impl LogFacts {
             self.window = true;
         }
         if has("] mem: Windows is out of memory")
+            || has("] mem: out of memory (RAM and swap)")
+            // (the host's out-of-memory FATAL, host/mkw_glue.c alloc_gave_up: alone at Linux's Rust end, which waits
+            // for no line, when another thread claimed the line above and had not written it yet)
+            || has("] FATAL: out of memory (RAM plus ")
             || after("] mem: commit of ").is_some_and(|a| a.contains(" failed (error "))
         {
             self.memory = true;
+        }
+        // (vk_replay.cpp: a present's copy refused for want of host or graphics memory ends the game with this fatal)
+        if has("] vk: FATAL: ") && has(", out of host memory)") {
+            self.memory = true;
+        }
+        // (graphics memory is the card's: more RAM or a page file does not give it back)
+        if has("] vk: FATAL: ") && has(", out of graphics memory)") {
+            self.gpu_memory = true;
         }
         if has("] boot: LOW MEMORY") {
             self.low_memory = true;
@@ -533,6 +556,8 @@ pub enum Cause {
     Memory,
     /// The graphics driver.
     GpuDriver,
+    /// The graphics card's own memory.
+    GpuMemory,
     /// Ended from outside.
     Ended,
     /// Vulkan found no GPU.
@@ -565,6 +590,9 @@ pub fn cause(v: Verdict, r: &Record, f: &LogFacts, exit: Exit) -> Cause {
     }
     if f.reserve || f.memory || r.oom || r.code == 0xC000_0017 || exit.code == Some(0xC000_0017) {
         return Cause::Memory;
+    }
+    if f.gpu_memory {
+        return Cause::GpuMemory;
     }
     if r.reason == "device lost"
         || r.reason == "Vulkan fatal"
@@ -623,6 +651,10 @@ impl Cause {
             Cause::Memory => {
                 "Your PC ran out of memory. Close other programs and try again; Longshot needs 16 GB of RAM, and on Windows a \
                  page file Windows manages."
+            }
+            Cause::GpuMemory => {
+                "The graphics card ran out of its own memory. Close other programs that use the graphics card, lower the \
+                 resolution or the graphics settings, and try again."
             }
             Cause::GpuDriver => {
                 "The graphics driver failed. Update your graphics driver, and turn off overlays and tools hooked into the game."

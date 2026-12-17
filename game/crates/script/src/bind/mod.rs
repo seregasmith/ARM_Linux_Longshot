@@ -85,6 +85,8 @@ pub(crate) struct CallFrame {
     pub threw: Option<Val>,
     /// The result is `dev.keep`'s value under this key (`CallHost::kept_as`).
     pub kept_as: Option<String>,
+    /// This call opted in to excusing successful result marshalling (`CallHost::uncounted_result`).
+    pub excuse_result: bool,
 }
 
 /// The adapter's state of one runtime.
@@ -172,7 +174,7 @@ pub(crate) fn throw_error(m: &ModState, class: ErrorClass, message: &str, fields
 
 /// The error of a call the API refused, as the C adapter worded it: `what` names the call ("longshot/game
 /// flags.get()").
-pub(crate) fn throw_api(m: &ModState, what: &str, e: &ApiError) -> Thrown {
+pub(crate) fn throw_api(m: &ModState, what: impl std::fmt::Display, e: &ApiError) -> Thrown {
     let f0 = e.fields[0].clone();
     match e.class {
         ErrorClass::Permission => {
@@ -214,7 +216,7 @@ pub(crate) fn throw_api(m: &ModState, what: &str, e: &ApiError) -> Thrown {
 
 fn granted(m: &ModState, p: Option<api::bindings::Permission>) -> bool {
     let Some(p) = p else { return true };
-    m.shared.services.with(|s| s.is_some_and(|s| s.granted(&m.id, p)))
+    m.shared.services.with(|s| s.is_some_and(|s| ApiServices::granted(s, &m.id, p)))
 }
 
 /// Whether an event of `p` reaches the mod's subscriptions ([`api::perms::Perms::delivers`]: a test runner's setup's
@@ -226,7 +228,7 @@ fn delivered(m: &ModState, p: Option<api::bindings::Permission>) -> bool {
 
 fn has(m: &ModState, f: Option<api::bindings::Feature>) -> bool {
     let Some(f) = f else { return true };
-    m.shared.services.with(|s| s.is_some_and(|s| s.has(f)))
+    m.shared.services.with(|s| s.is_some_and(|s| ApiServices::has(s, f)))
 }
 
 fn sub_enter(
@@ -258,7 +260,7 @@ fn sub_enter(
 
 /// A slot for `sub` (its function duplicated, its id and round set): its id and slot, or the script's exception
 /// (`LimitError` past 1024 slots). A free slot (one taken off) first, else a new one: the slots stored are bounded.
-pub(crate) fn sub_take(m: &ModState, mut sub: Sub, what: &str) -> JsResult<(u32, usize)> {
+pub(crate) fn sub_take(m: &ModState, mut sub: Sub, what: impl std::fmt::Display) -> JsResult<(u32, usize)> {
     let mut b = m.bind.borrow_mut();
     let slot = b.subs.iter().position(|s| s.func.is_none()).unwrap_or(b.subs.len());
     if slot == b.subs.len() && b.subs.len() >= SUBSCRIPTIONS {
@@ -318,7 +320,7 @@ pub(crate) fn slot_free(m: &ModState, id: u32) {
 fn claim_take(m: &ModState, claim: &str) -> Result<(), String> {
     m.shared.full.with(|s| {
         m.shared.main.with(|main| match (s, main) {
-            (Some(s), Some(main)) => m.shared.hooks.claim_take(s, main, &m.id, claim),
+            (Some(s), Some(main)) => crate::runtime::claim_take(s, main, &m.id, claim),
             _ => Err("no mod: the game's services are not reachable here".into()),
         })
     })
@@ -330,7 +332,7 @@ fn claim_release(m: &ModState, claim: &str) {
     m.shared.full.with(|s| {
         m.shared.main.with(|main| {
             if let (Some(s), Some(main)) = (s, main) {
-                m.shared.hooks.claim_release(s, main, &m.id, claim);
+                crate::runtime::claim_release(s, main, &m.id, claim);
             }
         });
     });
@@ -578,8 +580,8 @@ fn api_on(m: &ModState, ei: usize, args: &[Val]) -> JsResult<Val> {
         // or the filter it keeps in place of the one given: a flag named by its id, as its game name)
         let answer = match &matcher {
             Some(f) => {
-                let watched = watched_now(m, ei);
-                m.shared.full.with(|s| s.map(|s| m.shared.hooks.watch_refused(s, &m.id, ev.path, f, &watched)))
+                let watched = watched_now(m);
+                m.shared.full.with(|s| s.map(|s| crate::runtime::watch_refused(s, &m.id, ev.path, f, &watched)))
             }
             None => None,
         };
@@ -602,6 +604,9 @@ fn api_on_handle(m: &ModState, ei: usize, h: Handle, args: &[Val]) -> JsResult<V
     let what = format!("{owner}.{}.on()", ev.name);
     sub_enter(m, &what, ev.permission, ev.feature)?;
     no_options(m, &what, args)?;
+    if let Some(Err(e)) = m.shared.full.with(|s| s.map(|s| s.check_handle_subscription(&m.id, h))) {
+        return Err(throw_api(m, &what, &e));
+    }
     let mut sub = plain_sub(SubKind::Event(ei), &args[0]);
     sub.handle = Some(h);
     subscribe(m, &what, sub)
@@ -682,10 +687,15 @@ pub(crate) fn subscriptions(m: &ModState, ei: usize) -> Vec<(ModId, Option<Value
         .collect()
 }
 
-/// Every mod's live subscription to event `ei` on this thread (the mods' runtimes, the one asking among them): what a
-/// watched event's service counts.
-fn watched_now(m: &ModState, ei: usize) -> Vec<(ModId, Option<Value>)> {
-    m.shared.mods().iter().flat_map(|o| subscriptions(o, ei)).collect()
+/// Every mod's live subscription to a watched event (`filter_required`) on this thread (the mods' runtimes, the one
+/// asking among them): what a watched event's service counts, the watches of one kind shared by several events
+/// (`game.flagChanged` and `game.flagsChanged`) together. Each filter says which event it is of by its fields.
+fn watched_now(m: &ModState) -> Vec<(ModId, Option<Value>)> {
+    let events = &m.shared.tables.events;
+    let watched: Vec<usize> =
+        (0..events.len()).filter(|&ei| events[ei].filter.as_ref().is_some_and(|f| f.required)).collect();
+    let mods = m.shared.mods();
+    watched.iter().flat_map(|&ei| mods.iter().flat_map(move |o| subscriptions(o, ei))).collect()
 }
 
 // ---- firing
@@ -704,10 +714,24 @@ pub(crate) fn listener_where(t: &Tables, ei: usize) -> String {
     }
 }
 
+/// What a fire hands its subscribers: one payload, to each whose filter takes it; or one made for each from its filter
+/// (`ScriptHost::fire_each`: `None` tells it nothing).
+pub(crate) enum Payload<'a> {
+    One(&'a Value),
+    Each(&'a mut dyn FnMut(Option<&Value>) -> Option<Value>),
+}
+
 /// One mod's subscribers of the event (of the one handle, when given), in the order it subscribed, each with its own
 /// copy of the payload and its own budget. A listener added during the round waits for the next; one taken off is not
 /// called.
-pub(crate) fn fire_mod(m: &ModState, ei: usize, handle: Option<Handle>, payload: &Value, round: u64, at: &str) {
+pub(crate) fn fire_mod(
+    m: &ModState,
+    ei: usize,
+    handle: Option<Handle>,
+    payload: &mut Payload<'_>,
+    round: u64,
+    at: &str,
+) {
     let ev = &m.shared.tables.events[ei];
     if m.stopped.get() || !delivered(m, ev.permission) {
         return;
@@ -717,7 +741,7 @@ pub(crate) fn fire_mod(m: &ModState, ei: usize, handle: Option<Handle>, payload:
         if m.stopped.get() {
             break;
         }
-        let f = {
+        let (f, made) = {
             let b = m.bind.borrow();
             let Some(s) = b.subs.get(i) else { break };
             if s.kind != SubKind::Event(ei) || s.round == round {
@@ -728,13 +752,22 @@ pub(crate) fn fire_mod(m: &ModState, ei: usize, handle: Option<Handle>, payload:
             {
                 continue;
             }
-            if !filter_takes(s.matcher.as_ref(), payload) {
-                continue;
-            }
-            match &s.func {
-                Some(f) => f.clone(), // (the slot may be taken off while it runs: the call holds its own)
-                None => continue,
-            }
+            // (the slot may be taken off while it runs: the call holds its own)
+            let Some(f) = s.func.clone() else { continue };
+            let made = match payload {
+                Payload::One(p) if filter_takes(s.matcher.as_ref(), p) => None,
+                Payload::One(_) => continue,
+                Payload::Each(make) => match make(s.matcher.as_ref()) {
+                    Some(p) => Some(p),
+                    None => continue,
+                },
+            };
+            (f, made)
+        };
+        let payload = match (&made, &*payload) {
+            (Some(p), _) => p,
+            (None, Payload::One(p)) => *p,
+            (None, Payload::Each(_)) => continue,
         };
         m.cx.update_stack_top();
         match values::to_js(m, payload, false) {
@@ -1058,6 +1091,11 @@ struct CallHostImpl<'a> {
 }
 
 impl CallHost for CallHostImpl<'_> {
+    fn release_handle_events(&mut self, children: &[Handle]) {
+        let retired: std::collections::HashSet<_> = children.iter().copied().collect();
+        free_handle_subs(self.m, |handle| retired.contains(&handle));
+    }
+
     fn promise(&mut self) -> Promise {
         let m = self.m;
         let id = m.shared.promise_serial.get() + 1;
@@ -1145,6 +1183,10 @@ impl CallHost for CallHostImpl<'_> {
     fn uncounted(&mut self, cpu_ns: i64, wall_ns: i64) {
         self.m.deadline_push(cpu_ns, wall_ns);
     }
+
+    fn uncounted_result(&mut self) {
+        self.m.bind.borrow_mut().call.excuse_result = true;
+    }
 }
 
 /// What a native member's call came to ([`native_call`]): its result, and the promise it made (or why it could not).
@@ -1204,6 +1246,10 @@ impl CallHost for NativeCallHost<'_> {
 
     fn uncounted(&mut self, cpu_ns: i64, wall_ns: i64) {
         self.inner.uncounted(cpu_ns, wall_ns);
+    }
+
+    fn uncounted_result(&mut self) {
+        self.inner.uncounted_result();
     }
 }
 
@@ -1312,10 +1358,7 @@ pub(crate) fn api_call(m: &ModState, fi: usize, this_handle: Option<Handle>, arg
     {
         return Ok(v);
     }
-    let what = match f.handle {
-        Some(h) => format!("{}.{}()", t.handles.get(h).map_or("?", |d| d.name), f.name),
-        None => t.member_what(f.ns, f.name, "()"),
-    };
+    let what = CallName { t, f };
     if argv.len() > ARGS {
         return Err(throw_error(m, ErrorClass::Argument, &format!("{what}: more than {ARGS} arguments"), &[]));
     }
@@ -1324,7 +1367,7 @@ pub(crate) fn api_call(m: &ModState, fi: usize, this_handle: Option<Handle>, arg
     if argc > 0 && argc <= 32 && (f.record_args >> (argc - 1)) & 1 == 1 && cx.is_undefined(&argv[argc - 1]) {
         argc -= 1;
     }
-    let CallArgs { mut vals, off, refused, cb } = call_args(m, f, this_handle, &argv[..argc], &what)?;
+    let CallArgs { mut vals, off, refused, cb } = call_args(m, f, this_handle, &argv[..argc], what)?;
     // (a callback the service calls at once can call the API again: what this call holds is put back after it)
     let outer = std::mem::replace(&mut m.bind.borrow_mut().call, CallFrame { callback: cb, ..CallFrame::default() });
     let t0 = now_ns();
@@ -1356,23 +1399,31 @@ pub(crate) fn api_call(m: &ModState, fi: usize, this_handle: Option<Handle>, arg
     // a handle released: its events' subscriptions go with it (they would never fire again)
     if res.is_ok()
         && f.dispose
-        && let (Some(h), Some(ht)) = (this_handle, f.handle)
+        && let Some(h) = this_handle
+        && let Some(ht) = f.handle
     {
-        free_handle_subs(m, h, ht);
+        free_handle_subs(m, |handle| {
+            usize::from(handle.ty) == ht && handle.id == h.id && handle.generation == h.generation
+        });
     }
     let promise = frame_state.promise;
     let kept_as = frame_state.kept_as;
+    let excuse_result = frame_state.excuse_result && frame_state.threw.is_none() && res.is_ok();
+    let (rc0, rw0) = if excuse_result { (thread_user_ns(), now_ns()) } else { (0, 0) };
     let out: JsResult<Val> = if let Some(exc) = frame_state.threw {
         // (a callback the service called threw: its exception stands)
         Err(cx.throw(exc))
     } else {
-        call_result(m, f, &what, res, key, frame, cb, promise.as_ref(), frame_state.promise_refused.as_deref())
+        call_result(m, f, what, res, key, frame, cb, promise.as_ref(), frame_state.promise_refused.as_deref())
     };
     // (dev.keep: this instance's own object for the key, the same each call)
     let out = match (out, kept_as) {
         (Ok(v), Some(key)) => Ok(held_value(m, key, v)),
         (out, _) => out,
     };
+    if excuse_result {
+        m.deadline_push(thread_user_ns() - rc0, now_ns() - rw0);
+    }
     if let Some((_, id)) = promise.as_ref().filter(|_| out.is_err()) {
         // (never handed out)
         m.bind.borrow_mut().promises.retain(|p| p.id != *id);
@@ -1416,6 +1467,23 @@ struct CallArgs {
     cb: Option<u32>,
 }
 
+/// How an API call is named in its errors (`longshot/game flags.get()`): written out on an error only.
+#[derive(Clone, Copy)]
+struct CallName<'a> {
+    t: &'a Tables,
+    f: &'a tables::FnDesc,
+}
+
+impl std::fmt::Display for CallName<'_> {
+    fn fmt(&self, o: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (t, f) = (self.t, self.f);
+        match f.handle {
+            Some(h) => write!(o, "{}.{}()", t.handles.get(h).map_or("?", |d| d.name), f.name),
+            None => o.write_str(&t.member_what(f.ns, f.name, "()")),
+        }
+    }
+}
+
 /// Converts `args` (the call's, its left-out trailing record gone) for the thunk. A callback argument takes a slot;
 /// when a conversion throws, that slot is let go.
 fn call_args(
@@ -1423,7 +1491,7 @@ fn call_args(
     f: &tables::FnDesc,
     this_handle: Option<Handle>,
     args: &[Val],
-    what: &str,
+    what: CallName<'_>,
 ) -> JsResult<CallArgs> {
     let cx = &m.cx;
     let mut vals = Vec::with_capacity(args.len() + 1);
@@ -1448,7 +1516,7 @@ fn call_args(
         let structured = i < 32 && (f.json_args >> i) & 1 == 1;
         let record = i < 32 && (f.record_args >> i) & 1 == 1;
         let arg = if structured {
-            values::to_json(m, a)
+            values::to_json(m, a, f.path == "hooks.call")
         } else if record {
             // (a record's bit is a list of records' too: an array goes as one, anything else as a record)
             values::to_record_list(m, a)
@@ -1485,19 +1553,14 @@ fn bytes_and_handles_as_text(m: &ModState, args: &[Val], vals: &mut [Value]) -> 
     Ok(again)
 }
 
-/// Lets go of every subscription to events of handle `h` (of handle type `ht`), as it is released.
-fn free_handle_subs(m: &ModState, h: Handle, ht: usize) {
-    let t = m.shared.tables;
+/// A released handle and any children retired with it no longer have live event subscriptions.
+fn free_handle_subs(m: &ModState, retired: impl Fn(Handle) -> bool) {
     let ids: Vec<u32> = m
         .bind
         .borrow()
         .subs
         .iter()
-        .filter(|s| {
-            s.func.is_some()
-                && matches!(s.kind, SubKind::Event(e) if t.events[e].handle == Some(ht))
-                && s.handle.is_some_and(|sh| sh.id == h.id && sh.generation == h.generation)
-        })
+        .filter(|s| s.func.is_some() && s.handle.is_some_and(&retired))
         .map(|s| s.id)
         .collect();
     for id in ids {
@@ -1511,7 +1574,7 @@ fn free_handle_subs(m: &ModState, h: Handle, ht: usize) {
 fn call_result(
     m: &ModState,
     f: &tables::FnDesc,
-    what: &str,
+    what: CallName<'_>,
     res: ApiResult<Value>,
     key: u64,
     frame: u64,
@@ -1816,10 +1879,14 @@ mod tests {
 
     /// A mod's runtime over hand-made tables (no services lent), its entry `src` run.
     fn runtime(src: &str) -> std::rc::Rc<ModState> {
+        runtime_with(src, Vec::new())
+    }
+
+    /// [`runtime`] over tables with these events.
+    fn runtime_with(src: &str, events: Vec<tables::EvDesc>) -> std::rc::Rc<ModState> {
         let shared = Shared::new(
-            tables::fake::tables(Vec::new(), Vec::new()),
+            tables::fake::tables(Vec::new(), events),
             &[],
-            Box::new(crate::runtime::ServiceHooks),
             std::sync::Arc::new(api::call::Settlements::default()),
         );
         let dir = std::path::PathBuf::from("/nonexistent/longshot-script-test");
@@ -1860,7 +1927,19 @@ mod tests {
 
     #[test]
     fn an_events_subscriptions_are_listed_with_their_filters() {
-        let m = runtime("globalThis.on = () => {};\n");
+        // (two events, then a watched one: its filter required)
+        let ev = |name: &'static str, required: bool| tables::EvDesc {
+            path: name,
+            ns: Some(1),
+            name,
+            permission: None,
+            feature: None,
+            handle: None,
+            to_mod: false,
+            filter: required.then_some(tables::EventFilter { name: "F", parse: None, required }),
+            filter_ids: false,
+        };
+        let m = runtime_with("globalThis.on = () => {};\n", vec![ev("a", false), ev("b", false), ev("w", true)]);
         let f = m.cx.get(&m.cx.global(), "on").expect("the global");
         let filter = Value::Record(vec![("flag".into(), Value::String("A".into()))]);
         let mut with = plain_sub(SubKind::Event(0), &f);
@@ -1872,8 +1951,10 @@ mod tests {
         assert_eq!(subscriptions(&m, 0), vec![(id.clone(), Some(filter)), (id.clone(), None)]);
         slot_free(&m, a);
         assert_eq!(subscriptions(&m, 0), vec![(id, None)]);
-        // (the thread's mods: this one, which watched_now counts)
-        assert_eq!(watched_now(&m, 1).len(), 1);
+        // (the thread's mods: this one, which watched_now counts, its watched events' subscriptions alone)
+        assert!(watched_now(&m).is_empty(), "events 0 and 1 are not watched");
+        sub_take(&m, plain_sub(SubKind::Event(2), &f), "a test").expect("a slot");
+        assert_eq!(watched_now(&m).len(), 1);
         m.destroy();
     }
 
@@ -1974,5 +2055,117 @@ mod tests {
         assert!(!filter_takes(Some(&other), &payload));
         let num = Value::Record(vec![("value".into(), Value::Number(1.0))]);
         assert!(filter_takes(Some(&num), &payload));
+    }
+
+    #[test]
+    fn uncounted_result_opt_in_excuses_only_opted_in_successful_results() {
+        struct ModGuard(std::rc::Rc<ModState>);
+        impl std::ops::Deref for ModGuard {
+            type Target = ModState;
+            fn deref(&self) -> &ModState {
+                &self.0
+            }
+        }
+        impl Drop for ModGuard {
+            fn drop(&mut self) {
+                self.0.destroy();
+            }
+        }
+        struct TickGuard;
+        impl Drop for TickGuard {
+            fn drop(&mut self) {
+                host_sys::fake::set_tick(0);
+            }
+        }
+
+        fn decls_json(_svc: &dyn ApiServices, cx: &mut CallCx<'_>, _args: &[Value]) -> ApiResult<Value> {
+            // (0 cpu, positive wall time + explicit opt-in for declaration JSON conversion)
+            cx.host.uncounted(0, 1);
+            cx.host.uncounted_result();
+            let decls: Vec<serde_json::Value> = (0..128)
+                .map(|i| serde_json::json!({"key": format!("k{i}"), "label": format!("Label {i}"), "choices": ["A", "B"]}))
+                .collect();
+            Ok(Value::Json(api::value::Json::tree(serde_json::json!({ "decls": decls, "generation": 1 }))?))
+        }
+        fn compile_only(_svc: &dyn ApiServices, cx: &mut CallCx<'_>, _args: &[Value]) -> ApiResult<Value> {
+            // (compile-only exemption without uncounted_result(): result conversion stays counted)
+            cx.host.uncounted(1, 1);
+            let items: Vec<Value> = (0..512).map(|i| Value::String(format!("item_{i}"))).collect();
+            Ok(Value::List(items))
+        }
+        fn opted_in_error(_svc: &dyn ApiServices, cx: &mut CallCx<'_>, _args: &[Value]) -> ApiResult<Value> {
+            cx.host.uncounted(1, 1);
+            cx.host.uncounted_result();
+            Err(api::error::ApiError::argument("bad"))
+        }
+
+        type Thunk = fn(&dyn ApiServices, &mut CallCx<'_>, &[Value]) -> ApiResult<Value>;
+        let desc = |path: &'static str, name: &'static str, call: Thunk| tables::FnDesc {
+            path,
+            ns: Some(1),
+            name,
+            cache_frame: false,
+            is_async: false,
+            callback_arg: None,
+            subscribes: false,
+            handle: None,
+            result_handle: None,
+            method: None,
+            dispose: false,
+            json_args: 0,
+            record_args: 0,
+            call,
+        };
+        let fake = tables::fake::tables(
+            vec![
+                desc("t.decls_json", "decls_json", decls_json),
+                desc("t.compile_only", "compile_only", compile_only),
+                desc("t.opted_in_error", "opted_in_error", opted_in_error),
+            ],
+            Vec::new(),
+        );
+        let shared = Shared::new(fake, &[], std::sync::Arc::new(api::call::Settlements::default()));
+        let dir = std::path::PathBuf::from("/nonexistent/longshot-script-test");
+        let host = crate::engine::RuntimeHost::for_mod(ModId::new("me/test"), dir, false);
+        let m = ModGuard(crate::runtime::make(host, &crate::engine::Limits::default(), &shared).expect("a runtime"));
+        m.made.borrow_mut().push(crate::runtime::MadeSource {
+            name: "/main.js".into(),
+            src: "import { decls_json, compile_only, opted_in_error } from 'longshot/t';\n\
+                  globalThis.goDecls = () => decls_json().decls.length;\n\
+                  globalThis.goCompile = () => compile_only().length;\n\
+                  globalThis.goErr = () => { try { opted_in_error(); } catch { return 1; } return 0; };\n"
+                .into(),
+        });
+        assert_eq!(m.run_entry("main.js", crate::limits::ENTRY_NS), Ok(()));
+        let services = api::services::Services::for_tests(std::sync::Arc::new(api::disk::MemDisk::default()));
+
+        let _tick = TickGuard;
+        host_sys::fake::set_tick(1_000);
+
+        // 1. Explicit opt-in on successful declaration JSON conversion (even with 0 uncounted cpu_ns).
+        let go_decls = m.cx.get(&m.cx.global(), "goDecls").expect("goDecls");
+        let before = m.excused_cpu_ns();
+        let ok = shared.services.lend(&services, || m.call(&go_decls, &[], "decls", crate::limits::CALLBACK_NS));
+        assert!(ok, "{}", m.last_error.borrow());
+        assert!(
+            m.excused_cpu_ns() > before,
+            "expected opted-in declaration JSON conversion to be excused (excused={}, before={})",
+            m.excused_cpu_ns(),
+            before
+        );
+
+        // 2. Compile-only exemption does NOT excuse result marshalling.
+        let go_compile = m.cx.get(&m.cx.global(), "goCompile").expect("goCompile");
+        let before = m.excused_cpu_ns();
+        let ok = shared.services.lend(&services, || m.call(&go_compile, &[], "compile", crate::limits::CALLBACK_NS));
+        assert!(ok, "{}", m.last_error.borrow());
+        assert_eq!(m.excused_cpu_ns(), before + 1, "compile-only call must only excuse its own uncounted() cpu_ns");
+
+        // 3. Error construction is not excused even if uncounted_result() was set.
+        let go_err = m.cx.get(&m.cx.global(), "goErr").expect("goErr");
+        let before = m.excused_cpu_ns();
+        let ok = shared.services.lend(&services, || m.call(&go_err, &[], "err", crate::limits::CALLBACK_NS));
+        assert!(ok, "{}", m.last_error.borrow());
+        assert_eq!(m.excused_cpu_ns(), before + 1, "error construction must stay on normal accounting");
     }
 }

@@ -15,7 +15,7 @@
 //! - MKDIR, DELETE, RMDIR and RENAME open the parent folder that way, then act on its one name (`mkdirat`, `unlinkat`,
 //!   `renameat2`): a link there is made, removed or renamed itself, never followed;
 //! - LIST gives a folder's descriptor (the game lists it with `fdopendir`); STAT is not served: Landlock leaves `stat`
-//!   and `access` alone (the game's own call never fails with `EACCES` for it; tests/test_builder_files_linux.py).
+//!   and `access` alone (the game's own call never fails with `EACCES` for it; tests/py/test_builder_integration.py).
 //!
 //! A reply's data after the result: `u32` the errno the game's call sets (0 when done). An OK OPEN or LIST has the
 //! descriptor beside it ([`crate::channel::send_with_fd`]); nothing else does.
@@ -284,7 +284,7 @@ const VERSION: u32 = 1;
 /// each answered at once, an OK OPEN's or LIST's descriptor beside its reply. A frame with a descriptor beside it, or
 /// of any other type, ends the connection.
 pub fn serve_connection(sock: OwnedFd, files: &Service) {
-    use crate::frame;
+    use wire::frame;
     let mut buf = vec![0u8; frame::RECV_CAP];
     let mut greeted = false;
     loop {
@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn the_connection_greets_serves_and_ends() {
-        use crate::frame;
+        use wire::frame;
         let t = tree("conn");
         let mut sv = [-1i32; 2];
         // SAFETY: two new descriptors owned below.

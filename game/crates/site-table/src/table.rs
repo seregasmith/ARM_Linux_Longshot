@@ -389,6 +389,8 @@ pub enum Rule {
     ScaleF32,
     /// the value = a register: the game tells the host something, as data.
     NoteU64,
+    /// out |= the value (a W register's bits, zero-extended as a W write); 0 is off: the register keeps all its bits.
+    OrU32,
     /// An actor's life about to be written lower: next = hos_rules_life(table, target, life, old, next, hit).
     LifeRulesHit,
     /// An actor about to be updated: hos_actor_writes(table, actor).
@@ -403,6 +405,11 @@ pub enum Rule {
     ActorBinds,
     /// An actor's frame flags just rebuilt, their skip test next: hos_actor_hold(table, actor).
     ActorHold,
+    /// An actor about to be updated: hos_actor_materials(table, actor).
+    ActorMaterials,
+    /// A model unit's material about to be set by its own setter: hos_material_set(table, unit, index, shown), the
+    /// answer the value set.
+    MaterialSet,
     /// A skeleton about to make its world matrices: hos_actor_pose(table, skeleton).
     SkeletonPose,
     /// An actor about to be updated: hos_actor_animate(table, actor).
@@ -413,10 +420,18 @@ pub enum Rule {
     QueryAnswer,
     /// A placement's drop just read: hos_rewards_drop(table, drop, info).
     RewardRulesDrop,
+    /// An AI's actor holder about to make an actor by its file name: hos_rewards_content(table, node, frame).
+    RewardRulesContent,
     /// An event about to give an item: hos_rewards_gift(table, frame, node).
     RewardRulesGift,
     /// That event's count: count = hos_rewards_gift_count(table, frame, count).
     RewardRulesCount,
+    /// An item-get text's label about to be made from an item's name: hos_rewards_text(table, name).
+    RewardRulesText,
+    /// That item-get message's label looked up: found = hos_rewards_text_found(table, out, name, found).
+    RewardRulesTextFound,
+    /// That item-get caption's label looked up: found = hos_rewards_caption_found(table, out, name, second, found).
+    RewardRulesCaptionFound,
     /// A shop entry's price just read: price = hos_rules_price(table, node, shop, at, price).
     PriceRules,
     /// An amount just worked out: value = hos_rules_scale(table, 0, value).
@@ -425,26 +440,37 @@ pub enum Rule {
     ScaleRulesBy,
     /// A bottle about to be filled: content = hos_rules_bottle(table, content).
     BottleRules,
+    /// Link's lock-on about to take its candidates' first node: node = hos_lock_on_pick(table, component, node), the
+    /// whole X register (a pointer, not 32 bits).
+    LockOnPick,
 }
 
 impl Rule {
     /// Every rule, by name.
-    pub const ALL: [Rule; 21] = [
+    pub const ALL: [Rule; 29] = [
         Rule::ActorAnimate,
         Rule::ActorBinds,
         Rule::ActorHold,
         Rule::ActorLights,
+        Rule::ActorMaterials,
         Rule::ActorWrites,
         Rule::AnimAdvance,
         Rule::BottleRules,
         Rule::LifeRulesHit,
+        Rule::LockOnPick,
+        Rule::MaterialSet,
         Rule::MulF32,
         Rule::NoteU64,
+        Rule::OrU32,
         Rule::PriceRules,
         Rule::QueryAnswer,
+        Rule::RewardRulesCaptionFound,
+        Rule::RewardRulesContent,
         Rule::RewardRulesCount,
         Rule::RewardRulesDrop,
         Rule::RewardRulesGift,
+        Rule::RewardRulesText,
+        Rule::RewardRulesTextFound,
         Rule::ScaleF32,
         Rule::ScaleRules,
         Rule::ScaleRulesBy,
@@ -459,6 +485,7 @@ impl Rule {
             Rule::MulF32 => "mul_f32",
             Rule::ScaleF32 => "scale_f32",
             Rule::NoteU64 => "note_u64",
+            Rule::OrU32 => "or_u32",
             Rule::LifeRulesHit => "life_rules_hit",
             Rule::ActorWrites => "actor_writes",
             Rule::ActorLights => "actor_lights",
@@ -466,29 +493,36 @@ impl Rule {
             Rule::SpawnRulesLife => "spawn_rules_life",
             Rule::ActorBinds => "actor_binds",
             Rule::ActorHold => "actor_hold",
+            Rule::ActorMaterials => "actor_materials",
+            Rule::MaterialSet => "material_set",
             Rule::SkeletonPose => "skeleton_pose",
             Rule::ActorAnimate => "actor_animate",
             Rule::AnimAdvance => "anim_advance",
             Rule::QueryAnswer => "query_answer",
             Rule::RewardRulesDrop => "reward_rules_drop",
+            Rule::RewardRulesContent => "reward_rules_content",
             Rule::RewardRulesGift => "reward_rules_gift",
             Rule::RewardRulesCount => "reward_rules_count",
+            Rule::RewardRulesText => "reward_rules_text",
+            Rule::RewardRulesTextFound => "reward_rules_text_found",
+            Rule::RewardRulesCaptionFound => "reward_rules_caption_found",
             Rule::PriceRules => "price_rules",
             Rule::ScaleRules => "scale_rules",
             Rule::ScaleRulesBy => "scale_rules_by",
             Rule::BottleRules => "bottle_rules",
+            Rule::LockOnPick => "lock_on_pick",
         }
     }
 
     /// Whether it reads a table (a `[[table]]`), not a value.
     pub fn reads_table(self) -> bool {
-        !matches!(self, Rule::MulF32 | Rule::ScaleF32 | Rule::NoteU64)
+        !matches!(self, Rule::MulF32 | Rule::ScaleF32 | Rule::NoteU64 | Rule::OrU32)
     }
 
     /// The C type of the host value it reads: `table` for a rule over a table (a `[[table]]`).
     pub fn host_type(self) -> &'static str {
         match self {
-            Rule::MulF32 | Rule::ScaleF32 => "uint32_t",
+            Rule::MulF32 | Rule::ScaleF32 | Rule::OrU32 => "uint32_t",
             Rule::NoteU64 => "uint64_t",
             _ => TABLE_TYPE,
         }
@@ -501,20 +535,29 @@ impl Rule {
             Rule::MulF32 => &[("in", S), ("out", S)],
             Rule::ScaleF32 => &[("out", S)],
             Rule::NoteU64 => &[("what", X)],
+            Rule::OrU32 => &[("out", W)],
             Rule::LifeRulesHit => &[("target", X), ("life", X), ("old", W), ("next", W), ("hit", W)],
-            Rule::ActorWrites | Rule::ActorBinds | Rule::ActorHold | Rule::ActorAnimate => &[("actor", X)],
+            Rule::ActorWrites | Rule::ActorBinds | Rule::ActorHold | Rule::ActorAnimate | Rule::ActorMaterials => {
+                &[("actor", X)]
+            }
             Rule::AnimAdvance => &[("controller", X)],
+            Rule::MaterialSet => &[("unit", X), ("index", W), ("shown", W)],
             Rule::SkeletonPose => &[("skeleton", X)],
             Rule::ActorLights => &[("slot", X), ("state", W)],
             Rule::SpawnRulesMax | Rule::SpawnRulesLife => &[("target", X), ("cell", X), ("value", W)],
             Rule::QueryAnswer => &[("node", X), ("answer", W)],
             Rule::RewardRulesDrop => &[("drop", X), ("info", X)],
+            Rule::RewardRulesContent => &[("node", X), ("frame", X)],
             Rule::RewardRulesGift => &[("frame", X), ("node", X)],
             Rule::RewardRulesCount => &[("frame", X), ("count", W)],
+            Rule::RewardRulesText => &[("name", X)],
+            Rule::RewardRulesTextFound => &[("out", X), ("name", X), ("found", W)],
+            Rule::RewardRulesCaptionFound => &[("out", X), ("name", X), ("second", W), ("found", W)],
             Rule::PriceRules => &[("node", X), ("shop", X), ("at", X), ("price", W)],
             Rule::ScaleRules => &[("value", W)],
             Rule::ScaleRulesBy => &[("value", W), ("key", W)],
             Rule::BottleRules => &[("content", W)],
+            Rule::LockOnPick => &[("component", X), ("node", X)],
         }
     }
 
@@ -1500,7 +1543,15 @@ pub fn parse_rows(text: &str, place: &str, references: bool) -> Result<Vec<Row>,
     let mut out: Vec<Row> = Vec::new();
     let mut seen = BTreeSet::new();
     let doc = parse_toml(text, place)?;
-    for (i, raw) in top(&doc, place, FILE_KEYS, FORMAT, None)?.into_iter().enumerate() {
+    let rows = top(&doc, place, FILE_KEYS, FORMAT, None)?;
+    // (a player mod's functions are read by the mods' reader, `sites::modsites`)
+    if !references && doc.contains_key("function") {
+        return Err(whole_file(
+            place,
+            "[[function]]: a function a player mod calls, never the game's or a built-in mod's",
+        ));
+    }
+    for (i, raw) in rows.into_iter().enumerate() {
         let label = label(&raw, i);
         let err = |what: String| TableError { place: place.into(), site: Some(label.clone()), what };
         let t = match raw {
@@ -1542,8 +1593,9 @@ pub fn parse_definitions(text: &str, place: &str) -> Result<Vec<Table>, TableErr
 
 /// The top-level keys of a sites file: `format`, its sites (`[[site]]`) and, the core's only, its named locations
 /// (`[[location]]`, the lifter's `sites::named`) and the values and tables the data rules read (`[[value]]`,
-/// `[[table]]`: [`crate::host::values_of`]).
-pub const FILE_KEYS: &[&str] = &["format", "site", "location", "value", "table"];
+/// `[[table]]`: [`crate::host::values_of`]), and, a player mod's only, the functions of the game it calls
+/// (`[[function]]`, `sites::modsites`).
+pub const FILE_KEYS: &[&str] = &["format", "site", "location", "value", "table", "function"];
 
 /// A row's entry for build `id` (its `builds` key that names it, [`names_build`]), `None` when it has none.
 pub fn build_entry<'a>(row: &'a Table, id: &str) -> Option<&'a Table> {

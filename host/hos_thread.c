@@ -14,6 +14,10 @@
 #endif
 #include <errno.h>
 #include <stdint.h>
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <pthread.h>
+#include <signal.h>
+#endif
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -29,6 +33,9 @@
 #endif
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION   /* (older Windows SDKs lack it: Windows 10 1803 and later take it) */
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
 #endif
 #ifdef __EMSCRIPTEN__
 #include <sched.h>
@@ -132,6 +139,19 @@ void hos_thread_name_copy(HosThread *t, char *out, size_t cap) {
     snprintf(out, cap, "%s", t->name);
     ReleaseSRWLockShared(&thread_name_lock);
 }
+/* (longshot) The name of a thread known only by a number kept from earlier (a native mutex's owner in
+   hos_sync_native_stuck: game/crates/hos-sync keeps the HosThread's address a lock gave it): 1 and its name when t is
+   one of the threads alive now; 0, and out as it was, for anything else (a thread that ended with the mutex still its
+   own and was freed, a number that never was a thread). t is compared with the live threads under their lock, which a
+   thread's end takes before it is freed (hos_thread_destroy), and is read only once it is one of them */
+int hos_thread_name_live(const HosThread *t, char *out, size_t cap) {
+    int live = 0;
+    AcquireSRWLockShared(&threads_lock);
+    for (int i = 0; i < nthreads && !live; i++) live = threads[i] == t;
+    if (live) hos_thread_name_copy((HosThread *)t, out, cap);
+    ReleaseSRWLockShared(&threads_lock);
+    return live;
+}
 uint64_t *hos_tls_slots(HosThread *t) { return t->tls_slots; }
 /* (game_host.h) The calling guest thread's nn::os TLS slot, as GetTlsValue and SetTlsValue read and write it: for the
    game side at a hook site, on the game's own thread (0, and no write, off a guest thread or past the slots) */
@@ -151,6 +171,11 @@ static void pin_by_core(HosThread *t) {
     static int on = -1;
     if (on < 0) on = env_on("HOS_PIN_BY_CORE");
     if (on && t->handle) SetThreadAffinityMask(t->handle, (DWORD_PTR)1 << (2 * hos_thread_core(t)));
+#elif defined(__APPLE__)
+    (void)t;
+    static volatile LONG noted;
+    if (env_on("HOS_PIN_BY_CORE") && !InterlockedCompareExchange(&noted, 1, 0))
+        hos_log("threads: HOS_PIN_BY_CORE is unavailable on Darwin: the OS does not expose CPU-binding masks");
 #else
     (void)t;
 #endif
@@ -205,7 +230,7 @@ static int hos_thread_wrapper_mask(HosThread *t, uint32_t *out) {
     return 1;
 }
 void hos_thread_boost(int level) {
-#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if (defined(_WIN32) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
     static int off = -1;
     if (off < 0) off = env_on("HOS_NO_PRIORITIES");
     if (!off) SetThreadPriority(GetCurrentThread(), level >= 2 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL);
@@ -251,13 +276,99 @@ int hos_thread_priority(HosThread *t, int set, int value) {
 #endif
 }
 
-#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__)   /* (Linux: host/posix's SRW locks, condition variables and threads) */
 static SRWLOCK log_lock = SRWLOCK_INIT, log_write_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE log_cv = CONDITION_VARIABLE_INIT;
 static char *log_q[2048];
-static int log_head, log_count;
-static volatile LONG log_async = -1;
-static volatile DWORD log_writer;   /* log_main's thread */
+static int log_head, log_count, log_closed;   /* (log_closed: log_close, the process ending; under log_lock) */
+/* (published once and read outside the locks. A nonzero crash deadline also closes queue admission.) */
+static LONG log_async = -1;
+static ULONGLONG log_crash_deadline;
+static LONG log_async_now(void) { return __atomic_load_n(&log_async, __ATOMIC_ACQUIRE); }
+static ULONGLONG log_crash_until(void) { return __atomic_load_n(&log_crash_deadline, __ATOMIC_ACQUIRE); }
+/* (log_main's thread. Not GetCurrentThreadId: on Linux that registers a thread it meets first, an allocation, in a crash
+   report from a signal handler too) */
+static _Thread_local int log_on_writer;
+
+/* Crash writes use one static slot and a separate writer: even an idle normal writer does not mean stderr can accept
+   data. If a write times out, leave its buffer intact and never submit another. */
+enum { LOG_LINE_CAP = 1100, LOG_CRASH_WAIT_MS = 2000 };
+enum { RAW_UNAVAILABLE, RAW_STARTING, RAW_IDLE, RAW_PENDING, RAW_STOPPED };
+static uint32_t log_raw_state;
+static SRWLOCK log_raw_lock = SRWLOCK_INIT;
+/* Keep in sync with RunLog::crash_lines in builder/crates/crash/src/store.rs. */
+static const char log_pre_crash[] = "[longshot pre-crash] ";
+static char log_raw_line[LOG_LINE_CAP + sizeof log_pre_crash - 1];
+static _Thread_local int log_on_crash_report;
+static LONG log_raw_enabled;   /* (other threads can use the crash writer once the report and its drain finish) */
+
+static DWORD WINAPI log_raw_main(void *p) {
+    (void)p;
+#ifndef _WIN32
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+#endif
+    for (;;) {
+        uint32_t state = __atomic_load_n(&log_raw_state, __ATOMIC_ACQUIRE);
+        if (state == RAW_STOPPED) return 0;
+        if (state != RAW_PENDING) {
+            hos_wait_on(&log_raw_state, state, UINT32_MAX);
+            continue;
+        }
+        const DWORD len = (DWORD)strlen(log_raw_line);
+        DWORD written = 0;
+        const BOOL ok = GetTickCount64() < log_crash_until() &&
+                        WriteFile(GetStdHandle(STD_ERROR_HANDLE), log_raw_line, len, &written, NULL);
+        __atomic_compare_exchange_n(&log_raw_state, &state, ok && written == len ? RAW_IDLE : RAW_STOPPED,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        hos_wake_all(&log_raw_state);
+    }
+}
+
+static void log_crash_init(void) {
+    uint32_t state = RAW_UNAVAILABLE;
+    if (!__atomic_compare_exchange_n(&log_raw_state, &state, RAW_STARTING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    HANDLE worker = hos_wait_bound() ? CreateThread(NULL, 0, log_raw_main, NULL, 0, NULL) : NULL;
+    if (worker) CloseHandle(worker);
+    __atomic_store_n(&log_raw_state, worker ? RAW_IDLE : RAW_STOPPED, __ATOMIC_RELEASE);
+    if (worker) hos_wake_all(&log_raw_state);
+}
+
+static int log_raw_write_locked(const char *line, size_t len, ULONGLONG until, int pre_crash) {
+    if (__atomic_load_n(&log_raw_state, __ATOMIC_ACQUIRE) != RAW_IDLE) return 0;
+    if (len >= LOG_LINE_CAP) return 0;
+    const size_t prefix = pre_crash ? sizeof log_pre_crash - 1 : 0;
+    memcpy(log_raw_line, log_pre_crash, prefix);
+    memcpy(log_raw_line + prefix, line, len);
+    log_raw_line[prefix + len] = '\0';
+    if (GetTickCount64() >= until) return 0;
+    __atomic_store_n(&log_raw_state, RAW_PENDING, __ATOMIC_RELEASE);
+    hos_wake_all(&log_raw_state);
+    while (__atomic_load_n(&log_raw_state, __ATOMIC_ACQUIRE) == RAW_PENDING) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= until) {
+            __atomic_store_n(&log_raw_state, RAW_STOPPED, __ATOMIC_RELEASE);
+            hos_wake_all(&log_raw_state);
+            break;
+        }
+        hos_wait_on(&log_raw_state, RAW_PENDING, (DWORD)(until - now));
+    }
+    return 1;
+}
+
+static int log_queue_crash(const char *line) {
+    const ULONGLONG until = log_crash_until();
+    if (!until) return 0;
+    if ((log_on_crash_report || __atomic_load_n(&log_raw_enabled, __ATOMIC_ACQUIRE)) && GetTickCount64() < until &&
+        TryAcquireSRWLockExclusive(&log_raw_lock)) {
+        log_raw_write_locked(line, strlen(line), until, 0);
+        ReleaseSRWLockExclusive(&log_raw_lock);
+    }
+    return 1;
+}
 
 static int log_take_locked(char **out) {
     int n = 0;
@@ -299,119 +410,227 @@ static void log_write(char **lines, int n) {
 /* (longshot) and the writer waits a little after the line it is woken for, so the lines of that time go out together: a few
    writes a second however many lines there are. A queue half full goes out at once, before a burst can fill it (a full
    queue has the thread that logs write the line itself). HOS_LOG_BATCH_MS=<ms> (default 250, at most 2000; 0: the lines
-   there are at each wake, as before). Nothing waiting is lost: every way out writes the queue first (log_flush,
-   log_crash_filter), and the writer holds no lock while it waits */
+   there are at each wake, as before; not a number: the default). The writer holds no lock while it waits. Its starter
+   reads the delay and hands it over: on Linux the writer reading the environment itself could walk it
+   while game_main's setenv (--compile-shaders, --prepare-shaders) moves it */
 enum { LOG_BATCH_FULL = 1024 };
 static DWORD log_batch_ms(void) {
-    static int ms = -1;
-    if (ms < 0) {
-        const char *e = getenv("HOS_LOG_BATCH_MS");
-        const int v = e && *e ? atoi(e) : 250;
-        ms = v < 0 ? 0 : v > 2000 ? 2000 : v;
-    }
-    return (DWORD)ms;
+    const char *e = getenv("HOS_LOG_BATCH_MS");
+    if (!e || !*e) return 250;
+    char *end;
+    const long long v = strtoll(e, &end, 10);   /* (clamped before it narrows: atoi made 4294967296 a 0 on Linux) */
+    return end == e ? 250 : (DWORD)(v < 0 ? 0 : v > 2000 ? 2000 : v);
 }
 
 static DWORD WINAPI log_main(void *p) {
-    (void)p;
+    const DWORD ms = (DWORD)(uintptr_t)p;   /* (log_batch_ms, read by log_queue) */
     static char *batch[2048];
-    log_writer = GetCurrentThreadId();
+    log_on_writer = 1;
     for (;;) {
         AcquireSRWLockExclusive(&log_lock);
         while (!log_count) SleepConditionVariableSRW(&log_cv, &log_lock, INFINITE, 0);
-        /* (log_queue wakes it at each line: until the time is up or the queue half full) */
-        const ULONGLONG until = GetTickCount64() + log_batch_ms();
+        /* (log_queue wakes it at the first line and at half full: until the time is up or the queue half full) */
+        const ULONGLONG until = GetTickCount64() + ms;
         for (ULONGLONG now; log_count < LOG_BATCH_FULL && (now = GetTickCount64()) < until;)
             SleepConditionVariableSRW(&log_cv, &log_lock, (DWORD)(until - now), 0);
-        const int n = log_take_locked(batch);
-        AcquireSRWLockExclusive(&log_write_lock);
+        /* (the write lock first, then the queue's, as log_flush takes them: holding the queue's while it waited for the write
+           lock, it and a flush each held the lock the other wanted, and the game hung at its exit or at a full queue. A flush
+           in between writes the lines itself, in order; the batch taken under the write lock keeps them in order after it) */
         ReleaseSRWLockExclusive(&log_lock);
-        log_write(batch, n);
+        AcquireSRWLockExclusive(&log_write_lock);
+        AcquireSRWLockExclusive(&log_lock);
+        const int crash = log_crash_until() != 0;
+        const int n = crash ? 0 : log_take_locked(batch);
+        ReleaseSRWLockExclusive(&log_lock);
+        if (n) log_write(batch, n);
         ReleaseSRWLockExclusive(&log_write_lock);
+        if (crash) return 0;
     }
 }
 
-/* the queued lines straight to the handle (crash paths: no CRT stream, no write lock) */
-static void log_drain_raw(void) {
+/* Mark each physical line so even an interrupted drain gives the builder its pre-crash context. */
+static int log_raw_write_queued(const char *line, ULONGLONG until) {
+    while (*line) {
+        const char *end = strchr(line, '\n');
+        const size_t len = end ? (size_t)(end - line) + 1 : strlen(line);
+        if (!log_raw_write_locked(line, len, until, 1)) return 0;
+        line += len;
+    }
+    return 1;
+}
+
+/* The queued lines on a crash or on a reentrant flush from the normal writer. */
+static void log_drain_raw(ULONGLONG until) {
     if (!TryAcquireSRWLockExclusive(&log_lock)) return;
-    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
-    while (log_count) {
-        const char *line = log_q[log_head];
-        DWORD written;
-        WriteFile(err, line, (DWORD)strlen(line), &written, NULL);
-        log_head = (log_head + 1) % 2048;
-        log_count--;
+    if (!until || TryAcquireSRWLockExclusive(&log_raw_lock)) {
+        while (log_count) {
+            const char *line = log_q[log_head];
+            if (until) {
+                if (!log_raw_write_queued(line, until)) break;
+            } else {
+                DWORD written;
+                WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, (DWORD)strlen(line), &written, NULL);
+            }
+            log_head = (log_head + 1) % 2048;
+            log_count--;
+        }
+        if (until) ReleaseSRWLockExclusive(&log_raw_lock);
     }
     ReleaseSRWLockExclusive(&log_lock);
 }
 
-static void log_flush(void) {
-    if (log_async <= 0) return;
-    /* (a crash report on the writer itself, in its own write: it holds log_write_lock) */
-    if (GetCurrentThreadId() == log_writer) { log_drain_raw(); return; }
+static void log_out(int close) {
+    if (log_async_now() <= 0) return;
+    ULONGLONG until = log_crash_until();
+    if (until) {
+        /* The reporting thread drains the queue when it releases priority. */
+        if (__atomic_load_n(&log_raw_enabled, __ATOMIC_ACQUIRE)) log_drain_raw(until);
+        return;
+    }
+    if (log_on_writer) { log_drain_raw(0); return; }
     static char *batch[2048];
     AcquireSRWLockExclusive(&log_write_lock);
     AcquireSRWLockExclusive(&log_lock);
-    const int n = log_take_locked(batch);
+    until = log_crash_until();
+    if (close) log_closed = 1;
+    const int n = until ? 0 : log_take_locked(batch);
     ReleaseSRWLockExclusive(&log_lock);
-    log_write(batch, n);
+    if (!until) log_write(batch, n);
     ReleaseSRWLockExclusive(&log_write_lock);
+    if (until && __atomic_load_n(&log_raw_enabled, __ATOMIC_ACQUIRE)) log_drain_raw(until);
+}
+static void log_flush(void) { log_out(0); }
+/* (longshot) the process's last flush (Linux's ExitProcess, which ends with _exit): the queue takes no line after its last
+   batch. A line logged after it is written by its own thread, after that batch (log_queue), until the process ends */
+static void log_close(void) { log_out(1); }
+
+/* (longshot) A crash report needs no heap or CRT stream. SIGABRT can arrive with the allocator locked. Wait for the
+   in-flight batch, then give the reporting thread first use of stderr. The report and queue share this deadline. */
+static int log_crash_begin(void) {
+    const ULONGLONG until = GetTickCount64() + LOG_CRASH_WAIT_MS;
+    ULONGLONG expected = 0;
+    if (!__atomic_compare_exchange_n(&log_crash_deadline, &expected, until, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+        return 0;
+    int got = 0;
+    if (!log_on_writer) {
+        while (GetTickCount64() < until && !(got = TryAcquireSRWLockExclusive(&log_write_lock)))
+            Sleep(1);
+        if (!got) return 0;
+    }
+    log_on_crash_report = __atomic_load_n(&log_raw_state, __ATOMIC_ACQUIRE) == RAW_IDLE;
+    if (got) ReleaseSRWLockExclusive(&log_write_lock);
+    return log_on_crash_report;
 }
 
+static void log_crash_end(void) {
+    log_drain_raw(log_crash_until());
+    log_on_crash_report = 0;
+    __atomic_store_n(&log_raw_enabled, 1, __ATOMIC_RELEASE);
+}
+
+#ifdef _WIN32   /* (the queue's lines when a crash comes before report_crash is set up, hos_commit_init; on Linux the shim's
+                   filter is report_crash's alone, which starts the crash report itself) */
 static LPTOP_LEVEL_EXCEPTION_FILTER log_prev_filter;
 
 static LONG WINAPI log_crash_filter(EXCEPTION_POINTERS *e) {
-    if (GetCurrentThreadId() == log_writer) log_drain_raw();
-    else {
-        /* the writer may be in the middle of a batch: it finishes first (at most 2 s: a write stuck on the disk), then the
-           rest of the queue goes out (before: the queue was left unwritten whenever the writer was busy) */
-        int got = 0;
-        for (int i = 0; i < 2000 && !(got = TryAcquireSRWLockExclusive(&log_write_lock)); i++) Sleep(1);
-        log_drain_raw();
-        if (got) ReleaseSRWLockExclusive(&log_write_lock);
-    }
-    return log_prev_filter ? log_prev_filter(e) : EXCEPTION_CONTINUE_SEARCH;
+    if (log_crash_begin()) log_crash_end();
+    LPTOP_LEVEL_EXCEPTION_FILTER prev = __atomic_load_n(&log_prev_filter, __ATOMIC_ACQUIRE);
+    return prev ? prev(e) : EXCEPTION_CONTINUE_SEARCH;
 }
+#endif
 
 /* Lines are written by log_main, not by the thread that logs: a write that blocks (a console; the log file while the
-   disk is busy: the render thread was seen held 140-310 ms in one line's write) holds no game thread. Nothing queued is
-   lost when the game ends or crashes: hos_fatal, report_crash/report_fatal (mkw_glue.c), log_crash_filter,
-   svcExitProcess, the window's close and the process's exit (atexit) write the queue first. HOS_LOG_SYNC=1: each line
-   written by the thread that logs it, as files and pipes were before */
+   disk is busy: the render thread was seen held 140-310 ms in one line's write) holds no game thread. The host's exits
+   flush the queue (hos_fatal, svcExitProcess, the window's close, atexit and Linux's ExitProcess). Crash reports drain it
+   when stderr is available (report_crash/report_fatal and Windows' log_crash_filter). On Linux and the Steam Deck each
+   line was written and flushed by the thread that logged it, the render thread's own lines included. HOS_LOG_SYNC=1:
+   each line written by the thread that logs it, as files and pipes were before */
 static int log_queue(const char *line) {
-    if (log_async < 0) {
+    if (log_queue_crash(line)) return 1;
+    LONG on_now = log_async_now();
+    if (on_now < 0) {
         AcquireSRWLockExclusive(&log_lock);
+        if (log_crash_until()) {
+            ReleaseSRWLockExclusive(&log_lock);
+            return log_queue_crash(line);
+        }
         if (log_async < 0) {
             int on = !env_on("HOS_LOG_SYNC");
-            if (on && !CreateThread(NULL, 0, log_main, NULL, 0, NULL)) on = 0;
-            if (on) log_prev_filter = SetUnhandledExceptionFilter(log_crash_filter);
+            HANDLE writer = on ? CreateThread(NULL, 0, log_main, (void *)(uintptr_t)log_batch_ms(), 0, NULL) : NULL;
+            if (!writer) on = 0;
+            else CloseHandle(writer);   /* (never waited for: it runs as long as the process) */
+#ifdef _WIN32
+            if (on) {
+                log_crash_init();
+                __atomic_store_n(&log_prev_filter, SetUnhandledExceptionFilter(log_crash_filter), __ATOMIC_RELEASE);
+            }
+#endif
             if (on) atexit(log_flush);
-            log_async = on;
+            __atomic_store_n(&log_async, on, __ATOMIC_RELEASE);
         }
+        on_now = log_async;
         ReleaseSRWLockExclusive(&log_lock);
     }
-    if (!log_async) return 0;
+    if (!on_now) return log_queue_crash(line);
     char *s = _strdup(line);
-    if (!s) return 0;
+    if (!s) return log_queue_crash(line);
     AcquireSRWLockExclusive(&log_lock);
-    if (log_count < 2048) {
+    if (!log_closed && log_count < 2048) {
         log_q[(log_head + log_count) % 2048] = s;
-        log_count++;
-        ReleaseSRWLockExclusive(&log_lock);
-        WakeConditionVariable(&log_cv);
+        ++log_count;
+        /* The append is provisional under log_lock. This check commits it before the crash transition or rolls it back
+           before any consumer can see it. The crash handler can skip a busy log_lock. */
+        if (!__atomic_load_n(&log_crash_deadline, __ATOMIC_SEQ_CST)) {
+            /* (wake for the first line or a half-full queue: on Linux each wake is a futex call on the logging thread) */
+            const int wake = log_count == 1 || log_count == LOG_BATCH_FULL;
+            ReleaseSRWLockExclusive(&log_lock);
+            if (wake) WakeConditionVariable(&log_cv);
+            return 1;
+        }
+        --log_count;
+    }
+    const int closed = log_closed;
+    ReleaseSRWLockExclusive(&log_lock);
+    const int crash = log_queue_crash(line);
+    free(s);
+    if (crash) return 1;
+    if (closed) {   /* (after the last batch, not before it: its write holds log_write_lock) */
+        AcquireSRWLockExclusive(&log_write_lock);
+        if (!log_queue_crash(line)) {
+            fputs(line, stderr);
+            fflush(stderr);
+        }
+        ReleaseSRWLockExclusive(&log_write_lock);
         return 1;
     }
-    ReleaseSRWLockExclusive(&log_lock);
-    free(s);
     log_flush();
-    return 0;
+    return log_queue_crash(line);
 }
 #else
 static int log_queue(const char *line) { (void)line; return 0; }
+enum { LOG_LINE_CAP = 1100 };
+static void log_crash_init(void) {}
 static void log_flush(void) {}
+static int log_crash_begin(void) { return 0; }
+static void log_crash_end(void) {}
+static void log_close(void) {}
 #endif
 
 void hos_log_flush(void) { log_flush(); }
+void hos_log_close(void) { log_close(); }
+void hos_log_crash_init(void) { log_crash_init(); }
+int hos_log_crash_begin(void) { return log_crash_begin(); }
+void hos_log_crash_end(void) { log_crash_end(); }
+
+/* (crash-time hostcall stats: keep the raw format and use the bounded crash writer) */
+void hos_log_crash_printf(const char *fmt, ...) {
+    char line[LOG_LINE_CAP];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n >= 0 && !log_queue(line)) fputs(line, stderr);
+}
 
 /* (longshot) A line's level as the log writes it: none for info, so the lines most of the log is stay as they were; "[trace] "
    after the thread's tag for the rest, which the launcher's log reads to show info and above unless asked for more */
@@ -426,7 +645,7 @@ static const char *log_level_tag(int level) {
 }
 
 static void hos_vlog(int level, const char *fmt, va_list ap) {
-    char buf[1024], line[1100];
+    char buf[1024], line[LOG_LINE_CAP];
     vsnprintf(buf, sizeof buf, fmt, ap);
     if (!strncmp(buf, HOS_REPORT_DEVICE_LOST_PREFIX, sizeof HOS_REPORT_DEVICE_LOST_PREFIX - 1))
         hos_crash_record_fatal(NULL, HOS_CRASH_REASON_DEVICE_LOST);
@@ -487,8 +706,8 @@ void a64_on_trap(Ctx *c, uint64_t pc, uint32_t insn, const char *why) {
 }
 
 static void setup_guest(HosThread *t) {
-    t->tls_block = hos_sys_alloc(0x1000, 0x1000);
-    t->tlr = hos_sys_alloc(0x200, 0x200);
+    t->tls_block = hos_sys_xalloc(0x1000, 0x1000);
+    t->tlr = hos_sys_xalloc(0x200, 0x200);
     G64(t->tlr + 0x1F8) = t->guest_tt;
     t->kernel_handle = (uint32_t)InterlockedIncrement(&next_handle);
     G32(t->guest_tt + TT_HANDLE) = t->kernel_handle;
@@ -519,6 +738,16 @@ int hos_thread_handles(HANDLE *out, const char **names, int max) {
     ReleaseSRWLockShared(&threads_lock);
     return n;
 }
+
+#if defined(__APPLE__)
+/* The host's profiler has no macOS sampler yet (host/posix/prof.c reads Linux's /proc): asked for, it says so */
+void hos_prof_start(void) {
+    static const char *const asked[] = {"HOS_PROFILE", "HOS_THREAD_TIMES", "HOS_WATCH"};
+    for (int i = 0; i < 3; i++)
+        if (getenv(asked[i]) && *getenv(asked[i])) hos_log("prof: %s is not available on macOS", asked[i]);
+}
+void hos_prof_relist(void) {}
+#endif
 
 /* (mkw-recomp) Every guest thread's name and guest registers as of its last call out of lifted code, with its
    frame chain from x29: what each thread of a stalled game waits in (mkw_glue.c, HOS_STATS_AFTER). */
@@ -617,9 +846,9 @@ HosThread *hos_thread_of(uint64_t guest_tt) {
 
 Ctx *hos_boot_main_thread(uint64_t stack_size) {
     HosThread *t = (HosThread *)calloc(1, sizeof *t);
-    t->guest_tt = hos_sys_alloc(0x400, 0x10);      /* a ThreadType for the main thread; the SDK never made one */
+    t->guest_tt = hos_sys_xalloc(0x400, 0x10);      /* a ThreadType for the main thread; the SDK never made one */
     t->stack_size = stack_size;
-    t->stack = hos_sys_alloc(stack_size, 0x1000);
+    t->stack = hos_sys_xalloc(stack_size, 0x1000);
     t->id = InterlockedIncrement64(&next_id);
     t->priority = 44;                              /* main thread priority in TOTK's NPDM range */
     t->ideal_core = 0;
@@ -653,6 +882,13 @@ static DWORD WINAPI thread_main(void *p) {
     cur = t;
 #ifdef TRACY_ENABLE
     HT_THREAD_NAME(t->name);   /* (the guest thread's whole name: the system's keeps 15 characters on Linux) */
+#endif
+#if defined(__APPLE__)
+    wchar_t label[48];
+    AcquireSRWLockShared(&threads_lock);
+    MultiByteToWideChar(CP_UTF8, 0, t->name, -1, label, 48);
+    ReleaseSRWLockShared(&threads_lock);
+    SetThreadDescription(GetCurrentThread(), label);   /* Darwin's kernel name can only be set by the target pthread. */
 #endif
     Ctx *c = &t->ctx;
     c->x[0] = t->arg;
@@ -906,7 +1142,7 @@ static const NameSpec *match_name_spec(const NameSpec *s, int n, const char *nam
    HOS_CACHE_CORES=0: none. Windows only, as the reserved core's choice above: Linux keeps the last core, which on these CPUs is
    on the CCD without the cache.
    (the choice: each L3's logical processor mask and size, n of them, and each core's mask, ncores of them.
-   tests/test_reserved_core.py) */
+   host/tests/threads/reserved_core.cpp) */
 static uint64_t pick_cache_cores(const uint64_t *masks, const uint64_t *sizes, int n, const uint64_t *cores, int ncores) {
     uint64_t best = 0, most = 0, least = ~0ull;
     int width = 0, alike = 1;   /* (how many logical processors an L3 is shared by, and whether all are shared by as many) */
@@ -937,7 +1173,7 @@ static uint64_t process_cpus(void) {
    replay thread cannot be pinned there (Windows refuses the mask; Linux lets the thread leave the set it was given), and
    the game's threads would lose a core of the mask's for nothing. As #522's fallback below, which the enhanced choice
    skipped: under 0x0FFF of 16 the last core of all, 0xC000, was kept, the replay's pin was refused and the log said it held.
-   tests/test_reserved_core.py, tests/test_reserved_core_mask.py) */
+   host/tests/threads/reserved_core.cpp) */
 static uint64_t pick_reserved_core(const uint64_t *masks, const unsigned char *classes, int n, uint64_t allowed) {
     uint64_t last = 0;
     int best = -1, fast = 0, logical = 0;
@@ -1127,7 +1363,7 @@ static uint64_t last_fastest_core(int *cores) {
 #endif
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 /* (longshot) A Linux cpulist ("0-7", "0-11,16-19") as a mask of logical processors 0-63; 0 when it does not parse.
-   (tests/test_reserved_core.py) */
+   (host/tests/threads/reserved_core.cpp) */
 static uint64_t parse_cpu_list(const char *s) {
     uint64_t mask = 0;
     while (*s && *s != '\n') {
@@ -1177,6 +1413,12 @@ static uint64_t last_fastest_core(int *cores) {
 }
 #endif
 uint64_t hos_reserved_cpus(void) {
+#if defined(__APPLE__)
+    static volatile LONG noted;
+    if (!InterlockedCompareExchange(&noted, 1, 0))
+        hos_log("vk: Darwin has no supported logical-CPU binding mask: no physical core is reserved (HOS_RESERVE_CORE/MASK unavailable)");
+    return 0;
+#else
     static uint64_t mask = ~0ull;
     if (mask != ~0ull) return mask;
     mask = 0;
@@ -1248,6 +1490,7 @@ uint64_t hos_reserved_cpus(void) {
     if (logical >= 8) mask = last;
     hos_log("vk: reserved core mask (fallback): %#llx", (unsigned long long)mask);
     return mask;
+#endif
 }
 
 void hos_thread_pin(void *h, const char *name) {
@@ -1274,7 +1517,14 @@ void hos_thread_pin(void *h, const char *name) {
     }
     ReleaseSRWLockExclusive(&lk);
     const NameSpec *p = match_name_spec(pins, npins, name);
-    if (p && p->value) SetThreadAffinityMask(h, (DWORD_PTR)p->value);
+    if (p && p->value) {
+        const DWORD_PTR previous = SetThreadAffinityMask(h, (DWORD_PTR)p->value);
+#if defined(__APPLE__)
+        if (!previous) hos_log("threads: cannot apply HOS_PIN for %s on Darwin (error %lu)", name, (unsigned long)GetLastError());
+#else
+        (void)previous;
+#endif
+    }
     static const int levels[5] = {THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
                                   THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
     if ((p = match_name_spec(prios, nprios, name)) && p->value >= -2 && p->value <= 2)

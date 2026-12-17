@@ -7,7 +7,7 @@
    dkb-pc-recomp's runtime/perf.c (TOTK_AB); the code is Longshot's own.
 
    A switch takes part when its reader asks hos_ab_value (host/hos.h) each time it is used, instead of only its value cached
-   at the start: host/rx_backend.c's collect_in (HOS_COLLECT_WIDE) does, and tests/test_hos_ab.py lists every reader that
+   at the start: host/rx_backend.c's collect_in (HOS_COLLECT_WIDE) does, and host/tests/ab/hos_ab. lists every reader that
    does. Only a switch that can change between two calls without breaking what the other value built may be wired so; a
    switch whose value sets something up once, at the start or at the lift, may not.
 
@@ -164,6 +164,13 @@ int hos_ab_value_at(const char *name, int normal, int side) {
         __atomic_store_n(slot, e, __ATOMIC_RELAXED);
     }
     return (e & 1) && side == 1 ? ab.value : normal;
+}
+/* (whether this run's A/B, its plan taken, names the switch, and its value there: for a reader's log line, before its
+   side runs) */
+int hos_ab_names(const char *name, int *value) {
+    if (!__atomic_load_n(&ab.on, __ATOMIC_ACQUIRE) || strcmp(name, ab.name)) return 0;
+    if (value) *value = ab.value;
+    return 1;
 }
 int hos_ab(void) { return hos_ab_side() == 1; }   /* (TOTKPort's hos_prof.c name, which mkw_glue.c stood in for: side 1 runs) */
 

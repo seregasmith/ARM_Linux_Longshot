@@ -6,7 +6,7 @@
 use build_compile::{Built as Compiled, Failure, Outcome, Stopped};
 use build_core::report::{Format, Reporter};
 use build_core::{Error, Result};
-use build_driver::stages::{Check, Compile, Disk, GameFiles, GameRead, Patches, PendingAssets, RomfsPlaced};
+use build_driver::stages::{AssetPlaces, Assets, Check, Compile, Disk, GameFiles, GameRead, Patches, RomfsPlaced};
 use build_driver::{BuildOptions, GameSource, Places, Stages, build, layout};
 use game_files::patches::{Kind, PatchFile};
 use std::collections::BTreeSet;
@@ -201,7 +201,7 @@ impl GameFiles for FakeGame {
         npdm[0xE] = 44;
         npdm[0x1C..0x20].copy_from_slice(&0x10_0000u32.to_le_bytes());
         std::fs::create_dir_all(exefs).unwrap();
-        build_core::fsx::write_if_changed(&exefs.join("main.npdm"), &npdm)?;
+        build_base::fsx::write_if_changed(&exefs.join("main.npdm"), &npdm)?;
         Ok(GameRead { build_id: "00ff".into(), title: None })
     }
     fn patches(&self, _: &Path, _: Option<&Path>, _: &Path, _: &Reporter) -> Result<Patches> {
@@ -274,12 +274,20 @@ fn events(buf: &Buf) -> Vec<serde_json::Value> {
 /// A tree with what the driver reads of one: host/ (a host function), the site tables' folder (game/), the others empty.
 fn tree(d: &Path) -> PathBuf {
     let root = d.join("tree");
-    for sub in ["host", "game/sites", "gpu/vk", "third_party/stb_image", "assets"] {
+    for sub in ["host", "game/sites", "gpu/vk", "third_party/stb_image", "assets/licenses", "builder/crates/ui/fonts"] {
         std::fs::create_dir_all(root.join(sub)).unwrap();
     }
     std::fs::write(root.join("host/a.c"), "void imp_hosted(Ctx *c) { }\n").unwrap();
     std::fs::write(root.join("third_party/stb_image/LICENSE"), "MIT\n").unwrap();
+    std::fs::write(root.join("assets/licenses/rust-crates.txt"), "Rust crates fixture\n").unwrap();
+    let fonts = root.join("builder/crates/ui/fonts");
+    std::fs::write(fonts.join("LongshotDisplay-OFL.txt"), "OFL fixture\n").unwrap();
+    std::fs::write(fonts.join("LongshotDisplay-SOURCE.md"), "Source fixture\n").unwrap();
     std::fs::write(root.join("VERSION"), "v9.9-test\n").unwrap();
+    // (a checkout's runtime header, of this builder's game module ABI: a tree named by --root without one is refused)
+    std::fs::create_dir_all(root.join("builder/rt")).unwrap();
+    let abi = format!("#define A64_MODULE_ABI {}\n", lift::whole::module_abi_here());
+    std::fs::write(root.join("builder/rt/a64.h"), abi).unwrap();
     root
 }
 
@@ -469,6 +477,11 @@ fn a_build_an_update_and_a_failed_link() {
     }
     assert!(built.exe.is_file());
     assert!(out.join("data/licenses/stb_image/LICENSE").is_file());
+    assert_eq!(
+        std::fs::read(out.join("data/licenses/rust-crates.txt")).unwrap(),
+        b"Rust crates fixture\n",
+        "the Rust crates' notices, as the tree has them"
+    );
     assert_eq!(build_driver::folder::folder_language(&out), None, "no language.txt");
     assert!(
         std::fs::read_to_string(out.join("config/longshot_options.ini"))
@@ -505,18 +518,22 @@ fn a_build_an_update_and_a_failed_link() {
     let v = verify::verify(&out, 2).unwrap();
     assert!(v.intact() && v.extra.is_empty(), "{v:?}");
     assert!(v.checked >= 5 && v.excluded.contains(&"config/".to_string()), "{v:?}");
+    let ofl = "data/licenses/longshot-display/LongshotDisplay-OFL.txt";
+    assert_eq!(std::fs::read_to_string(out.join(ofl)).unwrap(), "OFL fixture\n");
+    assert!(out.join("data/licenses/longshot-display/LongshotDisplay-SOURCE.md").is_file());
     std::fs::create_dir_all(out.join("user")).unwrap();
     std::fs::write(out.join("user/save.bin"), b"the player's").unwrap();
     std::fs::write(out.join("data/image.bin"), b"damaged").unwrap();
     std::fs::write(out.join("data/licenses/stb_image/LICENSE"), b"MIT, changed\n").unwrap();
     std::fs::remove_file(out.join("longshot_version.txt")).unwrap();
+    std::fs::remove_file(out.join(ofl)).unwrap();
     let v = verify::verify(&out, 2).unwrap();
-    assert_eq!(v.missing, ["longshot_version.txt"]);
+    assert_eq!(v.missing, [ofl, "longshot_version.txt"]);
     assert_eq!(v.changed, ["data/image.bin", "data/licenses/stb_image/LICENSE"]);
     assert_eq!(verify::repair(&out, &p.work.dir, &v, &r).unwrap(), ["data/image.bin"], "the work folder's image");
     build::build(&u, &p, &st, &r).unwrap();
     let ev = events(&buf);
-    assert!(ev.iter().any(|e| e["type"] == "log" && e["text"].as_str().unwrap().contains("1 files copied in")));
+    assert!(ev.iter().any(|e| e["type"] == "log" && e["text"].as_str().unwrap().contains("2 files copied in")));
     assert!(verify::verify(&out, 2).unwrap().intact(), "the update put back the rest");
     assert_eq!(std::fs::read(out.join("user/save.bin")).unwrap(), b"the player's");
 
@@ -573,7 +590,7 @@ fn a_build_into_the_dump_or_with_its_work_folder_in_it_is_refused_before_anythin
         assert_eq!(std::fs::read(dump.join(f)).unwrap(), b"the player's", "{f}");
     }
     assert!(!game.romfs_done.load(Ordering::SeqCst));
-    assert_eq!(build_core::fsx::files_under(&dump).unwrap().len(), 2, "nothing written into the dump");
+    assert_eq!(build_base::fsx::files_under(&dump).unwrap().len(), 2, "nothing written into the dump");
 }
 
 #[test]
@@ -585,7 +602,7 @@ fn a_second_build_into_the_same_game_folder_from_another_work_folder_is_refused(
     let lift = build_driver::stages::LiftStage;
     let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
     let out = d.join("Longshot");
-    let held = build_core::lock::GameLock::take(&out).unwrap(); // (the other build, in its own work folder)
+    let held = build_base::lock::GameLock::take(&out).unwrap(); // (the other build, in its own work folder)
     let mut o = BuildOptions::new(GameSource::Nup(d.join("game.nup")), &out);
     (o.root, o.work, o.store, o.prepare_shaders) = (Some(root), Some(d.join("work2")), Some(d.join("store")), false);
     let p = Places::of(&o).unwrap();
@@ -650,29 +667,57 @@ fn index_takes_the_same_nup_moved_and_names_it_in_the_record() {
     }
 }
 
+/// Assets that are never made: each says so, as a warning of the build.
+struct PendingAssets;
+
+fn pending(what: &str) -> Error {
+    Error::player("stage_not_ready", format!("This test cannot {what}."))
+}
+
+impl Assets for PendingAssets {
+    fn texts(&self, _: &AssetPlaces<'_>, _: &Reporter) -> Result<()> {
+        Err(pending("reword the game's texts"))
+    }
+    fn prompts(&self, _: &AssetPlaces<'_>, _: &Reporter) -> Result<()> {
+        Err(pending("draw the button prompts"))
+    }
+    fn shader_list(&self, _: &AssetPlaces<'_>, _: &Reporter) -> Result<()> {
+        Err(pending("list the game's shaders"))
+    }
+    fn pipelines(&self, _: &AssetPlaces<'_>, _: &Reporter) -> Result<()> {
+        Err(pending("ship the pipeline lists"))
+    }
+    fn window_icon(&self, _: &AssetPlaces<'_>, _: &Reporter) -> Result<()> {
+        Err(pending("make the window's icon"))
+    }
+    fn game_banner(&self, _: &AssetPlaces<'_>, _: &Reporter) -> Result<()> {
+        Err(pending("draw the game's own banner"))
+    }
+}
+
 /// Assets standing in: the texts as `TEXT` says, written where the finish's assets go.
 struct TextAssets(Mutex<&'static str>);
 
-impl build_driver::stages::Assets for TextAssets {
-    fn texts(&self, at: &build_driver::stages::AssetPlaces<'_>, _: &Reporter) -> Result<()> {
+impl Assets for TextAssets {
+    fn texts(&self, at: &AssetPlaces<'_>, _: &Reporter) -> Result<()> {
         let f = at.into.join("texts/msg.sarc");
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(&f, *self.0.lock().unwrap()).unwrap();
         Ok(())
     }
-    fn prompts(&self, at: &build_driver::stages::AssetPlaces<'_>, r: &Reporter) -> Result<()> {
+    fn prompts(&self, at: &AssetPlaces<'_>, r: &Reporter) -> Result<()> {
         PendingAssets.prompts(at, r)
     }
-    fn shader_list(&self, at: &build_driver::stages::AssetPlaces<'_>, r: &Reporter) -> Result<()> {
+    fn shader_list(&self, at: &AssetPlaces<'_>, r: &Reporter) -> Result<()> {
         PendingAssets.shader_list(at, r)
     }
-    fn pipelines(&self, at: &build_driver::stages::AssetPlaces<'_>, r: &Reporter) -> Result<()> {
+    fn pipelines(&self, at: &AssetPlaces<'_>, r: &Reporter) -> Result<()> {
         PendingAssets.pipelines(at, r)
     }
-    fn window_icon(&self, at: &build_driver::stages::AssetPlaces<'_>, r: &Reporter) -> Result<()> {
+    fn window_icon(&self, at: &AssetPlaces<'_>, r: &Reporter) -> Result<()> {
         PendingAssets.window_icon(at, r)
     }
-    fn game_banner(&self, at: &build_driver::stages::AssetPlaces<'_>, r: &Reporter) -> Result<()> {
+    fn game_banner(&self, at: &AssetPlaces<'_>, r: &Reporter) -> Result<()> {
         PendingAssets.game_banner(at, r)
     }
 }
@@ -760,7 +805,7 @@ impl GameFiles for SwitchedGame {
     }
     fn read_exefs(&self, game: &GameSource, exefs: &Path, staging: &Path, r: &Reporter) -> Result<GameRead> {
         let read = self.game.read_exefs(game, exefs, staging, r)?;
-        build_core::fsx::write_if_changed(&exefs.join("main"), &nso(&memory(&[])))?;
+        build_base::fsx::write_if_changed(&exefs.join("main"), &nso(&memory(&[])))?;
         Ok(read)
     }
     fn patches(&self, exefs: &Path, _: Option<&Path>, _: &Path, _: &Reporter) -> Result<Patches> {

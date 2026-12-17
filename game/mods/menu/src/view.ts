@@ -63,7 +63,7 @@ function own(kind: "tab" | "page" | "heading" | "link" | "line", key: string, pa
   label: string, opens = "", help = "", at?: { after?: string; before?: string; order?: number }): SettingsHostDecl {
   return { key, page, section, kind, label, help, lo: 0, hi: 0, step: 1, default: 0, choices: NONE, opens,
     choiceHints: NONE, verb: "", confirm: "", picks: "", headings: NONE, unit: null, displayScale: null, mod: MENU_OWN, after: at?.after ?? null,
-    before: at?.before ?? null, order: at?.order ?? 0, notPickable: NONE, shownOrder: NONE, flags: OWN_FLAGS };
+    before: at?.before ?? null, order: at?.order ?? 0, notPickable: NONE, shownOrder: NONE, presets: NONE, flags: OWN_FLAGS };
 }
 
 /** The lines of one tab or page: its headings in the layout's order (a section each, after the page's untitled top),
@@ -303,8 +303,21 @@ export function tabShown(chosen: string, prompt: boolean): string {
 }
 /** That slot's name. */
 export const MODS_SLOT = "mods";
-/** The most options a Choice takes (the UI channel's cap). */
+/** The most values a slider's row shows as a Slider of texts, and a range's row as a Choice: more make a plain slider. */
 export const CHOICES = 64;
+/** The most options a choice's row takes as a Choice (the UI's cap, game/crates/ui caps.rs OPTIONS, which is a
+ *  manifest's OPTIONS_MAX): each of a mod's options reachable by its label. */
+export const CHOICE_OPTIONS = 1024;
+/** The most values the row of `d` shows as a Choice: a choice's every option, a range's CHOICES. */
+export const choiceMost = (d: { readonly kind: string }): number => d.kind === "choice" ? CHOICE_OPTIONS : CHOICES;
+
+/** The shortcuts a press in the game's window fires, from its key presses (Open menu, the Command palette and
+ *  Fast-forward's toggle): no mouse button comes there, so none is their key. */
+const KEYS_ONLY = new Set(["menu_shortcut", "command_palette_key", "fast_forward_trigger"]);
+
+/** Whether a keybind row takes the key a Keybind captured (`""`: none, always): a mouse button is none of the shortcuts
+ *  in KEYS_ONLY. */
+export const takesKey = (row: string, name: string): boolean => !(KEYS_ONLY.has(row) && name.startsWith("Mouse"));
 
 /** A binding's slots and values (settings_host bind: host-sys bindings::slot). */
 export const BIND = { pad: [0, 1], keys: [2, 3], toggle: 4 } as const;
@@ -342,6 +355,14 @@ export interface Asking {
   readonly then: Then;
 }
 
+/** The power menu's dialog: what follows the save (null: a Save alone), the question asked first, and the save request
+ *  waited for (`status().save.run`; null while the question is up). */
+export interface Power {
+  readonly then: "restart" | "quit" | null;
+  readonly question: string;
+  readonly run: number | null;
+}
+
 /** The id of the page a picking button's row opens (the button's `picks`), over the page `page` it is on. */
 export const pickPage = (page: string, button: string) => `pick:${page}:${button}`;
 /** That id's page and button; null for another page. */
@@ -350,14 +371,25 @@ export function pickOf(id: string): { readonly page: string; readonly button: st
   return kind === "pick" && page && button ? { page, button } : null;
 }
 
-/** The Keyboard and Controller pages: the Controls page's bindings, each page its inputs. */
-export const BIND_PAGES: Readonly<Record<string, "keys" | "pad">> = { controls_keys: "keys", controls_pad: "pad" };
+/** A binding's own page, its … button's on the Bindings page: `binding:<row key>` (a game control's or a shortcut's),
+ *  or `binding:@mod:<mod id>:<setting>` (a mod's keybind); what follows `binding:`, null for another page. */
+export function bindingOf(id: string): string | null {
+  return id.startsWith("binding:") ? id.slice("binding:".length) : null;
+}
 
-/** The tabs' and pages' declarations a search reads: each tab's and page's own, once (the Keyboard and Controller
- *  pages' are the Controls page's; a page of a tab's section is its tab's). Not the Mods tab's, which has none: what
- *  the search finds there is mods.ts's. */
+/** A mod's keybind's own page's binding (bindingOf): its mod's id and its setting's, null for a row's. */
+export function modBindingOf(binding: string): { readonly modId: string; readonly action: string } | null {
+  if (!binding.startsWith("@mod:"))
+    return null;
+  const rest = binding.slice("@mod:".length);
+  const at = rest.lastIndexOf(":");
+  return at > 0 ? { modId: rest.slice(0, at), action: rest.slice(at + 1) } : null;
+}
+
+/** The tabs' and pages' declarations a search reads: each tab's and page's own, once (a page of a tab's section is its
+ *  tab's). Not the Mods tab's, which has none: what the search finds there is mods.ts's. */
 export const SEARCHED: readonly string[] = [...new Set([...TABS, ...PAGES]
-  .filter((p) => p.key !== "mods" && !BIND_PAGES[p.key]).map((p) => p.from?.tab ?? p.key))];
+  .filter((p) => p.key !== "mods").map((p) => p.from?.tab ?? p.key))];
 
 /** A setting a search can find, and the tab's or page's it is on (searchIndex says where that is), or a thing of the
  *  Mods tab's (`mods`; its panel, heading and focus ""). */
@@ -409,7 +441,7 @@ export function modsPart(entries: readonly ModsEntry[]): SearchPart {
 
 /** What a search reads of a row's values beside its help: its options' names, and their hints with the row's hint now.
  *  The options offered here, and the one it has: not one this PC cannot pick. */
-function optionTexts(d: SettingsHostDecl, now: SettingsHostRow | null): { names: string; hints: string } {
+export function optionTexts(d: SettingsHostDecl, now: SettingsHostRow | null): { names: string; hints: string } {
   const names: string[] = [];
   const hints: string[] = [];
   if (d.kind === "choice")
@@ -420,6 +452,11 @@ function optionTexts(d: SettingsHostDecl, now: SettingsHostRow | null): { names:
       names.push(name);
       hints.push(d.choiceHints[i] ?? "");
     });
+  // (a slider with presets: their names and hints, as a choice's)
+  for (const p of d.presets ?? []) {
+    names.push(p.label);
+    hints.push(p.hint);
+  }
   hints.push(now?.hint ?? "");
   return { names: names.join(" "), hints: hints.join(" ") };
 }
@@ -445,13 +482,11 @@ export function searchPart(source: string, decls: readonly SettingsHostDecl[],
         links.push({ opens: row.opens, panel: panel.key, label: row.label });
       if (row.kind === "line" || skip.includes(row.key))
         continue;
-      // (a binding is on the Keyboard page, listed from the Controls page's)
-      const binds = row.kind === "binding" || row.key === "bindings_reset";
+      // (a binding's and a keybind's focus key is its key's cell's, BindingRow's)
       const options = optionTexts(row, stateOf(row.key));
       entries.push({ id: row.key, label: row.label, help: `${row.help} ${options.hints}`, tip: row.help,
         keywords: `${`${row.key} ${row.opens}`.replace(/[_:-]+/g, " ")} ${options.names}`,
-        panel: binds ? "controls_keys" : panel.key,
-        heading: binds ? "" : heading, focus: row.kind === "binding" ? `${row.key}:key${BIND.keys[0]}` : row.key });
+        panel: panel.key, heading, focus: row.key });
     }
   }
   return { entries, links,
@@ -518,6 +553,8 @@ export interface View {
   /** The page a link opened, and the page that link was on (Back goes there; none: the tab). */
   readonly page: { readonly id: string; readonly label: string; readonly parent?: View["page"] } | null;
   readonly asking: Asking | null;
+  /** The power menu's dialog, shown. */
+  readonly power?: Power | null;
   /** How many times the tab was chosen again while shown (the Mods tab's slot's epoch: its filler back to its top). */
   readonly again?: number;
   /** The focus key of the control a search's result led to, which takes the focus as its page shows it. */
@@ -526,11 +563,34 @@ export interface View {
 
 export const START: View = { tab: 0, page: null, asking: null };
 
+/** The rows whose hint may lead their help box ({@link leadOf}), `<mod>:<key>`: Longshot's own Frame gen. multiplier,
+ *  for MFG Unlocker's line (api facts.rs mfg_unlocker_line). Any other row's hint is shown as it is, a `^` and all. */
+const HINT_LEADS = new Set(["system/graphics:frame_generation_multiplier"]);
+
+/** Whether row `d`'s hint may lead its help box ({@link HINT_LEADS}). */
+export function hintLeads(d: { readonly mod: string; readonly key: string }): boolean {
+  return HINT_LEADS.has(`${d.mod}:${d.key}`);
+}
+
 /** The help shown while a row has the focus: its help, then the line about its value, then why it is locked, in the
  *  help box's bytes (a help a mod declares fits on its own, but not always in another language with the other two:
- *  Game frame rate cap's in Russian, #3101), the help cut rather than the other two. */
+ *  Game frame rate cap's in Russian, #3101), the help cut rather than the other two. On a row of {@link HINT_LEADS}, a
+ *  paragraph of the line about its value that starts with `^` comes first instead, under the row's name, the `^` left
+ *  out ({@link leadOf}). */
 export function helpOf(d: SettingsHostDecl, s: SettingsHostRow): string {
-  return fitHelp(d.help, [s.hint, s.locked]);
+  if (!hintLeads(d))
+    return fitHelp(d.help, [s.hint, s.locked]);
+  const { lead, rest } = leadOf(s.hint);
+  return fitHelp(d.help, [rest, s.locked], lead);
+}
+
+/** A hint's paragraphs that start with `^` (`lead`, the `^` left out) and the others (`rest`), each in its order. */
+export function leadOf(hint: string): { lead: string; rest: string } {
+  const paras = hint.split("\n\n");
+  return {
+    lead: paras.filter((p) => p.startsWith("^")).map((p) => p.slice(1)).join("\n\n"),
+    rest: paras.filter((p) => !p.startsWith("^")).join("\n\n"),
+  };
 }
 
 /** The most bytes of UTF-8 an input's `help` takes (the UI refuses more: `longshot/ui`'s create faults). */
@@ -563,19 +623,19 @@ function cutTo(s: string, max: number): string {
   return (space > out.length / 2 ? out.slice(0, space) : out).trimEnd() + "…";
 }
 
-/** A help box's text: `first`, then the `kept` lines given (the empty ones left out), each after a blank line, in
- *  {@link HELP_BYTES}; `first` is cut to the room the kept lines leave, and only when they alone are too long is the
- *  whole cut at its end. */
-export function fitHelp(first: string, kept: readonly string[]): string {
+/** A help box's text: `lead` (none by default), then `first`, then the `kept` lines given (the empty ones left out),
+ *  each after a blank line, in {@link HELP_BYTES}; `first` is cut to the room `lead` and the kept lines leave, and only
+ *  when they alone are too long is the whole cut at its end. */
+export function fitHelp(first: string, kept: readonly string[], lead = ""): string {
   const tail = kept.filter((t) => t !== "").join("\n\n");
-  const all = [first, tail].filter((t) => t !== "").join("\n\n");
+  const all = [lead, first, tail].filter((t) => t !== "").join("\n\n");
   // (a UTF-16 unit is 3 bytes of UTF-8 at most, a pair 4: short text fits uncounted, and most fits counted once)
   if (all.length * 3 <= HELP_BYTES || utf8Bytes(all) <= HELP_BYTES)
     return all;
-  const room = HELP_BYTES - (tail === "" ? 0 : utf8Bytes(tail) + 2);
-  // (less room than a few words: the kept lines alone)
+  const room = HELP_BYTES - (tail === "" ? 0 : utf8Bytes(tail) + 2) - (lead === "" ? 0 : utf8Bytes(lead) + 2);
+  // (less room than a few words: the lead and the kept lines alone)
   const head = first === "" || room < 32 ? "" : cutTo(first, room);
-  return cutTo([head, tail].filter((t) => t !== "").join("\n\n"), HELP_BYTES);
+  return cutTo([lead, head, tail].filter((t) => t !== "").join("\n\n"), HELP_BYTES);
 }
 
 /** Upscaler (`dlss`) values matching `gpu/vk/upscaler_rows.h` and `engine_rules.rs`. */
@@ -598,7 +658,6 @@ export const RESOLUTION_PERCENT: readonly number[] = [0, 100, 75, 67, 50, 58, 33
 
 /** Ascending fixed Render resolution stops per upscaler, matching `upscaler_rows.h` `snap_render`. */
 const GAME_STOPS: readonly number[] = [4, 3, 2, 1];                  // 50%, 67%, 75%, 100%
-const OFF_STOPS: readonly number[] = [6, 4, 3, 2, 1];                // 33%, 50%, 67%, 75%, 100%
 const FSR3_STOPS: readonly number[] = [6, 4, 5, 3, 2, 8, 9, 1];      // 33%, 50%, 58%, 67%, 75%, 83%, 92%, 100%
 const SLIDER_STOPS: readonly number[] = [6, 4, 5, 3, 2, 8, 9];       // 33%, 50%, 58%, 67%, 75%, 83%, 92%
 const SLIDER_DESC: readonly number[] = [9, 8, 2, 3, 5, 4, 6];        // descending kSlider tie-break order
@@ -660,10 +719,8 @@ export function upscalerEngines(d: SettingsHostDecl, now: number): number[] {
 export function resolutionStops(upscaler: number): readonly number[] {
   if (nativeUpscalerOf(upscaler) !== null)
     return SLIDER_STOPS;
-  if (upscaler === UPSCALER.FSR3 || upscaler === UPSCALER.SGSR2 || upscaler === UPSCALER.MAKO)
+  if (upscaler === UPSCALER.FSR3 || upscaler === UPSCALER.SGSR2 || upscaler === UPSCALER.MAKO || upscaler === UPSCALER.OFF)
     return FSR3_STOPS;
-  if (upscaler === UPSCALER.OFF)
-    return OFF_STOPS;
   return GAME_STOPS;
 }
 
@@ -856,6 +913,21 @@ export function rowState(d: SettingsHostDecl, s: SettingsHostRow | null): Settin
   return null;
 }
 
+/** The Output resolution, and Custom output size: drawn by the Output resolution's row, under it, while that is Custom
+ *  or Custom was just picked (rows.tsx OutputResRow), never as a line of its own; a page's lines (the search's) have
+ *  it while the Output resolution is Custom (`customShown`). */
+export const OUTPUT_RES = "output_res";
+export const CUSTOM_OUTPUT_SIZE = "custom_output_size";
+
+/** Whether the Output resolution is Custom (its order's first, a size of the player's own: not `notPickable`), so
+ *  Custom output size's field shows. */
+function customShown(decls: readonly SettingsHostDecl[], stateOf: (key: string) => SettingsHostRow | null): boolean {
+  const out = decls.find((x) => x.key === OUTPUT_RES);
+  const custom = out?.shownOrder?.[0];
+  return out !== undefined && custom !== undefined && !out.notPickable.includes(custom)
+    && stateOf(OUTPUT_RES)?.value === custom;
+}
+
 /** A page's lines in order: a section (its heading) once it has a row shown, then each row shown. */
 export type Line = { readonly heading: SettingsHostDecl } | { readonly row: SettingsHostDecl; readonly state: SettingsHostRow };
 
@@ -873,6 +945,8 @@ export function pageLines(decls: readonly SettingsHostDecl[], page: string,
       continue;
     }
     if (d.kind === "tab" || d.kind === "page" || picked.has(d.key))
+      continue;
+    if (d.key === CUSTOM_OUTPUT_SIZE && !customShown(decls, stateOf))
       continue;
     const s = rowState(d, stateOf(d.key));
     if (!s || !s.shown)

@@ -262,6 +262,19 @@ signature_offset = 0x24
 signature = "a9074ff4 d121c3ff"   # (stp x20, x19, [sp, #0x70]; sub sp, sp, #0x870)
 builds.e0f3ccfa = { fn = "f_802f1380" }
 
+# The pause body's pages (game_core::menus::pause_pages::carousel).
+[[site]]
+name = "pausePages.turn"
+engine = "hos_site_pause_pages_turn"
+doc = "The pause sequence is committing a category change (x0 the screen, w1 the old category, w2 the destination)"
+at = "before"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:screen", "w1:u32:from", "w2:u32:target"]
+signature_offset = 0x148
+signature = "f9400108 ???????? ???????? b8296902"
+builds.e0f3ccfa = { fn = "f_832e5400", offset = 0x154 }
+
 # Mods' buttons on the pause menu's System page (game_core::pause_buttons).
 [[site]]
 name = "pauseButtons.layout"
@@ -323,6 +336,265 @@ args = ["x0:ptr:screen"]
 signature_offset = 0x1c
 signature = "91266108 f9000008 39469808"   # (add x8, x8, #0x998; str x8, [x0]; ldrb w8, [x0, #0x1a6])
 builds.e0f3ccfa = { fn = "f_80aa2ad0" }
+
+# The game's map screens (game_core::map): the pause map and the minimap, their pages, the mods' markers on them, the
+# game's own icons' overrides and Navi's voice lines. UIMapMenuScreen (vtable minimap.class) runs both maps; its icons
+# object (+0x390) holds the page loaded and its icons (game_core::layout::map).
+[[site]]
+name = "map.pageSetup"
+engine = "hos_site_map_page_setup"
+doc = "A map screen (x0, UIMapMenuScreen: the minimap's or the pause map's) is setting a page up"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:screen"]
+# e0f3ccfa: f_834012c0, the page's set-up (its title, its floor tabs, its icons' modes).
+signature_offset = 0x40
+signature = "f94a1008 390002df/ffc003ff"   # (ldr x8, [x0, #0x1420]; strb wzr, [x22, *])
+builds.e0f3ccfa = { fn = "f_834012c0" }
+
+[[site]]
+name = "map.pageLoaded"
+engine = "hos_site_map_page_loaded"
+doc = "A map screen (x19) has loaded its page into its icons, before it sets the floor shown"
+at = "before"
+shape = "data"
+thread = "worker"
+args = ["x19:ptr:screen"]
+# e0f3ccfa: f_8113b7a0 (the screen, the page's name), after its call of f_8113b9d0 (the icons, the name), which fills
+# the icons' lists from the maps file: before `mov x0, x19`.
+signature_offset = 0x128
+signature = "f941ca60 aa1403e1 94000000/fc000000 aa1303e0"   # (ldr x0, [x19, #0x390]; mov x1, x20; bl *; mov x0, x19)
+builds.e0f3ccfa = { fn = "f_8113b7a0", offset = 0x134 }
+
+[[site]]
+name = "map.iconUpdate"
+engine = "hos_site_map_icon_update"
+doc = "A map's place icons are about to be updated (x0 its icons object), each frame the map is drawn"
+shape = "data"
+thread = "worker"
+hot = true
+args = ["x0:ptr:icons"]
+# e0f3ccfa: f_80222cf0, the place icons' update (it returns at once with no places).
+signature = "b9437008 7100011f/ffc003ff 5400000b/ff00001f"   # (ldr w8, [x0, #0x370]; cmp w8, *; b.lt *)
+builds.e0f3ccfa = { fn = "f_80222cf0" }
+
+[[site]]
+name = "map.placeListSize"
+engine = "hos_site_map_place_list_size"
+doc = "A map's place list is about to be allocated (mov w1, #0x780: ten entries): the callback sets w1 in its place"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["w1:u32:size"]
+# e0f3ccfa: f_8113efe0, the place list's constructor (x19 the list's header: its capacity, its array).
+signature_offset = 0x18
+signature = "5280f001 52800102 2a1f03e3"   # (mov w1, #0x780; mov w2, #8; mov w3, wzr)
+builds.e0f3ccfa = { fn = "f_8113efe0", offset = 0x18 }
+
+[[site]]
+name = "map.placeListCount"
+engine = "hos_site_map_place_list_count"
+doc = "A map's place list's ten entries are made (x0 the array), its capacity about to be set (mov w8, #0xa): the callback makes the rest and sets w8"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:array", "w8:u32:count"]
+builds.e0f3ccfa = { fn = "f_8113efe0", within = "map.placeListSize", offset = 0x120 }   # (mov w8, #0xa; str x0, [x19, #8]; str w8, [x19])
+
+[[site]]
+name = "map.placeSlotsSize"
+engine = "hos_site_map_place_slots_size"
+doc = "A map's place slots' array is about to be allocated (mov w1, #0x50: ten): the callback sets w1 in its place"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["w1:u32:size"]
+# e0f3ccfa: f_80f9b1d0, the icons' constructor: the slots' array from the heap's allocator (here) or the default heap
+# (map.placeSlotsSizeOther), then its count (map.placeSlotsCount); the slots are made later for that count.
+signature_offset = 0x1ebc
+signature = "52800a01 52800102 f9401908 d63f0100 b4000000/ff00001f 52800148"   # (mov w1, #0x50; mov w2, #8; ldr x8, [x8, #0x30]; blr x8; cbz x0, *; mov w8, #0xa)
+builds.e0f3ccfa = { fn = "f_80f9b1d0", offset = 0x1ebc }
+
+[[site]]
+name = "map.placeSlotsSizeOther"
+engine = "hos_site_map_place_slots_size_other"
+doc = "A map's place slots' array is about to be allocated from the default heap (mov w1, #0x50): the callback sets w1 in its place"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["w1:u32:size"]
+builds.e0f3ccfa = { fn = "f_80f9b1d0", within = "map.placeSlotsSize", offset = 0x1f10 }   # (mov w1, #0x50; bl *)
+
+[[site]]
+name = "map.placeSlotsCount"
+engine = "hos_site_map_place_slots_count"
+doc = "A map's place slots' count is about to be stored (mov w8, #0xa): the callback sets w8 in its place"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["w8:u32:count"]
+builds.e0f3ccfa = { fn = "f_80f9b1d0", within = "map.placeSlotsSize", offset = 0x1ed0 }   # (mov w8, #0xa; str x0, [x20, #0xe8])
+
+[[site]]
+name = "map.slotNamesSize"
+engine = "hos_site_map_slot_names_size"
+doc = "The names of a map's cloned place slots are about to be allocated (mov w1, #0x2d0: nine): the callback sets w1 in its place"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["w1:u32:size"]
+signature_offset = 0x1f60
+signature = "52805a01 52800102 f9401908 d63f0100 b4000000/ff00001f aa0003e8"   # (mov w1, #0x2d0; mov w2, #8; ldr x8, [x8, #0x30]; blr x8; cbz x0, *; mov x8, x0)
+builds.e0f3ccfa = { fn = "f_80f9b1d0", offset = 0x1f60 }
+
+[[site]]
+name = "map.slotNamesSizeOther"
+engine = "hos_site_map_slot_names_size_other"
+doc = "The names of a map's cloned place slots are about to be allocated from the default heap (mov w1, #0x2d0): the callback sets w1"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["w1:u32:size"]
+builds.e0f3ccfa = { fn = "f_80f9b1d0", within = "map.slotNamesSize", offset = 0x2420 }   # (mov w1, #0x2d0; bl *)
+
+[[site]]
+name = "map.slotNamesCount"
+engine = "hos_site_map_slot_names_count"
+doc = "The nine names of a map's cloned place slots are made (x0 the array), their count about to be set (mov w8, #9): the callback makes the rest and sets w8"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:array", "w8:u32:count"]
+builds.e0f3ccfa = { fn = "f_80f9b1d0", within = "map.slotNamesSize", offset = 0x201c }   # (mov w8, #9; strb wzr, [x0, #0x2cb])
+
+[[site]]
+name = "map.chestShown"
+engine = "hos_site_map_chest_shown"
+doc = "A map's chest icon is about to be shown or hidden: the map held (w8) and the compass (w9) just loaded, both not 0 drawing it"
+at = "after"
+shape = "data"
+thread = "worker"
+args = ["x19:ptr:icons", "x23:u64:index", "w8:u32:map", "w9:u32:compass"]
+# e0f3ccfa: f_802276f0, the chests' update, its loop's first test (ldrb w9, [x19, #0x45b]; then cmp, ccmp, b.ne).
+signature_offset = 0x5c
+signature = "f940c35a 91003114 52800039 72b9c19b 39517668 39516e69"   # (ldr x26, [x26, #0x180]; add x20, x8, #0xc; mov w25, #1; movk w27, *; ldrb w8, [x19, #0x45d]; ldrb w9, [x19, #0x45b])
+builds.e0f3ccfa = { fn = "f_802276f0", offset = 0x70 }
+
+[[site]]
+name = "map.chestDone"
+engine = "hos_site_map_chest_done"
+doc = "A map's chest icon's opened byte was just stored (the chest's flag read): the callback may store another before its look is set from it"
+at = "after"
+shape = "data"
+thread = "worker"
+args = ["x19:ptr:icons", "x23:u64:index", "x9:ptr:chest"]
+# e0f3ccfa: f_802276f0, the chests' update: the chest's flag stored in its entry (strb w8, [x9, #0x18]), read back
+# (ldrb w8, [x8, #0x18]) for the icon's opened look (f_802f2d90, 1.0 opened).
+signature_offset = 0x288
+signature = "12000108 2f00e400 eb0902ff 9a9f32e9 8b091549 39006128"   # (and w8, w8, #1; movi d0, #0; cmp x23, x9; csel x9, x23, xzr, lo; add x9, x10, x9, lsl #5; strb w8, [x9, #0x18])
+builds.e0f3ccfa = { fn = "f_802276f0", offset = 0x29c }
+
+[[site]]
+name = "map.bossShown"
+engine = "hos_site_map_boss_shown"
+doc = "A map's boss room icon is about to be shown or hidden: the compass (w9) just loaded"
+at = "after"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:icons", "w9:u32:compass"]
+# e0f3ccfa: f_80228c00, the boss room's update (with floors, drawn only with the compass).
+signature_offset = 0x84
+signature = "39516008 39516c09 7100011f 7a401924"   # (ldrb w8, [x0, #0x458]; ldrb w9, [x0, #0x45b]; cmp w8, #0; ccmp w9, #0, #4, ne)
+builds.e0f3ccfa = { fn = "f_80228c00", offset = 0x88 }
+
+[[site]]
+name = "map.tabletsShown"
+engine = "hos_site_map_tablets_shown"
+doc = "A map's tablet icons are about to be shown or hidden: the compass (w8) just loaded"
+at = "after"
+shape = "data"
+thread = "worker"
+args = ["x22:ptr:icons", "w8:u32:compass"]
+# e0f3ccfa: f_80228970, the tablets' update (with floors, drawn only with the compass: cbz w8 hides them).
+signature_offset = 0x40
+signature = "395162c8 7100051f 54000001/ff00001f 39516ec8"   # (ldrb w8, [x22, #0x458]; cmp w8, #1; b.ne *; ldrb w8, [x22, #0x45b])
+builds.e0f3ccfa = { fn = "f_80228970", offset = 0x4c }
+
+[[site]]
+name = "map.minimapTicks"
+engine = "hos_site_map_minimap_ticks"
+doc = "A map's ticks are about to be drawn or left off: its pause byte (w8) just loaded, 0 (the minimap) leaving them off"
+at = "after"
+shape = "data"
+thread = "worker"
+args = ["x19:ptr:icons", "w8:u32:pause"]
+# e0f3ccfa: f_80229040, the ticks' update (ldrb w8, [x19, #0x45c]; cbz w8 past the ticks).
+signature_offset = 0x68
+signature = "39517268 34000008/ff00001f b941c268 f940e669"   # (ldrb w8, [x19, #0x45c]; cbz w8, *; ldr w8, [x19, #0x1c0]; ldr x9, [x19, #0x1c8])
+builds.e0f3ccfa = { fn = "f_80229040", offset = 0x68 }
+
+[[site]]
+name = "map.placeBadges"
+engine = "hos_site_map_place_badges"
+doc = "A map's place icon's heart badges are about to be set (bl to the animation's frame: x0 the badges' animation, s0 the count of its prize hearts collected, x24 the place's index)"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:animation", "x19:ptr:icons", "x24:u64:index"]
+# e0f3ccfa: f_80222cf0, the place icons' update: after counting the ticks whose ids are the place's HeartPieceHash0/1
+# (entry + 0xb0, + 0xb8) and collected, f_802f2d90([slot + 0x58], count).
+signature_offset = 0xd08
+signature = "eb08031f 9a9f3308 f8687928 f9402d00 94000000/fc000000"   # (cmp x24, x8; csel x8, x24, xzr, lo; ldr x8, [x9, x8, lsl #3]; ldr x0, [x8, #0x58]; bl *)
+builds.e0f3ccfa = { fn = "f_80222cf0", offset = 0xd18 }
+
+[[site]]
+name = "map.totals"
+engine = "hos_site_map_totals"
+doc = "A map counter is about to read whether its total shows (bl to the GameData bool read: x0 the manager, x1 the answer, w2 the bool)"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:manager", "x1:ptr:answer", "w2:u32:hash"]
+# e0f3ccfa: the three reads of the counters' totals bool (its hash's high half 0xb496): f_80b487a0's here,
+# f_833de7c0's (map.totalsOther) and f_833dfd80's (map.totalsThird).
+signature_offset = 0x40
+signature = "72b692c2 f9400108 aa0803e0 94000000/fc000000"   # (movk w2, #0xb496, lsl #16; ldr x8, [x8]; mov x0, x8; bl *)
+builds.e0f3ccfa = { fn = "f_80b487a0", offset = 0x4c }
+
+[[site]]
+name = "map.totalsOther"
+engine = "hos_site_map_totals"
+doc = "A map counter is about to read whether its total shows (x0 the manager, x1 the answer, w2 the bool)"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:manager", "x1:ptr:answer", "w2:u32:hash"]
+signature_offset = 0xe0
+signature = "72b692c2 f9400100 94000000/fc000000 f94022a0"   # (movk w2, #0xb496, lsl #16; ldr x0, [x8]; bl *; ldr x0, [x21, #0x40])
+builds.e0f3ccfa = { fn = "f_833de7c0", offset = 0xe8 }
+
+[[site]]
+name = "map.totalsThird"
+engine = "hos_site_map_totals"
+doc = "A map counter is about to read whether its total shows (x0 the manager, x1 the answer, w2 the bool)"
+at = "replace"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:manager", "x1:ptr:answer", "w2:u32:hash"]
+signature_offset = 0x40
+signature = "72b692c2 f9400100 94000000/fc000000 710002ff"   # (movk w2, #0xb496, lsl #16; ldr x0, [x8]; bl *; cmp w23, #0)
+builds.e0f3ccfa = { fn = "f_833dfd80", offset = 0x48 }
+
+[[site]]
+name = "navi.voiceTick"
+engine = "hos_site_navi_voice_tick"
+doc = "Navi's voice tick is about to run (x0 its owner): a line a mod asked for is played here, on the game's thread"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:owner"]
+# e0f3ccfa: f_8060e670 (a map-notes mod's Navi voice cave: its x0 leads to the voice object, game_core::layout::map's
+# NAVI_PATH). Its first words are an inlined read many functions share: found by those words and its size.
+builds.e0f3ccfa = { fn = "f_8060e670", fingerprint = { words = "39524268 372802e8 f940fa68 b40002a8 b9405109 71008d3f", size = [56, 68] } }   # (ldrb w8, [x19, #0x490]; tbnz w8, #5, *; ldr x8, [x19, #0x1f0]; cbz x8, *; ldr w9, [x8, #0x50]; cmp w9, #0x23)
 
 # The overlays' prompts made clickable (game_core::menus, #2642): each guide's key noted as the game (or a mod) fills it.
 [[site]]
@@ -1004,6 +1276,21 @@ signature = "d63f0100 9100c280 9429de57 91002260 9429de55"
 guards = [{ offset = 0x5c, signature = "9100c280 9429de5c" }]
 builds.e0f3ccfa = { fn = "f_831eaa90", offset = 0x80 }
 
+# A held owned horse whose copy was torn down is released before the scene load waits on it
+# (game_core::fixes::owned_horse).
+[[site]]
+name = "owned.horseWait"
+engine = "hos_site_owned_horse_wait"
+doc = "The scene load checks whether the owned horse manager's horses are made (x0 the manager)"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:manager"]
+# e0f3ccfa: SeqExecuteOwnedHorseWaitCreateHorses's check, f_8102dd80 (also f_8102dc70's): the manager kept in x21,
+# its first handle's slot (+208) loaded with writeback, then its state's test.
+signature_offset = 0x18
+signature = "aa0003f5 f84d0ea8 b4001388 b9400109 72003d3f"
+builds.e0f3ccfa = { fn = "f_8102dd80" }
+
 # The texture data heap's compaction asked for once in a while (game_core::fixes::tex_compact, HOS_TEX_COMPACT_MS).
 [[site]]
 name = "texture.compactAsk"
@@ -1115,15 +1402,40 @@ builds.e0f3ccfa = { fn = "f_80435860", offset = 0x74, to = 0x78 }   # (blr x8: t
 [[site]]
 name = "sound.systemUpdate"
 engine = "hos_site_sound_system"
-doc = "The sound job's phase 0 is about to call the sound system's update, after its module loops; non-zero skips it and the rest of phase 0"
+doc = "The sound job's phase 0 has called the sound system's update, after its module loops; non-zero skips the rest of phase 0"
 at = "jump"
 shape = "data"
 thread = "worker"
 # e0f3ccfa: f_80435860 after its two module loops: bl f_8012f9c0 (the sound system's update), then the engine's own calls
-# and a third module loop. On a frame the gate held, all of it is skipped to the function's end (ldp x20, x19, [sp, #64]).
+# and a third module loop. On a frame the gate held, the update runs (its own site holds its timed part, below), and what
+# follows it is skipped to the function's end (ldp x20, x19, [sp, #64]).
 signature_offset = 0xb0
-signature = "b9000fea f9400160 f9000be8 b8417288 b80173e8 94000000/fc000000"   # (str w10, [sp, #12]; ldr x0, [x11]; str x8, [sp, #16]; ldur w8, [x20, #23]; stur w8, [sp, #23]; bl *)
-builds.e0f3ccfa = { fn = "f_80435860", offset = 0xc4, to = 0x14c }   # (bl f_8012f9c0) # (ldp x20, x19, [sp, #64]: the function's end)
+signature = "b9000fea f9400160 f9000be8 b8417288 b80173e8 97f3e827 90000008/9f00001f"   # (str w10, [sp, #12]; ldr x0, [x11]; str x8, [sp, #16]; ldur w8, [x20, #23]; stur w8, [sp, #23]; bl f_8012f9c0; adrp x8, *)
+builds.e0f3ccfa = { fn = "f_80435860", offset = 0xc8, to = 0x14c }   # (adrp x8, the engine's slot: after bl f_8012f9c0) # (ldp x20, x19, [sp, #64]: the function's end)
+
+[[site]]
+name = "sound.systemHeld"
+engine = "hos_site_sound_system_held"
+doc = "The sound system's update has taken the commands queued for it; non-zero (a frame the sound gate held, the sound system's own update) skips its flush and the engine's calls, with w8 set to keep its call count"
+at = "jump"
+shape = "data"
+thread = "worker"
+args = ["x19:ptr:system", "x21:ptr:engine"]
+# e0f3ccfa: f_8012f9c0, xlink's system update (the sound system's from f_80435860, the effects' from f_83b525b0): its
+# property triggers, then the commands the game queued (bl f_80130600 with w1 0, at +0x1e0), the lock's release, then
+# here: the flush (f_80130600 with w1 1, when a wait for it is set), the engine's vt+16 and vt+24, the count's load and
+# the clear of +0x50. On a frame the gate held, for the sound system alone, they are skipped to the epilogue's first load
+# (ldp x22, x21, [sp, #96]). The callback supplies the count minus one in w8, so the epilogue's add and store keep it.
+signature_offset = 0x204
+signature = "f9404668 f9404269 6b09011f 1a9f07e8 0a140108 7100051f"   # (ldr x8, [x19, #0x88]; ldr x9, [x19, #0x80]; cmp w8, w9; cset w8, ne; and w8, w8, w20; cmp w8, #1)
+guards = [
+    { offset = 0x34, signature = "aa0003f3" },   # (mov x19, x0: the system)
+    { offset = 0x8c, signature = "f9400115" },   # (ldr x21, [x8]: the engine, from the slot its getter names)
+    { offset = 0x288, signature = "b9499a68" },   # (ldr w8, [x19, #0x998])
+    { offset = 0x294, signature = "11000508" },   # (add w8, w8, #1)
+    { offset = 0x2a4, signature = "b9099a68" },   # (str w8, [x19, #0x998])
+]
+builds.e0f3ccfa = { fn = "f_8012f9c0", offset = 0x204, to = 0x290 }   # (ldr x8, [x19, #0x88]: the queue's end again) # (ldp x22, x21, [sp, #96])
 
 [[site]]
 name = "music.update"
@@ -1794,6 +2106,26 @@ signature_offset = 0x9f8
 signature = "385943a8 0a140114 1e2a0823"   # (ldurb w8, [x29, #-0x6c]; and w20, w8, w20; fmul s3, s1, s10)
 builds.e0f3ccfa = { fn = "f_808b5ff0", offset = 0x9f8 }
 
+# The follow camera's centering above 60 fps (issue 3618; game_core::fixes::high_fps).
+[[site]]
+name = "camera.followSpeed"
+engine = "hos_site_camera_follow_speed"
+doc = "The follow camera has measured how far Link moved since its last update (s0), before it divides that by its parameter (s4); s10 the camera's step"
+at = "after"
+shape = "data"
+thread = "worker"
+args = ["s0:f32:distance", "s4:f32:param", "s10:f32:step"]
+# e0f3ccfa: The follow camera's centering above 60 fps (issue 3618; game_core::fixes::high_fps). f_80644c80, the player
+# camera's update, in its state 3 (the block camera.followYaw jumps past): the target of the speed it turns behind Link
+# by (+0x1bc) is made from the horizontal distance between Link's position and the last update's (the shared state's
+# +0x98 and +0xa4) over the parameter +0x1c0, capped at 1. Its eases of that speed and of the yaw (+0x1a4) are scaled by
+# the step (s10), the distance is not: a short frame's move made the target, and the centering, slower above 60 fps.
+# The callback gives a 60 fps frame's move (the distance over the frame's step) while the step is under 1. The function
+# is camera.update's; the guard checks the code the callback relies on around the site: the parameter's load, the square
+# root the site follows, and the divide and the clamp that take s0 after it.
+guards = [{ offset = 0x2788, signature = "bd41c264 1e21c000 1e241800 1e282000 1e20cd0b" }]   # (ldr s4, [x19, #0x1c0]; fsqrt s0, s0; fdiv s0, s0, s4; fcmp s0, s8; fcsel s11, s8, s0, gt)
+builds.e0f3ccfa = { fn = "f_80644c80", within = "camera.update", offset = 0x278c }
+
 # The game's job barriers waiting for their work (game_core::fixes::barrier has the protocol and why; HOS_GAME_BARRIER_WAIT, on
 # by default).
 [[site]]
@@ -2098,6 +2430,23 @@ args = ["x0:ptr:event", "x8:ptr:getValue"]
 signature_offset = 0x260
 signature = "b94166c8 8b081ae0 f9400308 d63f0100 7100041f"   # (ldr w8, [x22, #0x164]; add x0, x23, x8, lsl #6; ldr x8, [x24]; blr x8; cmp w0, #1)
 builds.e0f3ccfa = { fn = "f_805902c0", offset = 0x26c }
+
+# e0f3ccfa: f_8049dd00 sizes each shadow-casting character's shadow map every frame: the side is a float product (a factor of
+# the camera's distance, clamped to 0.01-5.0, times the object's base side at +0x6b0) made an integer, at least 1 (fcvtzs; cmp;
+# csinc), and stored at the shadow object's +0x5e8 (x27), which the render target's size, its viewport and its matrices are
+# made from (found with the write-watch). Before the store the host rounds w8 up to a multiple of 64 (HOS_SHADOW_SIDE=0: off),
+# so the map keeps one size over many frames and the render target pool its image.
+[[site]]
+name = "shadow.characterSide"
+engine = "hos_site_shadow_character_side"
+doc = "A character's shadow map side is about to be stored (w8, at x27 + 0x5e8): rounded up to a multiple of 64 (HOS_SHADOW_SIDE)"
+at = "before"
+shape = "data"
+thread = "worker"
+args = ["w8:u32:side", "x27:ptr:shadow"]
+signature_offset = 0x14d4
+signature = "bd46b361 1e200980 5e21d821 1e210800 1e380008 7100051f 1a9fc508 b905eb68"   # (ldr s1, [x27, #0x6b0]; fmul s0, s12, s0; scvtf s1, s1; fmul s0, s0, s1; fcvtzs w8, s0; cmp w8, #1; csinc w8, w8, wzr, gt; str w8, [x27, #0x5e8])
+builds.e0f3ccfa = { fn = "f_8049dd00", offset = 0x14f0 }
 
 [[site]]
 name = "frame.limiterWait"
@@ -2518,6 +2867,24 @@ args = ["x0:ptr:screen"]
 within = "menu.update"
 builds.e0f3ccfa = { fn = "f_802f1380" }
 
+# The sound stop queue's adder under the queue's own lock (game_core::fixes::sound_queue; #2442, #3455). A module of the
+# sound manager queues sounds to stop (count +0x128, room +0x12c, nodes +0x130, free list +0x138) under its nn::os mutex
+# (+0x30): its update (f_83330fc0) and its other users lock it, the adder f_833316a0 does not. On another thread during
+# the update, the update read a null node (guest 0, its return 0x83331040 on the stack: the crash entering adult Lost
+# Woods). The wrapper (hos_sound_stop_queue_add, game/crates/longshot-game's sysmods.rs) runs the whole adder with the
+# mutex held.
+[[site]]
+name = "sound.stopQueueAdd"
+doc = "The sound stop queue's adder (x0 the module) runs inside the host's wrapper, which holds the module's mutex"
+at = "wrap"
+wrapper = "hos_sound_stop_queue_add"
+shape = "event"
+thread = "worker"
+args = ["x0:ptr:module"]
+signature_offset = 0x14
+signature = "b4000001/ff00001f b9400008/ffc0001f 6b02011f 54000001/ff00001f f9400008 b4000008/ff00001f"   # (cbz x1, *; ldr w8, [*]; cmp w8, w2; b.ne *; ldr x8, [x0]; cbz x8, *)
+builds.e0f3ccfa = { fn = "f_833316a0" }
+
 # ---- the mod API's sites that hand registers to the game side (game/crates/game-core: texts, rays, items, actors), placed
 # again from the C era's table
 
@@ -2659,6 +3026,33 @@ args = ["x0:ptr:actor"]
 signature_offset = 0x24
 signature = "d10f83ff aa0103f4 aa0003f3 94000000/fc000000 b946a668"   # (as actors.update's)
 builds.e0f3ccfa = { fn = "f_82c3d740" }
+
+# The mods' hidden materials (docs/dev/reference/actors.md#hiding-a-part-of-a-model): held at the actor's own update, as
+# the game's own setter shows and hides them.
+[[site]]
+name = "actors.material"
+doc = "A GameActor's frame begins (x0 the actor): the materials of its model the mods hide are hidden, and given back"
+shape = "data"
+thread = "worker"
+rule = "actor_materials"
+value = "actors.materials"
+args = ["x0:ptr:actor"]
+signature_offset = 0x24
+signature = "d10f83ff aa0103f4 aa0003f3 94000000/fc000000 b946a668"   # (as actors.update's)
+builds.e0f3ccfa = { fn = "f_82c3d740" }
+
+# The game's own changes to a material a mod holds hidden (docs/dev/reference/actors.md#hiding-a-part-of-a-model): seen at
+# the unit's own setter (the location actors.materialSetVisible), and kept from showing it while it is held.
+[[site]]
+name = "actors.materialSet"
+doc = "A model unit's material is about to be shown or hidden by its own setter (x0 the unit, w1 the material's index, w2 shown): the game's own change noted, and a material a mod holds kept hidden"
+shape = "data"
+thread = "worker"
+rule = "material_set"
+value = "actors.materials"
+args = ["x0:ptr:unit", "w1:u32:index", "w2:u32:shown"]
+signature = "f9407409 13057c2a 52800028 1200004d"   # (ldr x9, [x0, #0xe8]; asr w10, w1, #5; mov w8, #1; and w13, w2, #1)
+builds.e0f3ccfa = { fn = "f_835b61f0" }
 
 # The mods' animation plays and variables (docs/dev/reference/actors.md#animations): made at the actor's own update, as
 # its behaviour's own animation nodes ask.
@@ -2889,6 +3283,25 @@ guards = [
 ]
 builds.e0f3ccfa = { fn = "f_82b03400", offset = 0xa4 }
 
+# Link's preferred lock-on target (player.preferTarget; docs/dev/reference/actors.md#links-preferred-lock-on-target).
+[[site]]
+name = "player.lockOnPick"
+doc = "The attention system is about to lock Link on to his candidates' first node (x21), the list's mutex still held (x20 his attention component): the mods' preferred target, when it is a candidate"
+at = "before"
+shape = "data"
+thread = "worker"
+rule = "lock_on_pick"
+value = "player.lockOnPick"
+args = ["x20:ptr:component", "x21:ptr:node"]
+# (the list's lock, its count and first node read, the unlock, then the node's record's actor to the lock-on link: the
+# lock and the list alone are a pattern the game repeats, the link at +0xb68 is the attention system's)
+signature_offset = 0xaa0
+signature = "91026280 94000000/fc000000 b9407a88 34000008/ff00001f f9404288 91026280 f9400115 94000000/fc000000 b4000015/ff00001f f94002a8 b4000008/ff00001f f9400501 b4000001/ff00001f 912da260 aa1f03e2"   # (add x0, x20, #0x98; bl (the lock); ldr w8, [x20, #0x78]; cbz w8; ldr x8, [x20, #0x80]; add x0, x20, #0x98; ldr x21, [x8]; bl (the unlock); cbz x21; ldr x8, [x21]; cbz x8; ldr x1, [x8, #8]; cbz x1; add x0, x19, #0xb68; mov x2, xzr)
+guards = [
+    { offset = 0x144, signature = "b9410a88 121f7908 7100091f" },   # (ldr w8, [x20, #0x108]; and w8, w8, #~1; cmp w8, #2: his component locking on)
+]
+builds.e0f3ccfa = { fn = "f_8022ffc0", offset = 0xabc }
+
 # The mods' rewards (docs/dev/reference/items.md, "What a placement gives").
 [[site]]
 name = "rewards.drop"
@@ -2916,6 +3329,24 @@ signature_offset = 0x260
 signature = "39413048 aa1603e0 aa0203e1 390ac268 94000000/fc000000 f94026c8"   # (ldrb w8, [x2, #0x4c]; mov x0, x22; mov x1, x2; strb w8, [x19, #0x2b0]; bl *; ldr x8, [x22, #0x48])
 builds.e0f3ccfa = { fn = "f_82f162f0", offset = 0x274 }
 
+# A game chest makes the item it holds from its own AI once its map is loaded (OneShotActorHolderTryRequestCreateActor
+# WithActorFileName's execute), not from its drop: a reward by the chest's place is the item it makes.
+[[site]]
+name = "rewards.content"
+doc = "An AI's actor holder is about to make an actor by its file name (x19 the AI's node, its owner the actor whose AI it is; x29 the frame, the name's pointer at [x29+0x18]): the mods' rewards by place apply"
+at = "before"
+shape = "data"
+thread = "worker"
+rule = "reward_rules_content"
+value = "rewards.drop"
+args = ["x19:ptr:node", "x29:ptr:frame"]
+signature_offset = 0xac
+signature = "f9401e68 f9400e81 910063a2 aa1f03e3 927ef508 f9400108 f9000fa8 f9400008"   # (ldr x8, [x19, #0x38]; ldr x1, [x20, #0x18]; add x2, x29, #0x18; mov x3, xzr; and x8, x8, #~3; ldr x8, [x8]; str x8, [x29, #0x18]; ldr x8, [x0])
+guards = [
+    { offset = 0x14, signature = "f9400408 aa0003f3 f9400508 f940f908" },   # (ldr x8, [x0, #8]; mov x19, x0; ldr x8, [x8, #8]; ldr x8, [x8, #0x1f0])
+]
+builds.e0f3ccfa = { fn = "f_80d472f0", offset = 0xc8 }   # (ldr x8, [x0]: the name's pointer just stored, before the holder's virtual call)
+
 # The mods' gifts (docs/dev/reference/items.md, "What an event gives").
 [[site]]
 name = "rewards.gift"
@@ -2942,6 +3373,116 @@ args = ["x29:ptr:frame", "w3:u32:count"]
 signature_offset = 0x5f0
 signature = "f9401a69 927ef529 b9400123 7100047f 5400000b/ff00001f f85683a8"   # (ldr x9, [x19, #0x30]; and x9, x9, #~3; ldr w3, [x9]; cmp w3, #1; b.lt *; ldur x8, [x29, #-0x98])
 builds.e0f3ccfa = { fn = "f_828d4a70", offset = 0x5fc }
+
+# The item-get texts of a gift's item (docs/dev/reference/items.md, "An event's get text"): the message's tag reads
+# the item's name from the game's data and makes the labels <name>_GetMessage and <name>_GetCaption of the item texts'
+# message file from it; a gift's item is named there instead, and its own label, missing, gives the game's text back.
+[[site]]
+name = "rewards.giftMessage"
+doc = "An item-get message's label is about to be made from an item's name (x1 the address of the name's text pointer): a gift's item is named instead"
+at = "before"
+shape = "data"
+thread = "worker"
+rule = "reward_rules_text"
+value = "rewards.gift"
+args = ["x1:ptr:name"]
+signature_offset = 0x18
+signature = "d10883ff aa0103f4 f9400021 910443e8 aa0003f3 39086fff"   # (sub sp, sp, #0x220; mov x20, x1; ldr x1, [x1]; add x8, sp, #0x110; mov x19, x0; strb wzr, [sp, #0x21b])
+builds.e0f3ccfa = { fn = "f_80a86480", offset = 0x18 }
+
+[[site]]
+name = "rewards.giftMessageFound"
+doc = "That message's label has been looked up (w0 found; x19 the text out, x20 the name's address): a gift's item with no such label gives the game's"
+at = "before"
+shape = "data"
+thread = "worker"
+rule = "reward_rules_text_found"
+value = "rewards.gift"
+args = ["x19:ptr:out", "x20:ptr:name", "w0:u32:found"]
+signature_offset = 0xac
+signature = "913f8842 910003e0 8b090108 381ff11f f9408be3 94000000/fc000000 90000008/9f00001f 913be508 b9800be9 910063a1 910003e2 aa1303e0 2a1f03e3 f9000fa8 f94003e8 8b090108"   # (add x2, x2, #<the message's label format>; ...; bl format; adrp + add the message file; the lookup's arguments: two other builders of the same shape, for other labels, differ in the format alone)
+guards = [{ offset = 0xec, signature = "381ff11f 94000000/fc000000 12000000 910883ff" }]   # (bl lookup; and w0, w0, #1; add sp, sp, #0x220: the site at the and)
+builds.e0f3ccfa = { fn = "f_80a86480", offset = 0xf4 }
+
+[[site]]
+name = "rewards.giftCaption"
+doc = "An item-get caption's label is about to be made from an item's name (x1 the address of the name's text pointer, w2 bit 0 the second caption): a gift's item is named instead"
+at = "before"
+shape = "data"
+thread = "worker"
+rule = "reward_rules_text"
+value = "rewards.gift"
+args = ["x1:ptr:name"]
+signature_offset = 0x18
+signature = "d108c3ff aa0103f5 f9400021 910483e8 2a0203f4 aa0003f3"   # (sub sp, sp, #0x230; mov x21, x1; ldr x1, [x1]; add x8, sp, #0x120; mov w20, w2; mov x19, x0)
+builds.e0f3ccfa = { fn = "f_80a86670", offset = 0x18 }
+
+[[site]]
+name = "rewards.giftCaptionFound"
+doc = "That caption's label has been looked up (w0 found; x19 the text out, x21 the name's address, w20 the second-caption bit): a gift's item with no such label gives the game's"
+at = "before"
+shape = "data"
+thread = "worker"
+rule = "reward_rules_caption_found"
+value = "rewards.gift"
+args = ["x19:ptr:out", "x21:ptr:name", "w20:u32:second", "w0:u32:found"]
+signature_offset = 0xf4
+signature = "f90007e8 f9400be8 8b090108 381ff11f 94000000/fc000000 12000000 9108c3ff"   # (str x8, [sp, #8]; ...; bl lookup; and w0, w0, #1; add sp, sp, #0x230)
+builds.e0f3ccfa = { fn = "f_80a86670", offset = 0x108 }
+
+# The game's dungeon adds, which a dungeon's item by Longshot's name holds (docs/dev/reference/items.md, "A dungeon's
+# item by Longshot's name"). Each is the function every way of getting a dungeon item ends in (the event actions
+# OneShotDungeonGet*, the pouch's add of the game's own Item_Dungeon_*): x0 the scene's dungeon part, its flags'
+# struct at +0x268 (none outside a dungeon: the function returns at once), w1 the value. A chest rewarded with
+# Item_Dungeon_SmallKey_ForestTemple makes the game's own small key; the gift site gives the Forest Temple's, and in
+# another dungeon these hold the add to that one.
+[[site]]
+name = "rewards.dungeonSmallKey"
+engine = "hos_site_rewards_dungeon_small_key"
+doc = "The game is about to add w1 small keys to the dungeon the player is in (x0 its part of the scene): non-zero holds it"
+can_return = true
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:dungeon", "w1:i32:count"]
+signature_offset = 0
+signature = "f9413408 b4000008/ff00001f d503237f a9bd7bfd f9000bf5 a9024ff4 910003fd 90000015/9f00001f"   # (ldr x8, [x0, #0x268]; cbz x8, *; pacibsp; stp x29, x30, [sp, #-0x30]!; str x21, [sp, #0x10]; stp x20, x19, [sp, #0x20]; mov x29, sp; adrp x21, *)
+builds.e0f3ccfa = { fn = "f_832a3160" }
+
+[[site]]
+name = "rewards.dungeonMap"
+engine = "hos_site_rewards_dungeon_map"
+doc = "The game is about to set the map's flag of the dungeon the player is in to w1 bit 0 (x0 its part of the scene): non-zero holds it"
+can_return = true
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:dungeon", "w1:u32:value"]
+signature_offset = 4
+signature = "b4000008/ff00001f d503237f a9be7bfd f9000bf3 910003fd 90000008/9f00001f 52971f63 2a0103f3"   # (cbz x8, *; pacibsp; stp x29, x30, [sp, #-0x20]!; str x19, [sp, #0x10]; mov x29, sp; adrp x8, *; mov w3, <IsGetMap's hash, low half>; mov w19, w1), after ldr x8, [x0, #0x268]
+builds.e0f3ccfa = { fn = "f_832a2fe0" }
+
+[[site]]
+name = "rewards.dungeonCompass"
+engine = "hos_site_rewards_dungeon_compass"
+doc = "The game is about to set the compass's flag of the dungeon the player is in to w1 bit 0 (x0 its part of the scene): non-zero holds it"
+can_return = true
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:dungeon", "w1:u32:value"]
+signature_offset = 4
+signature = "b4000008/ff00001f d503237f a9be7bfd f9000bf3 910003fd 90000008/9f00001f 5285c7e3 2a0103f3"   # (as the map's, with IsGetCompass's hash)
+builds.e0f3ccfa = { fn = "f_832a3060" }
+
+[[site]]
+name = "rewards.dungeonBossKey"
+engine = "hos_site_rewards_dungeon_boss_key"
+doc = "The game is about to set the Boss Key's flag of the dungeon the player is in to w1 bit 0 (x0 its part of the scene): non-zero holds it"
+can_return = true
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:dungeon", "w1:u32:value"]
+signature_offset = 4
+signature = "b4000008/ff00001f d503237f a9be7bfd f9000bf3 910003fd 90000008/9f00001f 5286c2e3 2a0103f3"   # (as the map's, with IsGetBossKey's hash)
+builds.e0f3ccfa = { fn = "f_832a30e0" }
 
 # The mods' scale rules (docs/dev/reference/actors.md, "Heals and falls"; docs/dev/reference/items.md, "Rupee gains").
 [[site]]
@@ -3049,6 +3590,54 @@ args = ["x0:ptr:pouch", "w1:u32:age", "w2:i32:item", "w3:u32:reason", "w4:u32:fl
 signature_offset = 0x20
 signature = "d14007ff d12c43ff b001d376 2a0403f7"
 builds.e0f3ccfa = { fn = "f_81231c00" }
+
+[[site]]
+name = "items.quickSelectFilter"
+engine = "game_quick_select_filter"
+doc = "Keep a hidden actor out of the wheel's row list, before the game's list predicate is called"
+at = "jump"
+shape = "data"
+thread = "worker"
+args = ["x1:ptr:actorName", "x29:ptr:frame", "w0:u32:result"]
+signature_offset = 0x100
+signature = "b940fbe2 12000284 aa0003e1 aa1303e0 aa1703e3 94000000/fc000000 360002a0"
+builds.e0f3ccfa = { fn = "f_80a8e0d0", offset = 0x114, to = 0x118 }
+
+[[site]]
+name = "items.quickSelectGroupedFilter"
+engine = "game_quick_select_grouped_filter"
+doc = "Keep a hidden actor out of the wheel's grouped row list, using the resolved actor name"
+at = "jump"
+shape = "data"
+thread = "worker"
+args = ["x1:ptr:actorName", "x29:ptr:frame", "w0:u32:result"]
+signature_offset = 0xbd4
+signature = "b940e7e2 910223e1 12000284 aa1303e0 aa1803e3 94000000/fc000000 36000780"
+builds.e0f3ccfa = { fn = "f_80a8e0d0", offset = 0xbe8, to = 0xbec }
+
+[[site]]
+name = "items.quickSelectKeepHiddenAssignment"
+engine = "game_quick_select_keep_hidden_assignment"
+doc = "Keep a hidden current item assigned when Quick Select falls back to focusing the first visible entry"
+at = "jump"
+shape = "data"
+thread = "worker"
+args = ["x29:ptr:frame"]
+signature_offset = 0x284
+signature = "12800002 52800023 52800024 39570101 94000000/fc000000 aa1303e0 2a1f03e1"
+guards = [{ offset = 0x20, signature = "d108c3ff" }, { offset = 0x120, signature = "f90007e8" }]
+builds.e0f3ccfa = { fn = "f_833e8c40", offset = 0x294, to = 0x298 }
+
+[[site]]
+name = "magic.fullHighlight"
+doc = "Allow the native meter's full highlight after its animation frame read"
+at = "before"
+shape = "data"
+thread = "worker"
+args = ["x19:ptr:widget", "x23:u64:ordinary"]
+signature_offset = 0xb4
+signature = "f9403668 f9401100 94000000/fc000000 37000077 710006bf 54002d6a"
+builds.e0f3ccfa = { fn = "f_802efdc0", offset = 0xc0 }
 
 [[site]]
 name = "items.usableVisual"
@@ -3426,6 +4015,45 @@ signature_offset = 0x0
 signature = "b9400008 12197909"   # (ldr w8, [x0]; and w9, w8, #0xffffffbf)
 builds.e0f3ccfa = { fn = "f_8154caa0", offset = 0x0 }
 
+# The D-pad shortcut pictures (game_core::hud::dpad): the draw iterator's next visible subtree.
+[[site]]
+name = "hud.dpadIcon"
+engine = "hos_site_hud_dpad_icon"
+doc = "The native layout draw iterator has loaded pane visibility, before it skips an invisible subtree"
+at = "after"
+shape = "data"
+thread = "worker"
+hot = true
+args = ["x0:ptr:pane", "w8:u32:flags"]
+signature_offset = 0x90
+signature = "f9400260 b9400e61 94000000/fc000000 b940a808 36000008/fff8001f 36080008/fff8001f"
+builds.e0f3ccfa = { fn = "f_81559dc0", offset = 0x9c }
+
+# The lock-on cursor hidden for a mod (game_core::hud::lock_on: longshot/ui's setHudVisibility("lockOn", false)).
+[[site]]
+name = "hud.lockOnHidden"
+doc = "The attention system's update has worked out whether its lock-on cursor is hidden (w28): a mod's hide sets it"
+at = "before"
+shape = "data"
+thread = "worker"
+rule = "or_u32"
+value = "hud.lockOnHidden"
+args = ["w28:u32:out"]
+# e0f3ccfa: f_8022ffc0, the attention system's update (x19 the system: the variable player.attention names). w28 is its
+# own "cursor hidden": 1 unless the object it asks is shown, ANDed with a global's bit. The cursor's effects (the
+# handles from +0xbb8: the four arrows round the target) take alpha 0 while it is set (each `cmp w28, #0;
+# fcsel s0, s1(0), s0(the fade at +0xbf0)`), and their fade otherwise; nothing else reads it. Both ways to it (the
+# object found, or none: `mov w28, wzr`) meet at the signature, and its `cbz` (no global) jumps to this load, after the
+# bit's AND: every way in passes the site.
+signature_offset = 0x2b0
+signature = "f9400328 f9406108 b4000068 39445108 0a481f9c f9400308"   # (ldr x8, [x25]; ldr x8, [x8, #0xc0]; cbz x8, the site (whole, not masked: its third way in); ldrb w8, [x8, #0x114]; and w28, w28, w8, lsr #7; ldr x8, [x24])
+guards = [
+    { offset = 0x298, signature = "39469808 7100011f 39469408 13001d08 7a400900 1a9fd7fc" },   # (ldrb w8, [x0, #0x1a6]; cmp w8, #0; ldrb w8, [x0, #0x1a5]; sxtb w8, w8; ccmp w8, #0, #0, eq; csinc w28, wzr, wzr, le)
+    { offset = 0xae4, signature = "2a1f03fc 17fffdf2" },   # (mov w28, wzr; b: no object. The branch whole, not masked: its target is the signature's first word)
+    { offset = 0xf04, signature = "7100039f 1e201c20" },   # (cmp w28, #0; fcsel s0, s1, s0, ne: the arrows' alpha)
+]
+builds.e0f3ccfa = { fn = "f_8022ffc0", offset = 0x2c4 }
+
 # ---- The named locations: a function or a datum of the game's that the game side's Rust reads by its name
 # (game/crates/game-core/src/locations.rs), each with where it is in each build (docs/dev/reference/hooks.md, "Named
 # locations").
@@ -3439,6 +4067,9 @@ builds.e0f3ccfa = { fn = "f_828d4a70" }
 [[location]]
 name = "items.pouchCount"         # (the pouch manager's count of one content)
 builds.e0f3ccfa = { fn = "f_805b63e0" }
+[[location]]
+name = "items.pouchMax"           # (the most of one content Link can hold: what the pouch's add cuts its count to)
+builds.e0f3ccfa = { fn = "f_805b5cf0" }
 [[location]]
 name = "items.pouch"              # (the pouch's slot: the add's x0)
 builds.e0f3ccfa = { data = 0x84c9e0d0 }
@@ -3457,6 +4088,81 @@ builds.e0f3ccfa = { data = 0x84e98e28 }
 [[location]]
 name = "items.reasonScript"       # (the reason's text the action is given: the script's)
 builds.e0f3ccfa = { data = 0x83f0a6d8 }
+[[location]]
+name = "items.pickUpWindow"       # (the event action that asks the pickup window to show an item, as a chest's event does)
+builds.e0f3ccfa = { fn = "f_810355d0" }
+[[location]]
+name = "items.uiScreen"           # (a screen of the UI's, by its key: the action's own look-up)
+builds.e0f3ccfa = { fn = "f_81035510" }
+[[location]]
+name = "items.shortcutGroups"
+builds.e0f3ccfa = { fn = "f_80a8f690" }
+[[location]]
+name = "items.shortcutEntry"
+builds.e0f3ccfa = { fn = "f_80a8ef20" }
+[[location]]
+name = "items.shortcutName"
+builds.e0f3ccfa = { fn = "f_8002a4c0" }
+[[location]]
+name = "items.shortcutAllowed"
+builds.e0f3ccfa = { fn = "f_805b6af0" }
+[[location]]
+name = "items.shortcutId"
+builds.e0f3ccfa = { fn = "f_833c6860" }
+[[location]]
+name = "items.shortcutCurrent"
+builds.e0f3ccfa = { fn = "f_8019b6e0" }
+[[location]]
+name = "items.shortcutSelect"
+builds.e0f3ccfa = { fn = "f_81231c00" }
+[[location]]
+name = "items.shortcutWheelQuery"
+builds.e0f3ccfa = { fn = "f_8331efa0" }
+[[location]]
+name = "items.shortcutWheelOpen"
+builds.e0f3ccfa = { fn = "f_806a3e20" }
+[[location]]
+name = "items.shortcutWheelRefresh"
+builds.e0f3ccfa = { fn = "f_80a95770" }
+[[location]]
+name = "items.shortcutWheelSort"
+builds.e0f3ccfa = { fn = "f_8330a730" }
+[[location]]
+name = "items.readEquipment"
+builds.e0f3ccfa = { fn = "f_80a9a860" }
+[[location]]
+name = "items.accessoryWorn"
+builds.e0f3ccfa = { fn = "f_802f04a0" }
+[[location]]
+name = "items.equipByName"
+builds.e0f3ccfa = { fn = "f_80a9acd0" }
+[[location]]
+name = "items.clearEquipment"
+builds.e0f3ccfa = { fn = "f_833c6a40" }
+[[location]]
+name = "items.clearLiveEquipment"
+builds.e0f3ccfa = { fn = "f_810cceb0" }
+[[location]]
+name = "items.equipmentChanged"
+builds.e0f3ccfa = { fn = "f_833cc230" }
+[[location]]
+name = "items.setAccessoryWorn"
+builds.e0f3ccfa = { fn = "f_833c7760" }
+[[location]]
+name = "magic.readValue"
+builds.e0f3ccfa = { fn = "f_8019b3b0" }
+[[location]]
+name = "magic.writeValue"
+builds.e0f3ccfa = { fn = "f_809d39e0" }
+[[location]]
+name = "magic.component"
+builds.e0f3ccfa = { fn = "f_80964e50" }
+[[location]]
+name = "magic.componentVtable"
+builds.e0f3ccfa = { data = 0x84b6dfc0 }
+[[location]]
+name = "magic.refill"
+builds.e0f3ccfa = { fn = "f_82ea0f80" }
 # the actors (game_core::actors) and Link (game_core::player)
 [[location]]
 name = "actors.update"            # (GameActor's per-frame method: the site actors.update's function)
@@ -3486,8 +4192,20 @@ builds.e0f3ccfa = { data = 0x84c49ed8 }
 name = "actors.vtable"            # (GameActor's class: Link's actor's too)
 builds.e0f3ccfa = { data = 0x84b45e18 }
 [[location]]
+name = "actors.materialSetVisible" # (a model unit's material visibility setter, its virtual +0x1c8: unit, index, shown)
+builds.e0f3ccfa = { fn = "f_835b61f0" }
+[[location]]
 name = "actors.cctChangePosition" # (the character controller's position method)
 builds.e0f3ccfa = { fn = "f_806d2530" }
+[[location]]
+name = "actors.setPositionDirect" # (the actor's own position set: SeqOneShotSetPlayerPos's, flag 0 directly)
+builds.e0f3ccfa = { fn = "f_80964e70" }
+[[location]]
+name = "actors.handleRelease"     # (an actor handle's slot released: (slot, 1); OwnedHorseMgr's reset's)
+builds.e0f3ccfa = { fn = "f_80b4fa30" }
+[[location]]
+name = "actors.ownedHorseVtable"  # (OwnedHorseMgr's class: owned.horseWait acts on this manager only)
+builds.e0f3ccfa = { data = 0x84bc1b28 }
 [[location]]
 name = "actors.cctChangeRotation"
 builds.e0f3ccfa = { fn = "f_806d8910" }
@@ -3503,6 +4221,9 @@ builds.e0f3ccfa = { fn = "f_806d21c0" }
 [[location]]
 name = "actors.registerDamage"    # (registers an internal hit)
 builds.e0f3ccfa = { fn = "f_804a58d0" }
+[[location]]
+name = "actors.soundPlay"         # (plays an actor's sound event by its key: game_core::sounds; Navi's navi.voicePlay too)
+builds.e0f3ccfa = { fn = "f_8045fbd0" }
 [[location]]
 name = "actors.shootableState"    # (the Shootable query's execute: the site actors.lights's function)
 builds.e0f3ccfa = { fn = "f_82b03400" }
@@ -3642,6 +4363,13 @@ builds.e0f3ccfa = { data = 0x84e42540 }
 [[location]]
 name = "turf.resourceVtable"      # (the turf resource's class: the first word of the area's turf resource)
 builds.e0f3ccfa = { data = 0x84b43228 }
+# The fluid effects system mod's game data.
+[[location]]
+name = "fluidEffects.root"
+builds.e0f3ccfa = { data = 0x84e5e258 }
+[[location]]
+name = "fluidEffects.managerVtable"
+builds.e0f3ccfa = { data = 0x84baa238 }
 # the game's state and flags (game_core::state, game_core::flags)
 [[location]]
 name = "state.eventMgr"           # (the event manager's holder)
@@ -3664,10 +4392,26 @@ builds.e0f3ccfa = { fn = "f_80400980" }
 [[location]]
 name = "flags.addInt"             # (an Int flag's adder, its queue's entries marked 1)
 builds.e0f3ccfa = { fn = "f_80fe42d0" }
+# the HUD's heart gauge (game_core::heart_gauge)
+[[location]]
+name = "hud.find"                 # (the directory's lookup: the directory, a key; the part)
+builds.e0f3ccfa = { fn = "f_80857240" }
+[[location]]
+name = "hud.heartGaugeSync"       # (the heart gauge takes Link's life and heart containers from the flags: ExecuteStartRecoverOrAddHeartGauge's enter)
+builds.e0f3ccfa = { fn = "f_833dc100" }
+[[location]]
+name = "hud.heartGaugeShow"       # (the same enter's second call, on the parts' holder's other member)
+builds.e0f3ccfa = { fn = "f_833de680" }
 # the rewards and the rules (game_core::rewards, game_core::rules)
 [[location]]
 name = "rewards.dropRead"
 builds.e0f3ccfa = { fn = "f_80bf1c00" }
+[[location]]
+name = "rewards.messageLabel"     # (an item-get message's text (out, &name): the site rewards.giftMessage's function)
+builds.e0f3ccfa = { fn = "f_80a86480" }
+[[location]]
+name = "rewards.captionLabel"     # (an item-get caption's text (out, &name, second): rewards.giftCaption's function)
+builds.e0f3ccfa = { fn = "f_80a86670" }
 [[location]]
 name = "rules.lifeApply"          # (the life component's apply of the frame's hits: the site rules.lifeHit's function)
 builds.e0f3ccfa = { fn = "f_804bd8c0" }
@@ -3681,6 +4425,28 @@ builds.e0f3ccfa = { fn = "f_808f8c50" }
 [[location]]
 name = "player.lifeInvincible"    # (adds or takes off a name in a life component's no-reaction invincibility list)
 builds.e0f3ccfa = { fn = "f_808f75e0" }
+# Link's Z-target (game_core::player::target)
+[[location]]
+name = "player.attention"         # (the variable holding the attention system: its +0xb68 the actor link of what Link is locked on to; QueryAttentionSenderGetCheckIsLockedOn's f_80b52560 and QueryAttentionSystemLockOnCursorInfo's f_829d85d0 read it)
+builds.e0f3ccfa = { data = 0x84e44b28 }
+# Link's lock-on blocked (game_core::player::lock_on_link_update)
+[[location]]
+name = "player.attentionClear"    # (empties an attention component's list of candidates under the list's own mutex: what the BT action OneShotSetTimerInvalidAttentionLockOn, f_8295dea0, calls before it sets the component's lock-on invalid timer)
+builds.e0f3ccfa = { fn = "f_82de62e0" }
+[[location]]
+name = "player.attentionClass"    # (the attention component's class, the one f_80992d40 answers for an actor: its vtable)
+builds.e0f3ccfa = { data = 0x84b67608 }
+# Link's preferred lock-on target (game_core::player::site_pick)
+[[location]]
+name = "player.attentionUpdate"   # (the attention system's update, its class's slot 0x10 through f_8022ffa0: it locks Link on to his attention component's first candidate, where player.lockOnPick is)
+builds.e0f3ccfa = { fn = "f_8022ffc0" }
+# What Navi attends to (game_core::player::attention)
+[[location]]
+name = "player.naviOwner"         # (the variable whose object's +0x1f0 parts table holds Navi's part at 34: QueryNaviGetAttentionActorLink's f_82a8c810 passes it to f_80ccf800)
+builds.e0f3ccfa = { data = 0x84eb7648 }
+[[location]]
+name = "player.naviClass"         # (slot 0 of Navi's part's vtable, which f_80ccf800 compares before it answers the part)
+builds.e0f3ccfa = { fn = "f_832b0430" }
 [[location]]
 name = "rules.priceRead"          # (a shop entry's price: the function the sites rules.price* follow the calls of)
 builds.e0f3ccfa = { fn = "f_82ed6f90" }
@@ -3779,6 +4545,11 @@ name = "frame.stepObject"
 doc = "The object the step probe saw last (host/nn_vi.c)"
 type = "uint64_t"
 symbol = "hos_step_probe"
+[[value]]
+name = "hud.lockOnHidden"
+doc = "1 while a mod hides the lock-on cursor, 0 otherwise (host/game_host.c; game_core::hud::lock_on sets it)"
+type = "uint32_t"
+symbol = "hos_hud_lock_on_hidden"
 
 # The tables the data rules read (a rule site's `value` that names one): each a `const void *volatile` the game side
 # publishes whole (game_sites::Tables), with its readers' counter hos_table_readers_<name's identifier>; game-sites'
@@ -3817,6 +4588,9 @@ symbol = "hos_actor_anim_rates_table"
 name = "actors.animRules"
 symbol = "hos_actor_anim_rules_table"
 [[table]]
+name = "actors.materials"
+symbol = "hos_actor_materials_table"
+[[table]]
 name = "actors.holds"
 symbol = "hos_actor_holds_table"
 [[table]]
@@ -3846,6 +4620,9 @@ symbol = "hos_rules_prices_table"
 [[table]]
 name = "rules.bottles"
 symbol = "hos_rules_bottles_table"
+[[table]]
+name = "player.lockOnPick"
+symbol = "hos_player_lock_on_pick_table"
 
 # the save slots mod (game/mods/save-slots: its README says what each is for)
 [[location]]
@@ -3863,6 +4640,9 @@ builds.e0f3ccfa = { data = 0x84c0eba0 }
 [[location]]
 name = "saves.waitNodeVtable"     # (SeqExecuteWaitScreenButtonInputIgnoreDecideAnim's vtable: its request's owner)
 builds.e0f3ccfa = { data = 0x84bcad08 }
+[[location]]
+name = "title.waitNodeVtable"     # (SeqExecuteWaitScreenButtonInput's vtable: the title's button wait)
+builds.e0f3ccfa = { data = 0x84bcabc0 }
 [[location]]
 name = "saves.overlayVtable"      # (UISystemOverlayScreen's vtable: the app menu overlay, its button guides)
 builds.e0f3ccfa = { data = 0x84c0f4a0 }
@@ -3909,7 +4689,7 @@ builds.e0f3ccfa = { fn = "f_80a8afe0" }
 name = "saves.pauseMessages"      # (the pause overlay's message file, {"LayoutMsg/MenuOverlay_00"}: its guides' Guide_Select ...)
 builds.e0f3ccfa = { data = 0x84c08df8 }
 [[location]]
-name = "saves.screenMgrRef"       # (the slot holding the UI's screen manager: [[this]] the manager, its index at +0x48)
+name = "saves.screenMgrRef"       # (the slot holding the UI's screen manager: [[this]] the manager, its index at +0x48; the save slots' and the pickup window's look-up)
 builds.e0f3ccfa = { data = 0x84c9e098 }
 [[location]]
 name = "saves.uiModuleRef"        # (the slot holding the UI module: [[this]] the module, its screen loader at +0xf0)
@@ -3950,3 +4730,46 @@ builds.e0f3ccfa = { fn = "f_80a88f60" }
 [[location]]
 name = "saves.pauseGuide"         # (one pause overlay guide's key icon and label: (screen, guide, key, label))
 builds.e0f3ccfa = { fn = "f_80a8acb0" }
+[[location]]
+name = "saves.managerHolder"      # (the pointer to what holds the save manager, by saves.managerOf)
+builds.e0f3ccfa = { data = 0x84c9e178 }
+[[location]]
+name = "saves.managerOf"          # (the save manager: (holder, 12))
+builds.e0f3ccfa = { fn = "f_80bc7880" }
+[[location]]
+name = "saves.request"            # (an autosave asked of the save manager: (manager, reason, 0))
+builds.e0f3ccfa = { fn = "f_80bc7730" }
+
+[[location]]
+name = "minimap.find"  # Screen manager lookup by name hash
+builds.e0f3ccfa = { fn = "f_80b45cd0" }
+[[location]]
+name = "minimap.class" # UIMapMenuScreen vtable
+builds.e0f3ccfa = { data = 0x84c08300 }
+[[location]]
+name = "navi.voicePlay" # Plays one of Navi's voice lines (game_core::map)
+builds.e0f3ccfa = { fn = "f_8045fbd0" }
+[[location]]
+name = "map.paneRoot" # A layout part's root pane (the part's layout, +0x40) (game_core::map's pictures)
+builds.e0f3ccfa = { fn = "f_8045c040" }
+[[location]]
+name = "map.paneFind" # A pane under a pane by name (pane, name, recursive)
+builds.e0f3ccfa = { fn = "f_8045e300" }
+[[location]]
+name = "map.paneTextures" # A picture pane's textures holder (its +0x20: the textures)
+builds.e0f3ccfa = { fn = "f_8045b700" }
+[[location]]
+name = "map.paneBind" # Binds a texture handle to a picture pane's textures (textures, &handle, texmap, width, height)
+builds.e0f3ccfa = { fn = "f_8150a300" }
+[[location]]
+name = "map.paneScale" # Sets a pane's scale (pane, s0 x, s1 y, s2 z)
+builds.e0f3ccfa = { fn = "f_80b49b20" }
+[[location]]
+name = "map.paneVisible" # Shows or hides a pane (pane, shown)
+builds.e0f3ccfa = { fn = "f_8022aea0" }
+[[location]]
+name = "map.floorRequest" # The pause map asked for its floor shown's picture (screen, 1): the screen's update applies it when loaded
+builds.e0f3ccfa = { fn = "f_80b4a5f0" }
+[[location]]
+name = "map.floorTab" # A floor tab of the pause map chosen or not (tab, chosen, animated)
+builds.e0f3ccfa = { fn = "f_80b49190" }

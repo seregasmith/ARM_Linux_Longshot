@@ -17,7 +17,7 @@ struct Found {
     json: PathBuf,
     /// Its crate's name in Rust, `sysmod_<name>` with `_` for `-`; `None` for declarations alone.
     krate: Option<String>,
-    /// Its `src/hooks.rs` has `ENGINE_CALLBACKS` (engine callbacks on its outcome sites).
+    /// Its `src/hooks.rs` has `ENGINE_CALLBACKS` (callbacks installed at startup).
     engine: bool,
 }
 
@@ -53,6 +53,58 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     std::fs::write(out.join("registry.rs"), render(&found) + &render_reshade(&reshade))
         .expect("registry.rs is written");
+    let branding = root.join("assets/branding");
+    // (the Hero is drawn at 168 px at 1080p; the menu's mark is smaller still)
+    for (name, side) in [("longshot-hero.png", 336), ("longshot-standalone.png", 128)] {
+        ui_mark(&branding.join(name), &out.join(name), side);
+    }
+}
+
+/// Make a smaller rendition at build time, preserving the colours at translucent edges.
+fn ui_mark(src: &Path, dst: &Path, side: u32) {
+    use content::assets::png::{decode_rgba, encode_rgba};
+
+    println!("cargo::rerun-if-changed={}", src.display());
+    let read = std::fs::read(src).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
+    let img = decode_rgba(&read, 1024).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
+    let longest = img.width.max(img.height);
+    if longest <= side {
+        std::fs::write(dst, read).unwrap_or_else(|e| panic!("{}: {e}", dst.display()));
+        return;
+    }
+    let fit = |n: u32| ((n * side + longest / 2) / longest).max(1);
+    let (w, h) = (fit(img.width), fit(img.height));
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    // (box filter: pixel overlap in units of 1/w by 1/h of a source pixel)
+    for y in 0..h {
+        for x in 0..w {
+            let (left, right) = (x * img.width, (x + 1) * img.width);
+            let (top, bottom) = (y * img.height, (y + 1) * img.height);
+            let mut rgb = [0_u64; 3];
+            let mut alpha = 0_u64;
+            for sy in top / h..bottom.div_ceil(h) {
+                let dy = bottom.min((sy + 1) * h) - top.max(sy * h);
+                for sx in left / w..right.div_ceil(w) {
+                    let dx = right.min((sx + 1) * w) - left.max(sx * w);
+                    let i = ((sy * img.width + sx) * 4) as usize;
+                    let a = u64::from(dx * dy) * u64::from(img.rgba[i + 3]);
+                    alpha += a;
+                    for (sum, byte) in rgb.iter_mut().zip(&img.rgba[i..i + 3]) {
+                        *sum += u64::from(*byte) * a;
+                    }
+                }
+            }
+            let area = u64::from(img.width * img.height);
+            rgba.extend(
+                rgb.map(|sum| {
+                    u8::try_from((sum + alpha / 2).checked_div(alpha).unwrap_or(0)).expect("a weighted byte")
+                }),
+            );
+            rgba.push(u8::try_from((alpha + area / 2) / area).expect("a weighted alpha"));
+        }
+    }
+    let png = encode_rgba(w, h, &rgba).expect("the rendition's dimensions match its pixels");
+    std::fs::write(dst, png).unwrap_or_else(|e| panic!("{}: {e}", dst.display()));
 }
 
 /// Every file under `dir` as (path from the pack's root, its path on this PC).
@@ -95,8 +147,12 @@ fn render_reshade(packs: &[ReShade]) -> String {
 fn read(folder: &Path, name: String, at: &str, json: PathBuf) -> Found {
     let cargo = folder.join("Cargo.toml");
     let hooks = folder.join("src/hooks.rs");
+    // (only the files there: cargo runs a build script again each time a file it names is missing, and the walk of
+    // game/mods above (its rerun-if-changed) sees one added)
     for f in [&cargo, &folder.join("mod.toml"), &hooks] {
-        println!("cargo::rerun-if-changed={}", f.display());
+        if f.exists() {
+            println!("cargo::rerun-if-changed={}", f.display());
+        }
     }
     let package = format!("sysmod-{name}");
     let krate = cargo.is_file().then(|| {
@@ -158,7 +214,7 @@ fn render(found: &[Found]) -> String {
         .collect();
     let _ = writeln!(
         o,
-        "/// The built-in mods' engine callbacks on their outcome sites (each crate's `hooks::ENGINE_CALLBACKS`).\n\
+        "/// The built-in mods' engine callbacks (each crate's `hooks::ENGINE_CALLBACKS`).\n\
          pub static NATIVE_ENGINE: [&[(&str, game_sites::SiteFn)]; {}] = [{}];",
         engine.len(),
         engine.join(", ")

@@ -41,6 +41,10 @@ pub fn clang(program: impl AsRef<std::ffi::OsStr>) -> Command {
 pub struct Toolchain {
     /// The game is built for Windows.
     pub windows: bool,
+    /// The game is built for macOS.
+    pub macos: bool,
+    /// The macOS game's architecture (`arm64`/`x86_64`).
+    pub arch: String,
     /// llvm-mingw's folder for a Windows game, if that is the route (else the MSVC target, Windows only).
     pub mingw: Option<PathBuf>,
     /// The C compiler.
@@ -103,6 +107,21 @@ pub fn find(tool: &str, s: &Settings) -> PathBuf {
         }
     }
     which(tool).unwrap_or_else(|| folders[0].join(format!("{tool}{}", exts[0])))
+}
+
+/// Apple's SDK for a macOS build: `LONGSHOT_SYSROOT` (the SDK root) when it is a folder, else `xcrun --show-sdk-path`.
+fn darwin_sdk(s: &Settings) -> Option<PathBuf> {
+    if let Some(p) = &s.sysroot
+        && p.is_dir()
+    {
+        return Some(p.clone());
+    }
+    let out = std::process::Command::new("xcrun").args(["--sdk", "macosx", "--show-sdk-path"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    p.is_dir().then_some(p)
 }
 
 /// `path`, or the player told how to get it.
@@ -178,7 +197,7 @@ fn probe(cc: &Path, flags: &[String]) -> Option<(String, String, Vec<String>)> {
 fn native_name(cpu: &str, tune: &str, feats: &[String]) -> String {
     let mut f = feats.to_vec();
     f.sort();
-    let h = build_core::key::sha1_hex(f.join(" ").as_bytes());
+    let h = build_base::key::sha1_hex(f.join(" ").as_bytes());
     format!("{cpu}_{}_{}", if tune.is_empty() { cpu } else { tune }, &h[..10])
 }
 /// The features of [`V3`] a CPU lacks, by the names a player is told: `has` answers for clang's names (`cpuinfo`
@@ -240,20 +259,22 @@ fn missing_v3_of_cpuinfo() -> Vec<&'static str> {
     missing_v3(true, |f| flags.contains(&f))
 }
 
-/// Whether the CPU this program runs on has every feature of [`V3`] its OS has enabled (cpuid and XCR0, as Rust's
-/// `is_x86_feature_detected!` reads them; LAHF-SAHF, which it cannot ask, is taken as there): `from-source` makes no
-/// x86-64-v3 third-party set for a CPU that could not use it.
+/// Whether the CPU this program runs on has every feature of [`V3`] its OS has enabled ([`this_cpu_level`]):
+/// `from-source` makes no x86-64-v3 third-party set for a CPU that could not use it.
 pub fn this_cpu_has_v3() -> bool {
+    this_cpu_level() == "x86-64-v3"
+}
+
+/// The x86-64 level of the CPU this program runs on, as its OS has enabled it (cpuid and XCR0, as Rust's
+/// `is_x86_feature_detected!` reads them; LAHF-SAHF, which it cannot ask, is taken as there), capped at x86-64-v3:
+/// `x86-64-v3` with every feature of [`V3`], else `x86-64-v2` with every one of its first [`V2_LEN`], else `x86-64`.
+/// A level by name, never `native`: `from-source` compiles the cloth's kernels for it, and the name keys that build.
+pub fn this_cpu_level() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::is_x86_feature_detected as d;
-        d!("cmpxchg16b")
-            && d!("popcnt")
-            && d!("sse3")
-            && d!("sse4.1")
-            && d!("sse4.2")
-            && d!("ssse3")
-            && d!("avx")
+        let v2 = d!("cmpxchg16b") && d!("popcnt") && d!("sse3") && d!("sse4.1") && d!("sse4.2") && d!("ssse3");
+        let v3 = d!("avx")
             && d!("avx2")
             && d!("bmi1")
             && d!("bmi2")
@@ -261,11 +282,18 @@ pub fn this_cpu_has_v3() -> bool {
             && d!("fma")
             && d!("lzcnt")
             && d!("movbe")
-            && d!("xsave")
+            && d!("xsave");
+        if v2 && v3 {
+            "x86-64-v3"
+        } else if v2 {
+            "x86-64-v2"
+        } else {
+            "x86-64"
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        false
+        "x86-64"
     }
 }
 
@@ -281,7 +309,16 @@ impl Toolchain {
             (need(find("clang++", s), s)?, Vec::new())
         };
         let mingw = s.mingw.clone().filter(|_| s.windows);
-        let native_target: Vec<String> = if mingw.is_some() {
+        let native_target: Vec<String> = if s.macos {
+            // (Apple's SDK and a 14.4 deployment target: the game's Mach-O target, separate from this builder's own)
+            let sdk = darwin_sdk(s);
+            let mut v = vec!["-arch".into(), s.arch.clone(), "-mmacosx-version-min=14.4".into()];
+            if let Some(sdk) = sdk {
+                v.push("-isysroot".into());
+                v.push(sdk.display().to_string());
+            }
+            v
+        } else if mingw.is_some() {
             // (-fms-extensions: __try/__except and __declspec, which clang takes on this target too)
             vec!["--target=x86_64-w64-mingw32".into(), "-fms-extensions".into(), "-D_CRT_SECURE_NO_WARNINGS".into()]
         } else if cfg!(windows) {
@@ -294,11 +331,17 @@ impl Toolchain {
             target.push(reproducible_object());
         }
         if !s.windows
+            && !s.macos
             && let Some(root) = &s.sysroot
         {
             target.push(format!("--sysroot={}", root.display()));
         }
-        let native_link = if mingw.is_some() {
+        let native_link = if s.macos {
+            // (ld64.lld when the toolchain has one, else Apple's ld: never ld.lld's ELF driver)
+            let lld = find("ld64.lld", s);
+            let ld = if lld.is_file() { lld } else { need(find("ld", s), s)? };
+            vec![format!("--ld-path={}", ld.display())]
+        } else if mingw.is_some() {
             // (its own lld; the C++ runtime and winpthread linked in, so no DLLs of the toolchain go beside the game.
             // /nodefaultlib: libraries built with Microsoft's compiler (the CPM cache's FFmpeg) ask for its C runtime;
             // the MinGW one stands in, with host/mingw_msvc_shims.c for what it lacks)
@@ -322,6 +365,8 @@ impl Toolchain {
         let nm = which("llvm-nm").or_else(|| which("nm"));
         Ok(Toolchain {
             windows: s.windows,
+            macos: s.macos,
+            arch: s.arch.clone(),
             mingw,
             cc,
             cxx,
@@ -389,11 +434,11 @@ fn place_lld_link(lld: &Path, dir: &Path) -> Result<()> {
     let path = dir.join("lld-link.exe");
     // (a hard link of lld is lld: nothing to hash)
     if path.is_file()
-        && (build_core::fsx::same_file(&path, lld) || crate::key::file_sha1(&path)? == crate::key::file_sha1(lld)?)
+        && (build_base::fsx::same_file(&path, lld) || crate::key::file_sha1(&path)? == crate::key::file_sha1(lld)?)
     {
         return Ok(());
     }
-    build_core::fsx::link_or_copy(lld, &path)?;
+    build_base::fsx::link_or_copy(lld, &path)?;
     Ok(())
 }
 
@@ -415,6 +460,36 @@ struct Cpu {
 }
 
 fn cpu_flags(cc: &Path, target: &[String], s: &Settings, build: Build, log: &dyn Fn(&str)) -> Result<CpuFlags> {
+    // (Apple silicon: -mcpu=native, not the x86-64 levels below, whose AVX2 test an arm64 CPU can never pass)
+    // The CPU clang resolves native to is named in the flags (LONGSHOT_NATIVE_CPU, as x86-64's), so in the object keys:
+    // one Apple silicon generation's objects are never restored on another. Where clang cannot say, apple-m1, the first.
+    if s.macos && s.arch == "arm64" {
+        let _ = build;
+        let mut f = target.to_vec();
+        f.extend(["-mcpu=native".to_string(), "-ffp-contract=off".to_string()]);
+        let cpu = match probe(cc, &f) {
+            Some((c, t, feats)) => {
+                let name = native_name(&c, &t, &feats);
+                log(&format!("the game is built for this Mac's CPU ({name})"));
+                vec![
+                    "-mcpu=native".to_string(),
+                    "-ffp-contract=off".to_string(),
+                    format!("-DLONGSHOT_NATIVE_CPU={name}"),
+                ]
+            }
+            None => {
+                log("clang does not say what -mcpu=native is on this Mac: the game is built for apple-m1");
+                vec!["-mcpu=apple-m1".to_string(), "-ffp-contract=off".to_string()]
+            }
+        };
+        return Ok((cpu.clone(), cpu, None));
+    }
+    if s.macos {
+        // (an x86_64 Mac or Rosetta: the v2 baseline, never v3/native, so the image runs where it is made)
+        let _ = (cc, target, build, log);
+        let cpu = vec!["-march=x86-64-v2".to_string(), "-ffp-contract=off".to_string()];
+        return Ok((cpu.clone(), cpu, None));
+    }
     if cfg!(target_arch = "aarch64") && !s.windows && s.march.is_none() {
         let flags = vec![format!("-march={ARM64_MARCH}"), "-ffp-contract=off".to_string()];
         return Ok((flags.clone(), flags, None));
@@ -693,7 +768,7 @@ mod tests {
     #[test]
     fn native_s_name_is_the_cpu_and_the_features_hash() {
         let n = native_name("znver4", "", &["+b".into(), "+a".into()]);
-        assert_eq!(n, format!("znver4_znver4_{}", &build_core::key::sha1_hex(b"+a +b")[..10]));
+        assert_eq!(n, format!("znver4_znver4_{}", &build_base::key::sha1_hex(b"+a +b")[..10]));
     }
 
     #[test]

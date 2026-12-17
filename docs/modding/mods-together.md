@@ -51,7 +51,7 @@ const name = await displayName("Item_Bomb");   // "Bomb"
   parameters work; an answer of `undefined` arrives as `null`.
 - **Time is the caller's.** The library's time in the call counts against the calling mod's frame budget (spec 7.5),
   and so does the time its answer takes to convert (a getter or a `then` of the library's runs then). The call has the
-  5 ms a callback has, or what is left of the caller's 8 ms of the frame if that is less; once the caller's 8 ms are
+  50 ms a callback has, or what is left of the caller's 50 ms of the frame if that is less; once the caller's 50 ms are
   spent, its calls and their answers wait for its next frame. A call that runs over its time, or out of memory, is a
   fault of the caller's, not the library's (the caller made the call), and the caller's promise rejects (`threw`).
 - **Memory is the sender's.** What waits in the host for another mod (a call's arguments, an answer, an event's data)
@@ -195,7 +195,7 @@ markers.changed.on(() => redraw());
   mod's. A mod's registry exists once that mod adds to it or watches it: adding to another mod's registry before then is
   `ArgumentError` ("no such registry"). Any mod can add to a registry that exists, and to Longshot's own.
 - `changed` is heard at the next serial phase after an entry was added or removed.
-- Limits: a mod makes at most 16 registries of its own; it has at most 256 entries in one registry and 1 MB of entries in
+- Limits: a mod makes at most 64 registries of its own; it has at most 256 entries in one registry and 1 MB of entries in
   all registries together (`LimitError` past each).
 
 ### Longshot's own registries
@@ -208,9 +208,9 @@ your entries' shapes against these.
 | Registry | An entry | What the game does with it |
 |---|---|---|
 | `keybinds` | `{ id, label, key?, pad? }`: a key (a keybind setting's names: `F6`, `K`, `Num1`) or a chord (`"l+rs"`) the mod binds another way than a keybind setting | **Keybinds**: every running mod's keybind settings (and its debug page's key, and a built-in mod's keybind settings) are listed without an entry, with these, then Longshot's own keys (the menu's, and the game's keyboard controls of the Controls page); two that share a key, or a chord (its buttons as a set, in any case), are marked, and the help names the other. A mod's setting is rebound there as on its mod's page; an entry the mod binds itself, a built-in mod's setting (the game's settings menu sets it) and Longshot's own keys are shown only |
-| `commands` | `{ id, label, help?, args? }`, through `command()` below | **Commands**: the command palette (in play too, over the game, by the Controls tab's Command palette key, none by default). Each command with its arguments under it (Left and Right change a toggle, a choice or a number; Enter types a text, printable ASCII up to 63 characters in the menu's field, from the keyboard or the controller); Enter on the command runs it |
+| `commands` | `{ id, label, help?, args? }`, through `command()` below | **Commands**: the command palette (in play too, over the game, by the Command palette keybind of Controls → Bindings, a key or a controller's chord, none by default). Each command with its arguments under it (Left and Right change a toggle, a choice or a number; Enter types a text, printable ASCII up to 63 characters in the menu's field, from the keyboard or the controller); Enter on the command runs it |
 | `hud` | `{ id, label }`: what the HUD page calls the HUD root of that `<Hud id>` | **HUD layout**: each running mod's HUD roots (any it mounts, with or without an entry), which the player moves to another of the nine regions or hides. Their place is kept with the mod and applied as the UI is drawn: the mod's tree is not told and changes nothing |
-| `markers` | `{ x, y?, z, map?, label?, color? }`: a point of the world in metres, on the map `map` (every map when left out), `color` `"#rrggbb"` | **The marker layer**: drawn by the world layer as a ring on the ground, a line up and its label, faded behind the scene and not past 150 m; any minimap or compass mod reads the same list |
+| `markers` | `{ x, y?, z, map?, label?, color? }`: a point of the world in metres, on the map `map` (every map when left out), `color` `"#rrggbb"` | **The marker layer**: drawn by the world layer as a ring on the ground, a line up and its label, faded behind the scene and not past 150 m; an entry with another key or a `label` past 64 UTF-8 bytes is not drawn (a test reads the entries the reader takes with `game.markers`, before the layer's 256 and 150 m); any minimap or compass mod reads the same list |
 
 `items`, `locations` and `actors` are tables mods read and write between themselves; the game draws nothing of them.
 
@@ -246,7 +246,9 @@ profile). Two enabled mods with the same claim are a conflict shown before the g
 of the API that needs a claim (the camera's override, an exclusive input filter) takes it for the mod that makes it, and
 another mod's call is refused with `ClaimError` (`claim`, `holder`) while one holds it or declares it. A mod may take a
 claim it did not declare only while no running mod holds or declares it; it is given back when its handle is released or
-the mod stops, and the Mods tab says what each mod holds or was refused. `claimant(claim)` says which running mod holds a
+the mod stops, and the Mods tab says what each mod holds or was refused. One claim is never taken undeclared:
+`map.game-icons` (`longshot/map`'s `override`, [the map](map.md#the-games-own-icons)), which a mod's manifest must
+name. `claimant(claim)` says which running mod holds a
 claim, or else declares it (or `null`), and `claims()` lists the claims this mod's manifest declares.
 
 ## Game data stays on the PC
@@ -260,16 +262,49 @@ the PC (spec 12.5): its answers and its errors alike are refused (`ModCallError`
 to such a mod, and its registry entries are not listed to one. The raw permissions are the
 [unsafe tier](unsafe.md)'s.
 
-What the rule does not cover, stated plainly: a value can be passed on by a third mod that holds neither (the raw mod
-calls a mod without the network, which then calls one with it), and a mod can signal a bit at a time through what every
-mod can see (whether it holds a claim, whether a registry changed, its timing). The guard against both is review: the
-portal flags a mod with raw-data permissions that exports functions or emits events.
+The same rule holds, for the rest of its run (from its start to its stop), for a running mod that started holding a
+grant given without asking (one of low-risk permissions with no way off the PC, [the permission
+prompt](scripting.md#the-permission-prompt)) or was given one since: the player never agreed that what it reads leaves
+the PC, and taking the grant back does not end it, as the script keeps what it read. One whose grants the player gave
+at a prompt is not held to it.
+
+The rule follows the data: a mod that receives anything from a mod whose data stays on the PC (an export's answer or
+error, an argument of a call to it, an event, a registry's entries listed to it) keeps its own data on the PC in turn,
+for the rest of its run, so it cannot pass the value on later to a mod with the network. And such a mod gains no way
+off the PC while it runs: its `request()` of one settles `false` without asking, and one the player grants on its
+page, or at a prompt asked before, applies from its next start.
+
+What the rule does not cover, stated plainly: a mod can signal a bit at a time through what every mod can see (whether
+it holds a claim, whether a registry changed, its timing). The guard against it is review: the portal flags a mod with
+raw-data permissions that exports functions or emits events.
 
 ## For system mods: inspect() and the switches
 
-`longshot/mods` also has `inspect()`, `logs()`, `restart()`, `setEnabled()` and `reload()`: every mod's state and
-costs, and the switches of other mods. They need `mods.inspect` and `mods.control`, which only Longshot's own
-[system mods](system-mods.md) hold. A mod you write cannot: the game does not start a mod that asks for either.
+Only Longshot's own [system mods](system-mods.md) can request `mods.inspect` and `mods.control`.
+The game refuses to start a player-installed mod that requests either permission.
+
+| Permission | Functions exported by `longshot/mods` |
+|---|---|
+| `mods.inspect` | `inspect()` reads mod states and costs. `logs(id)` reads a mod's recent log lines. Developer mode also enables `inspectPause()`. |
+| `mods.control` | `restart(id)`, `setEnabled(id, on)` and `reload(id)` control other mods. Developer mode also enables `selectPausePage(key)`. |
+
+### Pause menu inspection
+
+The [F8 inspector](pause-menu.md#checking-a-page-in-the-game) uses two developer-mode functions.
+An ordinary mod can [register and test pages](pause-menu.md#feature-index) with `ui.pausemenu` alone.
+
+- `inspectPause()` returns a read-only `{ open, supportsPages, pages }` snapshot. `supportsPages` is
+  true when the open menu has the panes needed for page jumps. A replacement layout can keep
+  stock navigation while leaving this false. Each tab keeps its registered visibility setting
+  even when the layout cannot show it. The `InspectedPausePage` rows
+  include hidden tabs in registration order within each gap. Each row has `key`, `owner`, `id`,
+  `label`, `visible`, `active` and `footer`. During a turn, `active` follows the visible page body
+  and changes when the incoming page replaces it. Stock tabs have a null owner. Each registered footer
+  action has `label`, `button` (a shortcut or null), `visible` and `enabled`. The game supplies Back
+  separately. Reading the snapshot leaves the current selection unchanged.
+- `selectPausePage(key)` requests a jump using a row's opaque `key`. A `true` result means the menu
+  accepted the selection. The animation can still be in progress. A closed menu, unsupported layout, busy transition,
+  hidden page or stale key returns `false`. Read a new snapshot after a mod reload.
 
 ## Testing it
 
@@ -320,8 +355,8 @@ round's; what is left after 8 waits for the next frame. The fake game steps the 
 
 **A call**: the caller's `call()` converts the arguments to JSON text in the caller's runtime and queues them with the
 caller's promise. At the step the callee's export is read from its entry module's namespace (`script::export`),
-the arguments are parsed in the callee's runtime, and the function runs under 5 ms with `caller`
-set, under the caller's budget (`ScriptHost::caller_left_ns`: 5 ms, or what is left of its frame's 8 ms; a call or answer of a caller
+the arguments are parsed in the callee's runtime, and the function runs under 50 ms with `caller`
+set, under the caller's budget (`ScriptHost::caller_left_ns`: 50 ms, or what is left of its frame's 50 ms; a call or answer of a caller
 with none left waits for the next frame's step). A throw is the caller's rejection and nobody's fault; an interrupt or
 running out of memory is a fault of the caller's. The
 answer's conversion runs the library's code too, under what is left of the call's budget (at least 1 ms), charged to the

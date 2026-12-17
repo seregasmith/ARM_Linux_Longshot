@@ -20,6 +20,34 @@ starts the Vulkan renderer with no window and no game, does what a first start d
    pipeline cache and let go.
 4. The pipeline cache written out.
 
+**Workers** (`gpu/vk/prepare_workers.h`, `vk_progcache.cpp` `prepare_cpus`): step 1's translation runs on half the
+CPUs. On Windows with the segment heap (the game's manifest asks for it) it takes one worker more for each 768 MB of
+free physical memory past 4 GB, up to every usable CPU (32 at most). The state list and the stage libraries keep half
+the CPUs, step 3 up to 16 threads, and on Linux step 1 keeps half the CPUs too. Beside the compile, the builder also
+sets `LONGSHOT_PREPARE_MB`, the room its memory gate holds (`shaders.rs` `prepare_need_mb`). The memory free is no
+guide there, because the compilers the gate let in grow into it, so each worker past half must fit in that room past
+9,500 MB as well. The builder holds 768 MB more for each CPU past half on Windows, so the count is the one after the
+build; on Linux under `LONGSHOT_MEM_LIMIT_GB` the room is no more than that limit (on Windows one that does not fit
+in it whole prepares after the build). The first line of step 1 gives the count:
+`vk: preparation: <n> workers for the shader programs (<n> CPUs usable[, <n> MB held by the builder]; ...)`.
+
+When step 3 got to its end and step 4 put the cache in its file, the run leaves `longshot_pipelines.bin.built`, the
+marker that every noted pipeline is in the caches (`gpu/vk/warm_bounded.h` `leaves_marker`; its record says a
+preparation left it), and the game's first start builds none of them again. A start with the marker asks the caches for
+a sample of 48 noted pipelines first (`vk_draw.cpp` `notes_lost_by_driver`, log line `the driver's shader cache has <n>
+of <m> noted pipelines asked`), and builds them all again before the title when more than half of those asked are gone
+(a driver update, a cleared or other cache folder). For a preparation's marker it also builds them again when the
+sample cannot be asked: a driver without `pipelineCreationCacheControl`, fewer than 48 notes, or fewer than 16 of the
+sample asked. The warm then leaves the marker as the start's own. For the sample to find them on Linux, the builder gives
+the preparation the driver cache folders play gets (`build_core::driver_caches`: `~/.cache/longshot/nvidia`,
+`~/.cache/longshot/mesa`, unless the player named others; `shaders.rs` `game_env`); a start from Steam may still use
+Steam's. A run that was stopped, gave up on step 3 after two crashes in it, could not write the cache, left out a
+program the driver did not return from (below: left out of that preparation alone, so play still compiles it), or
+failed to make a pipeline for a passing reason (memory short, the device lost, a compiler busy: `warm_bounded.h`
+`failure_passes`) leaves no marker, and the first start builds the pipelines itself. A pipeline the driver rejects the
+same way every time, or a program it faulted on, does not hold the marker back: play meets it the same way. `RX_VK_PREPARE_LEAVES_MARKER=0` leaves none either (the
+kill switch).
+
 Its progress goes to the builder as `@@stage` and `@@progress` lines (the weighted bar), and its real counts beside them:
 `@@counts programs|predicted|noted <done> <total>` (the shader programs finished, not the bar's work, which counts a
 compute program's driver compiles at their cost; the predicted pipelines built; the noted pipelines built) and `@@phase
@@ -31,7 +59,9 @@ the build says `the shaders were not prepared now (<why>)` and the game prepares
 
 For a profile's game folder, play's fast check (`shaders::would_prepare`) asks for the shaders again when their key
 (the driver, the renderer, the shader and pipeline lists, the level, and the scene-format mode) is not the prepared one's; that reason ("shaders only") runs
-the preparation alone (`BuildOptions::shaders_only`), not a build. A preparation that got to its end leaves its record
+the preparation alone (`BuildOptions::shaders_only`), not a build: for a launcher's play (`--output json`), whose
+progress page shows it. A play started by a person (no launcher) starts the game at once instead, which prepares them
+behind its own loading screen (`longshot-builder/src/play.rs`, `update`). A preparation that got to its end leaves its record
 in the shared cache, `longshot_preparations/<key>.grown` (`shader_receipt.rs`), for every installation that shares it.
 The record holds while the cache holds at least what that preparation left: the same `longshot_prepared.bin`, and a
 program cache and a pipeline cache no shorter than they were. The game grows both in play (each program it translates,
@@ -89,9 +119,13 @@ lock, before the driver is entered. `fflush` hands the line to the operating sys
 through the C runtime on Windows); from then on it is in the system's file cache and reaches the file however the
 process ends (a signal, `TerminateProcess`, an unhandled exception, `_Exit`). There is no `fsync` or
 `FlushFileBuffers`: a power loss is not covered, and would cost a disk write per shader. A reader skips a last line
-with no line end and treats the journal as incomplete. A `.pending` marker is created before each write and removed only
-after a successful flush. A write, flush or marker error ends the run with status 7; a surviving marker or incomplete line
-also prevents the supervisor from attributing the run to a program, even if the process died for another reason.
+with no line end and treats the journal as incomplete.
+
+The builder offers reuse by writing `LSJ1+` to the journal's `.pending` file before launch. The writer opens it once
+and flushes `!BUSY` to it before each line. Only after flushing the line does it write and flush `LSJ1+`. Older
+renderers or a writer started without this record create an empty marker for each line and remove it after the flush.
+The supervisor accepts an absent marker or the exact five bytes `LSJ1+`. Any other marker, an incomplete line or
+exit status 7 (a journal or marker error) prevents it from blaming a program for the failure.
 
 ## The run's arguments and exit statuses
 
@@ -130,7 +164,7 @@ start, so the run puts each marker back one start (`vk_draw.cpp` `prepare_restar
 |---|---|---|
 | 0 | | Done |
 | 3, or 4 | | Given up, as before |
-| 7, incomplete line, or pending marker | | Given up without attributing the run |
+| 7, incomplete line, or a marker other than `LSJ1+` (empty, `!BUSY`, torn) | | Given up without attributing the run |
 | 6 | the entry its `t` line names | That program is the culprit, "timed out" |
 | died, or stopped for 15 minutes of silence | entries of one program | That program is the culprit ("crashed"; "timed out" after silence) |
 | | entries of several programs (several threads were compiling) | Started again with those as suspects; all driver calls are serialized so a subsequent death has only one call open |
@@ -175,7 +209,7 @@ every draw of its program with it.
 
 ## Testing it
 
-- `python -I -B tests/test_prepare_journal.py`: the writer compiled alone and killed inside an entry; what it writes
+- `gpu/vk/tests/prepare/prepare_journal.cpp`: the writer compiled alone and killed inside an entry; what it writes
   is `builder/crates/build-driver/tests/data/prepare_journal.txt`, which the supervisor's tests read back; the game's
   own reader on the lines the supervisor appends.
 - `cargo test -p build-driver supervisor` (in `builder/`): the policy against a stand-in game that dies or hangs in

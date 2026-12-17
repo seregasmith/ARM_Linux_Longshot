@@ -98,20 +98,14 @@ const UNLOGGED: u8 = 0x80;
 /// Check mode's ways out the host has no site for: (the first, how many), said in the start line.
 static ENDS_MISSING: Mutex<(Option<&'static str>, usize)> = Mutex::new((None, 0));
 
-/// A switch by the switches' one rule (`env_on`): unset, "", "0", "false", "off" or "no" (any case) is off.
-pub(crate) fn switch_on(name: &str) -> bool {
-    host_sys::paths::switch(name).is_some_and(|v| value_on(&v))
-}
-
-fn value_on(v: &str) -> bool {
-    let t = v.trim_matches([' ', '\t']);
-    !(t.is_empty() || ["0", "false", "off", "no"].iter().any(|w| t.eq_ignore_ascii_case(w)))
-}
-
 fn read_mode() -> Mode {
+    // (the kernels are x86-64 code: elsewhere, macOS arm64, the cloth stays lifted whatever the switch says)
+    if !cfg!(target_arch = "x86_64") {
+        return Mode::Off;
+    }
     match host_sys::paths::switch("HOS_NATIVE_CLOTH") {
         None => Mode::On,
-        Some(v) if !value_on(&v) => Mode::Off,
+        Some(v) if host_sys::paths::switch_value_off(&v) => Mode::Off,
         Some(v) if v.trim_start().starts_with(['c', 'C']) => Mode::Check,
         Some(_) => Mode::On,
     }
@@ -179,6 +173,8 @@ pub fn callbacks() -> Vec<(&'static str, SiteFn)> {
     if m == Mode::Off {
         return v;
     }
+    // (the CPU level build.rs compiled the kernels for: a build's log says which, #3439)
+    host_sys::log::info(&format!("cloth: the native kernels are compiled for {}", env!("CLOTH_KERNELS_CPU")));
     v.extend_from_slice(ENGINE);
     if m == Mode::Check {
         let mut missing = ENDS_MISSING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

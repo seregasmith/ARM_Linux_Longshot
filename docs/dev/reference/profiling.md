@@ -101,7 +101,9 @@ Read the GPU numbers as shares, not as an unprofiled frame's time, and never tak
   core (`main_vcore_ms`); the rest is time runnable but off the CPU; and its CPU time in the acquire phase
   (`acquire_cpu_ms`: the game side's frame, every mod's frame and the services' steps, `host/nn_vi.c`). Both count the
   thread's cycles on Windows, so a single frame's value holds (before, `main_cpu_ms` stepped by the scheduler's 15.6 ms
-  tick and only a run's mean meant anything);
+  tick and only a run's mean meant anything). Where the system keeps no count of a thread's cycles (the log says
+  `clock: no count of a thread's cycles here`), `main_cpu_ms` is back to the 15.6 ms tick and `acquire_cpu_ms` reads the
+  monotonic clock;
 - `at_ns` (the present on the host's clock) and `ab_side` ([an A/B within one run](../developing.md#an-ab-within-one-run)).
 
 Texture step columns `create_ms`, `reuse_ms`, `astc_stage_ms`, `astc_record_ms`, `astc_view_ms`, and `astc_flush_ms` are CPU wall-time deltas in milliseconds since the preceding present; `astc_flushes` and `create_n` are count deltas. View and flush time are excluded from record time. Pool columns `pool_reused` (exact images), `pool_resized` (new images on pooled memory), `pool_new` (new allocations for pool-eligible images), `pool_put`, `pool_idle`, and `pool_destroyed` are count deltas. `pool_holds` and `dead_waiting` are image-count snapshots, and `compact_pass` is a 0/1 snapshot.
@@ -118,8 +120,8 @@ Texture step columns `create_ms`, `reuse_ms`, `astc_stage_ms`, `astc_record_ms`,
   a frame. A low value does not prove the GPU is idle; read it with GPU timestamps, present intervals and CPU profiles.
 - The pass-timing block's `by kind` lines group spans by their label's first word. Where task and mesh programs run as
   compute shaders (`vk: mesh shaders:` says the compute path), the work before each fallback draw is kind `fallback`
-  (`fallback prog <key>` among the labels), and an indirect mesh draw's argument conversion is kind `meshconv`: neither
-  is counted in `dispatch` or `barrier`.
+  (`fallback prog <key>` among the labels; a batch's, `RX_VK_FALLBACK_OVERLAP`, is one span, `fallback batch`), and an
+  indirect mesh draw's argument conversion is kind `meshconv`: neither is counted in `dispatch` or `barrier`.
   With `RX_VK_PASS_TIMING=2`, each 600-present report selects its two most expensive fallback programs for the
   next window. Their `fallback-stage` lines break the parent time into buffer preparation (including the wait
   for the previous draw), the optional task dispatch, and the mesh dispatch. Each dispatch includes its following
@@ -172,7 +174,7 @@ Switches that name a file (`HOS_SAMPLE_FILE`, `HOS_SAMPLE_ALL`, `HOS_SLOW_FRAMES
 | `HOS_SAMPLE=<thread>` + `HOS_SAMPLE_FILE=<file>` | One thread's stacks every millisecond (needs `HOS_PROFILE_EVERY`) |
 | `HOS_SAMPLE_ALL=<file>` (+ `HOS_SAMPLE_PACKED=1`) | Every game and renderer thread every 2 ms while `<file>.go` exists |
 | `HOS_SLOW_FRAMES=<path>` (+ `HOS_SLOW_FRAME_MS`, `HOS_SLOW_FRAMES_EVERY_MS`, `HOS_SLOW_FRAMES_MAX`) | All threads sampled every 4 ms into a ring; a frame 50 ms or more after the one before writes its samples and the 250 ms before to `<path>-<n>.txt` (40 files a run at most). Not with `HOS_PROFILE=1` or `HOS_SAMPLE_ALL` ([`host/slow_frames.c`](../../../host/slow_frames.c)) |
-| `HOS_CHAIN=<file>` | While `<file>.go` exists, every guest wait that blocks, every signal that can end one, every sleep and present; written when `<file>.go` goes away or its 64 MB buffer fills ([`host/hos_chain.c`](../../../host/hos_chain.c)) |
+| `HOS_CHAIN=<file>` (+ `HOS_CHAIN_RECORDS=<n>`) | While `<file>.go` exists, every guest wait that blocks, every signal that can end one, every sleep and present; written when `<file>.go` goes away or its buffer fills: 2,097,152 records (64 MB, about 6 s of Hyrule Field), or `HOS_CHAIN_RECORDS` from 1,048,576 to 33,554,432 (32 bytes each, in memory while it records and freed once the file is written; the log names the size used; 16,777,216 is enough for 20 s of Hyrule Field). One recording a run: `<file>.go` made again after the write records nothing. `scripts/perf.py chain` holds every record in memory, about 240 bytes each: some 4 GB for 16,777,216 records ([`host/hos_chain.c`](../../../host/hos_chain.c)) |
 | `HOS_HLE_STATS=1` | Calls of each HLE function and host call, about every 5 s (`hle:` lines). Take performance numbers from a run without it |
 | `HOS_PROFILE_EVERY=<s>`, `HOS_THREAD_TIMES=<s>` | Busiest threads; threads over 5 % of a core |
 | `HOS_FPS_LOG=1`, `HOS_PRESENT_TRACE=<csv>` | Frame limiter and game clock speed (1.000 is real time); one CSV line per present with host-clock (CPU, not scanout) times |
@@ -208,7 +210,7 @@ On Linux, Tracy's sampler runs at 10 kHz; `TRACY_SAMPLING_HZ=<n>` sets the rate,
 On Windows, `longshot_vk.dll` links against the executable's import library (`longshot_tracy.lib` in the work folder's
 `build/`), and the renderer's zones reach the capture through it. Tracy's client asks for its system libraries by
 `#pragma comment(lib, ...)` lines under `_MSC_VER`, which llvm-mingw's clang doesn't define, so the game's link adds
-`ws2_32` and `secur32` itself ([`tests/test_tracy_win_libs.py`](../../../tests/test_tracy_win_libs.py) checks every
+`ws2_32` and `secur32` itself ([`tests/repo/tests/tracy_win_libs.rs`](../../../tests/repo/tests/tracy_win_libs.rs) checks every
 library those lines ask for is linked). Sampling and context switches on Windows go through Event Tracing for Windows,
 which Tracy's manual says needs an administrator: untried; run as a user with `TRACY_NO_SAMPLING=1`.
 

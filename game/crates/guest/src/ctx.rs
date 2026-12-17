@@ -179,12 +179,6 @@ impl<'a> GuestCtx<'a> {
         f32::from_bits(self.vs()[n][0] as u32)
     }
 
-    /// The double in the low 64 bits of vector register `n` (`d<n>`).
-    #[must_use]
-    pub fn vreg_f64(&self, n: usize) -> f64 {
-        f64::from_bits(self.vs()[n][0])
-    }
-
     /// Vector register `n` whole: its low and high 64 bits.
     #[must_use]
     pub fn vreg(&self, n: usize) -> [u64; 2] {
@@ -218,11 +212,6 @@ impl<'a> GuestCtx<'a> {
     /// Sets `s<n>`: the float's bits in the low 32 bits, the rest of the register zeroed, as an A64 scalar write.
     pub fn set_vreg_f32(&mut self, n: usize, v: f32) {
         self.vs_mut()[n] = [u64::from(v.to_bits()), 0];
-    }
-
-    /// Sets `d<n>`, the rest of the register zeroed.
-    pub fn set_vreg_f64(&mut self, n: usize, v: f64) {
-        self.vs_mut()[n] = [v.to_bits(), 0];
     }
 
     /// Sets the low 64 bits of vector register `n`, the rest zeroed.
@@ -297,6 +286,21 @@ pub fn call_own_thread_with(f: GameFn, opts: CallOpts, args: &[u64]) -> Result<h
     // this thread while this host code does, no other thread writes another's registers, and this function is not
     // called from inside a hook (whose GuestCtx would borrow the same context): its contract above.
     unsafe { host_sys::call::game_call_more(own, f.0, opts.sp, args, opts.x8, opts.lr) }.ok_or(CallError::Refused(f.0))
+}
+
+/// [`call_own_thread`] with every argument register given, running on the stack at `sp` (0: the thread's own): x0
+/// and v0 to v3 after the call.
+pub fn call_own_thread_regs(
+    f: GameFn,
+    sp: u64,
+    regs: &host_sys::call::Registers,
+) -> Result<host_sys::call::Returned, CallError> {
+    let own = host_sys::call::current_ctx();
+    if own.is_null() {
+        return Err(CallError::NotGuestThread(f.0));
+    }
+    // SAFETY: as in call_own_thread_with.
+    unsafe { host_sys::call::game_call_regs(own, f.0, sp, regs) }.ok_or(CallError::Refused(f.0))
 }
 
 /// The calling guest thread's own stack pointer, `None` on a thread that is no guest thread: for code outside a hook

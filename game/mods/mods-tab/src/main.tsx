@@ -5,46 +5,41 @@
 // not change keeping its objects, so a mod's line (ModLine, memo's) is drawn again only when its own row changed.
 // Its texts are the old drawing's (gpu/vk/settings/ draw_mods) and the loader's (src/view.ts).
 //
-// Pages: the list (Restart now, Keybinds, the player's mods, then Longshot's own in a Built-in section
+// Pages: the list (Restart now, the player's mods, then Longshot's own in a Built-in section
 // shut by default, each a link to its page with its state as its value; the player's mods are put in order there, each
 // dragged by its handle or grabbed with Ctrl+Space or Y (the kit's ReorderList); the cheats of no mod's; Across mods:
 // Commands, HUD layout; in a safe start, "Started without mods (safe start)" last, nothing to press); a mod's page (its
 // switch, its code's warning and Accept, Permissions, its settings as inputs, its cheats, About, Start again);
-// Permissions; Keybinds (a mod's keybind setting
-// rebound in place); Commands (a command with arguments opens its page of them, then Run); HUD layout; and the permission
+// Permissions; Commands (a command with arguments opens its page of them, then Run); HUD layout; and the permission
 // prompt over all of them while one waits. Each page but the list has a Back button (focusKey "@back"; the focus starts at the first row);
 // Back up a page focuses the line that opened it. Read-only (a Safe start): the tab says why and changes nothing.
 // The menu's search leads here: the menu's event `goto` ({ page, focus }) shows that page with that control focused.
 // TSX, compiled by the game as it loads it.
 
-import { Box, ModPage, Text, memo, mount, styles, useFrame, useHost, useRef, useState } from "longshot/ui";
+import { Box, ModPage, Text, memo, mount, notify, styles, useFrame, useHost, useRef, useState } from "longshot/ui";
 import type { UiNode } from "longshot/ui";
-import { BuiltinTheme, Button, Checkbox, Choice, Column, Fact, Field, Keybind, Link, Note, Pages, ReorderList, Row, Section,
+import { BindingRow, BuiltinTheme, Button, Checkbox, Choice, Column, Fact, Field, Link, Note, Pages, ReorderList, Row, Section,
  Slider, SubPage, TextInput } from "longshot/ui/kit";
 import * as host from "longshot/mods-host";
 import type { ModsHostArg, ModsHostMod, ModsHostPermission, ModsHostSetting, ModsHostTab } from "longshot/mods-host";
+import dev from "longshot/dev";
+import game, { update } from "longshot/game";
 import log from "longshot/log";
 import { event } from "longshot/mods";
 import { lang as langNow, t } from "longshot/i18n";
-import { LIST, about, join, listStatus, modHelp, modName, nameOf, placeLabel, restartLine, riskMark, rowIdOf,
-  safeLine, statusText, up } from "./view.ts";
+import { LIST, about, failedLine, hostWords, join, listStatus, modHelp, modName, nameOf, placeLabel,
+  restartLine, riskMark, rowIdOf, safeLine, settingHelp, settingOfFocus, statusText, up } from "./view.ts";
 import type { Page } from "./view.ts";
 
 /** The slot of the menu's tree the tab is drawn in (its Mods tab's body), and its owner. */
 const SLOT = { mod: "system/menu", name: "mods" } as const;
 /** An Off asked once (the mod is needed by running mods) turns it off when asked again within this. */
 const OFF_ASKED_MS = 5000;
-/** The most options a Choice takes (the UI channel's cap). */
-const CHOICES = 64;
 /** The frames a control the menu's search led to keeps asking for the focus, once its page is shown. */
 const ASKS = 30;
 
 const look = styles({
   grow: { flexGrow: 1 },
-  /** A keybind row's label beside its two key boxes: its whole text first (up to half the row), the boxes the rest. */
-  keyLabel: { flexGrow: 1, flexShrink: 0, maxSize: { width: "50%" } },
-  /** A keybind row's key box: gives way to its label. */
-  keyBox: { flexShrink: 1, minSize: { width: 0 } },
   muted: { color: "$muted" },
   danger: { color: "$danger" },
   attention: { color: "$warn" },
@@ -88,6 +83,8 @@ interface State {
   readonly offAsked: { readonly id: string; readonly at: number } | null;
   /** The focus key of the control the menu's search led to, while it asks for the focus. */
   readonly target?: string;
+  /** The part of each page's long list shown (the game's, modsHost.settings), by the page's key: 0 when not there. */
+  readonly parts?: Readonly<Record<string, number>>;
 }
 
 const START: State = { page: LIST, offAsked: null };
@@ -111,7 +108,8 @@ const focusOf = (cx: Cx, key: string, help?: string) =>
 
 /** The tab's state and its setter as last drawn: what a memo'd line's handlers read when pressed (not its props, so that
  *  a line is drawn again only when its own row changed). */
-const cur: { st: State; set: (next: State) => void } = { st: START, set: () => undefined };
+const cur: { st: State; set: (next: State) => void; tab: ModsHostTab | null } =
+  { st: START, set: () => undefined, tab: null };
 
 function open(_cx: Cx | null, page: Page) {
   cur.set({ ...cur.st, page, target: undefined });
@@ -221,7 +219,7 @@ const moveHelp = () => join(t("Its place in the load order: a mod lower in the l
   t("Drag its handle to move it, or press Ctrl+Space (Y on a controller), then Up and Down; Enter drops it and Esc "
   + "puts it back. The new order applies at the next start."));
 
-/** The list: Keybinds, the mods, the loose cheats, the other lines across mods and the safe start. */
+/** The list: the mods, the loose cheats, the other lines across mods and the safe start. */
 function List({ cx }: { cx: Cx }) {
   const { tab } = cx;
   const restart = tab.changed !== 0 ? restartLine(tab) : null;
@@ -229,7 +227,6 @@ function List({ cx }: { cx: Cx }) {
   const loose = [...new Set(tab.cheats.map((c) => c.folder))].filter((f) => !folders.has(f));
   const safe = safeLine(tab.safeStart);
   const across = tab.commands.length > 0 || tab.hud.length > 0;
-  const clashes = tab.keybinds.filter((k) => k.clashes.length > 0).length;
   const mine = tab.mods.filter((r) => !r.system), builtIn = tab.mods.filter((r) => r.system);
   const movable = cx.writable && mine.length > 1;
   const line = (r: ModsHostMod) => (
@@ -250,8 +247,6 @@ function List({ cx }: { cx: Cx }) {
       {tab.reload.later ? <Text style={look.muted}>{t("Parts of this change may need a restart to show")}</Text> : null}
       {restart ? <ActionLine cx={cx} focus="@restart" name={t("Restart now")} value={restart.value} help={restart.help}
         onPress={() => settle("restart", host.restartToApply())} /> : null}
-      {tab.keybinds.length ? <OpenLine cx={cx} focus="@keybinds" name={t("Keybinds")} page={{ kind: "keybinds" }}
-        value={clashes > 0 ? t("{n} share a key", { n: clashes }) : t("{n} keys", { n: tab.keybinds.length })} /> : null}
       {/* (the player's own mods, then Longshot's own in a section shut until the player opens it) */}
       {mine.length ? (
         <ReorderList items={mine} keyOf={(r) => r.id} render={line} onReorder={move} disabled={!movable}
@@ -307,11 +302,36 @@ function Head({ cx, title, children }: { cx: Cx; title: string; children?: UiNod
   );
 }
 
+/** Previous page and Next page under a long list's part, when it has more than one: `go` shows another. */
+function PartNav({ part, parts, go }: { part: number; parts: number; go: (to: number) => void }) {
+  return parts > 1 ? (
+    <Row align="center" style={look.line}>
+      <Button focusKey="@part-previous" disabled={part === 0} onPress={() => go(part - 1)}>
+        <Text>{t("Previous page")}</Text>
+      </Button>
+      <Text style={[look.grow, look.muted]}>{t("Page {n} of {all}", { n: part + 1, all: parts })}</Text>
+      <Button focusKey="@part-next" disabled={part === parts - 1} onPress={() => go(part + 1)}>
+        <Text>{t("Next page")}</Text>
+      </Button>
+    </Row>
+  ) : null;
+}
+
+/** The part of this page's long list shown from now: kept by the page's key. */
+const goPart = (key: string) => (to: number) =>
+  cur.set({ ...cur.st, parts: { ...cur.st.parts, [key]: to }, target: undefined });
+
 /** A mod's setting as its input: a toggle, a choice, a slider, a number or a text (a color's too), a keybind. */
-function SettingInput({ cx, modId, s }: { cx: Cx; modId: string; s: ModsHostSetting }) {
+function SettingInput({ cx, modId, s: row }: { cx: Cx; modId: string; s: ModsHostSetting }) {
+  // (the game's own rows in the menu's language: a mod's own come in it already)
+  const s = hostWords(row);
   const set = (value: unknown) => edit("setting", { id: modId, key: s.id, value });
+  // (a choice's labels read for its row alone, while it is shown: the tab holds none of them)
+  const options = useHost(() => s.type === "choice" ? host.options(modId, s.id) : [],
+    [host.stateChanged, host.profileChanged], [modId, s.id, s.type]) ?? [];
   // (Delete on it: its default)
-  const props = { label: s.label, ...focusOf(cx, `@setting:${s.id}`, join(s.help ?? "")),
+  // (its help, then the line of help of the option shown, then why it is locked, as the Insert menu's help card says them)
+  const props = { label: s.label, ...focusOf(cx, `@setting:${s.id}`, settingHelp(s.help ?? "", s.hint, s.locked)),
     disabled: !s.editable || !cx.writable,
     onReset: () => set(null) };
   switch (s.type) {
@@ -320,7 +340,7 @@ function SettingInput({ cx, modId, s }: { cx: Cx; modId: string; s: ModsHostSett
     case "choice":
       return (
         <Field label={s.label}>
-          <Choice {...props} options={s.options.slice(0, CHOICES)} value={typeof s.value === "number" ? s.value : 0}
+          <Choice {...props} options={options} value={typeof s.value === "number" ? s.value : 0}
             onChange={set} />
         </Field>
       );
@@ -348,14 +368,11 @@ function SettingInput({ cx, modId, s }: { cx: Cx; modId: string; s: ModsHostSett
       );
     case "keybind": {
       const v = s.value as { key?: string | null; pad?: string | null } | null;
-      // (its key, and its gamepad button: a pad Keybind takes the next button pressed)
+      // (its key, and its controller's button or chord: the Bindings page's line, the same value)
       return (
-        <Row style={look.line}>
-          <Text style={look.keyLabel}>{s.label}</Text>
-          <Keybind {...props} style={look.keyBox} value={v?.key ?? ""} onChange={(key) => set({ key: key === "" ? null : key, pad: v?.pad ?? null })} />
-          <Keybind label={s.label} focusKey={`@setting:${s.id}:pad`} style={look.keyBox} pad disabled={props.disabled} value={v?.pad ?? ""}
-            onChange={(pad) => set({ key: v?.key ?? null, pad: pad === "" ? null : pad })} />
-        </Row>
+        <BindingRow {...props} focusKey={props.focusKey ?? `@setting:${s.id}`} keyValue={v?.key ?? ""}
+          padValue={v?.pad ?? ""} onKey={(key) => set({ key: key === "" ? null : key, pad: v?.pad ?? null })}
+          onPad={(pad) => set({ key: v?.key ?? null, pad: pad === "" ? null : pad })} />
       );
     }
     default:
@@ -369,7 +386,20 @@ function ModView({ cx, r }: { cx: Cx; r: ModsHostMod }) {
   const help = modHelp(cx.tab.listBad, r, offAsked, true);
   const granted = p ? p.permissions.filter((q) => q.granted).length : 0;
   const optional = p ? p.permissions.filter((q) => q.optional).length : 0;
-  const settings = p ? [...p.settings, ...(p.debugKey ? [p.debugKey] : [])] : [];
+  // (its settings a part at a time, read of the game for the part shown: the tab holds none of them; the part of the
+  //  setting a search led to while it asks for the focus)
+  const key = keyOf(cx.st.page);
+  const wanted = cx.st.parts?.[key] ?? 0;
+  const asked = settingOfFocus(cx.st.target) ?? "";
+  const read = useHost(() => host.settings(r.id, wanted, asked), [host.stateChanged, host.profileChanged],
+    [r.id, wanted, asked]);
+  // (the part read before kept while the same part is read again (the search's ask over): its rows not gone for a frame,
+  //  which would take the focus off the control the search led to)
+  const last = useRef<{ id: string; part: number; got: NonNullable<typeof read> } | null>(null);
+  if (read !== undefined)
+    last.current = { id: r.id, part: wanted, got: read };
+  const got = read ?? (last.current?.id === r.id && last.current.part === wanted ? last.current.got : undefined);
+  const settings = got?.settings ?? [];
   // (a search led to the switch of a mod whose switch cannot be pressed: the focus on the next thing that can)
   if (cx.st.target === "@switch" && ((r.required && r.enabled) || !cx.writable)) {
     const first = settings.find((s) => s.editable && cx.writable);
@@ -399,17 +429,18 @@ function ModView({ cx, r }: { cx: Cx; r: ModsHostMod }) {
             onPress={() => open(cx, { kind: "permissions", id: r.id })} />
         ) : null}
       </Head>
-      {settings.length ? (
+      {p && p.settingCount ? (
         <Section title={t("Settings")} reveal={cx.st.target?.startsWith("@setting:") === true}>
           {settings.map((s) => <SettingInput key={s.id} cx={cx} modId={r.id} s={s} />)}
+          <PartNav part={got?.part ?? 0} parts={got?.parts ?? 1} go={goPart(key)} />
         </Section>
       ) : null}
       {p && p.permissions.some((q) => q.name === "ui.settings" && q.granted) ? (
         // (the page the mod draws itself, if it mounted one: its own nodes and events)
         <Section title={t("Its page")}><ModPage of={p.id} /></Section>
       ) : null}
-      {p && p.live && p.permissions.some((q) => q.name === "ui.settings" && q.granted) ? (
-        // (its debug page, if it mounted one: the menu closes and the page opens in play, as its key opens it)
+      {p && p.debugPage ? (
+        // (its debug page, while it has one mounted: the menu closes and the page opens in play, as its key opens it)
         <Button {...focusOf(cx, "@debug-page", t("Enter closes the menu and opens {name}'s debug page in play, if it has "
           + "one. Its key (above) opens and closes it too; Esc closes it.", { name: modName(r) }))}
           onPress={() => edit("debug", { id: p.id })}>
@@ -479,37 +510,6 @@ function PermissionsPage({ cx, r }: { cx: Cx; r: ModsHostMod }) {
           {needed.length ? <Section title={t("Needs")} collapsible={false}>{needed.map(one)}</Section> : null}
           {asked.length ? <Section title={t("May ask for")} collapsible={false}>{asked.map(one)}</Section> : null}
         </BuiltinTheme>
-      </Head>
-    </Column>
-  );
-}
-
-function KeybindsPage({ cx }: { cx: Cx }) {
-  const { tab } = cx;
-  return (
-    <Column>
-      <Head cx={cx} title={t("Keybinds")}>
-        {tab.keybinds.map((k, i) => {
-          const label = `${nameOf(tab, k.modId)}: ${k.label}`;
-          const color = k.clashes.length ? look.danger : look.muted;
-          if (k.setting) {
-            // (a mod's keybind setting: rebound here, its key and its gamepad button)
-            return (
-              <Row key={`${k.modId}:${k.action}`} style={look.line}>
-                <Text style={k.clashes.length ? [look.keyLabel, look.danger] : look.keyLabel}>{label}</Text>
-                <Keybind label={label} style={look.keyBox} {...focusOf(cx, `@keybind:${i}`, k.clashes.length ? t("It shares a key.") : "")}
-                  value={k.key ?? ""} disabled={!cx.writable}
-                  onChange={(key) => edit("setting", { id: rowIdOf(tab, k.modId), key: k.action,
-                    value: { key: key === "" ? null : key, pad: k.pad } })} />
-                <Keybind label={label} focusKey={`@keybind:${i}:pad`} style={look.keyBox} pad value={k.pad ?? ""} disabled={!cx.writable}
-                  onChange={(pad) => edit("setting", { id: rowIdOf(tab, k.modId), key: k.action,
-                    value: { key: k.key, pad: pad === "" ? null : pad } })} />
-              </Row>
-            );
-          }
-          const keys = [k.key, k.pad].filter((x): x is string => !!x).join(", ");
-          return <Row key={`${k.modId}:${k.action}`} style={look.line}><Text style={look.grow}>{label}</Text><Text style={color}>{keys || t("None")}</Text></Row>;
-        })}
       </Head>
     </Column>
   );
@@ -633,7 +633,6 @@ function Body({ cx, p }: { cx: Cx; p: Page }) {
   switch (p.kind) {
     case "mod": return r ? <ModView cx={cx} r={r} /> : <List cx={cx} />;
     case "permissions": return r ? <PermissionsPage cx={cx} r={r} /> : <List cx={cx} />;
-    case "keybinds": return <KeybindsPage cx={cx} />;
     case "commands": return <CommandsPage cx={cx} />;
     case "command": return <CommandPage cx={cx} index={p.index} />;
     case "hud": return <HudPage cx={cx} />;
@@ -648,6 +647,7 @@ function ModsTab() {
   const state = useHost(host.state, [host.stateChanged, host.profileChanged]);
   cur.st = st;
   cur.set = set;
+  cur.tab = tab;
   const cx: Cx = { tab, st, set, writable: state.channel, lang: langNow() };
   if (tab.prompt)
     return <Prompt tab={tab} />;
@@ -668,11 +668,37 @@ function ModsTab() {
   );
 }
 
+// A mod of the player's that did not load or start would just seem to do nothing: said once a session, in one notice,
+// as play first begins (not on the title screen, which Skip title screen leaves at once). The loader counts them once
+// every mod has had its start (not tab(), which writes every mod's page: too large with many); the reason is on the
+// mod's page here. Kept through a hot reload of this mod's sources, so it is not said again.
+const start = dev.keep("startNotice", () => ({ said: false }));
+if (!start.said) {
+  const atPlay = update.on(() => {
+    if (game.state().mode !== "play")
+      return;
+    const n = host.startupFailed();
+    if (n === null)   // (a mod still to start: a later frame)
+      return;
+    atPlay.off();
+    start.said = true;
+    if (n > 0) {
+      log.info(`told the player that ${n} of their mods did not load`);
+      notify(failedLine(n), { seconds: 10 });
+    }
+  });
+}
+
 // (the menu's search chose something of the tab's: its page, the control asking for the focus; only system/menu can
 // emit this)
-event<{ readonly page: Page; readonly focus: string }>("system/menu:goto").on((to) =>
-  cur.set({ page: to.page, offAsked: null, target: to.focus }));
+// (the part of a long list holding that control kept, so it stays shown once the control stops asking for the focus)
+event<{ readonly page: Page; readonly focus: string }>("system/menu:goto").on((to) => {
+  const setting = to.page.kind === "mod" ? settingOfFocus(to.focus) : null;
+  const part = setting !== null && to.page.kind === "mod" ? host.settings(to.page.id, 0, setting).part : null;
+  cur.set({ page: to.page, offAsked: null, target: to.focus,
+    parts: part === null ? cur.st.parts : { ...cur.st.parts, [keyOf(to.page)]: part } });
+});
 
 // (the strings files read at the start, under its longer budget, not in the menu's first open)
-t("Keybinds");
+t("Commands");
 mount(<ModsTab />, { surface: "slot", mod: SLOT.mod, name: SLOT.name });

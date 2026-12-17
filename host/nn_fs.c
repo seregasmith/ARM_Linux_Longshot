@@ -9,7 +9,7 @@
 #include "romfs.h"
 #include "romfs_index.h"
 #include "save_dir.h"   /* (hos_saves_root: the profile's saves/, else the user folder) */
-#include "longshot_profile.h"   /* (LONGSHOT_PROFILE: the profile's saves/) */
+#include "longshot_profile.h"   /* (the profile or pack's saves/) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,7 +99,7 @@ static BOOL fs_FindNextFile(HANDLE h, WIN32_FIND_DATAA *fd) {
 const char *hos_romfs_dir, *hos_user_dir;
 
 /* (longshot) The run's save folder: the builder's choice, said in its hello (build_core::user_folder saves_of: the
-   profile's saves/, made and tried; "saves_refused" why it cannot be used). Taken once, at the start (hos_main.c) */
+   active mod pack's or profile's saves/, made and tried; "saves_refused" why it cannot be used). Taken once, at the start (hos_main.c) */
 static char save_dir_chosen[SAVE_DIR_MAX];
 static int save_dir_state;   /* (0 not taken yet, 1 taken: save_dir_chosen the folder, or empty for the user folder's; -1 refused) */
 static const char *save_dir_from;
@@ -294,6 +294,8 @@ static void make_dirs(const char *path) {   /* every parent of path */
 /* ---- handles: a FileHandle / DirectoryHandle is one pointer-sized value; ours are table indices + 1 ----------- */
 typedef struct { char name[HOS_FS_PATH]; int is_dir; uint64_t size; } ExtraEntry;   /* (a listed folder's mod-only entries) */
 typedef struct {
+    uint32_t progress;   /* (longshot) a progress.sav opened for writing: its number, else 0 (the slot's files, below) */
+    int caption, spoiled;   /* (longshot) a caption.sav opened for writing; a write or resize of it failed */
     HANDLE h; int writable; HANDLE find; WIN32_FIND_DATAA fd; int find_done, is_dir; char path[HOS_FS_PATH];
     ExtraEntry *extras; int nextras, extra_pos;
     Save *save; char relative[HOS_FS_PATH]; int written;
@@ -321,6 +323,64 @@ static void free_handle(uint64_t id) {
     AcquireSRWLockExclusive(&handle_lock);
     if (id && id <= 4096) handles[id - 1] = NULL;
     ReleaseSRWLockExclusive(&handle_lock);
+}
+
+/* (longshot) Which of the game's saves are on the disk, for the power menu's Save (host-sys files::save_progress).
+   Each progress.sav opened for writing gets a number (`begun` the latest). A save of a slot is its progress.sav and its
+   caption.sav (what the game needs to load it), each written with no failure and closed well: the next good Commit of
+   their save makes the progress.sav's number `done`. A failed write drops its file's part, whatever is restored */
+static SRWLOCK slot_lock = SRWLOCK_INIT;
+static uint32_t progress_begun, progress_done, progress_writers;
+static int64_t progress_done_ns;
+static struct { uint32_t number; char slot[HOS_FS_PATH]; } part_progress, part_caption;   /* (written, not yet committed) */
+int hos_fs_save_progress(uint32_t *begun, uint32_t *done, int64_t *done_ns) {
+    AcquireSRWLockShared(&slot_lock);
+    *begun = progress_begun, *done = progress_done, *done_ns = progress_done_ns;
+    const int writing = progress_writers != 0;
+    ReleaseSRWLockShared(&slot_lock);
+    return writing;
+}
+static int named(const char *path, const char *name) {
+    const size_t n = strlen(path), k = strlen(name);
+    return n > k && !strcmp(path + n - k, name) && (path[n - k - 1] == '/' || path[n - k - 1] == '\\');
+}
+static void slot_opened(Handle *fh, const char *path) {
+    fh->caption = named(path, "caption.sav");
+    if (!named(path, "progress.sav")) return;
+    AcquireSRWLockExclusive(&slot_lock);
+    fh->progress = ++progress_begun;
+    progress_writers++;
+    ReleaseSRWLockExclusive(&slot_lock);
+}
+/* (`file`: its host path among the committed files, NULL when it could not be told) */
+static void slot_closed(const Handle *fh, const char *file, int good) {
+    if (!fh->progress && !fh->caption) return;
+    const char *name = fh->progress ? "progress.sav" : "caption.sav";
+    AcquireSRWLockExclusive(&slot_lock);
+    if (good && !fh->spoiled && file) {
+        char *slot = fh->progress ? part_progress.slot : part_caption.slot;
+        snprintf(slot, HOS_FS_PATH, "%.*s", (int)(strlen(file) - strlen(name)), file);
+        if (fh->progress) part_progress.number = fh->progress;
+        else part_caption.number = 1;
+    } else if (fh->progress) part_progress.number = 0;
+    else part_caption.number = 0;
+    ReleaseSRWLockExclusive(&slot_lock);
+}
+/* (`path` is under `root`, either slash) */
+static int under(const char *path, const char *root) {
+    for (; *root; path++, root++)
+        if (*path != *root && !((*path == '/' || *path == '\\') && (*root == '/' || *root == '\\'))) return 0;
+    return 1;
+}
+/* (a good Commit of the save whose committed files are under `root`) */
+static void slot_committed(const char *root) {
+    AcquireSRWLockExclusive(&slot_lock);
+    if (part_progress.number && part_caption.number && !strcmp(part_progress.slot, part_caption.slot) &&
+        under(part_progress.slot, root)) {
+        progress_done = part_progress.number, progress_done_ns = hos_now_ns();
+        part_progress.number = part_caption.number = 0;
+    }
+    ReleaseSRWLockExclusive(&slot_lock);
 }
 
 /* (longshot, ported from Hookshot 7d22d4fb, pixl27) Whether the game is writing a file now: one is open for writing and
@@ -628,7 +688,10 @@ static SaveOp *save_op(SavePlan *p, char kind, const char *rel) {
     p->last = o;
     return o;
 }
-/* (flat staging stays on C's drive and works before a new parent exists, or when a file becomes a folder) */
+/* (a staging name left by an earlier run that died before its cleanup is no one's once save_publish has replayed any
+   journal, one left by a Commit that failed after its journal included: only its directory entry is removed, never
+   written through, as it can be a hard link to another save file, and a fresh file is created in its place)
+   (flat staging stays on C's drive and works before a new parent exists, or when a file becomes a folder) */
 static int save_stage_path(char *out, Save *s, unsigned index) {
     char name[64];
     snprintf(name, sizeof name, "%u.longshot-new", index);
@@ -717,7 +780,11 @@ static int save_plan_path(SavePlan *p, const char *rel, int tree) {
     for (SaveOp *o = p->first; o; o = o->next) if (o->kind == 'R' && !strcmp(o->path, rel)) return 1;
     SaveOp *o = save_op(p, 'R', rel);
     char stage[HOS_FS_PATH];
-    if (!o || !save_stage_path(stage, s, o->index) || !save_copy(w, stage, 0, 1)) return 0;
+    if (!o || !save_stage_path(stage, s, o->index)) return 0;
+    DWORD sa;
+    if (!save_attr(stage, &sa)) return 0;
+    if (sa != INVALID_FILE_ATTRIBUTES && !((sa & FILE_ATTRIBUTE_DIRECTORY) ? RemoveDirectoryA(stage) : DeleteFileA(stage))) return 0;   /* (a folder only when empty: never delete what it holds) */
+    if (!save_copy(w, stage, 0, 1)) return 0;
     o->staged = 1;
     p->files++;
     return 1;
@@ -897,8 +964,8 @@ static int save_publish(Save *s) {
     /* (once J exists, only replay may consume staging; before that C still has its old entries) */
     DWORD ja;
     if (!ok && save_attr(s->journal, &ja) && ja == INVALID_FILE_ATTRIBUTES) {
-        /* Only files created by this attempt are known to be ours.  An orphan
-           after a crash is left alone; CREATE_NEW will refuse a collision. */
+        /* Only files created by this attempt are removed here; a stale staging name of an earlier run is replaced
+           by the next Commit's staging (save_plan_path), after save_publish's replay has cleared any journal. */
         for (SaveOp *o = p.first; o; o = o->next) if (o->staged) {
             char stage[HOS_FS_PATH];
             if (!save_stage_path(stage, s, o->index) || !save_remove(stage))
@@ -1170,13 +1237,18 @@ HLE(_ZN2nn2fs7UnmountEPKc) {
 }
 HLE(_ZN2nn2fs6CommitEPKc) {
     Save *s = NULL;
+    char root[HOS_FS_PATH] = "";
     AcquireSRWLockShared(&mount_lock);
-    for (int i = 0; i < nmounts; i++) if (!strcmp(mounts[i].name, gstr(ARG(0)))) s = mounts[i].save;
+    for (int i = 0; i < nmounts; i++) if (!strcmp(mounts[i].name, gstr(ARG(0)))) {
+        s = mounts[i].save;
+        if (mounts[i].writable) snprintf(root, sizeof root, "%s", s ? s->committed : mounts[i].root);
+    }
     ReleaseSRWLockShared(&mount_lock);
     const int away = s ? hos_vcore_away() : 0;
     if (s) AcquireSRWLockExclusive(&save_lock);
     int ok = !s || save_publish(s);
     if (s && ok) game_save_note(5, NULL);   /* (what was staged is the slot's save now) */
+    if (ok && *root && !(s && s->notes)) slot_committed(root);   /* (a path whose write failed keeps its note) */
     if (!s && fs_trace()) hos_log("fs: Commit(%s): in place, 0 staged files, result 0", gstr(ARG(0)));
     if (s) ReleaseSRWLockExclusive(&save_lock);
     if (away) hos_vcore_back();
@@ -1298,6 +1370,7 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     fh->rom = rom;
     fh->writable = want_write;
     if (want_write) __atomic_add_fetch(&writes_open, 1, __ATOMIC_RELAXED);
+    if (want_write) slot_opened(fh, path);   /* (a writable mount's: staged, or in place) */
     fh->save = save;
     if (save) {
         save->handles++;
@@ -1351,8 +1424,7 @@ static void save_path_call(Ctx *c, SavePathFn fn) {
     if (away) hos_vcore_back();
 }
 
-/* (oom: set to 1 when the buffer could not be committed, and nothing is read) */
-static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t size, int *oom) {
+static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t size, uint32_t *error) {
     uint64_t done = 0;
     if (!hos_guest_range(buf, size)) return 0;   /* (longshot: the file's bytes go into guest memory only) */
     const int away = hos_vcore_away();
@@ -1375,12 +1447,15 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
     if (size && !hos_commit(buf, size)) {
         ReleaseSRWLockShared(&file_call_lock);
         if (away) hos_vcore_back();
-        *oom = 1;
+        *error = R_OUT_OF_MEMORY;
         return 0;
     }
     if (fh->rom) {   /* (longshot) from the RomFS (romfs.h), at the file's offset: a positional read, no lock */
         const int64_t got = hos_romfs_file_read(fh->rom, (uint64_t)off, GP(buf), size);
-        done = got > 0 ? (uint64_t)got : 0;
+        if (got < 0) {
+            *error = 0x2EE202;
+            hos_log("fs: RomFS read failed for %s at %lld, %llu bytes", fh->path, (long long)off, (unsigned long long)size);
+        } else done = (uint64_t)got;
     }
     if (fh->save) AcquireSRWLockShared(&save_lock);
     while (!fh->rom && done < size) {
@@ -1393,7 +1468,8 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
         done += got;
     }
     if (fh->save) ReleaseSRWLockShared(&save_lock);
-    HOS_WRITTEN(GP(buf), (size_t)done);   /* (into guest memory: the GPU may read it) */
+    /* A failed integrity check can follow a direct read or earlier blocks already written into guest memory. */
+    HOS_WRITTEN(GP(buf), (size_t)(*error ? size : done));
     {   /* HOS_FS_WATCH=<lo hex>:<hi hex> (debugging): reads into that guest range, with the file */
         static int on = -1;
         static unsigned long long wlo, whi;
@@ -1409,20 +1485,20 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
 
 /* ReadFile(FileHandle, long offset, void* buf, unsigned long size) -> Result (must read it all) */
 HLE(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm) {
-    int oom = 0;
-    uint64_t n = read_at(c, ARG(0), (int64_t)ARG(1), ARG(2), ARG(3), &oom);
-    RET(oom ? R_OUT_OF_MEMORY : n == ARG(3) ? 0 : 0x2EE202);   /* fs::ResultOutOfRange */
+    uint32_t error = 0;
+    uint64_t n = read_at(c, ARG(0), (int64_t)ARG(1), ARG(2), ARG(3), &error);
+    RET(error ? error : n == ARG(3) ? 0 : 0x2EE202);   /* fs::ResultOutOfRange */
 }
 /* ReadFile(unsigned long* read, FileHandle, long offset, void* buf, unsigned long size[, ReadOption const&]) */
 HLE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm) {
-    int oom = 0;
-    G64(ARG(0)) = read_at(c, ARG(1), (int64_t)ARG(2), ARG(3), ARG(4), &oom);
-    RET(oom ? R_OUT_OF_MEMORY : 0);
+    uint32_t error = 0;
+    G64(ARG(0)) = read_at(c, ARG(1), (int64_t)ARG(2), ARG(3), ARG(4), &error);
+    RET(error);
 }
 HLE(_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvmRKNS0_10ReadOptionE) {
-    int oom = 0;
-    G64(ARG(0)) = read_at(c, ARG(1), (int64_t)ARG(2), ARG(3), ARG(4), &oom);
-    RET(oom ? R_OUT_OF_MEMORY : 0);
+    uint32_t error = 0;
+    G64(ARG(0)) = read_at(c, ARG(1), (int64_t)ARG(2), ARG(3), ARG(4), &error);
+    RET(error);
 }
 /* GetFileSize(long*, FileHandle) */
 HLE(_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE) {
@@ -1448,6 +1524,7 @@ static void fs_write_file(Ctx *c, Handle *fh) {
     /* (longshot) from guest memory only, and the whole size: a DWORD cut wrote less than asked and said so */
     if (ARG(3) <= 0xFFFFFFFFu && hos_guest_range(ARG(2), ARG(3))) {
         if (ARG(3) && !hos_commit(ARG(2), ARG(3))) {   /* (as the read: refused, an error, not a short write) */
+            fh->spoiled = 1;
             if (fh->save) { SaveNote *n = save_note(fh->save, fh->relative, 'F'); if (n) n->failed = 1; }
             if (fh->writable && fs_trace()) hos_log("fs: write %s at %llu, %llu bytes, result %#x", fh->path,
                 (unsigned long long)ARG(1), (unsigned long long)ARG(3), R_OUT_OF_MEMORY);
@@ -1460,6 +1537,7 @@ static void fs_write_file(Ctx *c, Handle *fh) {
     }
     if (fh->save && !ok) { SaveNote *n = save_note(fh->save, fh->relative, 'F'); if (n) n->failed = 1; }
     const int success = fh->save ? ok : put == ARG(3);
+    if (!success) fh->spoiled = 1;
     if (fh->writable && fs_trace()) hos_log("fs: write %s at %llu, %llu bytes, %lu written, result %#x", fh->path,
         (unsigned long long)ARG(1), (unsigned long long)ARG(3), (unsigned long)put, success ? 0 : 0x2EE202);
     RET(success ? 0 : 0x2EE202);
@@ -1471,6 +1549,7 @@ static void fs_set_file_size(Ctx *c, Handle *fh) {
     wrote_now();
     const int ok = SetFilePointerEx(fh->h, sz, NULL, FILE_BEGIN) && SetEndOfFile(fh->h);
     fh->written = 1;
+    if (!ok) fh->spoiled = 1;
     if (fh->save && !ok) { SaveNote *n = save_note(fh->save, fh->relative, 'F'); if (n) n->failed = 1; }
     if (fh->writable && fs_trace()) hos_log("fs: resize %s to %llu", fh->path, (unsigned long long)ARG(1));
     RET(ok ? 0 : 0x2EE202);
@@ -1486,6 +1565,11 @@ static void fs_close_file(Ctx *c, Handle *fh) {
         s->handles--;
         if (fh->writable) s->writers--;
         SaveNote *n = fh->writable ? save_note(s, fh->relative, 'F') : NULL;
+        if (fh->writable) {
+            char committed[HOS_FS_PATH];
+            const int joined = save_join(committed, s->committed, fh->relative);
+            slot_closed(fh, joined ? committed : NULL, closed && n && !n->failed);   /* (before a restore forgets it) */
+        }
         if (n) {
             n->writers--;
             if (!closed) n->failed = 1;
@@ -1495,6 +1579,16 @@ static void fs_close_file(Ctx *c, Handle *fh) {
             }
             if (!n->failed) game_save_note(2, fh->relative);   /* (staged for the mods' storage: its Commit to come) */
         }
+    }
+    if (!fh->save && (fh->progress || fh->caption)) {   /* (written in place) */
+        char file[HOS_FS_PATH];
+        slot_closed(fh, host_path(fh->path, file, sizeof file, NULL) ? file : NULL, closed);
+    }
+    if (fh->progress) {
+        /* A new request can replace the mods' pending snapshot once game_save_note has staged this one. */
+        AcquireSRWLockExclusive(&slot_lock);
+        progress_writers--;
+        ReleaseSRWLockExclusive(&slot_lock);
     }
     if (fh->writable && fs_trace()) hos_log("fs: close %s, written %d, result %d", fh->path, fh->written, closed);
     free_handle(ARG(0));

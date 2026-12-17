@@ -10,7 +10,7 @@
 //! **Mod-owned names.** A mod's word is "M" and 8 lower-case hex digits, the FNV-1a 32 of its id (`owner/name`): the
 //! same at every start and on every PC ([`word`]). A new actor's (or item's) game name is `<category>_<word>_<id>`:
 //! the category is the first part of the actor it copies, up to its first '_' (Obj, Enemy, Npc, Item...; "Mod" when it
-//! has none), as the game names its own, so code that tells actors apart by that part treats it as what it copies. At
+//! has none). An item copied from Obj_ can use `lateName` to take the category Zed and sort after Pouch_ rows. At
 //! most 63 bytes in all, as the game's longest names. A model's name is `<word>_<id>`; a message file's
 //! `<folder>/<word>_<name>.msbt`. A placement's id is the FNV-1a 64 of "longshot content place", the mod's id, the map's
 //! file and the id, each with a NUL after it ([`place_hash`]). A flag's name is `<word>.<id>`; a saved bool64 flag's is
@@ -34,7 +34,9 @@
 //! - `trees/<name>.json`: each tree's changes;
 //! - `skins/...`, `romfs/...`: the mod's own files copied, or made on the player's PC by a recipe
 //!   (`bntx:<format>:<png>`, `bwav:<loop>:<file>`, `zs:<file>`);
-//! - `plan.json` last: the declarations as the content module made them, read back with [`Content::from_plan`].
+//! - `plan.json` last: the declarations as the content module made them, read back with [`Content::from_plan`], and
+//!   the files its sync reads read ([`Content::reads`]: each RomFS path and the hash of what it was read from), which
+//!   the loader checks before it takes the plan.
 
 mod curve;
 mod declare;
@@ -43,10 +45,12 @@ mod raw;
 #[cfg(test)]
 mod vectors;
 
-pub use outputs::{Game, GameFiles, GameModel, GameSchedule, Output, OutputError, OutputFile, RUN_CLIPS};
+pub use declare::is_zs;
+pub use outputs::{Game, GameAction, GameFiles, GameModel, GameSchedule, Output, OutputError, OutputFile, RUN_CLIPS};
 
 use strict_json::JsonError;
 
+use crate::fnv;
 use crate::json::{self, Json};
 
 /// The outputs' rules' version: a change makes every mod's outputs again.
@@ -62,6 +66,8 @@ pub const NAME: usize = 64;
 pub const DECLS: usize = 1024;
 /// Bytes of one declaration's JSON, at most.
 pub const DEF_MAX: usize = 65536;
+/// Files a plan keeps as read by its module's sync reads, at most.
+pub const READS: usize = 8192;
 /// Points of one path, at most.
 pub const PATH_POINTS: usize = 64;
 /// How far apart two points of a path that follow each other are, at least, in the map's units: the game's own Guide
@@ -113,10 +119,12 @@ pub enum Kind {
     Patrol,
     /// `content.schedule`: a placed character's day, by the hour.
     Schedule,
+    /// `content.alias`: one of the player's own game files served at another RomFS path.
+    Alias,
 }
 
 impl Kind {
-    const ALL: [Kind; 16] = [
+    const ALL: [Kind; 17] = [
         Kind::Item,
         Kind::Actor,
         Kind::Model,
@@ -133,6 +141,7 @@ impl Kind {
         Kind::Path,
         Kind::Patrol,
         Kind::Schedule,
+        Kind::Alias,
     ];
 
     /// Its name as the content module and the plan write it ("item", "changeActor" ...).
@@ -155,6 +164,7 @@ impl Kind {
             Kind::Path => "path",
             Kind::Patrol => "patrol",
             Kind::Schedule => "schedule",
+            Kind::Alias => "alias",
         }
     }
 
@@ -172,7 +182,7 @@ impl Kind {
     /// Named by the mod's own id. The others are named by what they name: a text by its label, a change by the
     /// placement's id, a modelOf by the name given, a changeActor by the game's actor (its id the stage's own, "C" and
     /// 8 hex digits, for its skin's and animations' names), a patch by nothing, a message file by its file, a sound by
-    /// the stream it replaces, a patrol and a schedule by the placement that walks.
+    /// the stream it replaces, a patrol and a schedule by the placement that walks, an alias by the path it serves.
     fn has_id(self) -> bool {
         !matches!(
             self,
@@ -185,6 +195,7 @@ impl Kind {
                 | Kind::Sound
                 | Kind::Patrol
                 | Kind::Schedule
+                | Kind::Alias
         )
     }
 
@@ -245,24 +256,6 @@ pub enum DeclareError {
     },
 }
 
-impl DeclareError {
-    /// A stable code for the kind of error, which never changes meaning.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            DeclareError::UnknownKind { .. } => "plan.unknown_kind",
-            DeclareError::TooMany => "plan.too_many",
-            DeclareError::TooLarge => "plan.too_large",
-            DeclareError::NotJson(_) => "plan.not_json",
-            DeclareError::NotObject => "plan.not_object",
-            DeclareError::BadId => "plan.bad_id",
-            DeclareError::IdTaken { .. } => "plan.id_taken",
-            DeclareError::NeedsSaveFlags { .. } => "plan.needs_save_flags",
-            DeclareError::Invalid { .. } => "plan.invalid",
-        }
-    }
-}
-
 /// [`DeclareError::NeedsSaveFlags`]'s message.
 fn needs_save_flags(patch: &bool) -> &'static str {
     if *patch {
@@ -281,6 +274,9 @@ pub enum PlanError {
     /// Not `{"content": 1, "mod": <this mod>, "decls": [...]}`.
     #[error("not a plan of this mod's")]
     NotThisMods,
+    /// The plan's `reads` are not a list of `{target, view}` (`view` 16 hex digits), or more than [`READS`].
+    #[error("the plan's reads are not a list of files read")]
+    Reads,
     /// A declaration of the plan is refused (or is not `{kind, def}`).
     #[error("the plan's declaration {index}: {why}")]
     Declaration {
@@ -289,18 +285,6 @@ pub enum PlanError {
         /// Why ("not one" when it is not `{kind, def}`).
         why: String,
     },
-}
-
-impl PlanError {
-    /// A stable code for the kind of error, which never changes meaning.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            PlanError::NotJson(_) => "plan.plan_not_json",
-            PlanError::NotThisMods => "plan.not_this_mods",
-            PlanError::Declaration { .. } => "plan.plan_declaration",
-        }
-    }
 }
 
 /// One declaration, as it was given and as it was read.
@@ -339,6 +323,16 @@ pub struct Entry<'a> {
     pub name: &'a str,
 }
 
+/// A file the content module read at the call (`read.*Sync`): its RomFS path, and the hash of what it was read from
+/// (the loader's, `api::loader::view`). A folder's listing is its path with `/` after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    /// The path read.
+    pub target: String,
+    /// What it was read from, as a number.
+    pub view: u64,
+}
+
 /// A mod's content declarations, in their order.
 #[derive(Debug, Clone)]
 pub struct Content {
@@ -346,6 +340,10 @@ pub struct Content {
     lang: String,
     word: String,
     decls: Vec<Decl>,
+    /// The files its module read, in the order of their paths.
+    reads: Vec<Read>,
+    /// Its module read more files than [`READS`]: none is kept in `reads`, and it counts as having read every one.
+    reads_over: bool,
     /// Whether a saved flag may be declared (the mod holds save.flags).
     saved_allowed: bool,
 }
@@ -360,6 +358,8 @@ impl Content {
             lang: default_language.to_owned(),
             word: word(mod_id),
             decls: Vec::new(),
+            reads: Vec::new(),
+            reads_over: false,
             saved_allowed: true,
         }
     }
@@ -412,6 +412,16 @@ impl Content {
     pub fn plan(&self) -> String {
         let mut b = String::from("{\"content\": 1, \"mod\": ");
         b.push_str(&outputs::json_str(self.mod_id.as_bytes()));
+        if !self.reads.is_empty() {
+            b.push_str(", \"reads\": [");
+            for (i, r) in self.reads.iter().enumerate() {
+                b.push_str(if i > 0 { "," } else { "" });
+                b.push_str("\n  {\"target\": ");
+                b.push_str(&outputs::json_str(r.target.as_bytes()));
+                b.push_str(&format!(", \"view\": \"{:016x}\"}}", r.view));
+            }
+            b.push_str("\n]");
+        }
         b.push_str(", \"decls\": [");
         for (i, e) in self.decls.iter().enumerate() {
             b.push_str(if i > 0 { "," } else { "" });
@@ -427,7 +437,7 @@ impl Content {
 
     /// A plan's declarations read back for the mod `mod_id`, each declared again.
     pub fn from_plan(mod_id: &str, default_language: &str, text: &[u8]) -> Result<Content, PlanError> {
-        let root = json::parse_with_members(text, DECLS + 8).map_err(PlanError::NotJson)?;
+        let root = json::parse_with_members(text, DECLS.max(READS) + 8).map_err(PlanError::NotJson)?;
         let ok = root.get("content").and_then(Json::as_f64) == Some(1.0)
             && root.get("mod").and_then(Json::as_str) == Some(mod_id);
         let Some(decls) = root.get("decls").and_then(Json::as_array).filter(|_| ok) else {
@@ -435,6 +445,15 @@ impl Content {
         };
         let spans = raw::spans(text).unwrap_or_default();
         let mut c = Content::new(mod_id, default_language);
+        if let Some(reads) = root.get("reads") {
+            let reads = reads.as_array().filter(|r| r.len() <= READS).ok_or(PlanError::Reads)?;
+            for r in reads {
+                let target = str_field(r, "target");
+                let view = str_field(r, "view").filter(|v| v.len() == 16).and_then(|v| u64::from_str_radix(v, 16).ok());
+                let (Some(target), Some(view)) = (target, view) else { return Err(PlanError::Reads) };
+                c.reads.push(Read { target: target.to_owned(), view });
+            }
+        }
         for d in decls {
             let index = c.decls.len() + 1;
             let kind = str_field(d, "kind");
@@ -445,6 +464,26 @@ impl Content {
             c.declare(kind, def).map_err(|e| PlanError::Declaration { index, why: e.to_string() })?;
         }
         Ok(c)
+    }
+
+    /// The files its module's sync reads read, kept with its plan: the plan is taken only while each reads the same.
+    #[must_use]
+    pub fn reads(&self) -> &[Read] {
+        &self.reads
+    }
+
+    /// The files its module read (at most [`READS`]: more, and `false`, none kept, and [`Content::reads_over`]).
+    pub fn set_reads(&mut self, reads: Vec<Read>) -> bool {
+        self.reads_over = reads.len() > READS;
+        self.reads = if self.reads_over { Vec::new() } else { reads };
+        !self.reads_over
+    }
+
+    /// Whether its module read more files than [`READS`]: none is kept in [`Content::reads`], so whatever changes may
+    /// change what it read (no plan of it is kept either).
+    #[must_use]
+    pub fn reads_over(&self) -> bool {
+        self.reads_over
     }
 
     /// How many declarations.
@@ -520,44 +559,34 @@ impl Content {
 
 // ---- names
 
-fn fnv32(s: &[u8]) -> u32 {
-    s.iter().fold(0x811c_9dc5u32, |h, &c| (h ^ u32::from(c)).wrapping_mul(0x0100_0193))
-}
-
-/// The text and a NUL after it, into an FNV-1a 64.
-fn fnv64_part(h: u64, s: &[u8]) -> u64 {
-    let h = s.iter().fold(h, |h, &c| (h ^ u64::from(c)).wrapping_mul(0x0000_0100_0000_01b3));
-    h.wrapping_mul(0x0000_0100_0000_01b3)
-}
-
 /// The mod's word: "M" and the FNV-1a 32 of its id as 8 lower-case hex digits.
 #[must_use]
 pub fn word(mod_id: &str) -> String {
-    format!("M{:08x}", fnv32(mod_id.as_bytes()))
+    format!("M{:08x}", fnv::hash32(mod_id.as_bytes()))
 }
 
 /// A placement's id: the FNV-1a 64 of "longshot content place", the mod's id, the map's file and the id, each with a
 /// NUL after it.
 #[must_use]
 pub fn place_hash(mod_id: &str, file: &str, id: &str) -> u64 {
-    let h = fnv64_part(0xcbf2_9ce4_8422_2325, b"longshot content place");
-    fnv64_part(fnv64_part(fnv64_part(h, mod_id.as_bytes()), file.as_bytes()), id.as_bytes())
+    let h = fnv::mix_part(fnv::SEED, b"longshot content place");
+    fnv::mix_part(fnv::mix_part(fnv::mix_part(h, mod_id.as_bytes()), file.as_bytes()), id.as_bytes())
 }
 
 /// A path's id, its rail's hash: the FNV-1a 64 of "longshot content path", the mod's id, the map's file and the id,
 /// each with a NUL after it (never 0, which the game takes for no rail).
 #[must_use]
 pub fn path_hash(mod_id: &str, file: &str, id: &str) -> u64 {
-    let h = fnv64_part(0xcbf2_9ce4_8422_2325, b"longshot content path");
-    fnv64_part(fnv64_part(fnv64_part(h, mod_id.as_bytes()), file.as_bytes()), id.as_bytes()).max(1)
+    let h = fnv::mix_part(fnv::SEED, b"longshot content path");
+    fnv::mix_part(fnv::mix_part(fnv::mix_part(h, mod_id.as_bytes()), file.as_bytes()), id.as_bytes()).max(1)
 }
 
 /// The hash of a path's `index`-th point: the FNV-1a 64 of "longshot content path point", the rail's hash and the
 /// index (each 8 bytes, little-endian) with a NUL after each (never 0).
 #[must_use]
 pub fn path_point_hash(rail: u64, index: usize) -> u64 {
-    let h = fnv64_part(0xcbf2_9ce4_8422_2325, b"longshot content path point");
-    fnv64_part(fnv64_part(h, &rail.to_le_bytes()), &(index as u64).to_le_bytes()).max(1)
+    let h = fnv::mix_part(fnv::SEED, b"longshot content path point");
+    fnv::mix_part(fnv::mix_part(h, &rail.to_le_bytes()), &(index as u64).to_le_bytes()).max(1)
 }
 
 /// The id of the `number`-th place a schedule goes to (from 1), a placement of the stage's own: the FNV-1a 64 of
@@ -565,9 +594,9 @@ pub fn path_point_hash(rail: u64, index: usize) -> u64 {
 /// number (each 8 bytes, little-endian, a NUL after each); never 0.
 #[must_use]
 pub fn anchor_hash(mod_id: &str, file: &str, placement: u64, number: usize) -> u64 {
-    let h = fnv64_part(0xcbf2_9ce4_8422_2325, b"longshot content anchor");
-    let h = fnv64_part(fnv64_part(h, mod_id.as_bytes()), file.as_bytes());
-    fnv64_part(fnv64_part(h, &placement.to_le_bytes()), &(number as u64).to_le_bytes()).max(1)
+    let h = fnv::mix_part(fnv::SEED, b"longshot content anchor");
+    let h = fnv::mix_part(fnv::mix_part(h, mod_id.as_bytes()), file.as_bytes());
+    fnv::mix_part(fnv::mix_part(h, &placement.to_le_bytes()), &(number as u64).to_le_bytes()).max(1)
 }
 
 /// Whether `id` is a declaration's id: a letter, then letters and digits, 1 to [`ID`] bytes.
@@ -606,6 +635,16 @@ fn cut(s: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_words_and_ids_stay_fnv_1a() {
+        let file = "Banc/X/X_Adult_Dynamic.bcett.byml.zs";
+        assert_eq!(word("a/b"), "M3a8e75c1");
+        assert_eq!(place_hash("a/b", file, "p"), 0x0fac_0f05_f45c_782f);
+        assert_eq!(path_hash("a/b", file, "p"), 0xfdeb_fbb4_34d4_82bb);
+        assert_eq!(path_point_hash(7, 2), 0x17ff_e2a3_69a3_a8a8);
+        assert_eq!(anchor_hash("a/b", "f", 9, 3), 0xc43b_2e42_24d4_a429);
+    }
 
     #[test]
     fn names_are_the_cs() {

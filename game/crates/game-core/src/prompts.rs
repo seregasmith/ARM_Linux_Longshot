@@ -18,6 +18,8 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::lock;
+
 // ---- the codes (vk_api.h's HOS_SW_*, HOS_PAD_*, HOS_PROMPT_*; builder/crates/build-assets/src/prompts) ----
 
 /// The Switch's buttons (`HOS_SW_N`).
@@ -391,10 +393,6 @@ struct LiveFont {
 static LIVE_FONT: Mutex<LiveFont> = Mutex::new(LiveFont { installed: None, slots: Vec::new() });
 static SLOTS_FULL_SAID: AtomicBool = AtomicBool::new(false);
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// The host: the build drew the keyboard face (or not).
 pub fn set_keyboard_built(on: bool) {
     KEYBOARD_BUILT.store(on, Ordering::Relaxed);
@@ -409,6 +407,31 @@ pub fn set_font_served(n: u32, head: &[u8; 64]) {
 #[must_use]
 pub fn font_at() -> u64 {
     FONT_AT.load(Ordering::Acquire)
+}
+
+/// Copy the live native prompt face for the overlay renderer. The fixed icon code points
+/// are available across binding changes, even when the game remaps its own text.
+pub fn guide_font() -> Option<Vec<u8>> {
+    let _live = lock(&LIVE_FONT);
+    let (n, head) = *lock(&FONT_SERVED);
+    let n = usize::try_from(n.checked_sub(8)?).ok()?;
+    if !(64..=4 * 1024 * 1024).contains(&n) || font_at() == 0 {
+        return None;
+    }
+    let bytes = guest_read(font_at(), n)?;
+    bytes.starts_with(&head).then_some(bytes)
+}
+
+/// The fixed glyph for an already resolved key or pad input in the native prompt face.
+pub fn guide_icon(face: i32, input: i32) -> Option<char> {
+    let code = if face == KEYBOARD && KEYBOARD_BUILT.load(Ordering::Relaxed) && (1..256).contains(&input) {
+        KEY_BASE + u32::try_from(input).ok()?
+    } else if (0..KEYBOARD).contains(&face) && (0..PAD_ART_N).contains(&input) {
+        PAD_BASE + FACE_CODES * u32::try_from(face).ok()? + u32::try_from(input).ok()?
+    } else {
+        return None;
+    };
+    char::from_u32(code)
 }
 
 /// The guest bytes at `a` copied out, `None` when any may not be read.

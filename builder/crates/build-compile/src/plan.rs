@@ -3,7 +3,7 @@
 //! The game's executable is the lift's output (docs/dev/reference/builder.md, "The gen/ folder": the units `units.txt`
 //! lists, the function table, the import stubs, the boot constants and the lift's runtime in `gen/rt`), the host in
 //! `host/`, and the libraries it uses (libopus, zstd's decoder, Tracy's client in a Tracy build). The renderer,
-//! `longshot_vk.so` / `longshot_vk.dll`, is a module of its own: `gpu/vk` with Eden's shader recompiler, sirit, Dear
+//! `longshot_vk.so` / `longshot_vk.dll` / `longshot_vk.dylib`, is a module of its own: `gpu/vk` with Eden's shader recompiler, sirit,
 //! ReShade's FX compiler and zbic's zstd.
 //!
 //! Nothing is put on a command only to change an object's key: what decides an object without being a flag (a
@@ -150,6 +150,8 @@ pub struct Plan {
     pub ffmpeg_windows: Option<PathBuf>,
     /// FFmpeg's link flags on Linux.
     pub ffmpeg_linux_libs: Vec<String>,
+    /// FFmpeg's link flags on macOS.
+    pub ffmpeg_macos_libs: Vec<String>,
     /// dav1d on Windows.
     pub dav1d: Option<PathBuf>,
     /// NVIDIA's NGX SDK, when DLSS is built.
@@ -200,6 +202,8 @@ pub struct Inputs<'a> {
     pub layout: &'a Layout,
     /// The version line's define.
     pub version: String,
+    /// The renderer interface's version's define (`MKWVK_API_VERSION`), for the two files that compare it.
+    pub api_version: String,
     /// The shader translator's stamp (when the renderer is built).
     pub shader_stamp: Option<String>,
     /// The renderer's profile: `RX_VK_PGO`'s, else the committed one this compiler reads (vk_profile.rs).
@@ -210,7 +214,7 @@ pub struct Inputs<'a> {
 pub fn plan(i: &Inputs) -> Result<Plan> {
     let (o, tc, l) = (i.options, i.tc, i.layout);
     let st = &o.settings;
-    let linux = !tc.windows;
+    let linux = !tc.windows && !tc.macos;
     let mut p = Plan::default();
     let tp_cpu = &tc.third_party_cpu;
     let with_lift = !matches!(o.mode, Mode::RendererOnly);
@@ -346,6 +350,21 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
                     }
                 }
             }
+        } else if tc.macos {
+            match packages::ffmpeg_macos(st) {
+                Ok((c, libs)) => {
+                    p.ffmpeg_macos_libs = libs;
+                    p.notes.push(format!("FFmpeg: {}", c.join(" ")));
+                    plan_host(i, &mut p, &host, &posix, &tracy_flags, &c)?;
+                }
+                Err(missing) => {
+                    if matches!(o.mode, Mode::ThirdPartySet(_)) {
+                        plan_host(i, &mut p, &host, &posix, &tracy_flags, &[])?;
+                    } else {
+                        return Err(Error::player("ffmpeg_missing", missing.join(" ")));
+                    }
+                }
+            }
         } else {
             p.ffmpeg_windows = packages::ffmpeg_windows(st);
             plan_host(i, &mut p, &host, &posix, &tracy_flags, &[])?;
@@ -421,7 +440,13 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
                     "no headers for {} (missing {}). Set LONGSHOT_HEADERS to tools.lock's headers, or LONGSHOT_VULKAN_HEADERS / \
                      LONGSHOT_SPIRV_HEADERS / LONGSHOT_VMA_HEADERS (package root or its include/ folder), or install \
                      distro packages vulkan-headers + spirv-headers + vulkan-memory-allocator.",
-                    if linux { "longshot_vk.so" } else { "longshot_vk.dll" },
+                    if linux {
+                        "longshot_vk.so"
+                    } else if tc.macos {
+                        "longshot_vk.dylib"
+                    } else {
+                        "longshot_vk.dll"
+                    },
                     missing.join(", ")
                 ),
             ));
@@ -502,11 +527,11 @@ const GAME_CXX: [&str; 3] = ["-std=c++17", "-fno-exceptions", "-fno-rtti"];
 /// into the renderer alone; on Linux not the Windows window, movies and wgpu stand-in; dav1d's movies only with dav1d),
 /// the game's, `game/` beside `host/` (compiled as the host's, with its flags, into the same game binary:
 /// game/README.md; its C++ too, `game/*.cpp`, with [`GAME_CXX`]), and on Linux the POSIX stand-ins.
-pub(crate) fn host_sources(host: &Path, posix: &Path, linux: bool, dav1d: bool) -> Vec<PathBuf> {
+pub(crate) fn host_sources(host: &Path, posix: &Path, linux: bool, macos: bool, dav1d: bool) -> Vec<PathBuf> {
     let mut srcs = sorted_files(host, |f| {
         f.ends_with(".c")
             && f != "pgo_rt.c"
-            && !(linux && matches!(f, "display.c" | "mf_av1.c" | "rx_nowgpu.c"))
+            && !((linux || macos) && matches!(f, "display.c" | "mf_av1.c" | "rx_nowgpu.c"))
             && (f != "dav1d_av1.c" || dav1d)
     });
     if let Some(tree) = host.parent() {
@@ -515,6 +540,25 @@ pub(crate) fn host_sources(host: &Path, posix: &Path, linux: bool, dav1d: bool) 
     }
     if linux {
         srcs.extend(["win32_posix.c", "display_sdl.c", "linux_stubs.c", "prof.c"].iter().map(|f| posix.join(f)));
+    } else if macos {
+        srcs.extend(["win32_posix.c", "display_sdl.c", "linux_stubs.c"].iter().map(|f| posix.join(f)));
+        // (the Darwin helpers: the shared runtime and the host's own; never prof.c, the renderer's profile writer)
+        srcs.extend(
+            [
+                "darwin_fault.c",
+                "darwin_fiber.c",
+                "darwin_mem.c",
+                "darwin_process.c",
+                "darwin_wait.c",
+                "darwin_control_sockets.c",
+                "darwin_cpu.c",
+                "darwin_guest_mem.c",
+                "darwin_vulkan.c",
+                "darwin_wait_state.c",
+            ]
+            .iter()
+            .map(|f| posix.join(f)),
+        );
     }
     srcs
 }
@@ -529,24 +573,27 @@ fn plan_host(
 ) -> Result<()> {
     let (o, tc, l) = (i.options, i.tc, i.layout);
     let st = &o.settings;
-    let linux = !tc.windows;
+    let linux = !tc.windows && !tc.macos;
     let dav1d = packages::dav1d_windows(st);
     if let Some(d) = &dav1d {
         p.notes.push(format!("AV1 movies: dav1d ({})", d.display()));
     }
     p.dav1d = dav1d.clone();
-    let srcs = host_sources(host, posix, linux, dav1d.is_some());
+    let srcs = host_sources(host, posix, linux, tc.macos, dav1d.is_some());
     // (the game's C, game/: its objects named game_<file>.o, beside the host's host_<file>.o)
     let game_dir = l.r("game");
     let mut hf = [tc.target.clone(), tc.cpu.clone()].concat();
     if linux {
         hf.extend([inc(posix), "-D_GNU_SOURCE".into()]);
+    } else if tc.macos {
+        hf.extend([inc(posix), "-fPIC".into()]);
     }
     // (the lift's headers: a64.h with the lift's choices in a64_config.h, so the host is built as the IR was written)
     hf.extend([inc(host), inc(&l.rt)]);
     // (the runtime's side of rt/a64.h: the game module's tables through the pointers its table gave, never by name)
-    hf.extend(s(&["-Wno-everything", "-O2", "-g0", "-DA64_RUNTIME"]));
+    hf.extend(s(&["-Wno-everything", "-O2", "-g0"]));
     hf.extend(s(cx16_flags(tc.windows, std::env::consts::ARCH)));
+    hf.push("-DA64_RUNTIME".into());
     if st.tracy {
         hf.extend(tracy_flags.iter().cloned());
         hf.push("-DTRACY_EXPORTS".into());
@@ -572,6 +619,9 @@ fn plan_host(
             f.push(inc(&ff.join("include")));
         }
         f.extend(ffmpeg_cflags.iter().cloned());
+        if name == "rx_backend.c" {
+            f.push(i.api_version.clone());
+        }
         if name == "version.c" {
             f.push(i.version.clone());
             if let Some(stamp) = &i.options.settings.build_stamp {
@@ -611,15 +661,14 @@ fn plan_host(
 }
 
 /// The renderer's own files: `gpu/vk/*.cpp` (bar the NGX runtime shim), its Insert menu's modules, Eden's
-/// recompiler and sirit, and the CPU texture decoders (`gpu/vk/texdecode`: ported code, its PROVENANCE.md). suyu's
-/// sources (`gpu/third_party/suyu`) are not compiled: only its headers are read.
+/// recompiler and sirit, and the CPU texture decoders (`gpu/vk/texdecode`: ported code, its PROVENANCE.md).
 pub fn vk_sources(gpu: &Path) -> Vec<PathBuf> {
     let vk = gpu.join("vk");
     let mut out = Vec::new();
     for sub in ["eden", "sirit/src"] {
         let base = vk.join(sub);
         out.extend(
-            build_core::fsx::files_under(&base)
+            build_base::fsx::files_under(&base)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|r| r.extension().is_some_and(|e| e == "cpp"))
@@ -639,15 +688,17 @@ const NGX_MSVC_RT: &str = "vk_ngx_msvc_rt.cpp";
 fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()> {
     let (o, tc, l) = (i.options, i.tc, i.layout);
     let st = &o.settings;
-    let linux = !tc.windows;
+    let linux = !tc.windows && !tc.macos;
     let gpu = l.r("gpu");
     let vk = gpu.join("vk");
     let Some([vkh, spv, vma]) = p.vk_headers.clone() else { return Ok(()) };
-    let pic: Vec<String> = if linux { s(&["-fPIC"]) } else { vec![] };
+    let pic: Vec<String> = if linux || tc.macos { s(&["-fPIC"]) } else { vec![] };
     let mut vf = [tc.target.clone(), tc.cpu.clone()].concat();
     let head = vf.len(); // (what follows the target and the CPU: the third-party parts' flags too)
     if linux {
         vf.extend(["-fPIC".to_string(), inc(&l.r("host/posix")), "-D_GNU_SOURCE".into()]);
+    } else if tc.macos {
+        vf.extend(["-fPIC".to_string(), inc(&l.r("host/posix"))]);
     }
     // (what the code takes for granted, which newer C++ libraries bring in by themselves and older ones do not: issue 48)
     for h in ["algorithm", "cstdio", "cstdlib", "cstring", "functional", "string", "vector"] {
@@ -665,11 +716,8 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
     if st.release {
         vf.push("-DLONGSHOT_RELEASE".into()); // (the shaders prepared before the game)
     }
-    // (Eden's recompiler before suyu's root: suyu has its own shader_recompiler/ headers, and a Shader::Info of the other
-    // layout in some objects crashed the descriptor walk. The order is in the key, with the -I flags)
-    for d in
-        [vk.join("compat"), gpu.join("compat"), vk.join("eden"), gpu.join("third_party/suyu"), vk.join("sirit/include")]
-    {
+    // (the order is in the key, with the -I flags)
+    for d in [vk.join("compat"), gpu.join("compat"), vk.join("eden"), vk.join("sirit/include")] {
         vf.push(inc(&d));
     }
     vf.push(inc(&vk.join("sirit/src")));
@@ -710,9 +758,9 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
         vec![]
     };
     // (Intel XeSS in every Windows build: it loads the player's own libxess.dll at run time, never shipped; Intel ships
-    // no Linux library, so there the stubs say XeSS is Windows only)
+    // no Linux or macOS library, so there the stubs say XeSS is Windows only)
     let xess_flags: Vec<String> =
-        if linux { vec![] } else { vec!["-DLONGSHOT_XESS".into(), inc(&l.r("third_party/xess/inc"))] };
+        if !tc.windows { vec![] } else { vec!["-DLONGSHOT_XESS".into(), inc(&l.r("third_party/xess/inc"))] };
     let vu = |name: String, kind, cc: &Path, src: PathBuf, obj: String, flags: Vec<String>, tp: bool| Unit {
         name,
         module: Module::Renderer,
@@ -783,6 +831,7 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
             "vk_shader.cpp" => f.push(format!("-DLONGSHOT_SHADER_STAMP=0x{translator}ull")),
             "vk_draw.cpp" if linux => f.push(format!("-DLONGSHOT_SHADER_TRANSLATOR=\"{translator}\"")),
             "vk_version.cpp" => f.push(i.version.clone()),
+            "vk_main.cpp" => f.push(i.api_version.clone()),
             "vk_dlss.cpp" => f.extend(ngx_flags.iter().cloned()),
             "vk_fsr4.cpp" => f.extend(fsr_flags.iter().cloned()),
             "vk_xess.cpp" => f.extend(xess_flags.iter().cloned()),
@@ -798,8 +847,14 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
     let bridge = vk.join("reshade");
     let fx_inc = [inc(&upstream), inc(&bridge)];
     let mut fx_vendor = [tpf.clone(), fx_inc.to_vec(), s(&["-fno-char8_t"])].concat();
-    if !linux {
+    if tc.windows {
         fx_vendor.extend(s(&["-include", "share.h"]));
+    }
+    // (macOS: libc++'s floating from_chars is macOS 26's; the lexer's float literals read with strtof instead)
+    let fx_darwin = bridge.join("fx_from_chars_darwin.h");
+    if tc.macos {
+        fx_vendor.extend([String::from("-include"), fx_darwin.to_string_lossy().into_owned()]);
+        fx_vendor.push(inc(&bridge.join("darwin_shim"))); // (macOS has no <malloc.h>: the symbol table's alloca)
     }
     for name in ["codegen_spirv", "expression", "lexer", "parser_exp", "parser_stmt", "preprocessor", "symbol_table"] {
         let (src, kind, tp) = if name == "preprocessor" {
@@ -817,6 +872,9 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
         let mut f = [vf.clone(), pgo_flags.clone(), fx_inc.to_vec()].concat();
         if name == "texture" {
             f.push(inc(&l.r("third_party/stb_image")));
+        }
+        if tc.macos && name == "runtime" {
+            f.extend([String::from("-include"), fx_darwin.to_string_lossy().into_owned()]);
         }
         let src = bridge.join(format!("fx_{name}.cpp"));
         let mut u = vu(file_name(&src), Kind::Tree, cxx, src, format!("vk_reshade_fx_{name}.o"), f, false);
@@ -880,6 +938,22 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
             f,
             false,
         ));
+    } else if tc.macos {
+        // (the module's own copy of the Win32 calls on Darwin, and the shared helpers it needs: faults, fibers, memory,
+        // process spawn and waits; not the host's CPU, Vulkan or profiler helpers, which a module of its own does not take)
+        for (name, src, obj) in [
+            ("win32_posix.c", posix.join("win32_posix.c"), "vk_posix_win32_posix.o"),
+            ("darwin_fault.c", posix.join("darwin_fault.c"), "vk_posix_darwin_fault.o"),
+            ("darwin_fiber.c", posix.join("darwin_fiber.c"), "vk_posix_darwin_fiber.o"),
+            ("darwin_mem.c", posix.join("darwin_mem.c"), "vk_posix_darwin_mem.o"),
+            ("darwin_process.c", posix.join("darwin_process.c"), "vk_posix_darwin_process.o"),
+            ("darwin_wait.c", posix.join("darwin_wait.c"), "vk_posix_darwin_wait.o"),
+        ] {
+            let mut f = [tc.target.clone(), tc.cpu.clone()].concat();
+            f.extend(s(&["-fPIC", "-O2", "-g0", "-Wno-everything"]));
+            f.push(inc(&posix));
+            p.units.push(vu(name.into(), Kind::Tree, cc, src, obj.into(), f, false));
+        }
     }
     if i.vk_pgo == Pgo::Generate {
         // (the counters' writer, the module's own copy: the sections it reads are the module's)
@@ -887,6 +961,9 @@ fn plan_renderer(i: &Inputs, p: &mut Plan, tracy_flags: &[String]) -> Result<()>
         if linux {
             f.extend(tc.cpu.iter().cloned());
             f.extend(["-fPIC".to_string(), "-D_GNU_SOURCE".into(), inc(&posix)]);
+        } else if tc.macos {
+            f.extend(tc.cpu.iter().cloned());
+            f.extend(["-fPIC".to_string(), inc(&posix)]);
         }
         f.extend(s(&["-O2", "-g0", "-Wno-everything", "-DPGO_ENV=\"RX_VK_PGO_FILE\""]));
         p.units.push(vu("pgo_rt.c".into(), Kind::Tree, cc, l.r("host/pgo_rt.c"), "vk_pgo_rt.o".into(), f, false));
@@ -954,7 +1031,7 @@ pub(crate) fn sl_flags(sdk: Option<&Path>) -> Vec<String> {
 ///   function took 23 minutes in the register allocator, the whole build waiting on it; 14 s capped.
 pub(crate) fn ir_unit_flags(base: &[String], level: Level, cx16: &[&str]) -> Vec<String> {
     let mut f = base.to_vec();
-    f.extend(s(&["-Wno-everything"]));
+    f.push("-Wno-everything".into());
     f.extend(s(cx16));
     f.extend(s(&[level.flag(), "-g0", "-ffunction-sections"]));
     f.extend(s(&["-mllvm", "-rotation-max-header-size=0", "-mllvm", "-capture-tracking-max-uses-to-explore=5000"]));
@@ -970,6 +1047,19 @@ fn cx16_flags(windows: bool, arch: &str) -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ir_unit_flags_keep_mains_order_with_cx16_where_it_was() {
+        // (key::normal_flags joins the flags in order: on x86-64 the line must be main's to the byte, or every object
+        // key changes)
+        let f = ir_unit_flags(&s(&["-march=x86-64-v3"]), Level::O1, cx16_flags(false, std::env::consts::ARCH));
+        let mut want = s(&["-march=x86-64-v3", "-Wno-everything"]);
+        if cfg!(target_arch = "x86_64") {
+            want.push("-mcx16".into());
+        }
+        want.extend(s(&["-O1", "-g0", "-ffunction-sections"]));
+        assert_eq!(f[..want.len()], want[..], "{f:?}");
+    }
 
     #[test]
     fn the_ir_units_cap_llvm_s_time_on_giant_functions() {
@@ -1032,9 +1122,9 @@ mod tests {
     }
 
     #[test]
-    fn the_renderer_compiles_the_cpu_texture_decoders_and_none_of_suyu_s_sources() {
+    fn the_renderer_compiles_the_cpu_texture_decoders_and_no_gpu_third_party_source() {
         // (main's #2307: the CPU decoders are texdecode's, compiled as the renderer's own files with its profile, and
-        // suyu's decoders.cpp and astc.cpp leave the build)
+        // suyu's decoders.cpp and astc.cpp left the build; gpu/third_party, suyu's folder, is gone from the tree since)
         let gpu = crate::testdir("vk-sources");
         for f in [
             "vk/vk_draw.cpp",
@@ -1067,7 +1157,7 @@ mod tests {
                 "vk/vk_draw.cpp"
             ]
         );
-        // (the checkout's own: every texdecode source in it, none of suyu's, no two units of one object)
+        // (the checkout's own: every texdecode source in it, none from gpu/third_party, no two units of one object)
         let real = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../gpu");
         let list = vk_sources(&real);
         for f in sorted_files(&real.join("vk/texdecode"), |f| f.ends_with(".cpp")) {
@@ -1114,6 +1204,8 @@ mod tests {
         let tc = Toolchain {
             windows,
             mingw: None,
+            macos: false,
+            arch: String::new(),
             cc: "clang".into(),
             cxx: "clang++".into(),
             cxx_mode: vec![],
@@ -1126,7 +1218,15 @@ mod tests {
             nm: None,
         };
         let l = Layout::of(&o);
-        plan(&Inputs { options: &o, tc: &tc, layout: &l, version: "-DV".into(), shader_stamp: None, vk_pgo: Pgo::Off })
+        plan(&Inputs {
+            options: &o,
+            tc: &tc,
+            layout: &l,
+            version: "-DV".into(),
+            api_version: "-DA".into(),
+            shader_stamp: None,
+            vk_pgo: Pgo::Off,
+        })
     }
 
     #[test]

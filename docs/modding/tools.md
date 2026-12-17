@@ -1,9 +1,9 @@
 # The tools: Longshot.exe mod
 
 Every mod tool is the builder's: the program the launcher runs to build your game (`Longshot.exe` on Windows, the
-builder's binary of the same name elsewhere) answers `Longshot.exe mod <command>`. It makes, checks, tests, packs and
-publishes a mod, and installs mods from sources, on the game's own crates: the same manifest reader, TypeScript
-compiler (oxc), script engine and package reader the game uses. Nothing needs Node, npm, Python or a Longshot checkout.
+builder's binary of the same name elsewhere) answers `Longshot.exe mod <command>`. It makes, checks, tests and packs
+a mod, and installs mods from sources, on the game's own crates: the same manifest reader, TypeScript compiler (oxc),
+script engine and package reader the game uses. Nothing needs Node, npm, Python or a Longshot checkout.
 `Longshot.exe mod help` lists every command and its options.
 
 ```text
@@ -44,9 +44,10 @@ are in).
 | [`vendor`](#vendor) | The npm packages it imports copied into `vendor/` |
 | [`pack`](#pack) | Its `.lsmod` |
 | [`anim`](#anim) | A glTF's animations as a file the game plays |
-| [`publish`](#publish) | A release and its repo entry, signed |
 | [`data`](#data) | Your own game's names, on your PC alone |
-| [`source`, `search`, `tags`, `details`, `install`, `update`, `pin`, `enable`, `remove`, `installed`, `show`, `add`, `import`, `emulators`, `gc`](#sources-and-the-store) | Mod sources, the store and the profile's mods |
+| [`re`](#re) | Reverse engineering over your own game's code: its strings, calls, constants and vtables, on your PC alone |
+| [`asset`](#asset) | Changed game files as asset patches, edited from your own game's files |
+| [`source`, `search`, `tags`, `details`, `install`, `update`, `pin`, `beta`, `enable`, `remove`, `installed`, `show`, `add`, `import`, `emulators`, `gc`](#sources-and-the-store) | Mod sources, the store and the profile's mods |
 | [`permissions`](#permissions) | The API's permissions as the game asks for them |
 | [`installed`, `resolve`, `build-state`, `settings`](#what-the-game-will-do) | What the game's next start makes of the profile's mods, and a mod's settings |
 | [`serve`](#serve) | The mod operations as JSON lines, for a launcher |
@@ -56,7 +57,7 @@ are in).
 
 ## What the tools run on your PC
 
-`check`, `pack` and `publish` read the mod's files and compile its modules without running any of them. **`test` runs
+`check` and `pack` read the mod's files and compile its modules without running any of them. **`test` runs
 the mod's code and its test files** on the game's engine, outside the game's sandbox; **`run` plays the game with the mod in it**, under the game's own sandbox and with the permissions you granted.
 `check --types` runs tsgo, the mod's own when its `node_modules/.bin` has one. So run `test` and `check --types` only on
 mods you trust, as you would `npm test` on a project you cloned. `vendor` copies files and never runs a package's code
@@ -178,6 +179,11 @@ The mod as the game would take it, without running it:
 - its images (PNG, as the game decodes them), its glTF models, and its animation files, each made again from the glTF
   beside it so it is the mod's own ([assets](assets.md));
 - its own hook sites (`sites.toml`), by the builder's reader of them;
+- its [typed patches](files.md#typed-patches-changing-keys-not-whole-files) (`patches/`), each read as the game reads
+  it (a file under `node_modules`, which a package leaves out, as a warning); in an
+  [event flow patch](files.md#event-flows), a warning for an op that names an id only a later op gives (the ops apply in
+  order, so the game leaves it out unless the flow has an event of that name). What needs the game's own file (its
+  keys, a flow's events) the game checks as it applies the patch;
 - that it holds no [`data`](#data) output;
 - with `--types`: the API's types written (as `types` writes them) and TypeScript 7's `tsgo --noEmit -p <folder>` run,
   the mod's own (`node_modules/.bin`) else the PATH's. Without tsgo it says so and exits 77.
@@ -330,6 +336,64 @@ must end in `.skeleton.gltf`: the file is made of your game's model, so **never 
 
 Result: `{"file", "bones"}`.
 
+### shapes
+
+```text
+Longshot.exe mod shapes --model <ModelProjectName>.<FmdbName>
+```
+
+A model's shapes and materials from **your own copy of the game**, read as [`skeleton`](#skeleton) reads the model:
+each shape with its material, its vertices, its index count at each level of detail (the most detailed first), the
+bone it hangs on and the bones its vertices are weighted to. A shape is the part of the mesh one material draws, so a
+material's name is what [`actors.setMaterialVisible`](reference.md#actors) hides. Nothing is written; the list names
+your game's parts, so keep it on this PC, as [`data`](#data)'s reference. An actor's named groups of materials (the
+ones its gear hides) are parameters, not in the model: `await read.component(file, "EquipmentUserParam")` reads them,
+`file` the file name of the actor whose pack holds them.
+
+Result: `{"model", "materials": [{"name", "shapes"}], "shapes": [{"name", "material", "bone", "vertices", "skin",
+"lods", "skinned"}]}`.
+
+### asset
+
+```text
+Longshot.exe mod asset extract <path>...   [--mod DIR] [--force]
+Longshot.exe mod asset diff [path...]      [--mod DIR]
+Longshot.exe mod asset edit <path>...      [--mod DIR] [--force]
+Longshot.exe mod asset status              [--mod DIR]
+Longshot.exe mod asset to-patch <path>...  [--mod DIR]
+```
+
+A mod's changed game files as [asset patches](files.md#asset-patches) (`romfs/<path>.lspatch`, [the
+format](lspatch.md)), made from copies of **your own game's** files that you edit. A path is the file's in the RomFS,
+with or without its `.zs` (`Model/Link.bfres` or `Model/Link.bfres.zs`); a path under `extracted-assets/` or `romfs/`
+is taken too. The game's files are read as [`data`](#data) reads them. `--mod` is the mod's folder (default: here).
+
+- `extract`: the game's file, decompressed, written to `extracted-assets/<path>` (its `.zs` left off) to edit, as the
+  game serves it with the mod: its whole copy (`romfs/`'s, else `romfslite/`'s) when it ships one, else its patch
+  applied. A copy with edits no patch holds yet is not written over without `--force`. After a game update that
+  changed the file, the old patch no longer applies: `--force` extracts this game's file and keeps the old patch until
+  `diff` writes the new one. Before any copy it writes `extracted-assets/.gitignore` (`*`), which git takes over every
+  rule above it, so the copies are never committed whatever the mod's own `.gitignore` says (which it leaves as it is). A
+  `.gitignore` inside `extracted-assets/`, or (where git is installed) a file there git already tracks, is refused
+  first: run `git rm --cached -r extracted-assets` for the latter. When git is installed but cannot say (a damaged
+  index), nothing is written either.
+- `diff`: each edited file of `extracted-assets/` (or those named) written as its patch (whole or not at all: a
+  patch there before is kept until the new one is complete), against the game's file; a
+  file that is the game's again has every patch of it removed (`romfs/`'s and `romfslite/`'s, so none is served in
+  its place). It says what it wrote.
+- `edit`: `extracted-assets/<path>` made again from the game's file and the mod's patch (or whole copy).
+- `status`: each patch and whole game file in `romfs/` and `romfslite/` (a patch's suffix in any case, as the game
+  takes it); for a patch, whether it was made from your game's file
+  (after a game update that changed the file it was not: extract and diff it again); and each extracted file whose
+  edits no patch holds yet.
+- `to-patch`: a whole game file the mod ships in `romfs/` (or `romfslite/`) made a patch, and the whole file removed (a file the same as
+  the game's is only removed).
+
+**`extracted-assets/` is your game's data**: `pack`, `check` and the store never ship it and the content hash leaves it
+out. No pristine copy is kept beside it: the original is always read from your game.
+
+Result: `{"files": [{"path", "action" | "state", "note"}]}`.
+
 ### sites port
 
 ```text
@@ -347,13 +411,19 @@ build will find:
 - **found**: a signature finds it there once and its guards hold: its own, else another build's entry's (the `--from`
   build's first), whose offset, signature and guards the new entry then carries;
 - **found with a longer signature**: with `--from` (the image of a build the site has an entry for), its code there,
-  its signature's words then the words after them, up to 16, finds it once: written as the new entry's signature;
-- **needs a person**: not there, or there several times.
+  its signature's words then the words after them, up to 16, finds it once and its guards hold: written as the new
+  entry's signature;
+- **needs a person**: not there, there several times, or found once where a guard differs (its function changed);
+  `--write` still writes the entries of the other sites found.
+
+A function the mod calls (`[[function]]`) is found the same way, and what is found must also be where a function of the
+build begins (and not an import's stub): a match anywhere else is passed over for the next signature, and with none left
+it needs a person. When the image doesn't give its functions, the match is reported as unverified.
 
 A row that names one of the game's own sites is the game's table's to find, and left out. Nothing is sent anywhere;
 the suggestion's words are your build's, so check them before you publish them. `--json` prints the result; the
-command fails when a site is not found. Result: `{"build", "sites": [{"name", "ok", "function", "why", "suggest":
-{"signature", "function"} | null}]}`.
+command fails when a site is not found. Result: `{"build", "sites": [{"name", "ok", "function", "why", "unverified",
+"suggest": {"signature", "function"} | null}]}`.
 
 ### Screen effects: glslang
 
@@ -373,43 +443,6 @@ fails when a `.spv` there is not what its `.glsl` compiles to now.
 
 Result: `{"files", "ok", "failed"}` (the `.glsl` files, `/`-separated, relative to the folder).
 
-## publish
-
-```text
-Longshot.exe mod publish [folder] [--git] [--url URL] [--repo DIR --key FILE [--name NAME]]
-Longshot.exe mod publish --new-key FILE
-```
-
-A release of the mod and its entry in a repo's index (`longshot-repo.json` v1: [publishing](publishing.md)). The mod is
-checked first, as `check` checks it.
-
-The release is one of two kinds:
-
-- **A package release** (the default): the mod packed as `pack` packs it. The entry's `files` is the package's URL:
-  `--url`, the file's own URL, or the folder it is served from when it does not end in `.lsmod`; with `--repo` and no
-  `--url`, the folder the repo's other packages are served from.
-- **A git pin** (`--git`): the mod's folder is in a git checkout, its work tree clean, and the entry pins the checkout's
-  `HEAD`. The commit is fetched back from the checkout's `origin`, so it must have been pushed, and its files must be
-  the folder's. The entry's `git` is that URL, the full commit id and the folder's place in the repository.
-
-Either way the entry's `sha256` is the mod's content hash, `size` the package's bytes (a git release's: its shipped
-files' bytes), and `api` and `permissions` the manifest's.
-
-- **With `--repo DIR`** (a static repo's folder, served as it is): the release is added to the mod in the folder's
-  `longshot-repo.json` (made when missing, named `--name` or the folder's name, its key yours), the package copied
-  beside it, and the file signed with your key (`--key FILE`) into `longshot-repo.json.sig`. **A version can't be
-  published twice**: one the repo has already is refused, as is a key that is not the repo's.
-- **Without `--repo`**, the entry is printed: put it in a pull request to a git-based repo (one that keeps its
-  `longshot-repo.json` in git, signed by its maintainer).
-
-**Keys.** `--new-key FILE` writes a new Ed25519 key pair for your repo: the private key to `FILE` (a PKCS#8 PEM; keep
-it private and backed up) and the public key, in base64, printed: the key players accept when they add your repo.
-`--key` takes that PEM, one `openssl genpkey -algorithm ed25519` makes, or the 32-byte seed, raw or in base64. A lost
-key means a new key, which every player must accept again.
-
-Result: `{"id", "entry", "repo", "file"}` (`entry` a repo mod with this one release; `repo` and `file` the index and
-the package written, `null` when none); with `--new-key`, `{"key", "file"}`.
-
 ## data
 
 ```text
@@ -426,11 +459,102 @@ input's when it is a dump's folder; with the game's own readers. It fetches noth
   code such as `USen`, or a language such as `en-US`; default: the game's).
 - The document: `{"data": 1, "notice", "longshot", "made", "game": {"language", "languages"}, "lists": {name:
   [rows]}}`, each row an object with a `"name"`, each list sorted, so two runs on one game give the same lists.
+- The game's files name its flags by hash only: a row of `flags` is named from Longshot's [flag name
+  list](flag-names.md) when the list has its hash, with its `category` and `meaning`, else by the hash; its `hash`
+  is always there.
 
 **Never share it.** It carries a notice near its start: *"longshot mod data: made on this PC from the player's own game
 (its names and texts). Keep it on this PC: never put it in a mod, a package, a repository, an issue or a chat."*
-**`--out` inside a mod's folder is refused**, and `check`, `pack` and `publish` refuse a mod folder that holds a file
+**`--out` inside a mod's folder is refused**, and `check` and `pack` refuse a mod folder that holds a file
 with the notice. With `--output json` the result is the document when `--json` is given, else `{"file", "counts"}`.
+
+## re
+
+```text
+Longshot.exe mod re index [--work DIR | --image DIR]
+Longshot.exe mod re fn F | dis F | callers F [--depth N] | callees F [--depth N] | xrefs ADDR
+Longshot.exe mod re strings TEXT [--regex] | const VALUE | vtable ADDR | vslot F
+```
+
+Reverse-engineering tools for an [unsafe mod](unsafe.md)'s author, who needs a function of the game's to hook (a
+[site of their own](unsafe.md#your-own-hook-sites-sitestoml-and-longshothooks)) or to call
+([`hooks.call`](unsafe.md#calling-the-games-functions)) that the team has not named. They answer from a **code index
+of your own game**, made on your PC: what the lift's discovery finds in your game's image (its functions, its calls, the
+addresses, strings and constants its instructions make, the function pointers in its data), the facts Longshot's own
+developers use ([reverse engineering](https://git.magicbean.dev/MagicBeanDev/Longshot/src/branch/main/docs/dev/reference/reverse-engineering.md)).
+
+**`re index`** makes it, once for each game build (again after a game update, or a change to the ExeFS mods the build
+takes, which change the code). It reads the image the builder lifted your game from: the work folder, in the builder's
+cache, of the profile's game folder (so build the game once first); `--work DIR` names another work folder,
+`--image DIR` a folder with `image.json` and `image.bin`. Discovery runs on the image alone, as `longshot-builder dev facts` does: an ExeFS patch a player can switch at play time
+has its other function bodies lifted too, and what only those bodies hold (a function, a call) is not in the index. It
+takes about a minute, and writes the index into the
+builder's cache, `<cache>/re/<build>-<generation>` (a few hundred MB; never a mod's folder), where the queries find the one made
+last. It fetches nothing and sends nothing. Result: `{"index", "build", "image", "counts"}`.
+
+| Query | What it prints |
+|---|---|
+| `fn F` | A function: its size in instructions, module, code ranges, how many calls reach it, its calls (a virtual call with its slot), the strings it uses, the vtables it is in |
+| `dis F` | Its instructions, each branch's target named and each address it makes with the string there |
+| `callers F [--depth N]` | Who calls F (`bl` and tail calls), and who calls them, up to N calls away (default 1) |
+| `callees F [--depth N]` | What F calls, the same way, and its virtual calls (`vcall slot N`: their target is not known from the code) |
+| `xrefs ADDR` | Every call to ADDR, every instruction that makes its address, loads or stores it, and every data word that holds it |
+| `strings TEXT [--regex]` | The strings the code makes the address of that hold TEXT (with `--regex`, that match it: Rust's `regex`), at most 500, each with the functions that use it |
+| `const VALUE` | The functions with that constant: a `mov`/`movk` sequence, an immediate (`add`, `cmp`, logical), an `fmov`'s float, or a 4- or 8-byte value the code loads. Decimal or `0x` hex; a negative one is found as 64 and as 32 bits (`mod re const -- -0x10` for a negative hex) |
+| `vtable ADDR` | The function pointers from ADDR on, each with its slot (its byte offset in the table) |
+| `vslot F` | The vtables F is in, at which slot, and how many virtual calls go through that slot |
+
+F is a function's entry: `f_80123450`, `0x80123450`, `80123450`, or an exported symbol's name. An address inside a
+function is refused with the function it is in (`not an entry; it is inside f_...`). Addresses print as hex without
+`0x`, and every row is `key=value` pairs. With `--output json` the result is the answer: the rows as an array of
+objects, `fn` an object, `dis` an array of lines.
+
+**Never share any of it.** The index, and everything a query prints, is made of your own copy of the game: its code's
+addresses, its names and its texts. Keep it on your PC: never put it in a mod, a package, a repository, an issue, a
+pull request or a chat, nor paste it to anyone helping you. What a mod ships is what a [`sites.toml`
+holds](unsafe.md#your-own-hook-sites-sitestoml-and-longshothooks): a name, an offset and a few instruction words, most
+with their operands masked. To remove the index, delete the cache's `re/` folder.
+
+### A worked example
+
+Made up here (your game's names, addresses and texts are its own): you want to know when the game shows a pause
+message whose text, in your game's files, is `Paused`.
+
+```console
+$ Longshot.exe mod re index
+indexing .../work/Longshot-1a2b3c4d/image (its discovery: a minute or so)
+index of build 0123456789abcdef... in .../re/0123456789abcdef-18f3c2a1b: 210000 functions, ...
+$ Longshot.exe mod re strings Paused
+addr=81a00040  text="Paused"  functions=[f_80345600]
+$ Longshot.exe mod re callers f_80345600 --depth 2
+depth=1  function=f_80300100  from=f_80345600  pc=80300158  kind=bl
+depth=2  function=f_80200000  from=f_80300100  pc=80200a10  kind=bl
+$ Longshot.exe mod re fn f_80345600
+function: f_80345600
+entry: 80345600
+instructions: 42
+labels: 3
+module: main
+runs: 80345600-803456a8
+callers: 1
+calls:
+  kind=bl target=f_80345900
+  kind=vcall slot=28
+strings:
+  addr=81a00040 text="Paused"
+$ Longshot.exe mod re dis f_80345600
+80345600  a9bf7bfd  stp x29, x30, [sp, #-0x10]!
+80345604  f000b5c0  adrp x0, #23834624
+80345608  91010000  add x0, x0, #64  ; 81a00040 "Paused"
+8034560c  940000bd  bl #756  -> 80345900 <f_80345900>
+...
+```
+
+`f_80345600` makes the string's address and is called from one place, `f_80300100`: the candidate. `dis` shows its
+words for a signature (a few instructions with the branch targets and the `adrp` pages masked: [signatures](../dev/reference/hooks.md#signatures)),
+and its entry is a site's `builds.<your build> = { fn = "f_80345600" }`. A site on it with a listener that logs
+([`listen`](unsafe.md#your-own-hook-sites-sitestoml-and-longshothooks)), and one play, confirm it runs when the message
+shows. `mod sites port` finds it again in the next game version.
 
 ## Sources and the store
 
@@ -449,19 +573,20 @@ operations](https://git.magicbean.dev/MagicBeanDev/Longshot/src/branch/main/docs
 | `source refresh [url]` | One source fetched again, or every one: the sources list (only the one named) |
 | `source remove <url>` | A source removed (its installed mods stay); the default repo, once removed, stays removed until added again |
 | `source order <url>...` | Your order of the sources, every one once: the first that offers an id is the one used |
-| `search [words] [--tag T]... [--sort relevance\|name\|updated] [--page N] [--per-page N] [--source URL] [--unsafe] [--fits]` | The mods the sources offer. Mods of the unsafe tier are left out unless `--unsafe`; `--fits`: only those whose newest release fits this game's API |
+| `search [words] [--tag T]... [--sort relevance\|name\|updated] [--page N] [--per-page N] [--source URL] [--unsafe] [--fits]` | The mods the sources offer, each with the release an install takes (the newest that loads here) and a newer one held back. Mods of the unsafe tier are left out unless `--unsafe`; `--fits`: only those with a release that loads here and whose API this game can tell |
 | `tags [--source URL]` | The tags and categories the sources' mods have, each with how many mods |
-| `details <id> [--source URL]` | A mod's releases (each with its tier, fit, licence, dependencies, withdrawn), readme, licences and vendored packages |
-| `install <id> [--version V] [--source URL] [--sha256 HASH] [--plan]` | A mod into the store and the profile (newest by default), with every required dependency the profile lacks. `--plan`: only what it would fetch |
-| `update [id] [--refresh]` | One mod, or every one with an update (a pinned mod stays) |
+| `details <id> [--source URL]` | A mod's releases (each with its tier, fit, whether it loads here and why not, licence, dependencies, withdrawn, beta), readme, licences and vendored packages |
+| `install <id> [--version V] [--source URL] [--sha256 HASH] [--plan]` | A mod into the store and the profile (by default the newest release that loads here: [betas and what a release needs](publishing.md#betas-and-what-a-release-needs)), with every required dependency the profile lacks. `--plan`: only what it would fetch |
+| `update [id] [--refresh]` | One mod, or every one with an update: the newest release that loads here (a pinned mod stays) |
 | `pin <id> <version>`, `unpin <id>` | A mod kept at a version (installed at it first), or let move again |
+| `beta <id> on\|off` | Get a mod's betas (installs and updates take the newest release that loads here, beta or not), or its stable releases only, the default. Kept by the builder for every profile; set before or after installing. It is about what an install or an update takes on its own: `--version` still installs the beta it names, a source that follows its branch still takes the branch's commit when it loads, and turning betas off never moves an installed beta back to an older stable (its next stable newer than it is its update) |
 | `enable <id>`, `disable <id>` | A mod of the profile switched on or off (`profile.json`, in place, under its lock), by the Mods tab's rules |
 | `order <id> --up\|--down\|--to N` | A mod moved in the profile's load order (system mods stay first) |
 | `remove <id \| mods/folder> [--all-profiles] [--keep-files]` | A mod out of the profile (or of every profile); a mod of your own has its files in `mods/` deleted unless `--keep-files` (a folder that the game lists under another id, or that holds another mod, is kept). A folder of `mods/` that no entry names is deleted the same way |
 | `installed` | Every mod the next start sees, as the game reads it, with its updates and pins ([below](#what-the-game-will-do)) |
 | `show <id>[@version]` | A version in the store: its files, source, hash and dates, and its other versions |
-| `add <file.lsmod \| file.zip \| folder> [--plan] [--replace]` | A mod of your own copied into the profile's `mods/`. Over a mod of the same id it is refused without `--replace`, and a replace with other files drops the old mod's grants. `--plan`: only what it would add |
-| `import <folder \| file.zip> [--name NAME]` | Emulator mods (bare `romfs/`, `exefs/`, or `atmosphere/exefs_patches/<name>/` patch files, up to four folders deep; a patch set inside another such mod too) converted once into mods `local/<name>` in the profile's `mods/`. Two that would be one id are refused before anything is written: import each folder alone, with `--name` for one. Over the profile's mod of the same id (an earlier import) it takes its place, and the result says so; one with other files drops the old mod's grants. `--name`: the one mod's name |
+| `add <file.lsmod \| file.zip \| folder> [--plan] [--replace [ID]]` | A mod of your own copied into the profile's `mods/`. Over a mod of the same id it is refused unless `--replace` names that id (a bare `--replace`, last: any), and a replace with other files drops the old mod's grants. `--plan`: only what it would add |
+| `import <folder \| file.zip \| file.rar \| file.7z> [--name NAME] [--plan] [--replace [ID]]...` | Emulator mods (bare `romfs/`, `romfslite/`, `romfs_ext/` ([kept as they are](files.md#emulator-mods-romfslite-and-romfs_ext)), `exefs/`, or `atmosphere/exefs_patches/<name>/` patch files, up to four folders deep; a patch set inside another such mod too) converted once into mods `local/<name>` in the profile's `mods/`. Two that would be one id are refused before anything is written: import each folder alone, with `--name` for one. Over a mod of the profile's of the same id (an earlier import, a mod added) it takes the old mod's place; given `--replace ID` (once for each), only over those it names: another is refused, naming each such mod, and nothing is written then. The result says which it replaced; one with other files drops the old mod's grants. `--name`: the one mod's name; `--plan`: only what it would add (ids, content hashes, code, permissions, which it would replace), nothing written |
 | `emulators` | The emulators on this PC (Eden and its forks, yuzu, suyu, sudachi, citron, torzu, Ryujinx) and their mods for this game, for `import` |
 | `gc [--dry-run]` | The store's versions no profile uses removed (each mod's previous version kept 14 days) |
 
@@ -476,20 +601,43 @@ Trusting a mod's permissions always goes through the builder's own confirmation 
 With `--output json` these are stable: keys are only ever added. `null` is a value not known.
 
 - A release's **tier**: `risk` (`low`, `medium`, `high`, `unsafe`: its riskiest permission; one the schema does not
-  have counts as `unsafe`), `unsafe` (bool), `replaces_game_files` (bool: it ships `romfs/`). Its **fit**: `fits`
+  have counts as `unsafe`), `unsafe` (bool), `replaces_game_files` (bool: it ships a whole file in `romfs/` or
+  `romfslite/`; [asset patches](files.md#asset-patches) alone do not count. Longshot works it out from the files for
+  a single-mod source; for a repository it is the index's own value, `false` when the index leaves it out). Its
+  **fit**: `fits`
   (bool, or `null` for a 0.x API release that gives no `api_minor`), by the loader's rule against `game_api`.
+- **Held back**: `held`, `{"version", "prerelease", "code", "why"}` or `null`: the newest release this player would
+  be offered (a beta only with betas on) when it is newer than the one an install or an update takes and does not
+  load here; `code` the loader's reason (`api`, `longshot`, `game-build`, `feature`), `why` the sentence to show
+  (`1.3.0 needs Longshot >= 4.2.0; this is 4.1.0`). `beta`: the player asked for the mod's betas (`beta <id> on`).
 - `search`: `{"mods": [{"id", "name", "summary", "description", "source_code", "tags", "categories", "icon", "source", "from_repo", "latest": {"version",
-  "api", "sha256"}, "installed", "clash", "risk", "unsafe", "replaces_game_files", "fits", "licence"}], "total", ...}`, the
-  tier, fit and licence the newest release's.
+  "api", "sha256", "size", "prerelease"}, "held", "beta", "installed", "clash", "risk", "unsafe", "replaces_game_files", "fits", "licence"}], "total", ...}`, the
+  tier, fit and licence those of `latest`, the release an install takes (the newest that loads here; `null` when
+  none does), else of `held`. `icon` is the index's picture, else, for an installed mod, its own
+  (below).
+- **A mod's own listing** ([`icon`, `images`, `longDescription`](manifest.md#the-mods-listing)) is given as absolute
+  paths of files on the PC, so a launcher shows it offline: `"icon"` (a path or `null`), `"images"` (a list of paths,
+  the first the cover; `[]` for none) and `"long_description"` (the Markdown file's path or `null`). A file the mod
+  lacks, or one that fails `mod check`'s test of it (a picture that is not a PNG or JPEG of the allowed size, Markdown
+  over 64 KiB or not UTF-8, a file reached through a link), is left out. For a mod in the builder's store a path is its
+  file's blob (`<cache>/mods/blobs/<2 hex>/<sha256>`, no extension: read pictures by their first bytes); for a mod of
+  the profile's own folder it is the file there; a package (`.lsmod`) put in the profile's `mods/` by hand gives none
+  (install it, or unpack it into a folder). Read them, never write them.
 - `details`: the mod's `id`, `name`, `summary`, `description`, `source_code`, `manifest`, `readme`, `icon`, `screenshots`, `source`, `from_repo`,
-  `licences`, `vendored`, `clash`, `categories`, `game_api`, the newest release's `risk`, `unsafe`,
+  `licences`, `vendored`, `clash`, `categories`, `game_api`, `images`, `long_description` (the stored version's own
+  listing, above; `icon` is the index's picture, else the mod's own), `latest` (`{"version", "sha256", "size",
+  "prerelease"}`: the release an install takes), `held`, `beta`, that release's `risk`, `unsafe`,
   `replaces_game_files`, `fits`; and `versions`: `[{"version", "api", "api_minor", "sha256", "size", "permissions",
-  "git", "files", "prerelease", "dependencies", "licence", "withdrawn", "risk", "unsafe", "replaces_game_files",
-  "fits"}]`. A withdrawn release is never the newest, an update or a dependency.
+  "git", "files", "prerelease", "dependencies", "requires", "game_builds", "loads", "why", "licence", "withdrawn",
+  "risk", "unsafe", "replaces_game_files", "fits"}]` (`loads`: it passes the loader's check here; `why` the sentence
+  when it does not). A withdrawn release is never the newest, an update or a dependency.
+- `beta`: `{"id", "beta", "changed"}`.
 - `tags`: `{"tags": [{"name", "mods"}], "categories": [{"name", "mods"}]}`, by name, lower case.
 - `install --plan`: `{"plan": [{"id", "version", "sha256", "source", "needed_by"}], "missing": [{"id", "needs", "range",
   "why"}]}`, what is needed first; `needed_by` is `null` for the mod asked for. `install`: `{"id", "version", "sha256",
-  "code", "dependencies": [plan entries]}`; a missing dependency stops it before anything is fetched (`not_found`).
+  "code", "dependencies": [plan entries]}`; a missing dependency stops it before anything is fetched (`not_found`),
+  one the profile has at an incompatible version too. Its `why` names the matching `mod update <id> --version
+  <version>` or `mod pin <id> <version>` command, or says that its source has no matching release.
 - `installed`: [what the game will do](#what-the-game-will-do), below. `pin`: `{"id", "pinned", "moved"}` (`moved`: the update
   it made, or `null`); `unpin`: `{"id", "was_pinned"}`.
 - `enable`, `disable`: `{"id", "on", "changed", "code", "restart"}`. Refused, with these codes (`set_mods` too):
@@ -501,18 +649,18 @@ With `--output json` these are stable: keys are only ever added. `null` is a val
   written as the window's Accept writes it; `content_changed` when the files are not `HASH` now.
 - `add --plan`: `{"id", "version", "sha256", "replaces", "same_content", "code", "permissions"}`. `add`: `{"id",
   "version", "sha256", "replaced", "grants_dropped", "code", "restart"}`.
-- `import`: `[{"id", "sha256", "left_out", "code", "restart", "replaced"}]`; `replaced`: it took the place of the
-  profile's mod of that id.
+- `import`: `[{"id", "sha256", "left_out", "code", "restart", "replaced", "grants_dropped"}]`; `replaced`: it took
+  the place of the profile's mod of that id.
 - `remove`: `{"id", "profiles", "deleted"}`; for a folder no entry names, `{"id": null, "path", "profiles": [],
   "deleted"}`.
 - `emulators`: `{"emulators": [{"name", "data_folder", "mod_folders", "problem"}], "mods": [{"emulator", "name",
-  "folder", "source", "enabled", "code", "romfs_files", "romfs_bytes", "patches", "modules", "cheats", "already"}],
+  "folder", "source", "enabled", "code", "romfs_files", "romfs_bytes", "romfs_ext", "patches", "modules", "cheats", "already"}],
   "looked"}`; `enabled` is the emulator's own switch, `already` the profile's `mods/` folder with the same files, or
   `null`.
 - `source refresh`: the `source list` array.
 
 A repo's `longshot-repo.json` may give a release `dependencies` (as `mod.toml` writes them), `licence`, `withdrawn`,
-`api_minor` and `replaces_game_files`, and a mod `categories`.
+`prerelease`, `api_minor`, `requires`, `game_builds` and `replaces_game_files`, and a mod `categories`.
 
 ### What the game will do
 
@@ -525,7 +673,7 @@ but what `settings --set` and `--reset` change. A launcher shows them and keeps 
 | `installed` | Every mod the next start sees: the profile's (its `mods/` and the store's), Longshot's built-in ones, then the profile's entries whose files are not there |
 | `resolve [--on ID]... [--off ID]...` | The load order at the next start, why each mod that is on does not load, and where each one's dependencies stand; with `--on` and `--off`, as if those mods were switched so (a preview: nothing is written) |
 | `build-state` | The code and ExeFS patches the last build put into the game, against what the mods have now |
-| `settings <id> [--set KEY=VALUE]... [--reset [KEY]...] [--user DIR]` | A mod's declared settings with their values; `--set` and `--reset` (every key, or those named) change them as the Mods tab does |
+| `settings <id> [--set KEY=VALUE]... [--reset [KEY]...] [--user DIR]` | A mod's declared settings with their values; `--set` and `--reset` (every key, a save's and a run's left to the game, or those named) change them as the Mods tab does |
 | `languages` | The Game language row's choices at the next start: `{format, game, chosen, languages, left_out}`, `languages` the game's 16 then each [game language](i18n.md#game-languages) a mod that is on adds, each `{id, name, base, mod}` (`mod` null for the game's; `id` is what the settings' `game_language` holds), `chosen` that line as written (null for none), `left_out` each mod's language the game leaves out with why. A launcher's own Game language lists these rather than a list of its own |
 
 They read the game folder the profile's next play uses: `builds/<stamp>` of the version folder for the profile's code
@@ -550,7 +698,8 @@ fails with the code `no_game` (exit status 1).
   (`mods.json`, `longshot_mods.txt`), which neither the game nor the build reads. `skipped`: the entries of `mods/` left
   out by name (a `-` or `_` first), `[{"path", "why"}]`. Each mod: `{"id", "name", "version", "kind", "system",
   "native", "required", "on", "live", "folder", "state", "why", "load_order", "manifest", "manifest_problem",
-  "code_hash", "trust", "warning", "build", "content", "in_profile", "sha256", "source", "pinned", "update", "path"}`.
+  "code_hash", "trust", "warning", "build", "content", "in_profile", "sha256", "source", "pinned", "update" (`{"version", "sha256", "size", "prerelease"}` or `null`), "held", "beta", "path",
+  "icon", "images", "long_description"}` (the last three its own listing as files, above).
   - `system`: one of Longshot's built-in mods. `required`: a built-in mod the player cannot switch off (a launcher
     shows its switch on and locked; switching it off answers `system_required`). Every other built-in mod switches as
     the player's own do, its switch kept in `profile.json`, and `on` is that switch.
@@ -562,6 +711,7 @@ fails with the code `no_game` (exit status 1).
     `missing` (an entry whose files are not there) or `not-built` (a built-in mod, while the game is not built). `why`: the Mods tab's reason. `load_order`: its place among the
     mods that load (from 0), else `null`.
   - `manifest`: the game's reading of its `mod.toml`, every default filled in: `{"id", "name", "version", "author",
+    "description", "sourceCode", "icon", "images", "longDescription" (as the manifest gives them: paths in the mod),
     "licence", "runtime", "entry", "content", "api", "builds", "permissions": {"required", "optional"}, "net", "ipc",
     "exports", "dependencies": [{"kind", "id", "range"}], "requires", "claims", "reads", "replaces", "multiplayer",
     "saves", "saveFlags": [{"id", "kind", "default", "min", "max"}], "defaultLanguage", "sites", "settings", "switch"}`.
@@ -577,9 +727,10 @@ fails with the code `no_game` (exit status 1).
     `sites.toml` alone under `hooks.observe` alone, taken with no acceptance and no warning
     ([observe-only](unsafe.md)). A system mod is accepted and granted what it lists.
   - `build`: as `build-state` gives it.
-  - `sha256`, `source`, `pinned`, `update`, `path`: the profile's entry, as the mod operations' `installed` has them
-    (`null` for a mod the profile has no entry of). `pinned` is the version it is pinned at, and a pinned mod's
-    `update` is `null`.
+  - `sha256`, `source`, `pinned`, `update`, `held`, `beta`, `path`: the profile's entry, as the mod operations'
+    `installed` has them (`null` for a mod the profile has no entry of). `pinned` is the version it is pinned at, and
+    a pinned mod's `update` is `null`. `update` is the newest release that loads here and is newer than the one
+    installed; `held` a newer one that does not load, and why ([held back](#the-results-a-launcher-reads)).
 - `resolve`: `{"format", "game", "switched", "order", "off", "needs"}`. `switched`: `--on` and `--off` as
   `[{"id", "on"}]` (`[]` without them); a mod the profile has no entry of is read as if it had `{"id", "on"}`. `order`: the ids that load, in load order. `off`: each mod
   that is on and does not load, `{"id", "reason", "other", "text"}`: the resolver's reason (`not-installed`,
@@ -598,11 +749,12 @@ fails with the code `no_game` (exit status 1).
 - `settings`: `{"format", "id", "version", "settings", "changed"}`, `changed` the keys `--set` and `--reset` gave. Each
   setting: `{"id", "type", "label", "help", "default", "store", "scope", "restart", "place", "presetExempt",
   "shownIf", "lockedBy", "hints", "defaultText", "secret", "value", "text", "is_default", "editable"}` and its type's own (`options`;
-  `min`, `max`, `step`, `unit`; `maxLength`). `store` is `options` (a line of the player's settings file: the profile's
+  `min`, `max`, `step`, `unit`, `displayScale`; `maxLength`). A slider's or a number's `min`, `max`, `step`, `default` and
+  `value` are unscaled; its `text` is the value times its `displayScale` (`null`: none), with its `unit`, as the menu's row shows it, except at its default when the setting has a `defaultText`, which the row shows instead. `store` is `options` (a line of the player's settings file: the profile's
   `settings/settings.toml`, under the mod's id), `run`, or its scope's (`global`, `profile`, `save`: the mod's settings store in the game's user
   folder); `place` is `{"tab", "section", "after", "before", "order"}` or `null`. A choice setting's `value` is
-  the index of its option (0 for the first), and `text` is that option's label, read-only; every setting's `text` is
-  its value as the menu shows it. A `--set` value is JSON (`true`, `3`, `"#ff0000"`, `{"key": "F1", "pad": null}`),
+  the index of its option (0 for the first), and `text` is that option's label, read-only; every other setting's `text`
+  is its value as the menu shows it (a slider's or a number's at its default aside, as above). A `--set` value is JSON (`true`, `3`, `"#ff0000"`, `{"key": "F1", "pad": null}`),
   else text; a choice takes the same form as its `value`, the option's index (`--set mode=1`), never its label. Refused: `bad_args` (not one of its values), `not_found`,
   `refused` (a setting of scope `save` follows the save slot; one of `store` `run` lives for a run alone), and
   `game_running` while the game plays the profile: the game's own Mods tab and Insert menu edit its settings live,

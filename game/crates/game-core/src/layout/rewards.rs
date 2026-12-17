@@ -16,6 +16,15 @@ pub const ITEM_CAP: usize = 64;
 /// Rules in one reward table.
 pub const REWARDS_MAX: usize = 4096;
 
+// ---- what a placement's actor makes (rewards.content) ----
+// An AI's actor holder making an actor by its file name (OneShotActorHolderTryRequestCreateActorWithActorFileName's
+// execute) keeps the name's pointer in its frame, just before it asks the holder: a game chest makes the item it holds
+// so, once its map is loaded, from its own AI. The node's owner ([[[node + 8] + 8] + 0x1f0], as an event's) is the
+// actor whose AI it is: the chest.
+
+/// Above the frame (x29, the stack pointer there): the file name's pointer the holder is asked with.
+pub const CONTENT_NAME: u64 = 0x18;
+
 // ---- what an event gives (rewards.gift, rewards.giftCount) ----
 // The action's frame keeps the name in a buffer of its own: the text pointer at [x29 - 0x98], its capacity at
 // [x29 - 0x90]. Its owner actor is [[[node + 8] + 8] + 0x1f0]: an NPC's own tree, as a shopkeeper's.
@@ -28,8 +37,16 @@ pub const GIFT_CAP_BELOW: u64 = 0x90;
 pub const GIFT_CAP_MAX: i32 = 4096;
 /// A behaviour-tree node's +8, and that record's +8: the way to the node's owner.
 pub const NODE_LINK: Field<u64> = Field::new(8);
+/// The action's parameter on its node (x19): its count is the first word behind it, the pointer's low two bits a tag (the
+/// count's site loads it so: `ldr x9, [x19, #0x30]; and x9, x9, #~3; ldr w3, [x9]`; x19 is the action's node from
+/// its entry to both sites).
+pub const NODE_COUNT: Field<u64> = Field::new(0x30);
 /// The owner actor, behind the node's +8 and its +8.
 pub const NODE_OWNER: Field<u64> = Field::new(0x1f0);
+/// In the event playing (EventMgr's, [`crate::layout::state::EVENTMGR_EVENT`]): an actor link (`{ class, handle, id }`)
+/// to the actor that started it. For a chest's item-get event, whose actions run in the game's PouchSystemActor, it is
+/// the chest (seen in runs on a small and a big chest; the event's +0xf0, another link, is the item's actor).
+pub const EVENT_STARTER: u64 = 0x98;
 /// A map's name, its NUL included.
 pub const MAP_CAP: usize = 64;
 /// Gifts in one table.

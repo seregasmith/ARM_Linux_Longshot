@@ -35,7 +35,7 @@ extern const uint8_t a64_ph_pilots[];
 extern const uint32_t a64_ph_addr[];
 extern const A64Fn a64_ph_ptr[];
 
-uint8_t a64_dirty[A64_DIRTY_PAGES];
+uint8_t a64_dirty[A64_DIRTY_BYTES];   /* (the marks, then their summary: a64.h A64_DIRTY_SUM) */
 /* The pages the GPU can read, a bit each (A64_MARK_BITMAP): every marked store reads it, so it lives here, beside the
    lifted code. The host sets it (host/mark_bitmap.c hos_gpu_pages_set) */
 uint8_t a64_gpu_pages[A64_DIRTY_PAGES / 8];
@@ -111,7 +111,7 @@ static A64Fn near_fn(A64Fn f) {
     return t ? t : f;
 }
 
-/* (tests/test_game_boundary.py and the lift's tests: how many far functions have a thunk) */
+/* (tests/repo/tests/game_boundary.rs and the lift's tests: how many far functions have a thunk) */
 uint32_t a64_far_count(void) { return __atomic_load_n(&far_count, __ATOMIC_RELAXED); }
 
 static inline void a64_l1_store(uint64_t *slot, uint32_t a, A64Fn f) {

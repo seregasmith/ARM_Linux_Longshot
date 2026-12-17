@@ -290,10 +290,21 @@ impl Ctx<'_> {
             return fail(at, "content's functions run in the content context only (spec 6.2)");
         }
         let settings_get = ns == Some("settings") && name == "get" && contexts == ["mod", "content"];
-        if !settings_get && ns != Some("files") && !matches!(ns, Some(ROOT_NS | "log" | "content")) && !only("mod") {
+        // (content.read in a worker too: a mod builds its data off its main script)
+        let read_in_worker = ns == Some("content.read") && contexts == ["mod", "worker"];
+        // (content.read's sync forms: the content module's ordered reads, docs/modding/content.md)
+        let read_sync = ns == Some("content.read") && only("content");
+        if !settings_get
+            && !read_in_worker
+            && !read_sync
+            && ns != Some("files")
+            && !matches!(ns, Some(ROOT_NS | "log" | "content"))
+            && !only("mod")
+        {
             return fail(
                 at,
-                "only longshot, log and files are callable from a worker or the content module (spec 7.4, 6.2)",
+                "only longshot, log, files and content.read are callable from a worker, and only longshot, log, files \
+                 and settings.get from the content module (spec 7.4, 6.2)",
             );
         }
         let raw_params = list(at, f, "params")?;
@@ -340,10 +351,12 @@ impl Ctx<'_> {
             if t == Type::Callback && (variadic || optional) {
                 return fail(&pw, "a callback is neither variadic nor optional");
             }
-            // (a record parameter is an options record with fields, every one of which may be left out, or a plain
-            //  record of scalars, every field given: a position)
+            // A record argument is an options record or a complete record of scalars such as a position.
             if let Type::Record(rn) = &t {
                 let r = self.record(rn);
+                if optional && !r.all_optional() {
+                    return fail(&pw, "an optional parameter must accept an empty options record");
+                }
                 let mut plain = !r.options;
                 if plain {
                     for x in &r.fields {
@@ -893,7 +906,7 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
     for (kind, body) in [("unit", "of"), ("enum", "values"), ("record", "fields")] {
         for (i, item) in list("types.toml", types, kind)?.iter().enumerate() {
             let at = format!("types.toml [[{kind}]] #{}", i + 1);
-            let optional: &[&str] = if kind == "record" { &["options"] } else { &[] };
+            let optional: &[&str] = if kind == "record" { &["options", "exclusive"] } else { &[] };
             let t = keys(&at, item, &["name", "since", "doc", body], optional)?;
             let name = new_type(&at, &t["name"])?;
             check_since(&at, &t["since"], &version)?;
@@ -958,14 +971,29 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
         let mut seen = HashSet::new();
         for fv in raw_fields {
             let at = format!("record {name} field {}", py_str(fv.as_table().and_then(|t| t.get("name"))));
-            let f = keys(&at, fv, &["name", "type", "doc"], &["feature", "since"])?;
+            let f = keys(&at, fv, &["name", "type", "doc"], &["feature", "since", "required"])?;
+            if !options && f.contains_key("required") {
+                return fail(at, "required applies only to fields of options records");
+            }
+            let optional = options && !flag(&at, f, "required")?;
             let fname = member_name(&at, &f["name"])?;
             if !seen.insert(fname.clone()) {
                 return fail(at, "declared twice");
             }
             let t = names.parse(&at, string(&at, "type", &f["type"])?, true)?;
+            // (a list: a result record's of scalars, enums or records, `FlagsChange.changes`; an options record's of
+            // strings, `FlagsFilter.flags`)
+            let list_ok = match &t {
+                Type::List(of) if options => **of == Type::String,
+                Type::List(of) => matches!(
+                    of.base(),
+                    Type::Bool | Type::Int | Type::Number | Type::String | Type::Enum(_) | Type::Record(_)
+                ),
+                _ => false,
+            };
             // (bytes may be a result record's field, not an options record's: an ArrayBuffer, as stats.history's)
-            if matches!(t, Type::List(_) | Type::Feature | Type::Callback | Type::Subscription)
+            if (matches!(t, Type::List(_)) && !list_ok)
+                || matches!(t, Type::Feature | Type::Callback | Type::Subscription)
                 || (options && t == Type::Bytes)
             {
                 return fail(at, format!("a record field cannot be {} yet", t.text()));
@@ -975,11 +1003,12 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
             if options
                 && !matches!(t.base(), Type::Bool | Type::Int | Type::Number | Type::String | Type::Enum(_))
                 && !nested_options
+                && !list_ok
             {
                 return fail(
                     at,
-                    "an options record's field is a scalar, an enum, a unit or an options record (it may be left out, \
-                     never null)",
+                    "an options record's field is a scalar, an enum, a unit, an options record or a list<string> (it \
+                     may be omitted unless required, never null)",
                 );
             }
             let doc = text(&format!("{at}.doc"), &f["doc"])?.to_owned();
@@ -998,15 +1027,24 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
                 }
                 field_features.push((feat.clone(), name.clone(), fname.clone(), at.clone()));
             }
-            fields.push(Field { name: fname, ty: t, doc, since, feature });
+            fields.push(Field { name: fname, ty: t, optional, doc, since, feature });
         }
-        records.push(Record { name: name.clone(), since: s(r, "since"), doc: s(r, "doc"), fields, options });
+        let exclusive = flag(&format!("record {name}"), r, "exclusive")?;
+        if exclusive && (!options || fields.len() < 2 || fields.iter().any(|field| !field.optional)) {
+            return fail(format!("record {name}"), "exclusive needs at least two fields, all optional");
+        }
+        records.push(Record { name: name.clone(), since: s(r, "since"), doc: s(r, "doc"), fields, options, exclusive });
     }
     // (a record may only contain records declared before it)
     let record_order: Vec<&str> = records.iter().map(|r| r.name.as_str()).collect();
     for (ri, r) in records.iter().enumerate() {
         for f in &r.fields {
-            if let Some(inner) = f.ty.record() {
+            // (a list's records too: `list<FlagChange>`)
+            let inner = f.ty.record().or_else(|| match &f.ty {
+                Type::List(of) => of.record(),
+                _ => None,
+            });
+            if let Some(inner) = inner {
                 if record_order.iter().position(|x| *x == inner).unwrap_or(0) >= ri {
                     return fail(
                         format!("record {} field {}", r.name, f.name),
@@ -1033,7 +1071,7 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
         records: &records,
     };
     let phase_thread = |p: &str| phases.iter().find(|x| x.name == p).map(|x| x.thread.clone());
-    let record_is = |n: &str, options: bool| records.iter().any(|r| r.name == n && r.options == options);
+    let plain_record = |n: &str| records.iter().any(|r| r.name == n && !r.options);
 
     // interfaces: functions defined once and bound by each namespace that implements one
     let mut interfaces: Vec<Interface> = Vec::new();
@@ -1135,7 +1173,7 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
             let phase = string(&ew, "phase", &e["phase"])?.to_owned();
             let Some(thread) = phase_thread(&phase) else { return fail(ew, format!("unknown phase '{phase}'")) };
             let payload = string(&ew, "payload", &e["payload"])?.to_owned();
-            if !record_is(&payload, false) {
+            if !plain_record(&payload) {
                 return fail(ew, "the payload must be a record of types.toml");
             }
             let order = order_of(&ew, &e["order"])?;
@@ -1274,7 +1312,7 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
                     let Some(v) = c.get("value") else { return fail(at, "a string constant has its value here") };
                     Some(string(&at, "value", v)?.replace("{api.version}", &version))
                 }
-                Type::Record(r) if record_is(r, false) => {
+                Type::Record(r) if plain_record(r) => {
                     if c.contains_key("value") {
                         return fail(at, "a record constant's value is the host's (no value here)");
                     }
@@ -1348,11 +1386,11 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
             let phase = string(&at, "phase", &e["phase"])?.to_owned();
             let Some(thread) = phase_thread(&phase) else { return fail(at, format!("unknown phase '{phase}'")) };
             let payload = string(&at, "payload", &e["payload"])?.to_owned();
-            if !record_is(&payload, false) {
+            if !plain_record(&payload) {
                 return fail(at, "the payload must be a record of types.toml");
             }
             let order = order_of(&at, &e["order"])?;
-            if !record_is(SUBSCRIBE_OPTIONS, true) {
+            if !records.iter().any(|r| r.name == SUBSCRIBE_OPTIONS && r.all_optional()) {
                 return fail(
                     at,
                     format!("an event's on() takes the options record {SUBSCRIBE_OPTIONS}: declare it in types.toml"),
@@ -1362,14 +1400,27 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
             // payload, of the same type
             let filter = opt_string(&at, e, "filter")?;
             let mut filter_fields = Vec::new();
+            // (a list<string> field: what the service watches for the listener, which it fires to each listener with a
+            // payload of its own (`ScriptHost::fire_each`, `game.flagsChanged`): no payload field, filter_required)
+            let mut filter_list = false;
             if let Some(filt) = &filter {
-                let Some(fr) = records.iter().find(|r| &r.name == filt && r.options && !r.fields.is_empty()) else {
+                let Some(fr) = records.iter().find(|r| &r.name == filt && r.all_optional() && !r.fields.is_empty())
+                else {
                     return fail(at, "filter names an options record of types.toml with fields");
                 };
                 let pr = records.iter().find(|r| r.name == payload).expect("checked above");
+                filter_list = fr.fields.iter().any(|x| matches!(&x.ty, Type::List(_)));
                 for x in &fr.fields {
+                    if matches!(&x.ty, Type::List(_)) {
+                        continue;
+                    }
                     let xt = x.ty.base();
                     let pf = pr.fields.iter().find(|p| p.name == x.name);
+                    // (beside a list field, a string the payload has not is the service's to match too: the names
+                    // it stands for, `FlagsFilter.prefix`)
+                    if filter_list && pf.is_none() && xt == &Type::String {
+                        continue;
+                    }
                     let mut pt = pf.map(|p| &p.ty);
                     if let Some(Type::Optional(inner)) = pt {
                         if matches!(**inner, Type::Handle(_)) {
@@ -1405,6 +1456,9 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
                 Some(Tv::Boolean(b)) if !*b || filter.is_some() => *b,
                 Some(_) => return fail(at, "filter_required is true or false, and true only with a filter"),
             };
+            if filter_list && !filter_required {
+                return fail(at, "a filter with a list field is the service's to match: filter_required = true");
+            }
             // (filter_ids: on() takes the payload's ids it is told of first, of this TypeScript type)
             let filter_ids = match e.get("filter_ids") {
                 None => None,
@@ -1457,7 +1511,7 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
             let phase = string(&at, "phase", &x["phase"])?.to_owned();
             let Some(thread) = phase_thread(&phase) else { return fail(at, format!("unknown phase '{phase}'")) };
             let draft = string(&at, "draft", &x["draft"])?.to_owned();
-            if !record_is(&draft, false) {
+            if !plain_record(&draft) {
                 return fail(at, "the draft must be a record of types.toml");
             }
             let fields: Vec<&str> = records
@@ -1485,7 +1539,7 @@ pub(crate) fn load(root: &Path) -> Result<Schema, SchemaError> {
                 return fail(at, format!("claim '{c}' is not a claim's name (as a manifest's claims)"));
             }
             let fo = records.iter().find(|r| r.name == FILTER_OPTIONS);
-            if !fo.is_some_and(|r| r.options && r.fields.len() == 1 && r.fields[0].name == "exclusive") {
+            if !fo.is_some_and(|r| r.all_optional() && r.fields.len() == 1 && r.fields[0].name == "exclusive") {
                 return fail(
                     at,
                     format!(
@@ -1808,10 +1862,12 @@ fn load_writes(d: &Table, records: &[Record], namespaces: &[Namespace], version:
         if lo > hi {
             return fail(at, "min is above max");
         }
-        if r.contains_key("maxFlag") != r.contains_key("maxField") {
+        if r.contains_key("maxFlag") && !r.contains_key("maxField") {
             return fail(
                 at,
-                format!("maxFlag and maxField go together (the flag, and the {WRITES_RECORD} field it is)"),
+                format!(
+                    "a maxFlag comes with its maxField (the flag, and the {WRITES_RECORD} field it is; a flag with no name has the field alone)"
+                ),
             );
         }
         for k in ["field", "maxField"] {
@@ -1849,6 +1905,9 @@ fn load_writes(d: &Table, records: &[Record], namespaces: &[Namespace], version:
         }
         let rname = setter.params[0].record.as_deref().unwrap_or_default();
         let rec = records.iter().find(|r| r.name == rname).expect("a parameter's record exists");
+        if !rec.all_optional() {
+            return fail(WRITES_SETTER, "the changes must allow each field to be omitted");
+        }
         let have: HashSet<&str> = rec.fields.iter().map(|f| f.name.as_str()).collect();
         if have != fields {
             let mut h: Vec<&str> = have.into_iter().collect();

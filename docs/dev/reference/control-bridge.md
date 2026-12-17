@@ -16,10 +16,10 @@ the `busy` sent to a client over the limit).
 | [`scripts/re.py`](../../../scripts/re.py) | The reverse-engineering tools' client: `trace` and `watch` windows over a run folder, their files moved out of the game's ([reverse engineering](reverse-engineering.md)) |
 | [`scripts/memtour.py`](../../../scripts/memtour.py) | A memory tour built on the client (Linux): loads a save, teleports through areas and samples RAM, swap and the renderer's `vk: budget:` line |
 | [`scripts/pipeline_tour.py`](../../../scripts/pipeline_tour.py) | The pipeline tour, another client (its parts in `scripts/tours/`); see [pipeline states](pipeline-states.md#the-pipeline-tour) |
-| `tests/test_control.py`, `tests/control_test.c` | The bridge built with a fake game, driven over sockets (Linux) or pipe instances (Windows) handed to it as the builder hands them |
+| `host/tests/control/control_test.c`, `tests/control_test.c` | The bridge built with a fake game, driven over sockets (Linux) or pipe instances (Windows) handed to it as the builder hands them |
 | `builder/crates/build-core/src/control.rs` (its tests) | The builder's endpoint: the socket's mode and folder, the pipe's name and DACL, `HOS_CONTROL_PEER_SID`'s check |
 | `game/crates/modtool/src/cmd/live.rs` (its tests) | The command line against a fake bridge: each command's request, its printing, a staged shot, and the docs' lists held to its own |
-| `tests/test_longshot_ctl.py` | The run harness and the client library against a fake game, including run folders, readiness and stopping, and the commands handed to a stand-in builder |
+| `tests/py/test_longshot_ctl.py` | The run harness and the client library against a fake game, including run folders, readiness and stopping, and the commands handed to a stand-in builder |
 | `game/crates/game-core/src/state_tap.rs` (its tests) | Snapshots, flag watches and changes against fake guest memory |
 
 ## Turning it on
@@ -176,7 +176,7 @@ listed.
 | `menu_key` | `key`: an Insert menu key's name (`down`, `confirm`, `back`, `insert`, `tab_next`, ...) | `key`; headless only with `RX_VK_SHOT_MENU=1`. See [menu_key](#menu_key) |
 | `pointer` | `action` (`move`, the default; `down`; `up`; `leave`), `x` and `y` (the window's pixels, as the swapchain's; not for `leave`), `button` (`left`, the default; `right`; `middle`) | `x`, `y`; `unavailable` on Windows and without a window. See [pointer](#pointer) |
 | `record` | `action` (`start` default, or `stop`); `path` (default: the player's `recordings/` folder), `route` (`false`: a [route](input.md#routes) holds no guest words) | `path`; with `stop`, `written` (`false`: it had not started yet, or the file could not be written) |
-| `play` | `action` (`start` default, or `stop`); `path` (default: the last recording made), `sync` (1: updates between corrections, 0 none), `sync_max` (1 m) | none; errors `busy`, `not_found`, `wrong_map` (it starts on a map no teleport goes to). Link is taken to the recording's age and map first, so a start can take a load: wait on `status`'s `recorder` |
+| `play` | `action` (`start` default, or `stop`); `path` (default: the last recording made), `sync` (1: updates between corrections, 0 none), `sync_max` (1 m: absolute for Verify, and for Follow the distance at a one-game-frame step, scaled by the update's game frames, one to four times) | none; errors `busy`, `not_found`, `wrong_map` (it starts on a map no teleport goes to). Link is taken to the recording's age and map first, so a start can take a load: wait on `status`'s `recorder` |
 | `mods`, `mod_*` | see [mods](#mods) | see [mods](#mods) |
 | `mem_read` | `addr`, `size`, `format` (`hex` or `base64`), `timeout` (10) | `format`, `addr`, `size`, `data` |
 | `mem_read_many` | `ranges` (list of `{addr, size}`), `format`, `timeout` (10) | `format`, `ranges` (each `addr`, `size`, `data`); a single range replies like `mem_read` |
@@ -275,6 +275,17 @@ written under another name and renamed, so the reply's path is complete.
   does it write a path the client names), refuse an answer that is not that name in a `temp/` folder, and move the
   file to the path asked, or `shots/` beside the socket.
 
+In an agent test the primary PNG shows the test context and Dev metrics. The reply's `scene_path` names the clean
+companion from the same renderer `present`. The capture can defer while the presenter owns the UI lock. A filesystem
+that offers neither atomic no-replace rename nor hard links returns `unsupported` for the pair. Only complete PNGs
+reach their final names. Saturating the renderer's 16 outstanding requests returns `busy`. At most two PNG writers
+hold copied pixels at once.
+
+A staged pair carries the originating request's nonce in its companion name. The Python client and the builder's
+mod command check both files and place the companion in its own directory beside the requested destination. A paired
+shot requires a new destination. A collision leaves the existing capture intact. The builder's mod command and the
+Python client on Linux require hard links at the requested destination for this staging step.
+
 ### option_get and option_set
 
 A `name` is the row's key in `settings.toml` (`text_speed`) or its displayed name (`"Text speed"`), any case,
@@ -301,7 +312,8 @@ A mod's setting the menu has no row of (a script system mod's, such as the CRT f
 the mod starts) is found among the game side's settings, every mod's as its settings service lists them: a toggle, a
 slider or a choice, listed once after the menu's rows. `option_set` sets it as the player does, made at the game's next
 frame (`value` cut to its range; `option` holds the value asked for) and kept where the setting keeps it (its line of
-`settings.toml` for `"store": "options"`).
+`settings.toml` for `"store": "options"`). A slider of fractional steps is listed in whole numbers of them, as the menu
+sets it: 0 to 1 by 0.1 is `min` 0, `max` 10, `step` 1, and 0.3 is `value` 3 with `text` `0.3`.
 
 For a Grass distance farm run (the grass system mod's setting), leave `LONGSHOT_SET` without `system/grass:grass_distance`
 so it does not hold the row. With `CTL` and `HOS_CONTROL` set as in the client example below, use `$CTL option set grass_distance 1` for 2x or
@@ -581,13 +593,18 @@ above it (`longshot-builder`, `Longshot`, an older `Longshot.x86_64`), else `lon
 | `--ready bridge\|present\|play` | Wait for a `status` reply (default), a first present, or `play` with `stalled`, `game.event` and `game.loading` false. `play` does not press through the title for you |
 | `--timeout SECS` | Readiness timeout (default 600). On failure the game is stopped and the run marked failed |
 | `--run DIR`, `--root DIR` | A new or empty run folder, or the parent for a unique one (default `runs/control` in the [development folder](build.md#where-dev-data-lives)) |
+| `--agent NAME --test-label TEXT` | Start a copied checkpoint in a disposable test profile, continue into play and show the test HUD. Use `--repo-save` or `--save` with one `--slot`. The label is the existing F1 build description. By default this opens a window. `--headless` selects offscreen play. |
 | `--wrapper JSON` | An argv prefix around the lifetime supervisor (for admission, such as a job queue). It must run the rest of the argv unchanged and wait for it |
 
-Every run plays a [profile](profiles.md), the one place the game takes its settings, saves and start slot from: the
-run folder's own `profile/` (`longshot_bridge.make_profile`: a `profile.json`, `settings/settings.ini` from `--options`, and
+Every run plays a [profile](profiles.md). By default it uses the run folder's own `profile/` (`longshot_bridge.make_profile`: a `profile.json`, `settings/settings.ini` from `--options`, and
 `saves/` with the save copied in), given to the game as `LONGSHOT_PROFILE`. A `--env LONGSHOT_PROFILE=<folder>` (a
 whole path) plays that one instead; a save copied into it needs its saves empty, and `--options` never writes over its
 `settings/settings.ini`. The run's manifest names it (`game_profile`).
+
+To play a [mod pack](mod-packs.md), also pass `--env LONGSHOT_MODPACK=<folder>` with its full path below
+`<profile>/modpacks/`. The bridge checks that it belongs to this profile before copying `--save` or
+`--repo-save` into the pack's `saves/`. The pack supplies the start slot. The parent still supplies engine
+settings. Disposable `--agent` runs use their own profile without a pack.
 
 Every run a tool starts (`launch`, `longshot_bridge.start_session`, `tours/drive.py`'s `start_game`) has the
 Discord status system mod off, `HOS_SYSTEM_MODS_OFF=discord` (`TEST_RUN_ENV`), so no test run sets a live status on the
@@ -639,6 +656,25 @@ Import `scripts/longshot_bridge.py`: `start_session(...)`, `list_runs(root)`, `S
 connection (keep subscriptions on their own connection). `Bridge.request(cmd, **args)` sends the bridge's own command
 and fields as they are (`None` ones left out); the one thing it does for a command is take a staged shot, as the
 builder's `shot` does. Errors raise `Failed` with `code` 1 (an error reply), 2 (usage, files) or 3 (timeout).
+
+### Testing a mod pack
+
+Use an installed pack with empty saves in a disposable profile. Build the [runtime](../developing.md#test-a-change-against-a-base)
+first. Set `GAME` to the runtime's game folder and `PROFILE` to the full path of the disposable profile.
+Replace `local.test` with the pack folder name. Run these commands from the checkout on Linux.
+
+```sh
+PACK="$PROFILE/modpacks/local.test"
+RUN="$PROFILE/test-run"
+python -I scripts/longshot_ctl.py launch "$GAME" --run "$RUN" --profile test --repo-save kokiri-start \
+    --env "LONGSHOT_PROFILE=$PROFILE" --env "LONGSHOT_MODPACK=$PACK" --ready present \
+    --wrapper '["python","-I","scripts/dev.py","queue","run","pack-check","--mode","shared","--desc","Mod pack save routing","--"]'
+python -I scripts/longshot_ctl.py --run "$RUN" slots
+python -I scripts/longshot_ctl.py --run "$RUN" stop
+```
+
+Check that slot 00 lives under `$PACK/saves/save/` and the parent's `saves/` is unchanged. A second launch
+needs a new run folder. Omit `--repo-save` to reuse the slot you just copied.
 
 ## Known limits
 

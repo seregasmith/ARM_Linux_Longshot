@@ -68,6 +68,7 @@ The player guide, also at [longshot.magicbean.dev](https://longshot.magicbean.de
 | [Advanced setup](docs/user/advanced.md) | Build options, DLSS, FSR 4 and XeSS, `longshot_env.txt`, the command line |
 | [Updates and saves](docs/user/updates-and-saves.md) | Updates, profiles, moving saves to and from emulators and Hookshot, where the files go, what Longshot connects to |
 | [Mods](docs/user/using-mods.md) | Installing, ordering and checking mods |
+| [Mod packs](docs/user/mod-packs.md) | Playing, updating and sharing packs with their own saves |
 
 ## Features
 
@@ -131,7 +132,7 @@ people:
 - **NotRexed**: [Hookshot](https://github.com/NotRexed/Hookshot), which Longshot is a fork of, BlueShell (Mario Kart World),
   Skybound (Tears of the Kingdom) and the a64-kit tools (host/ and the lifter's runtime are after them).
 - **[Eden](https://git.eden-emu.dev/eden-emu/eden)** and **Eglantine**: the shader recompiler and Switch 2 shader work.
-- **suyu**: the graphics decoders and the AArch64 translator.
+- **suyu**: the `common/` headers the shader recompiler builds with; before, the graphics decoders and the AArch64 translator.
 - **[seedds/nxnative](https://github.com/seedds/nxnative)**: reference for how task and mesh shaders work.
 - **[EvilBoyce / evilmfkr](https://github.com/evilmfkr/Hookshot)** (EvilOOT): the GPU culling that brings back Kokiri's foliage
   (trees, ferns, grass, falling leaves, fireflies), the ambient light probes, the pond's water, the game's own fog, the freeze

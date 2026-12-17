@@ -1,6 +1,6 @@
 //! Widescreen and ultrawide: the picture's size and shape, the engine's site logic at `wide.*` and `ui.*`
-//! and the game's 2D layouts as the HUD's planner reads and moves them (host/hos_wide_ui.c,
-//! host/hos_wide_size.h).
+//! and the game's 2D layouts as the HUD's planner reads and moves them (host/hos_wide_ui.c; the picture's size is
+//! `wide_size`'s).
 //!
 //! The game draws a 2560x1440 picture whatever the screen and renders its scene at 1920x1080; its cameras use a 16:9
 //! ratio. With these sites the picture takes the window's shape (the height stays the game's, the width grows on an
@@ -16,7 +16,7 @@
 //! instruction instead of a replacement of it. The HUD's layout sites are from
 //! <https://github.com/NotRexed/Hookshot/pull/2843> (ozwaldorf's pane planner, "Extended" ultrawide menus).
 //!
-//! What is here: the sizes and the HUD's scales as numbers ([`wide_size`], [`UiShape`]), each site's register logic as
+//! What is here: the HUD's scales as numbers ([`UiShape`]; the sizes are `wide_size`'s), each site's register logic as
 //! a function of the values it reads, the game's layouts and panes ([`Layout`], [`Pane`]), the pause menu
 //! background's record and its pack and draw ([`PictureRecord`]), and the HUD screens' projections. The plan itself
 //! (which pane moves where) is the planner's ([`crate::panes`]). This was the core's ([`crate::wide`]): the
@@ -32,130 +32,6 @@ use game_core::mem;
 use guest::CallOpts;
 
 use crate::layout;
-
-// ---- the picture's size (host/hos_wide_size.h) ----
-
-/// Whether a custom output size is one the host and the menu accept (`hos_output_size_valid`): at least 640 x 360, at
-/// most 7680 x 2160's pixels (a 32:9 monitor's native size; 5120 x 2880 and every smaller size still fit), from 5:4 to
-/// 48:9.
-#[must_use]
-pub fn output_size_valid(w: u32, h: u32) -> bool {
-    let (w, h) = (u64::from(w), u64::from(h));
-    w >= 640 && h >= 360 && w * h <= 7680 * 2160 && w * 4 >= h * 5 && w * 9 <= h * 48
-}
-
-/// The Output resolution when none is chosen (`hos_output_default`): the game's docked picture, 2560 x 1440, or the
-/// main screen's own size (`sw` x `sh`, whole multiples of 8) where that has fewer pixels, so the game draws no more
-/// than the screen shows. A screen not known (0 x 0), or of no size the game takes, gets 2560 x 1440.
-#[must_use]
-pub fn output_default(sw: u32, sh: u32) -> (u32, u32) {
-    let (sw, sh) = (sw & !7, sh & !7);
-    if u64::from(sw) * u64::from(sh) < 2560 * 1440 && output_size_valid(sw, sh) { (sw, sh) } else { (2560, 1440) }
-}
-
-/// Whether an output size has a shape of its own (`hos_output_own_shape`): more than 1% off 16:9 (16:10, 4:3, 21:9,
-/// 32:9 ...). The picture then takes that shape, over `HOS_ASPECT` and the Aspect ratio row, which only shape a 16:9
-/// output.
-#[must_use]
-pub fn output_own_shape(w: u32, h: u32) -> bool {
-    if w == 0 || h == 0 {
-        return false;
-    }
-    let r = f64::from(w) / f64::from(h);
-    let game = 16.0 / 9.0;
-    r > game * 1.01 || r < game * 0.99
-}
-
-/// The screen's ratio as the picture takes it (`hos_wide_clamp`): 5:4 to 48:9 (the rounded value commonly used for
-/// `HOS_ASPECT` is 48:9).
-#[must_use]
-pub fn wide_clamp(want: f64) -> f64 {
-    let surround = 48.0 / 9.0;
-    if want >= surround - 0.0001 {
-        surround
-    } else if want < 5.0 / 4.0 {
-        5.0 / 4.0
-    } else {
-        want
-    }
-}
-
-/// The most pixels a widescreen picture takes by default: 5120 x 2160's (a 21:9 screen at the 4K output; 7680 x 1440,
-/// 48:9 at 1440, has as many). The game's render targets come from a pool scaled with the picture's pixels: 915 MB for
-/// that, from the game's 305 MB for 2560 x 1440. (It was 3840 x 2160's: a 32:9 screen at the 4K output made a picture
-/// whose pool ran out as Kokiri Forest loaded, issue 1031.)
-pub const WIDE_MAX_PX: f64 = 5120.0 * 2160.0;
-
-/// The most pixels a widescreen picture takes (`hos_wide_max_px`): the switch `HOS_WIDE_MAX_PX=<pixels>`'s value
-/// (`max_switch`, read as C's `atof`) when it is at least 640 x 360's, else [`WIDE_MAX_PX`].
-#[must_use]
-pub fn wide_max_px(max_switch: Option<&str>) -> f64 {
-    let v = max_switch.map_or(0.0, leading_f64);
-    if v >= 640.0 * 360.0 { v } else { WIDE_MAX_PX }
-}
-
-/// C's `atof`: the longest number at the text's start (after spaces), 0 when there is none.
-fn leading_f64(s: &str) -> f64 {
-    let t = s.trim_start();
-    (1..=t.len()).rev().filter(|&n| t.is_char_boundary(n)).find_map(|n| t[..n].parse::<f64>().ok()).unwrap_or(0.0)
-}
-
-/// The Aspect ratio row as the game starts with it (`hos_aspect_on`): the monitor's shape (`true`) or the game's 16:9.
-/// `saved`: the options file's value, `None` without the line (the default: the monitor's shape); `version`: its
-/// `options_version`, 0 without one. A file from before version 6 wrote 16:9 whether chosen or not: on a screen
-/// narrower than 16:9 (more than 1% under, and wider than tall), where 16:9 only adds bars, that moves to the
-/// monitor's shape. An ultrawide keeps its 16:9, and a file from version 6 on keeps whichever it says.
-#[must_use]
-pub fn aspect_on(saved: Option<i32>, version: i32, screen_w: i32, screen_h: i32) -> bool {
-    let Some(saved) = saved else { return true };
-    if saved == 0
-        && version < 6
-        && screen_w > screen_h
-        && screen_h > 0
-        && f64::from(screen_w) / f64::from(screen_h) < 16.0 / 9.0 * 0.99
-    {
-        return true;
-    }
-    saved != 0
-}
-
-/// The picture for an output height at ratio `r` ([`wide_clamp`]'s), at most `max_px` pixels with the shape kept
-/// (`hos_wide_size`): `(width, height)`, the width in whole multiples of 8.
-#[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "the C's unsigned casts of positive sizes")]
-pub fn wide_size(out_h: u32, r: f64, max_px: f64) -> (u32, u32) {
-    let mut oh = out_h;
-    let mut ow = ((f64::from(oh) * r / 8.0 + 0.5) as u32) * 8;
-    if f64::from(ow) * f64::from(oh) > max_px {
-        // (the shape kept: at 48:9, 24 rows keep both sides aligned to 8 without changing the ratio)
-        let aligned = if r == 48.0 / 9.0 { 24 } else { 8 };
-        oh = (((max_px / r).sqrt() / f64::from(aligned)) as u32) * aligned;
-        ow = ((f64::from(oh) * r / 8.0) as u32) * 8;
-    }
-    (ow, oh)
-}
-
-/// The picture for an output of `ow` x `oh` drawn at ratio `r` ([`wide_clamp`]'s), at most `max_px` pixels
-/// (`hos_wide_picture`, [`wide_size`]). An output that is already that shape and a size the game accepts keeps its own
-/// pixels when that is more than `max_px`: 7680 x 2160, so a 32:9 monitor's native mode is not scaled to 6256 x 1760.
-/// Widening a smaller 16:9 output is a different shape from its output and stays on the budget. `max_set`: the budget
-/// is an explicit `HOS_WIDE_MAX_PX`, which holds for a native output too.
-#[must_use]
-pub fn wide_picture(ow: u32, oh: u32, r: f64, max_px: f64, max_set: bool) -> (u32, u32) {
-    let (w, h) = wide_size(oh, r, max_px);
-    if max_set || oh == 0 || !output_size_valid(ow, oh) {
-        return (w, h);
-    }
-    let got = f64::from(ow) / f64::from(oh);
-    let off = if got > r { got / r - 1.0 } else { r / got - 1.0 };
-    if off <= 0.02 && u64::from(ow) * u64::from(oh) > u64::from(w) * u64::from(h) { (ow, oh) } else { (w, h) }
-}
-
-/// Whether `HOS_WIDE_MAX_PX`'s text (`max_switch`) sets the budget ([`wide_max_px`] takes it): at least 640 x 360's.
-#[must_use]
-pub fn wide_max_set(max_switch: Option<&str>) -> bool {
-    max_switch.map_or(0.0, leading_f64) >= 640.0 * 360.0
-}
 
 // ---- the HUD's scales (hos_wide_ui_tick) ----
 
@@ -240,6 +116,37 @@ impl UiShape {
         s.fill_x = if s.qx > 0.0 && s.qx < 1.0 { 1.0 / s.qx } else { 1.0 };
         s.fill_y = if s.qy > 0.0 && s.qy < 1.0 { 1.0 / s.qy } else { 1.0 };
         s
+    }
+
+    /// The HUD area's edges in canvas units from the middle, across and up: `w` x `h` of the picture's width and
+    /// height ([`crate::picture::HudArea`]), never nearer the middle than holds the HUD's panes at their size, those
+    /// reaching `reach` canvas units in from the canvas's edges (across, up) fitting between an area's edge and the
+    /// opposite one; never past the picture's edges.
+    #[must_use]
+    pub fn area_edges(&self, w: f32, h: f32, reach: [f32; 2]) -> (f32, f32) {
+        // (the picture's edges in canvas units, which the projection's scales give)
+        let (qx, qy) = (if self.qx > 0.0 { self.qx } else { 1.0 }, if self.qy > 0.0 { self.qy } else { 1.0 });
+        let (picture_x, picture_y) = (layout::CANVAS_HALF / qx, layout::CANVAS_HALF_Y / qy);
+        ((w * picture_x).max(reach[0] * 0.5).min(picture_x), (h * picture_y).max(reach[1] * 0.5).min(picture_y))
+    }
+
+    /// The shape with the HUD's sides and corners kept inside its area ([`UiShape::area_edges`]): where they would
+    /// reach past its edges (the picture's own, on a narrower picture), they stop at them. The HUD's size, the menus
+    /// and the screens kept whole are the picture's. The whole picture (1 x 1) changes nothing.
+    #[must_use]
+    pub fn in_area(mut self, w: f32, h: f32, reach: [f32; 2]) -> Self {
+        if w == 1.0 && h == 1.0 {
+            return self;
+        }
+        let (half, half_y) = (layout::CANVAS_HALF, layout::CANVAS_HALF_Y);
+        let (edge_x, edge_y) = self.area_edges(w, h, reach);
+        if half + self.ex > edge_x {
+            self.ex = edge_x - half;
+        }
+        if half_y + self.ey > edge_y {
+            self.ey = edge_y - half_y;
+        }
+        self
     }
 
     /// A spanning HUD pane's width factor.
@@ -655,7 +562,7 @@ impl Layout {
     /// How many panes it has (the count's low 16 bits).
     #[must_use]
     pub fn count(self) -> u32 {
-        layout::LAYOUT_COUNT.read(self.0).map_or(0, |c| c & 0xffff)
+        layout::LAYOUT_COUNT.read(self.0).map_or(0, u32::from)
     }
 
     /// Its pane `i`, `None` past the count.
@@ -762,6 +669,15 @@ impl Pane {
         }
     }
 
+    /// Multiplies the transform's up axis (floats 3 to 5) by `k`: what is in it drawn shorter or taller.
+    pub fn scale_up(self, k: f32) {
+        for i in 3..6 {
+            if let Some(v) = self.transform(i) {
+                let _ = self.set_transform(i, v * k);
+            }
+        }
+    }
+
     /// Its translation across.
     #[must_use]
     pub fn x(self) -> Option<f32> {
@@ -813,12 +729,6 @@ impl Pane {
         layout::PANE_YY.read(self.0)
     }
 
-    /// Its size on the canvas: its own width and height times its transform's scales.
-    #[must_use]
-    pub fn canvas_size(self) -> Option<(f32, f32)> {
-        Some((self.w()? * self.xx()?.abs(), self.h()? * self.yy()?.abs()))
-    }
-
     /// Its name's guest string, by its layout's file.
     #[must_use]
     pub fn name_ptr(self) -> Option<u64> {
@@ -843,8 +753,12 @@ impl Pane {
 pub struct PictureRecord {
     /// Its size across.
     pub w: f32,
+    /// Its size up and down.
+    pub h: f32,
     /// Its matrix's first column, by rows.
     pub m0: [f32; 3],
+    /// Its matrix's second column, by rows.
+    pub m1: [f32; 3],
     /// Its matrix's translation, by rows.
     pub t: [f32; 3],
     /// Each texture's corner coordinates (top left, top right, bottom left, bottom right; u, v each).
@@ -857,12 +771,26 @@ pub struct PictureRecord {
 const QUAD_LEFT: f32 = -0.5;
 
 impl PictureRecord {
+    /// Centre and signed height on screen, without reading textures for pictures
+    /// that already fit. A vertically flipped picture has negative height.
+    pub(crate) fn vertical_span(rec: u64) -> Option<(f32, f32)> {
+        let row = layout::REC_MTX + 16;
+        let y = mem::read::<f32>(rec, row + 12)?;
+        let scale = mem::read::<f32>(rec, row + 4)?;
+        Some((y, scale * layout::REC_HEIGHT.read(rec)?))
+    }
+
     /// The record at `rec`, `None` when it cannot be read.
     #[must_use]
     pub fn read(rec: u64) -> Option<Self> {
-        let mut o = PictureRecord { w: layout::REC_SIZE.read(rec)?, ..PictureRecord::default() };
+        let mut o = PictureRecord {
+            w: layout::REC_SIZE.read(rec)?,
+            h: layout::REC_HEIGHT.read(rec)?,
+            ..PictureRecord::default()
+        };
         for r in 0..3u64 {
             o.m0[r as usize] = mem::read::<f32>(rec, layout::REC_MTX + 16 * r)?;
+            o.m1[r as usize] = mem::read::<f32>(rec, layout::REC_MTX + 16 * r + 4)?;
             o.t[r as usize] = mem::read::<f32>(rec, layout::REC_MTX + 16 * r + 12)?;
         }
         o.count = (layout::REC_TEXTURES.read(rec)? & 7).min(6) as usize;
@@ -877,20 +805,31 @@ impl PictureRecord {
     /// Writes into the record at `rec` the piece from `t0` to `t1` of the picture's width, drawn `wide` (local units)
     /// and moved `d` across the canvas (`split_piece`).
     pub fn write_piece(&self, rec: u64, t0: f32, t1: f32, wide: f32, d: f32) {
-        let at = QUAD_LEFT * (self.w - wide) + t0 * self.w; // (its left side where t0 was)
+        let bounds = [t0, 0.0, t1, 1.0];
+        self.write_region(rec, bounds, bounds, wide, d);
+    }
+
+    /// Place part of a picture and map independent normalized texture bounds onto it.
+    pub fn write_region(&self, rec: u64, bounds: [f32; 4], sample: [f32; 4], wide: f32, d: f32) {
+        let [left, top, _, bottom] = bounds;
+        let at = QUAD_LEFT * (self.w - wide) + left * self.w; // (its left side where left was)
+        let y = (0.5 - f32::midpoint(top, bottom)) * self.h;
         for r in 0..3usize {
-            let moved = self.t[r] + self.m0[r] * at + if r == 0 { d } else { 0.0 };
+            let moved = self.t[r] + self.m0[r] * at + self.m1[r] * y + if r == 0 { d } else { 0.0 };
             let _ = mem::write::<f32>(rec, layout::REC_MTX + 16 * r as u64 + 12, moved);
         }
         let _ = layout::REC_SIZE.write(rec, wide);
+        let _ = layout::REC_HEIGHT.write(rec, (bottom - top) * self.h);
         for (i, q) in self.uv.iter().enumerate().take(self.count) {
             let base = layout::REC_UV[i];
-            for k in 0..2usize {
-                let (a, b) = (&q[4 * k..4 * k + 2], &q[4 * k + 2..4 * k + 4]);
-                for j in 0..2usize {
-                    let off = base + 16 * k as u64 + 4 * j as u64;
-                    let _ = mem::write::<f32>(rec, off, a[j] + (b[j] - a[j]) * t0);
-                    let _ = mem::write::<f32>(rec, off + 8, a[j] + (b[j] - a[j]) * t1);
+            for (row, t) in [sample[1], sample[3]].into_iter().enumerate() {
+                for (column, u) in [sample[0], sample[2]].into_iter().enumerate() {
+                    for j in 0..2usize {
+                        let upper = q[j] + (q[2 + j] - q[j]) * u;
+                        let lower = q[4 + j] + (q[6 + j] - q[4 + j]) * u;
+                        let offset = base + 16 * row as u64 + 8 * column as u64 + 4 * j as u64;
+                        let _ = mem::write::<f32>(rec, offset, upper + (lower - upper) * t);
+                    }
                 }
             }
         }
@@ -999,16 +938,16 @@ pub fn is_conversation_hidden_screen(vtable: u64) -> bool {
     layout::CONVERSATION_HIDDEN_VTABLES.contains(&vtable)
 }
 
-/// Whether `screen` is UIMapMenuScreen, which runs both maps.
+/// Whether `screen` is UIMapMenuScreen, which runs both maps (`game_core::map`'s).
 #[must_use]
 pub fn is_map_screen(screen: u64) -> bool {
-    mem::read::<u64>(screen, 0) == Some(layout::MAP_SCREEN_VTABLE)
+    game_core::map::is_map_screen(screen)
 }
 
 /// Whether UIMapMenuScreen draws the minimap now (its IsMiniMap byte is 1).
 #[must_use]
 pub fn is_minimap(screen: u64) -> bool {
-    layout::MAP_IS_MINIMAP.read(screen) == Some(1)
+    game_core::map::is_minimap(screen)
 }
 
 /// The screen's canvas projections' scales collapsed to 0 for a draw that shows nothing (the update also draws):
@@ -1067,33 +1006,57 @@ pub fn has_draw_picture() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No pane measured: the area as asked.
+    const NO_REACH: [f32; 2] = [0.0, 0.0];
     use host_sys::fake;
 
     #[test]
-    fn the_picture_keeps_the_height_and_takes_the_shape() {
-        assert_eq!(wide_size(1440, 21.0 / 9.0, WIDE_MAX_PX), (3360, 1440));
-        let (w, h) = wide_size(2160, 48.0 / 9.0, WIDE_MAX_PX);
-        assert!(f64::from(w) * f64::from(h) <= WIDE_MAX_PX, "{w}x{h}");
-        assert_eq!(h % 24, 0, "48:9 aligned to 24 rows");
-        assert_eq!(w % 8, 0);
-        assert_eq!(output_default(1280, 800), (1280, 800), "a Steam Deck");
-        assert_eq!(output_default(3840, 2160), (2560, 1440));
-        assert_eq!(output_default(0, 0), (2560, 1440));
-        assert!(output_own_shape(2560, 1600));
-        assert!(!output_own_shape(2560, 1440));
-        assert_eq!(wide_clamp(5.3333), 48.0 / 9.0);
-        assert_eq!(wide_clamp(1.0), 1.25);
-        assert_eq!(wide_max_px(Some("8294400")), 8_294_400.0);
-        assert_eq!(wide_max_px(Some("12")), WIDE_MAX_PX, "too small");
-        assert_eq!(wide_max_px(None), WIDE_MAX_PX);
-    }
-
-    #[test]
-    fn an_old_16_9_on_a_narrow_screen_takes_its_shape() {
-        assert!(aspect_on(None, 0, 1920, 1080));
-        assert!(aspect_on(Some(0), 5, 1280, 800), "16:10 from before version 6");
-        assert!(!aspect_on(Some(0), 6, 1280, 800));
-        assert!(!aspect_on(Some(0), 5, 3440, 1440), "an ultrawide keeps it");
+    fn the_hud_reaches_its_areas_edges_and_no_further() {
+        // (where the HUD's sides and its top and bottom land on the picture, -1 to 1 its edges: the canvas's edge moved
+        // by ex and ey, through the projection's scales qx and qy)
+        let edges = |s: UiShape| {
+            let (qx, qy) = (if s.qx > 0.0 { s.qx } else { 1.0 }, if s.qy > 0.0 { s.qy } else { 1.0 });
+            (
+                (layout::CANVAS_HALF + s.ex) / layout::CANVAS_HALF * qx,
+                (layout::CANVAS_HALF_Y + s.ey) / layout::CANVAS_HALF_Y * qy,
+            )
+        };
+        let close = |(x, y): (f32, f32), (wx, wy): (f32, f32), what: &str| {
+            assert!((x - wx).abs() < 1e-5 && (y - wy).abs() < 1e-5, "{what}: {x} x {y}, not {wx} x {wy}");
+        };
+        // (an eye's picture, 0.9: the HUD reaches its edges, where the lenses blur; in an area of 60% x 50% it stops
+        // at the area's, at the same size: the projection, the menus and the fade are the picture's)
+        let eye = UiShape::of(0.9, true, HUD_MAX, HUD_FULL, false);
+        close(edges(eye), (1.0, 1.0), "the whole picture");
+        let area = eye.in_area(0.6, 0.5, NO_REACH);
+        close(edges(area), (0.6, 0.5), "the area");
+        assert_eq!(
+            (area.qx, area.qy, area.fit, area.fill_x, area.fill_y),
+            (eye.qx, eye.qy, eye.fit, eye.fill_x, eye.fill_y)
+        );
+        // (a 16:9 picture, as a TV's safe area: the corners moved in, the projection the game's)
+        let tv = UiShape::of(GAME, true, HUD_MAX, HUD_FULL, false).in_area(0.9, 0.9, NO_REACH);
+        assert_eq!((tv.qx, tv.qy), (0.0, 0.0));
+        close(edges(tv), (0.9, 0.9), "16:9");
+        // (32:9: the HUD reaches 12:5's edges only; an area wider than that changes nothing, a narrower one stops it)
+        let surround = UiShape::of(32.0 / 9.0, true, HUD_MAX, HUD_FULL, false);
+        let reach = HUD_MAX / (32.0 / 9.0);
+        close(edges(surround), (reach, 1.0), "32:9");
+        assert_eq!(surround.in_area(0.8, 1.0, NO_REACH), surround);
+        close(edges(surround.in_area(0.5, 1.0, NO_REACH)), (0.5, 1.0), "32:9 in half its width");
+        // (the whole picture changes nothing)
+        let s = UiShape::of(21.0 / 9.0, true, HUD_MAX, HUD_FULL, true);
+        assert_eq!(s.in_area(1.0, 1.0, NO_REACH), s);
+        // (an area smaller than a pane: held to what holds it, the pane between an edge and the opposite one. The
+        // minimap reaches 720 units in from the canvas's bottom and right: at 16:9 a 20% area is as wide, 384 units
+        // each way, and a third as tall; at most the picture)
+        let game = UiShape::of(GAME, true, HUD_MAX, HUD_FULL, false);
+        let held = game.in_area(0.2, 0.2, [720.0, 720.0]);
+        close(edges(held), (0.2, 360.0 / layout::CANVAS_HALF_Y), "16:9 held by the minimap");
+        assert_eq!(game.area_edges(0.2, 0.2, [720.0, 720.0]), (384.0, 360.0));
+        assert_eq!(game.in_area(0.5, 0.5, [720.0, 720.0]), game.in_area(0.5, 0.5, NO_REACH), "a half holds it");
+        assert_eq!(game.area_edges(0.2, 0.2, [5000.0, 5000.0]), (layout::CANVAS_HALF, layout::CANVAS_HALF_Y));
     }
 
     #[test]
@@ -1284,7 +1247,9 @@ mod tests {
         fake::map(rec, 0x800);
         let o = PictureRecord {
             w: 100.0,
+            h: 80.0,
             m0: [1.0, 0.0, 0.0],
+            m1: [0.0, 1.0, 0.0],
             t: [10.0, 0.0, 0.0],
             uv: [[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]; 6],
             count: 1,
@@ -1296,5 +1261,11 @@ mod tests {
         assert_eq!(&o.uv[0][..], &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
         let uv0 = (0..8u64).map(|k| mem::read::<f32>(rec, layout::REC_UV[0] + 4 * k).unwrap()).collect::<Vec<_>>();
         assert_eq!(uv0, [0.5, 0.0, 1.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
+
+        o.write_region(rec, [0.0, 0.25, 1.0, 0.5], [0.125, 0.25, 0.875, 0.5], 100.0, 0.0);
+        assert_eq!(layout::REC_HEIGHT.read(rec), Some(20.0));
+        assert_eq!(mem::read::<f32>(rec, layout::REC_MTX + 28), Some(10.0));
+        let uv0 = (0..8u64).map(|k| mem::read::<f32>(rec, layout::REC_UV[0] + 4 * k).unwrap()).collect::<Vec<_>>();
+        assert_eq!(uv0, [0.125, 0.25, 0.875, 0.25, 0.125, 0.5, 0.875, 0.5]);
     }
 }

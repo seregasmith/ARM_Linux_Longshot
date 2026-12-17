@@ -20,20 +20,19 @@ builds = ["*"]
 [[settings]]
 id = "fps_counter"
 type = "choice"
-options = ["Off", "FPS", "Frame time", "Graph", "Breakdown", "Dev"]
-hints = [
-  "",
-  "The frame rate. With frame generation on, the game's own rate too.",
-  "And the game's frame time, with its 1% low: the mean time of its slowest 1% of frames over the last 10 seconds.",
-  "And a graph of the last 4 seconds' frame times, with a line at the Game frame rate cap's.",
-  "And where each frame's time goes, as colours in the graph: the game, the renderer, its waits on the render thread and the GPU, pacing (frame rate cap, vsync); with threaded rendering, a lane for the render thread's time; the GPU's own time; red marks where shaders were built or draws left out.",
-  "And, for debugging, the version, the CPU, GPU and driver, and the renderer's own numbers: video memory, textures, draws, dispatches and render passes a frame, draws skipped, texture uploads and pipelines built.",
+options = [
+  { label = "Off" },
+  { label = "FPS", hint = "The frame rate. With frame generation on, the game's own rate too." },
+  { label = "Frame time", hint = "And the game's frame time, with its 1% low: the mean time of its slowest 1% of frames over the last 10 seconds." },
+  { label = "Graph", hint = "And a graph of the last 4 seconds' frame times, with a line at the Game frame rate cap's." },
+  { label = "Breakdown", hint = "And where each frame's time goes, as colours in the graph: the game, the renderer, its waits on the render thread and the GPU, pacing (frame rate cap, vsync); with threaded rendering, a lane for the render thread's time; the GPU's own time; red marks where shaders were built or draws left out." },
+  { label = "Dev", hint = "And, for debugging, the version, the CPU, GPU and driver, and the renderer's own numbers: video memory, textures, draws, dispatches and render passes a frame, draws skipped, texture uploads and pipelines built." },
 ]
 label = "FPS counter"
 help = "Frames per second in a corner of the screen, and as much more as you choose."
 store = "options"
 presetExempt = true
-place = { tab = "debug", after = "cheats", order = 10 }
+place = { tab = "graphics", section = "global", order = 100 }
 
 [[settings]]
 id = "fps_counter_position"
@@ -43,7 +42,7 @@ label = "FPS counter position"
 help = "The corner the FPS counter shows in."
 store = "options"
 presetExempt = true
-place = { tab = "debug", after = "cheats", order = 11 }
+place = { tab = "fps_details" }
 
 [[settings]]
 id = "fps_counter_size"
@@ -53,7 +52,7 @@ label = "FPS counter size"
 help = "How large the FPS counter is drawn. Auto grows with the window, as the menu does, and follows the Menu size; Small, Medium and Large keep one size whatever the window."
 store = "options"
 presetExempt = true
-place = { tab = "debug", after = "cheats", order = 12 }
+place = { tab = "fps_details" }
 
 [[settings]]
 id = "version_and_hardware_at_every_level"

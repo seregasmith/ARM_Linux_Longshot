@@ -16,7 +16,8 @@ This checkout on the PC's shared bases, every step through the queue (scripts/de
 Measure in the game, through the queue (scripts/devtools/ab.py):
     dev.py ab [--env NAME=VALUE | --a ... --b ...] [--scene NAME] [--runs 3] [--seconds 60] [--dry-run]
                                             a switch (set against unset), or this checkout's change against its base:
-                                            the scene loaded, warmed up, interleaved timing runs, the Measurements written
+                                            the scene loaded, warmed up, and timed in interleaved runs. Failures go in
+                                            results.json. A comparison with a verdict writes measurements.md.
     dev.py ab --route ROUTE ...             the same over a route (assets/routes/): the input recorded once, given back
 A mod's own tests in the real game, through the queue (scripts/devtools/gametests.py):
     dev.py game-tests MOD_OR_FOLDER [--save NAME] [--runtime DIR] [--window] [--json] [--dry-run]
@@ -24,17 +25,24 @@ A mod's own tests in the real game, through the queue (scripts/devtools/gametest
                                             game's test mode from a repository save, headless unless --window, the
                                             results printed and kept (a mod's tests in the real game)
 Does a runtime still start and play? One headless run through the queue (scripts/devtools/smoke.py):
-    dev.py smoke [--runtime DIR] [--save NAME] [--frames N] [--window] [--dry-run]
+    dev.py smoke [--runtime DIR] [--save NAME] [--frames N] [--window] [--headset] [--dry-run]
                                             in play from the save, the frames presented, the Insert menu opened, a
-                                            screenshot, the log free of FATAL lines: PASS or FAIL, kept in runs/smoke/
+                                            screenshot, the log free of FATAL lines: PASS or FAIL, kept in runs/smoke/;
+                                            --headset: with the fake headset, its session, presses and dumps too
+The headset's code with no headset: Longshot's fake OpenXR runtime, Linux (scripts/devtools/fakeheadset.py):
+    dev.py fake-headset build [--force]     compiled into the development folder's fake-headset/, when it changed
+    dev.py fake-headset env                 the environment a game run of your own needs to use it
 Your own in-game check groups, built only as far as the change needs (scripts/devtools/checks.py):
     dev.py check --checks DIR|FILE [GROUP...] [--only-failed] [--build auto|none|ts|pack|full] [--dry-run | --status]
                                             what changed since the last good build decides: nothing, TypeScript system
                                             mods only (no build: HOS_SYSTEM_MODS_DIR), a pack on the shared base or a
                                             whole build; the groups merged into launches, each a shared-mode job
 Only the tests a change reaches, as one build job (scripts/devtools/testchanged.py):
-    dev.py test-changed [--base REV] [--dry-run]   cargo test -p of the changed crates and their dependents, and the
-                                            Python tests run_all.py --changed picks (also `mise run test-changed`)
+    dev.py test-changed [--base REV] [--dry-run] [PART ...] [-R ...]
+                                            tests/test.py --changed (more arguments go to it): the C/C++ checks Ninja
+                                            rebuilt, those labelled reads and the last runs' failures, the changed
+                                            crates, their dependents and repo-checks, the Python tests (also `mise run
+                                            test-changed`)
 Routes, input recordings for tests and dev.py ab (scripts/devtools/routes.py):
     dev.py route record --save NAME --name ROUTE    play it once from a repository save: to assets/routes/
     dev.py route check | list               a route holds only what a route may; the routes
@@ -66,13 +74,13 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # (python -I leaves the script's folder off the path)
-from devtools import ab, build, checks, disk, gametests, home, jobqueue, packs, routes, smoke, testchanged, update  # noqa: E402
+from devtools import ab, build, checks, disk, fakeheadset, gametests, home, jobqueue, packs, routes, smoke, testchanged, update  # noqa: E402
 
 
 def parser():
     p = argparse.ArgumentParser(prog="dev.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="group", required=True, metavar="COMMAND")
-    for m in (build, ab, gametests, smoke, checks, testchanged, routes, jobqueue, packs, home, disk, update):
+    for m in (build, ab, gametests, smoke, fakeheadset, checks, testchanged, routes, jobqueue, packs, home, disk, update):
         m.add_commands(sub)
     return p
 
@@ -83,7 +91,10 @@ def main(argv):
         i = argv.index("--")
         argv, command = argv[:i], argv[i + 1:]
     p = parser()
-    a = p.parse_args(argv)
+    a, rest = p.parse_known_args(argv)   # (test-changed hands what it does not know to tests/test.py: parts, -R ...)
+    if rest and not getattr(a, "takes_rest", False):
+        p.error("unrecognized arguments: %s" % " ".join(rest))
+    a.rest = rest
     if command and not getattr(a, "takes_command", False):
         p.error("only `queue run`, `builder`, `cargo` and `base-locked` take a command after --")
     a.command = command

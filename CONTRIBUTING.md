@@ -13,7 +13,7 @@ This page has the rules that keep the project out of trouble and where to go nex
 **No game files, keys, or anything made from them leave your PC.** The repository does not contain the game and never
 will. That includes:
 
-- the `.nup`, `romfs`, `exefs`, `.nso`, `.nca`, `.nsp`, `.xci` or `.nsz`/`.xcz` files, and any title keys;
+- the `.nup`, `.nx`, `romfs`, `exefs`, `.nso`, `.nca`, `.nsp`, `.xci` or `.nsz`/`.xcz` files, and any title keys;
 - the builder's work folders and stores (`~/.cache/longshot-builder`, `%LOCALAPPDATA%\Longshot\Builder`, or the
   folder `--cache` names: the game's code modules, `image.bin`, the lifted IR in `gen/`, the objects), `longshot_romfs.idx`,
   `work/` and everything in it, and the development folder (`python -I scripts/dev.py paths`: bases, stores, runs and
@@ -106,6 +106,16 @@ is Intel's `libxess.dll` (Intel's license): only XeSS's MIT API headers are (`th
 DLL beside the game ([optional upscalers](docs/user/advanced.md#optional-upscalers)). Nor is NVIDIA Streamline's runtime
 (NVIDIA's licenses): only Streamline's MIT headers are (`third_party/streamline`), and its runtime comes from NVIDIA to
 the PC that runs the game ([the upscalers' runtimes](docs/dev/reference/build.md#the-upscalers-runtimes)).
+
+The Rust crates from crates.io that Longshot ships (in `longshot-builder` and the game's Rust) have their licences and
+licence texts in a notices file a release makes (`scripts/rust_notices.py`): its builder carries it and every game
+folder gets it (`data/licenses/rust-crates.txt`); it is never committed, and a developer's builder carries none. CI
+checks every pull request with the same script: each crate must have a licence Longshot, which is GPL-3.0, may ship
+(the script's `ALLOWED`), a branch of its licence taken whole, each of that branch's licences with a text of its own
+(a file of the crate's holding that licence's full text, one file for one licence of the branch at most, or the
+licence's standard text with the crate's copyright line: its library's own header, or the script's `COPYRIGHTS`, read
+from its repository at that version; never a README's). A crate that fails is named; a licence not in `ALLOWED` is the
+project's decision, asked for first.
 
 ## Where to talk
 

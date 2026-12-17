@@ -131,7 +131,7 @@ pub struct Facts {
     /// `output_res`'s texts of its values (in English: the page translates them), its values and its value now
     /// (`None`: no such row).
     pub resolution: Option<(Vec<String>, Vec<i32>, i32)>,
-    /// Which of those values is the monitor's own size (`WxH`, shown `%ux%u (native)` in the menu's language).
+    /// Which of those values is the monitor's own size (`WxH`, shown `%ux%u (Native)` in the menu's language).
     pub native: Option<usize>,
     /// The player's mods that are on (the ones Turn mods off switches off).
     pub mods_on: Vec<String>,
@@ -147,7 +147,7 @@ pub struct Built {
 }
 
 /// The page's styles (the kit's looks, `modapi/ui/kit.tsx`: its Section, Button, Field and Choice), by their ids.
-const STYLES: [(u32, &str); 14] = [
+const STYLES: [(u32, &str); 11] = [
     (PAGE, r#"{"flexDirection":"column","gap":"$space.3"}"#),
     (TITLE, r#"{"color":"$accent","fontSize":"$text.large","fontWeight":"bold"}"#),
     (
@@ -159,23 +159,23 @@ const STYLES: [(u32, &str); 14] = [
         r##"{"flexDirection":"row","alignItems":"center","justifyContent":"center","gap":"$space.2","minSize":{"height":"$row"},"padding":{"left":"$space.5","right":"$space.5","top":"$space.2","bottom":"$space.2"},"borderRadius":"$radius","background":"$surfaceRaised","border":2,"borderColor":"transparent","color":"$ink","hover":{"background":"$hover"},"focus":{"borderColor":"$focus","background":"$hover"},"press":{"background":"$accent","color":"$accentInk"},"alignSelf":"start"}"##,
     ),
     (MUTED, r#"{"color":"$muted"}"#),
-    (FIELD, r#"{"flexDirection":"row","alignItems":"center","gap":"$space.4","minSize":{"height":"$row"}}"#),
+    (
+        FIELD,
+        r#"{"flexDirection":"row","alignItems":"center","gap":"$space.4","minSize":{"height":"$row"},"background":"$surfaceSunken","padding":{"left":"$space.3"},"borderRadius":"$radius"}"#,
+    ),
     (FIELD_LABEL, r#"{"flexGrow":1,"flexShrink":0,"maxSize":{"width":"50%"},"color":"$ink"}"#),
     (
         CHOICE,
-        r#"{"flexDirection":"row","alignItems":"center","size":{"width":"100%"},"minSize":{"width":0,"height":"$row"},"background":"$surfaceSunken","border":2,"borderColor":"$border","borderRadius":"$radius","color":"$ink","hover":{"borderColor":"$focus"},"focus":{"borderColor":"$focus"}}"#,
+        r#"{"flexDirection":"row","alignItems":"center","size":{"width":"55%"},"minSize":{"width":0,"height":"$row"},"color":"$ink"}"#,
     ),
     (
         CHOICE_END,
-        r#"{"alignSelf":"stretch","alignItems":"center","justifyContent":"center","flexShrink":0,"size":{"width":"$row"},"margin":{"right":-2}}"#,
+        r#"{"alignSelf":"stretch","alignItems":"center","justifyContent":"center","flexShrink":0,"size":{"width":"$row"},"maxSize":{"width":"25%"}}"#,
     ),
-    (CHOICE_BACK, r#"{"display":"none","margin":{"left":-2,"right":0},"keys":{"display":"flex"}}"#),
     (CHOICE_MARK, r#"{"color":"$sand","fontSize":"$icon"}"#),
-    (CHOICE_NEXT, r#"{"display":"none","keys":{"display":"flex"}}"#),
-    (CHOICE_OPEN, r#"{"keys":{"display":"none"}}"#),
     (
         CHOICE_VALUE,
-        r#"{"flexGrow":1,"flexShrink":1,"minSize":{"width":0},"textWrapMode":"noWrap","padding":{"left":14},"keys":{"padding":{"left":0},"textAlign":"center"}}"#,
+        r#"{"flexGrow":1,"flexShrink":1,"minSize":{"width":0},"textWrapMode":"noWrap","textAlign":"center"}"#,
     ),
 ];
 const PAGE: u32 = 1;
@@ -187,10 +187,7 @@ const FIELD: u32 = 6;
 const FIELD_LABEL: u32 = 7;
 const CHOICE: u32 = 8;
 const CHOICE_END: u32 = 9;
-const CHOICE_BACK: u32 = 10;
 const CHOICE_MARK: u32 = 11;
-const CHOICE_NEXT: u32 = 12;
-const CHOICE_OPEN: u32 = 13;
 const CHOICE_VALUE: u32 = 14;
 
 /// A tree being built (UI's ops).
@@ -228,13 +225,12 @@ impl Tree {
     /// The kit's Choice: the engine's behaviour (`props`, its options and value among them), the kit's look over it.
     fn choice(&mut self, parent: u32, props: &str, value: &str) -> u32 {
         let id = self.node(parent, "Choice", &format!("\"style\":[{CHOICE}],{props}"));
-        let back = self.node(id, "Box", &format!("\"style\":[{CHOICE_END},{CHOICE_BACK}]"));
+        let back = self.node(id, "Box", &format!("\"style\":{CHOICE_END},\"part\":\"step\""));
         self.node(back, "Icon", &format!("\"name\":\"chevron-left\",\"style\":{CHOICE_MARK}"));
-        let v = self.node(id, "Text", &format!("\"style\":{CHOICE_VALUE},\"maxLines\":1"));
+        let v = self.node(id, "Text", &format!("\"style\":{CHOICE_VALUE},\"part\":\"value\",\"maxLines\":1"));
         self.ops.push(format!("[\"text\",{v},{}]", js(value)));
-        let end = self.node(id, "Box", &format!("\"style\":{CHOICE_END}"));
-        self.node(end, "Icon", &format!("\"name\":\"chevron-right\",\"style\":[{CHOICE_MARK},{CHOICE_NEXT}]"));
-        self.node(end, "Icon", &format!("\"name\":\"chevron-down\",\"style\":[{CHOICE_MARK},{CHOICE_OPEN}]"));
+        let end = self.node(id, "Box", &format!("\"style\":{CHOICE_END},\"part\":\"step\""));
+        self.node(end, "Icon", &format!("\"name\":\"chevron-right\",\"style\":{CHOICE_MARK}"));
         id
     }
 
@@ -312,7 +308,7 @@ pub fn build_in(lang: &str, facts: &Facts, asking: bool, turned_off: bool) -> Bu
             let index = values.iter().position(|v| v == now).unwrap_or(0);
             let shown = texts.get(index).map(|o| if facts.native == Some(index) { native_text(&tr, o) } else { tr(o) });
             let label = tr("Output resolution");
-            let field = t.node(sec, "Box", &format!("\"style\":{FIELD}"));
+            let field = t.node(sec, "Box", &format!("\"style\":{FIELD},\"focusRow\":true"));
             t.text(field, &label, FIELD_LABEL);
             let id = t.choice(
                 field,
@@ -343,7 +339,7 @@ pub fn build_in(lang: &str, facts: &Facts, asking: bool, turned_off: bool) -> Bu
 }
 
 /// The Output resolution setting's choices as the page shows them: its own (the game's size), then this PC's output
-/// sizes (`WxH`, `WxH (native)` the monitor's own: the renderer's capabilities), with their values (each its index) and
+/// sizes (`WxH`, `WxH (Native)` the monitor's own: the renderer's capabilities), with their values (each its index) and
 /// the one chosen; `None` with no such setting.
 #[allow(clippy::type_complexity, reason = "Facts' fields, as they are")]
 fn resolution_of(services: &Services) -> Option<((Vec<String>, Vec<i32>, i32), Option<usize>)> {
@@ -353,8 +349,9 @@ fn resolution_of(services: &Services) -> Option<((Vec<String>, Vec<i32>, i32), O
     let mut texts: Vec<String> = choices.iter().map(|c| (*c).to_owned()).collect();
     let mut native = None;
     if let Some(caps) = host_sys::settings_link::capabilities() {
-        native = caps.sizes().iter().position(|z| z.native == 1).map(|i| i + texts.len());
-        texts.extend(caps.sizes().iter().map(size_text));
+        let sizes = offered_sizes(caps.sizes());
+        native = sizes.iter().position(|z| z.native == 1).map(|i| i + texts.len());
+        texts.extend(sizes.iter().map(size_text));
     }
     texts.truncate(CHOICES);
     let values = (0..i32::try_from(texts.len()).unwrap_or(0)).collect();
@@ -365,6 +362,15 @@ fn resolution_of(services: &Services) -> Option<((Vec<String>, Vec<i32>, i32), O
     Some(((texts, values, now), native.filter(|i| *i < CHOICES)))
 }
 
+/// The listed sizes the page offers: an empty Custom (no size of the player's own yet, always the list's last) left
+/// out, so the others keep their values.
+fn offered_sizes(sizes: &[host_sys::settings_link::LsSize]) -> &[host_sys::settings_link::LsSize] {
+    match sizes.split_last() {
+        Some((z, rest)) if z.custom == 1 && z.w == 0 => rest,
+        _ => sizes,
+    }
+}
+
 /// An output size as the page names it, `WxH`. (The Aspect ratio's widening of a 16:9 size to the monitor's shape,
 /// the renderer's `picture_for`, is not in the capabilities: shown as the size itself.)
 fn size_text(z: &host_sys::settings_link::LsSize) -> String {
@@ -373,10 +379,10 @@ fn size_text(z: &host_sys::settings_link::LsSize) -> String {
     if z.reduced == 1 { format!("{w}x{h} (reduced)") } else { format!("{w}x{h}") }
 }
 
-/// The monitor's own size `WxH` as `%ux%u (native)` says it, in the language `tr` looks up.
+/// The monitor's own size `WxH` as `%ux%u (Native)` says it, in the language `tr` looks up.
 fn native_text(tr: &dyn Fn(&str) -> String, size: &str) -> String {
     let (w, h) = size.split_once('x').unwrap_or((size, ""));
-    tr("%ux%u (native)").replacen("%u", w, 1).replacen("%u", h, 1)
+    tr("%ux%u (Native)").replacen("%u", w, 1).replacen("%u", h, 1)
 }
 
 /// The facts now: why the menu is down (as given), the Output resolution setting and the loader's mods.
@@ -511,7 +517,11 @@ mod tests {
             ..Facts::default()
         };
         let b = build_in("en", &f, false, false);
-        assert!(b.ops.contains("\"3840x2160 (native)\""), "{}", b.ops);
+        assert!(b.ops.contains("\"3840x2160 (Native)\""), "{}", b.ops);
+        // (an empty Custom, the list's last, is no size to choose; one of the player's own is)
+        let custom = |w, h| host_sys::settings_link::LsSize { w, h, custom: 1, ..Default::default() };
+        assert_eq!(offered_sizes(&[z(1920, 1080, 0), custom(0, 0)]).len(), 1, "an empty Custom left out");
+        assert_eq!(offered_sizes(&[z(1920, 1080, 0), custom(3000, 1248)]).len(), 2, "a Custom with a size offered");
     }
 
     use super::*;
@@ -616,6 +626,7 @@ mod tests {
         let quit = built.actions.iter().find(|(_, a)| **a == Action::AskQuit).map(|(n, _)| *n).expect("Quit");
         // (the player presses Quit: the event reaches the fallback at the next frame, and it asks)
         sink.post.lock().unwrap_or_else(PoisonError::into_inner).push(game_ui::events::Event {
+            pause_visit: None,
             mod_serial: serial,
             node: quit,
             kind: Kind::Press,
@@ -634,7 +645,7 @@ mod tests {
             mods_on: vec!["local/a".into()],
             ..Facts::default()
         };
-        let grants = game_ui::shadow::Grants { hud: false, window: false, settings: true, world: false };
+        let grants = game_ui::shadow::Grants { hud: false, window: false, settings: true, world: false, pause: false };
         for b in [build(&f, false, true), build(&f, true, false)] {
             let batch: serde_json::Value = serde_json::from_str(&b.ops).expect("JSON");
             game_ui::shadow::Shadow::default().commit(&batch, grants, &|_| Ok(())).expect("kept whole");

@@ -103,10 +103,10 @@ The rules (when, which default, when to remove) are in [standards](../standards.
    with `hidden = true` and `switch = "<name>"` in the area settings mod it belongs to, its reads the snapshot's field,
    and its row `SETTING(<name>, "<mod id>:<key>")`.
 
-`tests/test_switch_table.py` fails on a name read without a row, a row nothing reads, and a removed name still read.
+`tests/repo/tests/switch_table.rs` fails on a name read without a row, a row nothing reads, and a removed name still read.
 
 **Switches the shader translator reads** are part of the program cache's stamp (`translator_stamp` in
-`gpu/vk/vk_shader.cpp`; `tests/test_program_stamp_knobs.py`), so changing one translates every program again. The stamp
+`gpu/vk/vk_shader.cpp`; `gpu/vk/tests/program/stamp_knobs.cpp`), so changing one translates every program again. The stamp
 also covers the translator's sources (`builder/crates/build-compile/src/generated/shader_stamp.rs`:
 `gpu/vk/{eden,sirit,compat}/`, `vk_shader.cpp`, `vk_bank.cpp`, `vk_state.h`, C and C++ by their tokens). A code change there makes every player translate every program at their next start, so code
 the translator doesn't read belongs elsewhere.
@@ -136,7 +136,7 @@ The game writes the whole file a moment after a change (longshot-game `settings_
 `settings_file.rs`); nothing else writes it:
 
 - Each setting under its key, its declaration's id (`frame_generation`, `invert_camera_x`; a choice by its name).
-  Output resolution is `output_res = "<width>x<height>"`. `tests/test_menu_ini_keys.py` keeps the keys players' files
+  Output resolution is `output_res = "<width>x<height>"`. `game/crates/api/tests/settings_keys.rs` keeps the keys players' files
   hold.
 - Also the graphics mod's hidden settings (`memory_budget`, Auto (this PC)'s `auto_for`, `auto_tuned`, `auto_steps`), the
   device choices by id and name (`gpu_device_id`, `audio_output_device_id`, `microphone_device`, `fullscreen_monitor_id`),
@@ -149,7 +149,12 @@ Keys whose numbers are not obvious from the row:
 
 | Key | Values |
 |---|---|
-| `grass_distance` | The short decorative blades' reach: 0 Game's (default; radius 22 m, 30 m in Zora's Domain, blades thinned from 12 m to about 20 m), 1 2x, 2 3x, 3 4x. The radius (in both programs that read it: the patch picker and, where that doesn't run, the game's GPU culling) and both fades extend by that factor at once. The grass system mod's setting (`game/mods/grass`, through `gfx.programs.scaleConstant`); `LONGSHOT_SET=system/grass:grass_distance=<0 to 3>` sets it for one run. It does not change the large-scale simulated turf, whose **Simulated turf** page is the same mod's (each area's preset in `sim_turf_settings.ini`) |
+| `view_distance_preset` | system/detail. Auto (0), Performance (1), Original (2), High (3), Very High (4), Ultra (5), Extreme (6). The game resolves inherited choices when publishing settings. |
+| `lod_distance`, `foliage_distance` | system/detail. Model detail 75%, 88%, original, 125%, 150%, 200%, Auto (0–6). Trees and bushes 60%, 75%, original, 125%, 150%, Auto (0–5). |
+| `ground_detail_distance` | system/detail. Auto (0), 100% through 400% by 50% (1–7). Scales the ground decoration fade end and its squared distance. |
+| `grass_distance` | system/grass. Original (0), 2×, 3×, 4× (1–3), Auto (4). Scales decorative blade selection and both fades. |
+| `sim_turf_actor_renderer` | system/graphics. Original (0), Longshot (1), Off (2), Auto (3). Off uses zero density in the renderer snapshot and keeps the saved slider values. |
+| `shadow_distance` | system/shadows. Auto (0), 75%, 100%, 125%, 150% (1–4). Sun cascade far plane only. |
 | `hud_layout` | HUD layout. 0 Screen's edges (default), 1 Middle 16:9, 2 Custom. The widescreen system mod's setting (`game/mods/widescreen`) |
 | `hud_health_x/y/scale`, `hud_buttons_x/y/scale`, `hud_minimap_x/y/scale` | Custom HUD placement, with horizontal and vertical offsets in percent of the picture and scale in percent of the usual size |
 | `key_toggle_hud`, `pad_toggle_hud` | Session HUD shortcut, unbound by default. Uses the Controls page's normal binding format |
@@ -175,7 +180,8 @@ Upscaler switches are in [upscalers](upscalers.md#switches).
 
 | Switch | What it does |
 |---|---|
-| `LONGSHOT_CHECK_CACHE=<folder>\|0` | Where `tests/run_all.py` keeps compiled checks, shared across worktrees. Unset: `%LOCALAPPDATA%\Longshot\check-cache` on Windows when available, else `$XDG_CACHE_HOME/longshot-checks` or `~/.cache/longshot-checks`. Set a folder to move it, or `0` to turn it off. |
+| `LONGSHOT_BUILDER_RELEASE=<path>` | A release `longshot-builder` built already, for `tests/py/test_lifter_semantics.py` instead of `cargo build --release` (set, it also turns that slow check on). |
+| `LONGSHOT_RECORD_CHILD=<path>` | The crash crate's `record_child` example built already, for `host/tests/crash/record.cpp` instead of `cargo build`. |
 
 ### Switches for test runs
 
@@ -183,9 +189,13 @@ Upscaler switches are in [upscalers](upscalers.md#switches).
 |---|---|
 | `HOS_HEADLESS=1` | No window: the renderer draws offscreen |
 | `HOS_WINDOW_SIZE=<w>x<h>` | Window size (1280x720) |
+| `RX_VK_GPU_WRITE_WHOLE=1` | Restore whole uploads after GPU buffer writes. Sparse textures keep their usual written-page rule. |
+| `RX_VK_GPU_WRITE_LOG=1` | Log each GPU-triggered upload's payload, requested bytes and storage size. Payload counts dispatched texels or staged blocks, not memory-bus traffic. |
 | `HOS_WINDOW_NOACTIVATE=1` | The window opens behind the others without taking focus (Windows) |
 | `LONGSHOT_BUILD_NAME=<text>` | Shown under the version at the menu's top right (F1) and on the start-up screen, so a screenshot says which change it was. `dev.py queue run --desc` sets it for a game run (default: the job's name) |
 | `HOS_AUDIO=0` | Open no sound device (the mixer still runs). `HOS_AUDIO_MUTE=1` opens it and feeds it silence, as every game-test run does: the device's volume is left alone (Windows keeps a program's waveOut volume for its next launches), and `HOS_AUDIO_DUMP` and the log's loudest sample still hold what the game sent |
+| `HOS_AUDIO_NO_EFFECTS=1` | The reverb, delay and biquad filter effects on the mixes are left out (not the I3DL2 reverb or Aux): the dry sound they had before, to compare |
+| `HOS_AUDIO_NO_REVERB=1` | Only the reverbs left out (the I3DL2 reverb and the reverb) |
 | `HOS_CONTROL=<socket>` | Start the [control bridge](control-bridge.md) |
 | `HOS_ENV_FILE=<path>` | A test's own switches file (its settings: its own profile's `settings/settings.ini`) |
 | `LONGSHOT_SET=<mod id>:<key>=<value>[,...]` | Any mod's settings for this run, never written: `system/skip-title:skip_opening=1` skips the new-game opening, `system/cheats:debug_tools=1` turns Enable cheats on, `system/cheats:heart_protection=1` protects the hearts. `longshot-builder play --set` passes it ([system mods](../../modding/system-mods.md#a-setting-for-one-run-longshot_set)) |
@@ -202,9 +212,11 @@ Upscaler switches are in [upscalers](upscalers.md#switches).
 | `HOS_NO_SDL=1` | No SDL controller thread: no SDL pads |
 | `HOS_TRACE=1` | Log every Horizon call (as `--trace`) |
 | `HOS_FS_TRACE=1` | File opens and writable changes in call order: create, write offset/size/result, resize, delete, rename and close; save Commit counts, open writers, result and milliseconds |
-| `HOS_TEST_ALLOC_REFUSE=<label text>` | Refuse host allocations whose label contains the text, to see what a player sees at the commit limit |
+| `HOS_TEST_ALLOC_REFUSE=<label text>` | Refuse host allocations whose label contains the text, to see what a player sees at the commit limit (`renderer`, `Rust`: one huge C++ or Rust allocation at the 600th present) |
 | `RX_VK_UI_GAME_FONT=0` | The menu, counter and start-up screen in the included Libertinus, even where the game's files have its own fonts |
 | `RX_VK_UI_PROMPTS=pad\|keys` | The menu's button prompts for a controller or the keyboard, whatever was used last (screenshots) |
+| `RX_VK_INDEX8_RAW=0` or `1` | On MoltenVK, a restart-off 8-bit indexed draw draws vertex 255 where an index is 0xFF, as NVN does: its indices are widened zero-extended by LS at the draw and bound as `VK_INDEX_TYPE_UINT16` (`widen8.h`). On by default |
+| `RX_VK_INDEX8_SIZE=0` or `1` | On MoltenVK, a direct draw's 8-bit indices are bound with their own size (`VK_KHR_maintenance5`), so MoltenVK widens only those. On for MoltenVK's driver |
 
 ### Switches that set a setting
 
@@ -358,7 +370,6 @@ Each, and the setting it sets:
 | `RX_VK_SPLIT_UBFLUSH` | `system/renderer-settings:split_ub_flush` |
 | `RX_VK_STAGING_IDLE_S` | `system/memory-settings:staging_idle_seconds` |
 | `RX_VK_STAGING_KEEP_MB` | `system/memory-settings:staging_keep_mb` |
-| `RX_VK_TARGET_POOL_HOLD` | `system/memory-settings:target_pool_hold` |
 | `RX_VK_TARGET_POOL_MB` | `system/memory-settings:target_pool_mb` |
 | `RX_VK_TARGET_REUSE_MEMORY` | `system/memory-settings:target_reuse_memory` |
 | `RX_VK_TASK_CAP` | `system/renderer-settings:task_mesh_cap` |
@@ -386,12 +397,13 @@ took each one's place).
 |---|---|
 | `HOS_FULLSCREEN=0/1` | Fullscreen |
 | `HOS_FULLSCREEN_FRAMED=0` | Windows: the plain borderless fullscreen window. On by default, the fullscreen window keeps its caption's style bits with no frame area: the same picture and the same flips; for AMD's Windows driver, which rested the GPU's clock under the plain fullscreen window ([`host/fullscreen_style.h`](../../../host/fullscreen_style.h)) |
-| `HOS_ASPECT=<ratio>`, `HOS_HANDHELD=1` | Aspect ratio, handheld profile |
+| `HOS_ASPECT=<ratio>` (2.3889 or 21:9), `HOS_HANDHELD=1` | Aspect ratio, handheld profile |
 | `HOS_FPS_MAX=<30, 45 or 61..1000>` | Game frame rate cap |
 | `RX_VK_DEVICE=<n>` | GPU device (the index of `vk: device <n>` in the log) |
 | `RX_VK_DLSS=0/1/2`, `RX_VK_FSR4=0/1/2`, `RX_VK_XESS=0/1/2`, `RX_VK_FSR=0/1` | Upscaler: `0` never, `1` the upscaler, `2` its native AA |
 | `RX_VK_FSR4_STANDIN=0` | No FSR 4 on a GPU AMD's library lists no FSR 4 model for (by default the INT8 Lite provider stands in there) |
 | `RX_VK_FRAMEGEN=0`, `RX_VK_DLSS_FG=0/1`, `RX_VK_FSR_FG=0/1`, `RX_VK_DLSSG=0` | Frame generation (`RX_VK_FRAMEGEN=0` keeps it off whatever the menu says; `RX_VK_DLSSG=0` keeps DLSS FG on NGX in a build with NVIDIA Streamline: [upscalers](upscalers.md#dlss-fg-through-streamline)) |
+| `RX_VK_MFG_UNLOCKER_AS=20\|30\|40\|50` | The Frame gen. multiplier's MFG Unlocker line, first in its help, as on that RTX series, on any GPU: "2x-6x EXPERIMENTAL - Enabled by MFG Unlocker" on an RTX 20 or 30, "3x-6x" on an RTX 40, none on an RTX 50 (exactly these four; any other value: the GPU's own). A test, to see the line on another GPU; the mod must be beside the game (the Launcher's `LONGSHOT_LAUNCHER_MFG_ANY_GPU=1` places it there) and DLSS FG able to run |
 | `RX_VK_ASYNC=0/1`, `RX_VK_RECORDER=sync\|defer\|thread` | Threaded rendering: the render thread, the recorder (the parallel replay is gone: [threads.md](threads.md)) |
 | `RX_VK_COMPILE_SHADERS=most\|all` | Compile shaders |
 
@@ -490,7 +502,8 @@ the vibration's stream (`hos_pad_speaker_fill`); otherwise the speaker opens its
 | `RX_VK_NOOPT=1` | Build pipelines without the driver's optimizer |
 | `RX_VK_SKIP_PROG=<prefix>,...` | Leave out draws of these programs (`-`: none) |
 | `RX_VK_SKIP_CODE=<prefix>,...` | Leave out draws of programs with a stage whose native code key (the log's "its code:") starts with a prefix. For a task + mesh program, its models go with it: to get past a hang in a culling task shader, `RX_VK_MESH_NOCULL` ([below](#mesh-shaders)) keeps them |
-| `RX_VK_NAN_GUARD=0` | No NaN guard on float colour outputs |
+| `RX_VK_NAN_GUARD=0` | No NaN guard (NaN written as 0) on float colour outputs, float storage-image writes (plain, segmented and codec) and float atomic adds |
+| `RX_VK_INDEX_UINT8=0` | 8-bit index buffers are not asked of the driver, as on a card that lacks them (RADV on GFX6 and GFX7, GCN 1 and 2: Hawaii's R9 290 and 390, for one; a family's name says nothing, as R9 285 and 380 are GCN 3). The draws' 8-bit indices are then widened to 16 bits on the CPU (`u8_indices_widened` in `gpu/vk/vk_draw.cpp`; the log says `vk: 8-bit indices are widened`), as they are on those cards by default, so any GPU can test that path. An indirect draw runs copies of the records the widening read. A draw whose indices or indirect records the GPU writes before it is left out there (`vk: a draw with 8-bit indices left out`), as is one whose indices or records are outside the game's pools |
 
 ### Shaders and pipelines
 
@@ -501,7 +514,7 @@ the vibration's stream (`hos_pad_speaker_fill`); otherwise the speaker opens its
 | `RX_VK_WARM_CHECK=0` | At a start that loads at create calls with no marker (the first after a preparation, whose own process leaves none), a sample of 256 noted pipelines and 64 compute programs is first asked of the caches as a load at a create call asks them, without compiling (`gpu/vk/warm_check.h`). Every one answered (Mesa's drivers answer from the preparation's pipeline cache file), the marker is written and the warm pass is left out: it built every pipeline again into the cache object, which held every shader built through it for the session, before the game began (a 15 GB AYN Odin 3 went down after it). One not answered (NVIDIA, a driver changed since the preparation), the warm runs as before. The log's `precompile: the caches answer N of 256` line. `0`: not asked, warmed as before |
 | `RX_VK_FALLBACK_LATER_PHIS=<n>` | Turnip by default (10000), any driver when set: a mesh fallback program with a compute stage of more than this many phis is not built before the title but at its first draw, which waits up to 50 ms for it and is left out while it builds, as any fallback draw whose pipelines are not ready. On Turnip a shader's private memory (its register spills) is one buffer for the whole device, sized for the hungriest shader made so far and never shrunk: 93e3e999f2fb9fd8 (79,947 phis) took it to 1.5 GiB and 5c9454152ebde335 (16,837) added 373 MB before the title, for programs a Kokiri Forest session never drew (AYN Odin 3). `vk: mesh fallback programs with a compute stage of more than N phis are built at their first draw` at the start, `left to their first draw` in the precompile's line, and `vk: fallback: <key>'s compute pipelines built at its first draw in N ms` when one is. `0`: every one before the title (as before). A `--prepare-shaders` run builds every one it reaches, whatever the switch; under `RX_VK_LOAD=create` its warm reaches none, so after a driver or translator update the first draw of one of these compiles it in play, its draws left out meanwhile |
 | `RX_VK_PLACED_LATER_MB=<MB>` | Where the game's pools are placed in the device's own memory (Turnip on the AYN Odin 3: no host pointers, no udmabuf), the pools of this size or more (64 by default) are left in ordinary memory when the game makes them, and placed when the GPU first binds them; `0` places every pool when it is made, as before. A placement takes its whole size in RAM when its memory is allocated, pages the driver holds and the kernel never swaps; in Kokiri Forest 3.5 GB of the 4.3 GB in pools of 64 MB or more were never bound in 5 minutes, 2.4 GB of it the textures' pool, which only the CPU reads (`docs/placed-later-plan.md`). A large texture in such a pool is unswizzled on the CPU. At the first binding the pool is made read-only while its contents are copied (`gpu/vk/placed_memory.h` `place_live`): a write by the game meanwhile waits in the renderer's fault handler and then lands in the placement, and a file read into it (the posix `ReadFile`) is tried again until it is done. The log says `left in ordinary memory until the GPU binds it` for each such pool, and `placed in the device's memory at its first GPU binding in N ms` with the writes held back when one is placed |
-| `RX_VK_PCACHE_LOAD=0/1` | Never read or save the pipeline cache file (nor AMD FSR 4's own, `cache/longshot_fsr4_pipelines.bin`), or always read it. On Linux Turnip with up to 20 GB of RAM and load at create, shader preparation builds into Mesa’s cache when available. Play uses it alone once warm. |
+| `RX_VK_PCACHE_LOAD=0/1` | Never read or save the pipeline cache file (nor AMD FSR 4's and Intel XeSS's own, `cache/longshot_fsr4_pipelines.bin` and `cache/longshot_xess_pipelines.bin`), or always read it. On Linux Turnip with up to 20 GB of RAM and load at create, shader preparation builds into Mesa’s cache when available. Play uses it alone once warm. |
 | `RX_VK_LOAD=create\|start` | Load programs when the game makes them, or every listed one before the title |
 | `RX_VK_PIPE_SKIP=0/1/2` | `1` (default): a draw waits for its translation; a pending pipeline is skipped only for draws that write no memory. `0` always waits for the pipeline too; `2` brings back the old skip of untranslated draws on persistent targets |
 | `RX_VK_QUICK_MS=<ms>\|required` | Temporary unoptimized pipelines while the full one builds: `<ms>` a frame per recording thread, or `required` (default) only for draws that must wait (`0`: none) |
@@ -560,6 +573,7 @@ scene's parts, the two memory budgets, the debug pictures and the log) are liste
 |---|---|
 | `RX_VK_VRAM_MB=<MB>` | The texture budget, in place of the hardware rule |
 | `RX_VK_TEST_VRAM_MB=<MiB>` | Treat the card as having at most this much VRAM, the driver's allowance included, to play a smaller card's whole policy (4096 makes a small card: the textures' smaller top levels, half-float HDR nits) |
+| `RX_VK_TEST_RAM_MB=<MiB>` | Treat the PC as having at most this much RAM where the renderer chooses by it (programs before the title, the shader modules kept, the pipeline cache's file read, the texture budget and the small-VRAM texture rules, the Auto preset), to play a smaller PC's choices; its memory stays the PC's |
 | `RX_VK_TEST_ALLOWED_MB=<MiB>` | Cap the VRAM allowance the renderer sees, to exercise eviction |
 | `RX_VK_LOW_SPEC=1` | A first run (no settings file yet) starts on Minimum (4GB) with frame generation and the upscaling filter off, keeps no staging blocks and uses no capture copy helpers |
 | `RX_VK_WB_MAX_KB=<KB>` | Size from which a GPU-written binding is written back only where the CPU reads or writes it (1024; `0`: every written binding written back whole) |
@@ -573,6 +587,7 @@ scene's parts, the two memory budgets, the debug pictures and the log) are liste
 | `RX_VK_TEX_SKIP_MB=<MB>` | Size as RGBA8 from which such a texture loses top levels (64; 8 under the low-VRAM rule, 6 GB cards included) |
 | `RX_VK_TEX_MAX_MB=<MB>` | Size down to which any texture leaves out top levels, whatever its width (1536) |
 | `RX_VK_TARGET_REUSE_MEMORY=0/1/2` | A render target whose create info is not in the render target pool (the game's shadow maps, their side new every frame) takes the memory of the smallest pooled image it fits in that has waited there a present: of a memory type it can use, aligned, up to 1.5 times its size (or its size class, which under 1 MB may be more), only a share of the targets' blocks (`RX_VK_TARGET_REUSE_MEMORY=1`, the default on a discrete GPU; `gpu/vk/target_pool.h` `verdict`, `takeable_by_size`; the log's `reused by size`, and `missed after their image was taken by size` for the shapes it took from). While it is on, on an integrated GPU, a pooled image may wait unused 64 presents, not 8, before the pool lets it go (`idle_presents`, `RX_VK_POOL_IDLE`): there each new allocation was a kernel call that compacts and swaps on a Steam Deck, and the waiting images are the next shapes' memory; the pool's byte cap and its pressure rules bound it. `=2`, the default on an integrated GPU (measured on a Steam Deck OLED, Minimum, Render 50%; `=1` with the longer wait there is less measured, not shown worse), also makes a target of the pooled kind, while the pool is not pressed, on an allocation of its size class (`class_bytes`: 64 KiB multiples in steps of a quarter, a block at most, no fewer to a block where fewer than 8 fit), so one a few percent larger takes it: at most a quarter over the requirement rounded to 64 KiB, 6-9% on average, counted in the budget and the pool's bound. A second status line every 600 presents says why the rest missed (`render targets not reused by size:`). `RX_VK_TARGET_REUSE_MEMORY=0` turns the take, the longer wait and the classes off: a new allocation of the image's size, as before; what stays on is the check that the targets' pool's memory type suits an image (VMA does not make it for a pool), which sends one that cannot use it to an allocation of its own |
+| `RX_VK_DYNAMIC_TARGET_POOL_HOLD=0` | (or `false`, `off`, `no`) The render target pool keeps no image for its shape: images go after their idle presents (`RX_VK_POOL_IDLE`), as before #2843. By default the dynamic hold keeps a shape's images by its use and their size (gpu/vk/target_pool.h `Use`, its constants `kHold*`) |
 
 **Written bindings** (`gpu/vk/wb_learn.h`): the game writes tens of MB of culling lists and per-frame buffers through
 the GPU that the CPU never reads. A binding over `RX_VK_WB_MAX_KB` is written back whole for its first
@@ -620,6 +635,7 @@ They were the switches `RX_VK_SHADOW_BIAS`, `RX_VK_CASCADE_BIAS` (and its log, `
 | Switch | What it does |
 |---|---|
 | `HOS_SHADOW_RES=0` | Keep the game's 3072 on Highest on a wide picture too (issue 2274). By default Highest (and Auto on 12 GB or more) is the game's 3072 at 16:9 and narrower, as on main, and past 16:9 grows with the picture's shape, 4096 x (shape / 16:9)^0.3219 rounded up to a multiple of 8, at most 5120: 4512 at 3440x1440, 5120 at 32:9 (`game/mods/shadows/src/wide.rs`, which the pool asks through `host/shadow_res.h`), since the game's view is wider at the sides and its nearest cascade covers more ground. Game's and High (8 GB cards) are unchanged. The render target pool gets room for it at boot (`host/nn_applet.c`), unless `HOS_RT_POOL_MB` is set or the pool would pass 900 MB (then 3072). `HOS_SHADOW_RES=<texels>` (64 to 8192, rounded up to a multiple of 8) sets that size at every Shadow resolution. Video memory: 3072 113 MB, 4096 201 MB, 4512 244 MB, 5120 315 MB. The log says `shadow: the sun's cascades are <n> texels a side ...` and `applet: render target pool ...`. Past 4096 the cascades take a depth bias of 3,4 (the mod's `sun_shadow_bias`, below). |
+| `HOS_SHADOW_SIDE=0` | (or `false`, `off`, `no`) A character's shadow map keeps the side the game computes, as before: a new size, and a new render target, whenever it changes (by a few texels most frames). By default the side is rounded up to a multiple of 64 at the `shadow.characterSide` site (host/nvn_native.c, host/shadow_slot.h), so the map keeps one size over many frames and the render target pool its image (+32 texels on average, never softer) |
 | `HOS_SHADOW_SPLITS=0` | Keep the game's sun cascade splits (issue 2274; Hyrule Field: cascade 0 ends at 10.8 m, cascade 1 at 33.3 m, the far plane 160). By default cascade 1 ends at 45 m, and cascade 0 at 15 m at 16:9 and narrower, 12 m at 32:9 and wider, linear in the picture's shape between (13.97 m at 3440x1440; `game/mods/shadows/src/wide.rs`). `HOS_SHADOW_SPLITS=<c0 far>,<c1 far>` in metres moves them elsewhere (empty for the default, 0 for the game's). The game copies its splits from the area's lighting into the sun's view every frame, and the cascade fit alone reads them there; they are written there at the fit's start (`game/mods/shadows/src/splits.rs`, the `shadow.fitSplits` hook site), the game's overlaps kept, so each cascade's slice, its box, projection, texture matrix and the constants the maps are sampled with all follow. Splits that would leave a slice empty or out of order (an area with a nearer far plane) keep the game's there, with a line in the log. The log says `shadow: the sun's cascade 0 ends at ...` once. |
 
 ### Threads and cores
@@ -638,6 +654,7 @@ They were the switches `RX_VK_SHADOW_BIAS`, `RX_VK_CASCADE_BIAS` (and its log, `
 | Switch | What it does |
 |---|---|
 | `HOS_MOVIE_PACE=0` | Leave the game's limiter at the Game frame rate cap during movies instead of setting it to 240 for movie pictures (issue #73). Set, movies are presented at 60 a second under any cap; with `=0`, at the cap |
+| `HOS_MENU_CAP=0` | The title screen, file select, pause menu, game over and the Insert menu at the display's refresh, a refresh not known leaving the cap, as before. Set, the title and file select are presented at 60 and the other menus at the Game frame rate cap, 60 at least, the display's refresh at most |
 | `RX_VK_MOVIE_UPSCALE=linear` | The movies' neural upscale always replaced by a linear one (by default only where the networks can't run or measure too slow). `RX_VK_NETWORK_KEEP=all` wins over it |
 | `HOS_VIDEO_NO_CATCHUP=1` | Never skip pictures that are behind the movie's sound (by default they are, decoding ahead at most a picture's time in a frame, and not while the decoder is slower than the movie) |
 | `HOS_VIDEO_NO_HOLD=1` | Hand a movie's next picture out whenever the game asks for it, even when it is ahead of the movie's clock (by default one more than 25 ms early waits, and the last picture is shown again: issue 1964) |
@@ -653,6 +670,20 @@ They were the switches `RX_VK_SHADOW_BIAS`, `RX_VK_CASCADE_BIAS` (and its log, `
 | `RX_VK_REFLEX_LOG=1`, `RX_VK_DLSS_LOG=1` | NVIDIA Reflex's latency timings, NGX's own lines ([upscalers](upscalers.md#dlsss-log-and-memory)) |
 | `HOS_MIC_LOG=1` | Each microphone stream's frames read and its peak, once a second (`audio in:`) |
 | `HOS_MOTION_DEBUG=1` | The motion sensors: what the game gets, twice a second |
+
+### macOS: Metal's compiler service and preparation
+
+| Switch | What it does |
+|---|---|
+| `RX_VK_DRIVER=moltenvk\|kosmickrisp` | The packaged Vulkan driver the game points the loader at (`VK_DRIVER_FILES`, set in `main` before any thread: `host/posix/darwin_vulkan.c`). Unset: MoltenVK where it is packaged, else KosmicKrisp; a driver not packaged beside the game is not used (the log says so). `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` set by you wins over the default, not over this |
+| `RX_VK_LIBRARY=<path>` | The Vulkan library loaded first, before `libvulkan.1.dylib` and `libMoltenVK.dylib` beside the game and the system's `libvulkan.1.dylib` (`host/posix/darwin_vulkan.c`); the log names the one that loaded |
+| `HOS_NATIVE_CLOTH` | Off on Apple silicon (arm64), whatever it says: the cloth kernels are x86-64 code, so the cloth runs lifted (`game/crates/cloth`); under Rosetta (an x86-64 game) as on Linux |
+| `RX_VK_PRECOMPILE_STALL_S=<s>` | How long the precompile waits with nothing finished, once every item has been handed out, before the game starts and the last builds go on behind it (30; 0: wait for all) |
+| `RX_VK_SKIP_LOG=1` | Off by default. Each dispatch left out is named once per program key and reason: `vk: dispatch of <key> left out: <why> (RX_VK_SKIP_LOG)` (its program did not translate, its compute pipeline is still compiling or waits to be tried again alone, was not made, an earlier pass of a network left out here, ...), at most 512 lines (`gpu/vk/skip_log.h`) |
+| `RX_VK_MESH_CENSUS=0/1` | Read once; on by default on MoltenVK only. The mesh fallback's census: what its stages cut, counted per program in a GPU buffer (the `vk: mesh draws` line names them with `RX_VK_DRAW_REPORTS=1`). Off: what is cut is counted in one row for every program, and only while the area can still grow. On or off, the records area grows past its first 128 MB to the most a draw needed, read from a copy of the census once its recording has completed: the next power of two of words, cut to the device's largest buffer (at most 4 GB); while the renderer's memory allowance holds it; a growth the allowance refuses, or a pair not made, is asked again after 600 frames, the thread keeping its largest area meanwhile. Not where the shared warp's or the attribute pool's counters are on (their layout keeps the first area). The stages take a draw's area from its records' header, so a colour program's long records are not cut where its depth program's short ones fit (blades drawn white) |
+| `RX_VK_DRAW_REPORTS=1` | Diagnostic, read once: the game's mesh draws (by kind and path, and those left out) and quad draws (direct, indirect, and what their triangles decide) counted, and the `vk: mesh draws` and `vk: quad draws` lines written every 120 presents. Off: nothing is counted or written; a quad draw left out still logs its error line |
+| `RX_VK_MESH_BATCH=0` or `<n>` | MoltenVK only, read once: on by default. The mesh fallback's draws of one render pass drawn in that pass, their dispatches first (`gpu/vk/mesh_batch.h`): the pass is recorded in secondary command buffers and begun in the recording's own once it ends, each later fallback draw that may join recording its argument conversion and dispatches before it, into a records set of its own (one records area each, made as runs need them within the renderer's allowance). The same draws in the same order with the same results; a pass break and a load and store of every attachment fewer for each draw that joins. `0`: off, each fallback draw ends the pass as before. `<n>` (2-64): the fallback draws a batch holds, the first included (default 8); anything else is ignored with a warning. Off with dumps, probes, `RX_VK_DRAW_STATS`, `RX_VK_BARRIER_EVERY_DRAW`, the recorder thread and the parallel replay. The `vk: mesh batch` line (frame statistics) counts what it did |
+| `RX_VK_WORKER_CACHES=0` or `1` | 1: each worker of the mesh fallback's compute build at create, and each compile in play, compiles with a pipeline cache of its own, asked after the start's cache and merged into it (`cache/longshot_vk_pipelines.bin`) when the workers are done, and in play a compile goes into a cache of its own merged into the play generation's at once; 0: every compile with the one shared cache, as before (`gpu/vk/worker_caches.h`, `gpu/vk/device_policy.h`). On by default on MoltenVK only, where the device has `pipelineCreationCacheControl`: MoltenVK holds one lock per pipeline cache across each SPIR-V to MSL conversion and Metal compile, so the workers sharing one cache compiled one pipeline at a time (5 compute variants a second in the Mac's first start; a cache per thread measured 3.0× the pipelines a second at 8 threads and 4.7-4.9× at 16 in a synthetic MoltenVK benchmark on an M4 Max). The pipelines built and the cache file's format are the same either way. Never where `RX_VK_PCACHE_FETCH_LOCK` is on (Intel's Windows driver by default), whatever this says: a merge reads its caches' data as a fetch does, and Intel's compiler is entered by one thread at a time there anyway. Off, none of the caches' locks is taken. On macOS the preparation's first part also runs on every usable CPU instead of half of them (`gpu/vk/prepare_workers.h`; the `vk: preparation:` log line says which, and whether the caches are per worker) |
 
 ## DLSS 5
 

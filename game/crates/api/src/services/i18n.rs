@@ -1,7 +1,8 @@
 //! `longshot/i18n`: a mod's translations. Its folder's `strings/<lang>.json` (a language code each: `en.json`,
 //! `pt-BR.json`), each a JSON object of texts by key, nested objects joined with `.`. A key is looked up in the menu's
 //! language (the renderer's status, `menu_lang`: the Menu language setting, Auto worked out to the game's), then that language's first part (`pt` for `pt-BR`), then English, then the key itself (said once in
-//! the log when the mod has an `en.json` that lacks it). Its values fill it in: an object's by name (`{name}`), a list's
+//! the log when the mod has an `en.json` that lacks it). `tGame` looks it up in the language the game runs in instead
+//! (what a mod shows among the game's own texts, in the game's own font: a pause menu button). Its values fill it in: an object's by name (`{name}`), a list's
 //! in order through its printf conversions (`%d`, `%s`, `%.1f`, `%2$s`: [`printf`]). A value is a string, a number, or a
 //! text of its own, `{ key, vars }`, looked up in turn (the Insert menu's texts: a format and its values, a control's
 //! name). docs/modding/i18n.md.
@@ -94,12 +95,13 @@ impl Strings {
     /// The text of `key` for `lang`, down [`chain`]: `None` when no language has it.
     #[must_use]
     pub fn lookup(&self, lang: &str, key: &str) -> Option<&str> {
-        chain(lang)
-            .iter()
-            .find_map(|l| {
-                self.langs.iter().find(|(code, _)| code.eq_ignore_ascii_case(l)).and_then(|(_, texts)| texts.get(key))
-            })
-            .map(String::as_str)
+        chain(lang).iter().find_map(|l| self.own(l, key))
+    }
+
+    /// The text of `key` in the file of `lang` alone (any case), with no fallback.
+    fn own(&self, lang: &str, key: &str) -> Option<&str> {
+        let (_, texts) = self.langs.iter().find(|(code, _)| code.eq_ignore_ascii_case(lang))?;
+        texts.get(key).map(String::as_str)
     }
 }
 
@@ -418,6 +420,9 @@ pub fn menu_lang() -> String {
 #[derive(Default)]
 pub(crate) struct I18n {
     by_mod: BTreeMap<ModId, Arc<Strings>>,
+    /// The strings of mods not started, read from their folders for the Mods tab's pages ([`ManifestWords`]): each with
+    /// the folder it was read from and that folder's [`Services::strings_stamp`] then.
+    by_folder: BTreeMap<ModId, (std::path::PathBuf, u64, Arc<Strings>)>,
     said: BTreeSet<(ModId, String)>,
     /// The menu's language as read in a frame (its number): asked of the renderer once a frame, not once a lookup.
     lang: Option<(u64, String)>,
@@ -433,6 +438,7 @@ pub(crate) struct I18n {
 impl I18n {
     pub(crate) fn gone(&mut self, id: &ModId) {
         self.by_mod.remove(id);
+        self.by_folder.remove(id);
         self.said.retain(|(m, _)| m != id);
         if let Some(gone) = self.done.remove(id) {
             self.done_n -= gone.len();
@@ -464,7 +470,7 @@ impl I18n {
 impl Services {
     /// The menu's language this frame ([`menu_lang`], read once a frame: a read asks the renderer for its status, and a
     /// tab's drawing makes many lookups).
-    fn lang_now(&self) -> String {
+    pub(crate) fn lang_now(&self) -> String {
         let frame = self.frame_no.get();
         let mut i = self.i18n.borrow_mut();
         match &i.lang {
@@ -482,36 +488,79 @@ impl Services {
         if let Some(s) = i18n.borrow().by_mod.get(id) {
             return Arc::clone(s);
         }
+        let s = Arc::new(self.mod_root(id).map(|root| self.read_strings(id, &root)).unwrap_or_default());
+        i18n.borrow_mut().by_mod.insert(id.clone(), Arc::clone(&s));
+        s
+    }
+
+    /// The strings of a mod the services have no folder of (not started), read from `folder` and kept apart from a
+    /// started mod's: read again once the loader names another folder for it (a new copy) or the folder's strings files
+    /// change ([`Services::strings_stamp`]), and dropped when it stops or starts ([`I18n::gone`]). Its folder may be a
+    /// package not yet unpacked.
+    fn strings_of_folder(&self, i18n: &RefCell<I18n>, id: &ModId, folder: &std::path::Path) -> Arc<Strings> {
+        let stamp = self.strings_stamp(folder);
+        if let Some((f, at, s)) = i18n.borrow().by_folder.get(id)
+            && f == folder
+            && *at == stamp
+        {
+            return Arc::clone(s);
+        }
+        let s = Arc::new(self.read_strings(id, folder));
+        i18n.borrow_mut().by_folder.insert(id.clone(), (folder.to_path_buf(), stamp, Arc::clone(&s)));
+        s
+    }
+
+    /// What a mod folder's strings files are now, by their names, sizes and last writes (a package's own size and last
+    /// write): another stamp, another read. A listing and a look at each file, not a read.
+    fn strings_stamp(&self, folder: &std::path::Path) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.disk.meta(folder).hash(&mut h);
+        let dir = folder.join(STRINGS_DIR);
+        let mut names: Vec<String> =
+            self.disk.list(&dir).unwrap_or_default().into_iter().filter_map(|e| e.name).collect();
+        names.sort();
+        for n in names {
+            self.disk.meta(&dir.join(&n)).hash(&mut h);
+            n.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// The strings files of a mod's folder `root`.
+    fn read_strings(&self, id: &ModId, root: &std::path::Path) -> Strings {
         let mut s = Strings::default();
-        if let Some(root) = self.mod_root(id) {
-            for e in self.disk.list(&root.join(STRINGS_DIR)).unwrap_or_default() {
-                let Some(code) = e.name.as_deref().and_then(|n| n.strip_suffix(".json")) else { continue };
-                if !lang_code_ok(code) {
-                    host_sys::log::warn(&format!("mods: {id}: strings/{code}.json: not a language code: left out"));
-                    continue;
+        for e in self.disk.list(&root.join(STRINGS_DIR)).unwrap_or_default() {
+            let Some(code) = e.name.as_deref().and_then(|n| n.strip_suffix(".json")) else { continue };
+            if !lang_code_ok(code) {
+                host_sys::log::warn(&format!("mods: {id}: strings/{code}.json: not a language code: left out"));
+                continue;
+            }
+            let read = self
+                .disk
+                .read_inside(root, &format!("{STRINGS_DIR}/{code}.json"), FILE_MAX)
+                .map_err(|e| e.to_string())
+                .and_then(|b| parse(&b));
+            match read {
+                Ok(texts) => {
+                    s.langs.insert(code.to_owned(), texts);
                 }
-                let read = self.mod_file(id, &format!("{STRINGS_DIR}/{code}.json"), FILE_MAX).and_then(|b| parse(&b));
-                match read {
-                    Ok(texts) => {
-                        s.langs.insert(code.to_owned(), texts);
-                    }
-                    Err(why) => host_sys::log::warn(&format!("mods: {id}: strings/{code}.json: {why}: left out")),
-                }
+                Err(why) => host_sys::log::warn(&format!("mods: {id}: strings/{code}.json: {why}: left out")),
             }
         }
-        let s = Arc::new(s);
-        i18n.borrow_mut().by_mod.insert(id.clone(), Arc::clone(&s));
         s
     }
 }
 
 impl Services {
     /// `key`'s text in `lang` filled from `vars`, its values that are texts of their own looked up the same way
-    /// ([`DEPTH_MAX`] deep).
+    /// ([`DEPTH_MAX`] deep). `own`, a language whose file is asked first, for the keys it has.
+    #[allow(clippy::too_many_arguments, reason = "one lookup's parts, passed down to its values' lookups")]
     fn look_up(
         &self,
         id: &ModId,
         strings: &Strings,
+        own: Option<&str>,
         lang: &str,
         key: &str,
         vars: Option<&serde_json::Value>,
@@ -523,7 +572,7 @@ impl Services {
         // (an empty key, a text of its own with nothing in it, is nothing)
         let text = if key.is_empty() {
             ""
-        } else if let Some(t) = strings.lookup(lang, key) {
+        } else if let Some(t) = own.and_then(|o| strings.own(o, key)).or_else(|| strings.lookup(lang, key)) {
             t
         } else {
             // (said when English, the mod's own words, lacks it too: a mod keyed by its English texts has no en.json)
@@ -536,7 +585,7 @@ impl Services {
             // (the key is the English of a mod keyed by its English words: its parts filled in as a text's)
             key
         };
-        fill_vars(text, vars, &mut |k, v| self.look_up(id, strings, lang, k, v, depth + 1))
+        fill_vars(text, vars, &mut |k, v| self.look_up(id, strings, own, lang, k, v, depth + 1))
     }
 }
 
@@ -550,6 +599,16 @@ impl Services {
         let mut i = self.i18n.borrow_mut();
         let _ = i.kept(&lang, id, key);
         i.keep(id, key.to_owned(), text);
+    }
+
+    /// `key` filled from `vars` in mod `id`'s strings, in the language the game runs in: `tGame`'s lookup. A mod's game
+    /// language is looked up by its id first, then, for each key that file lacks (or with no such file), as the game's
+    /// language it is played in.
+    /// Not kept: the cache is the menu's language's, and the game's changes only with a restart.
+    fn game_text_for(&self, id: &ModId, key: &str, vars: Option<&serde_json::Value>) -> String {
+        let strings = self.strings(&self.i18n, id);
+        let chosen = host_sys::info::game_language_id();
+        self.look_up(id, &strings, Some(&chosen), &host_sys::info::game_language(), key, vars, 0)
     }
 
     pub(crate) fn text_for(&self, id: &ModId, key: &str, vars: Option<&serde_json::Value>) -> String {
@@ -569,18 +628,66 @@ impl Services {
             return text;
         }
         let strings = self.strings(&self.i18n, id);
-        let text = self.look_up(id, &strings, &lang, key, vars, 0);
+        let text = self.look_up(id, &strings, None, &lang, key, vars, 0);
         self.i18n.borrow_mut().keep(id, ask.to_owned(), &text);
         text
     }
 }
 
+/// A mod's own words in its manifest (a setting's label, help and choices) in the menu's language, as the Mods tab shows
+/// them: [`Services::manifest_words`].
+#[derive(Debug, Clone)]
+pub struct ManifestWords {
+    strings: Arc<Strings>,
+    lang: String,
+}
+
+impl ManifestWords {
+    /// `text` looked up as a key in the mod's strings (the menu's language, its first part, then English), else as
+    /// written. Nothing is said in the log for a text the strings lack: most are the mod's English words themselves.
+    #[must_use]
+    pub fn of(&self, text: &str) -> String {
+        if text.is_empty() || text.len() > KEY_MAX {
+            return text.to_owned();
+        }
+        self.strings.lookup(&self.lang, text).unwrap_or(text).to_owned()
+    }
+}
+
+impl Services {
+    /// Mod `id`'s manifest words in the menu's language now ([`ManifestWords`]): a started mod's strings as `t` reads
+    /// them; a mod not started has its read from `folder` (none: its words as written).
+    pub(crate) fn manifest_words(&self, id: &ModId, folder: Option<&std::path::Path>) -> ManifestWords {
+        let strings = match folder {
+            _ if self.mod_root(id).is_some() => self.strings(&self.i18n, id),
+            Some(f) => self.strings_of_folder(&self.i18n, id, f),
+            None => Arc::default(),
+        };
+        ManifestWords { strings, lang: self.lang_now() }
+    }
+}
+
+/// Refuses a key no lookup takes.
+fn key_ok(key: &str) -> ApiResult<()> {
+    if key.is_empty() || key.len() > KEY_MAX {
+        return Err(ApiError::limit(format!("a text's key is 1 to {KEY_MAX} bytes")));
+    }
+    Ok(())
+}
+
 impl I18nApi for Services {
     fn t(&self, cx: &mut CallCx<'_>, key: &str, vars: &[Value]) -> ApiResult<String> {
-        if key.is_empty() || key.len() > KEY_MAX {
-            return Err(ApiError::limit(format!("a text's key is 1 to {KEY_MAX} bytes")));
-        }
+        key_ok(key)?;
         Ok(self.text_for(cx.mod_id, key, vars_json(vars.first()).as_ref()))
+    }
+
+    fn t_game(&self, cx: &mut CallCx<'_>, key: &str, vars: &[Value]) -> ApiResult<String> {
+        key_ok(key)?;
+        Ok(self.game_text_for(cx.mod_id, key, vars_json(vars.first()).as_ref()))
+    }
+
+    fn game_lang(&self, _cx: &mut CallCx<'_>) -> ApiResult<String> {
+        Ok(host_sys::info::game_language())
     }
 
     fn lang(&self, _cx: &mut CallCx<'_>) -> ApiResult<String> {
@@ -746,6 +853,36 @@ mod tests {
         fake_set(None, None);
         s.frame_no.set(s.frame_no.get() + 1);
         assert_eq!(s.lang_now(), "en", "English with no renderer");
+    }
+
+    #[test]
+    fn a_text_in_the_games_language_does_not_follow_the_menus() {
+        use host_sys::settings_link::{LsRendererStatus, fake_set};
+        let _one = super::super::settings_host::FAKE_RENDERER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        host_sys::fake::reset();
+        let mut st = LsRendererStatus::default();
+        st.menu_lang[..2].copy_from_slice(b"it");
+        fake_set(None, Some(st));
+        let s = Services::for_tests(Arc::new(crate::disk::MemDisk::new()));
+        let id = ModId::new("a/mod");
+        let mut strings = Strings::default();
+        for (code, text) in [("fr", "Salut"), ("it", "Ciao"), ("sv", "Hej")] {
+            strings.langs.insert(code.into(), [("Hi".to_owned(), text.to_owned())].into_iter().collect());
+        }
+        // (the mod's own language has one key of the two)
+        strings.langs.get_mut("fr").unwrap().insert("Bye".to_owned(), "Au revoir".to_owned());
+        s.i18n.borrow_mut().by_mod.insert(id.clone(), Arc::new(strings));
+        let game = || s.game_text_for(&id, "Hi", None);
+        assert_eq!(game(), "Hi", "an English game: the key, the menu's Italian left alone");
+        host_sys::fake::set_game_language("fr-CA", "fr-CA");
+        assert_eq!(game(), "Salut", "the game's language, then its first part");
+        assert_eq!(s.text_for(&id, "Hi", None), "Ciao", "t stays the menu's");
+        host_sys::fake::set_game_language("fr", "sv");
+        assert_eq!(game(), "Hej", "a mod's game language by its id when the strings have it");
+        assert_eq!(s.game_text_for(&id, "Bye", None), "Au revoir", "a key it lacks: the language it is played in");
+        host_sys::fake::set_game_language("fr", "fr-x-old");
+        assert_eq!(game(), "Salut", "else the game's language it is played in");
+        fake_set(None, None);
     }
 
     #[test]

@@ -1,0 +1,441 @@
+# Pieces of the DLSS code its checks compile (tests/README.md, "Cuts"). Each is debt: a function a check needs belongs in
+# a small header it can include.
+
+[dlss_prepare]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["int prepare(VkCommandBuffer cmd", "\nbool start()"]
+
+[dlss_release]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["void release() {", "\nuint64_t memory()"]
+
+[dlss_retry]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["void dlss_retry() { st().refusal", "\n"]
+
+[dlss_reuse]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["    if (s.feature && s.feature_ow == ow", "    // (why it is made:"]
+
+[fg_image]
+source = "gpu/vk/vk_dlss.cpp"
+block = "struct FgImage {"
+
+[fg_hint]
+source = "gpu/vk/vk_dlss.cpp"
+block = "struct FgHint {"
+
+[fg_struct]
+source = "gpu/vk/vk_dlss.cpp"
+block = "struct Fg {"
+
+[fg_fgs]
+source = "gpu/vk/vk_dlss.cpp"
+block = "Fg& fgs() {"
+
+[fg_release]
+source = "gpu/vk/vk_dlss.cpp"
+block = "void fg_release(Fg& g) {"
+
+[fg_frames]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["int dlss_fg_frames(VkCommandBuffer cmd", "    if (++g.presents % 600 == 0) {"]
+
+[fg_idle]
+source = "gpu/vk/vk_dlss.cpp"
+block = "void dlss_fg_idle() {"
+unique = false
+
+[fg_let_go]
+source = "gpu/vk/vk_dlss.cpp"
+block = "void dlss_fg_let_go() {"
+unique = false
+
+[temporal_idle_start]
+source = "gpu/vk/vk_temporal.cpp"
+between = ["void temporal_idle() {", "    const uint64_t now = texture_frame_no();"]
+end_first = true
+
+[dlss_ngx_log]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["constexpr size_t kNgxKept", "namespace fs = std::filesystem;"]
+
+[dlss_game_aa_left_out]
+source = "gpu/vk/vk_draw.cpp"
+block = "static bool game_aa_left_out("
+
+[dlss_drew]
+source = "gpu/vk/vk_temporal.cpp"
+parts = [
+  { block = "void dlss_drew_upscale(" },
+  { block = "bool temporal_dlss_drawing()" },
+]
+
+[nr_policy]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["bool neural_render(", "    const int64_t ms_now"]
+
+[dlss_runtime_dirs]
+source = "gpu/vk/vk_dlss.cpp"
+block = "std::vector<fs::path> runtime_dirs(const fs::path& game) {"
+
+[dlss_nr_runtime]
+source = "gpu/vk/vk_dlss.cpp"
+block = "fs::path nr_runtime() {"
+
+[dlss_nr_chain]
+source = "gpu/vk/vk_dlss.cpp"
+block = "bool dlss_nr_chain(VkCommandBuffer cmd,"
+unique = false
+
+[nr_composite]
+source = "gpu/vk/vk_dlss.cpp"
+block = "bool nr_composite("
+
+[nr_composite_sample_low]
+source = "gpu/vk/shaders/dlss_nr_composite.comp"
+block = "vec4 sample_low("
+
+[nr_composite_debug]
+source = "gpu/vk/shaders/dlss_nr_composite.comp"
+block = "    if (pc.debug_view == 1)"
+
+[nr_exit_drop]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["void drop_nr() {", "    drop_image(s.nr_hdr_proxy);"]
+
+[nr_exit_idle]
+source = "gpu/vk/vk_dlss.cpp"
+block = "void dlss_nr_idle() {"
+unique = false
+
+[nr_direct]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["struct NrDirect {", "#else\nconstexpr bool nr_direct()"]
+
+[nr_back_ends]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["/// A new parameter block:", "\nvoid drop_nr() {"]
+
+[dlss_why_enum]
+source = "gpu/vk/vk_dlss.h"
+between = ["enum DlssWhy {", "DlssWhy dlss_why();"]
+
+[nr_metrics_types]
+source = "gpu/vk/vk_dlss.cpp"
+parts = [
+  { block = "struct Image :" },
+]
+
+[nr_metrics_timer]
+source = "gpu/vk/vk_dlss.cpp"
+parts = [
+  { block = "struct NrTimer {" },
+]
+
+[nr_metrics_span]
+source = "gpu/vk/vk_dlss.cpp"
+parts = [
+  { block = "struct NrSpan {" },
+]
+
+[nr_metrics_account]
+source = "gpu/vk/vk_dlss.cpp"
+between = ["    State& owner = st();", "    VkImageMemoryBarrier2"]
+end_first = true
+
+[hm_skinned_draw]
+source = "gpu/vk/vk_temporal.h"
+block = "struct SkinnedDraw {"
+
+[hm_draw_args]
+source = "gpu/vk/vk_draw.h"
+block = "struct DrawArgs {"
+
+[hm_skin_check]
+source = "gpu/vk/vk_draw.cpp"
+block = "static bool skin_check("
+
+[hm_draw_part]
+source = "gpu/vk/vk_draw.cpp"
+between = ["SkinnedDraw skinned;", "temporal_note_skinned_draw(skinned);"]
+
+[dlssg_runtime_folders]
+source = "gpu/vk/vk_dlssg.cpp"
+block = "std::vector<std::wstring> dlss_runtime_folders(const std::wstring& game)"
+
+[temporal_dispatch]
+source = "gpu/vk/vk_temporal.cpp"
+between = ["if (!dview) return no(\"no view of the scene depth\");", "    if (ready < 0)"]
+replace = [
+  ["if (!dview) return no(\"no view of the scene depth\");", ""],
+]
+
+[fg_close]
+source = "gpu/vk/vk_dlss.cpp"
+block = "void dlss_fg_close() {"
+unique = false
+
+[[fg_close.mutant]]
+name = "the feature let go with the device idle, not after its frames"
+replace = [
+  ["if ((done = seen == Seen::settled)) break;", "if ((done = true)) { std::unique_lock l(g.mu); if (g.feature) { fg_release(g); } break; }"],
+]
+
+[fg_exit_temporal]
+source = "gpu/vk/vk_temporal.cpp"
+parts = [
+  { block = "void later(std::function<void()> f) {" },
+  { block = "void free_dead(bool all) {" },
+]
+
+[dlss_fg_device_extensions]
+source = "gpu/vk/vk_dlss.cpp"
+block = "void dlss_fg_device_extensions(std::vector<const char*>& want,"
+
+[[dlss_fg_device_extensions.mutant]]
+name = "NGX's lines not written when the query fails"
+replace = [
+  ["ngx_log_failed(", "(void)("],
+]
+
+[nr_actions]
+source = "gpu/vk/vk_dlss.cpp"
+parts = [
+  { block = "dlss_nr::Issue dlss_nr_check(bool refresh)" },
+  { block = "bool nr_preflight()" },
+  { block = "bool dlss_nr_pending()", unique = false },
+  { block = "void dlss_nr_idle() {", unique = false },
+]
+
+[dlss_nr_fp16_runtime]
+source = "gpu/vk/vk_dlss.cpp"
+block = "fs::path nr_fp16_runtime(HANDLE* held = nullptr) {"
+replace = [
+  ["dlss_nr::fp16_known(hex)", "test_known(hex)"],
+  ["dlss_nr::fp16_size_known(size)", "test_size_known(size)"],
+]
+
+[nr_composite_oklab]
+source = "gpu/vk/shaders/dlss_nr_composite.comp"
+parts = [
+  { block = "vec3 cbrt_signed(" },
+  { block = "vec3 to_oklab(" },
+  { block = "vec3 from_oklab(" },
+]
+
+[nr_composite_compose]
+source = "gpu/vk/shaders/dlss_nr_composite.comp"
+between = ["        float ya = dot(al, Y);", "    if (pc.hdr != 0 && pc.debug_view == 0) {"]
+
+[nr_exit_chain]
+source = "gpu/vk/vk_dlss.cpp"
+between = [
+  "bool dlss_nr_chain(VkCommandBuffer cmd",
+  "    { std::lock_guard controls(nr_controls_mutex)",
+]
+
+[nr_close]
+source = "gpu/vk/vk_dlss.cpp"
+block = "void dlss_nr_close() {"
+unique = false
+
+[[nr_close.mutant]]
+name = "the exit waits for nothing: the model left made under the GPU"
+replace = [
+  ["std::this_thread::sleep_for(std::chrono::milliseconds(2));", "break;"],
+]
+
+[temporal_idle_holding]
+source = "gpu/vk/vk_temporal.cpp"
+between = [
+  "void temporal_idle() {",
+  "    if (!s.holding.load(std::memory_order_relaxed)) return;",
+]
+
+[dlss_ngx_init]
+source = "gpu/vk/vk_dlss.cpp"
+parts = [
+  { block = "bool runtime_there(const std::vector<fs::path>& dirs" },
+  { block = "bool ngx_init_locked() {" },
+]
+
+[nr_metrics_fns]
+source = "gpu/vk/vk_dlss.cpp"
+parts = [
+  { block = "NrSpan nr_time_begin(" },
+  { block = "void nr_time_end(" },
+  { block = "dlss_nr::MetricsView dlss_nr_metrics() {" },
+  { block = "void drop_image(Image& im) {" },
+]
+
+[hm_lean_gates]
+source = "gpu/vk/draw_overhead_lean.h"
+parts = [
+  { block = "inline bool skin_check_needed(" },
+  { block = "inline bool hidden_depth_draw_needed(" },
+]
+
+[capture_scroll]
+source = "gpu/vk/vk_temporal.h"
+block = "struct CaptureScroll {"
+
+[capture_scroll_step]
+source = "gpu/vk/vk_temporal.cpp"
+block = "static bool scroll_step("
+
+[[capture_scroll_step.mutant]]
+name = "the clock's step not taken the nearer way round: the texture slides a whole cycle back when the clock starts again"
+replace = [
+  ["d -= std::nearbyint(d);", ""],
+]
+
+# (the fault seen at Zora's River's falls: one made frame smeared about every 10 s)
+[[capture_scroll_step.mutant]]
+name = "the speed multiplied before the wrap: half a texture repeat in the frame the clock starts again"
+replace = [
+  ["d -= std::nearbyint(d);", ""],
+  ["step[0] = (float)(d * now.speed[0]), step[1] = (float)(d * now.speed[1]);", "for (int k = 0; k < 2; k++) { const double v = d * now.speed[k]; step[k] = (float)(v - std::nearbyint(v)); }"],
+]
+
+[capture_scroll_push]
+source = "gpu/vk/vk_temporal.cpp"
+block = "struct ScrollPush {"
+
+[capture_xfb_patch]
+source = "gpu/vk/vk_rt_scene.cpp"
+block = "bool xfb_patch("
+
+[[capture_xfb_patch.mutant]]
+name = "an input's Location taken for an output's"
+replace = [
+  ["if (loc == want && outputs.count(id)) found = id;", "if (loc == want) found = id;"],
+]
+
+[[capture_xfb_patch.mutant]]
+name = "every capture 16 bytes a vertex, whatever else it holds"
+replace = [
+  ["const uint32_t stride = 16u * (uint32_t)(1 + also.size());", "const uint32_t stride = 16u;"],
+]
+
+[capture_flow_phase_step]
+source = "gpu/vk/vk_temporal.cpp"
+block = "static float flow_phase_step("
+
+# (how it was first written: a step back was taken for a reset. The time is a cycle of 1, so once a minute the river's
+# slide was left out of one frame)
+[[capture_flow_phase_step.mutant]]
+name = "a time that starts again taken for a reset: no slide in that frame"
+replace = [
+  ["const double turns = (double)rate * ((double)time_now - (double)time_then);", "if (!(time_now > time_then)) return 0.0f; const double turns = (double)rate * ((double)time_now - (double)time_then);"],
+]
+
+[[capture_flow_phase_step.mutant]]
+name = "the phase's step not taken the nearer way round"
+replace = [
+  ["const double d = turns - std::nearbyint(turns);", "const double d = turns - std::floor(turns);"],
+]
+
+[capture_flow_push]
+source = "gpu/vk/vk_temporal.cpp"
+block = "struct FlowPush {"
+
+[capture_taken_already]
+source = "gpu/vk/vk_temporal.cpp"
+block = "static bool capture_taken_already("
+
+# (every frame with no captured draw would keep the frame before's captures, and pair a later frame with an old one)
+[[capture_taken_already.mutant]]
+name = "any frame with nothing waiting taken for a second upscale of the same frame"
+replace = [
+  ["return none_waiting && kept_arena >= 0 && kept_frame == frame;", "return none_waiting && kept_arena >= 0;"],
+]
+
+[capture_stale]
+source = "gpu/vk/vk_temporal.cpp"
+block = "static bool capture_stale("
+
+[[capture_stale.mutant]]
+name = "captures of an earlier frame drawn as this frame's"
+replace = [
+  ["return waiting && taken_frame != frame;", "return false;"],
+]
+
+[capture_corners]
+source = "gpu/vk/vk_draw.cpp"
+block = "static uint32_t capture_corners("
+
+[[capture_corners.mutant]]
+name = "an incomplete triangle counted: the next instance's corners are read from the wrong place"
+replace = [
+  ["(count > 0 ? count / 3 * 3 : 0)", "(count > 0 ? count : 0)"],
+]
+
+[[capture_corners.mutant]]
+name = "the count multiplied in 32 bits"
+replace = [
+  ["const uint64_t corners = (uint64_t)(count > 0 ? count / 3 * 3 : 0) * (uint64_t)std::max(1, instances);", "const uint64_t corners = (uint32_t)((uint32_t)(count > 0 ? count / 3 * 3 : 0) * (uint32_t)std::max(1, instances));"],
+]
+
+[capture_stages_unfit]
+source = "gpu/vk/vk_draw.cpp"
+block = "static const char* capture_stages_unfit("
+
+# (the second draw runs the vertex stage once more: each of its writes would be made twice)
+[[capture_stages_unfit.mutant]]
+name = "a vertex stage that writes memory by its address drawn again"
+replace = [
+  ['if (st.info.stores_global_memory) return "its vertex stage writes memory by its address";', ""],
+]
+
+[[capture_stages_unfit.mutant]]
+name = "a vertex stage that writes a texel buffer drawn again"
+replace = [
+  ['if (written(st.info.image_buffer_descriptors)) return "its vertex stage writes a texel buffer";', ""],
+]
+
+[[capture_stages_unfit.mutant]]
+name = "a vertex stage that writes a storage buffer or an image drawn again"
+replace = [
+  ['if (written(st.info.storage_buffers_descriptors)) return "its vertex stage writes a storage buffer";', ""],
+  ['if (written(st.info.image_descriptors)) return "its vertex stage writes an image";', ""],
+]
+
+[[capture_stages_unfit.mutant]]
+name = "a fragment stage's writes taken for the vertex stage's: a program that can be captured refused"
+replace = [
+  ["if (st.nvn_stage != 0) continue;", "if (st.nvn_stage != 0 && st.nvn_stage != 1) continue;"],
+]
+
+[[capture_stages_unfit.mutant]]
+name = "a program with no vertex stage drawn again"
+replace = [
+  ['return vertex ? nullptr : "no vertex stage";', "return nullptr;"],
+]
+
+[capture_device_fit]
+source = "gpu/vk/vk_temporal.cpp"
+block = "static bool capture_device_fit("
+
+[[capture_device_fit.mutant]]
+name = "captures recorded on a device with no 64-bit integers in shaders: nothing draws them"
+replace = [
+  ["return xfb && addresses && int64;", "return xfb && addresses;"],
+]
+
+[capture_flow_light_ready]
+source = "gpu/vk/vk_temporal.cpp"
+block = "static bool flow_light_ready("
+
+# (the river is not drawn in a frame, or no draw comes after it: a picture of an earlier frame is another view)
+[[capture_flow_light_ready.mutant]]
+name = "the picture over the water of an earlier frame read as this frame's"
+replace = [
+  ["under_frame == frame && over_frame == frame", "under_frame == frame"],
+]
+
+[[capture_flow_light_ready.mutant]]
+name = "pictures that were not made read all the same"
+replace = [
+  ["return made && frame != 0", "return frame != 0"],
+]

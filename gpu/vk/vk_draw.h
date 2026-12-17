@@ -5,9 +5,17 @@
 #include <vector>
 
 #include "vk_internal.h"
+#include "vk_present_rect.h"
 #include "vk_state.h"
 
 namespace mkwvk {
+/// Reserve a clean screenshot or try inserting the body at the native marker (replay_mu).
+bool pause_body_in_scene(uint64_t display);
+/// Only a recorded draw can cancel the fallback for this present.
+void pause_body_recorded();
+/// After a clean capture or a missed marker, present can restore the published surface before output grading.
+bool record_pause_body(VkCommandBuffer cmd, VkImageView view, VkFormat format, PresentSourceRect picture, uint64_t value,
+                       uint64_t display, bool after_capture = false);
 /// Something other than the draw path pushed or bound descriptors in the recording (its next push is whole)
 void descriptors_disturbed();
 /// Something other than the draw path bound its own pipeline, layout and descriptors in the recording (a screen effect):
@@ -55,6 +63,7 @@ struct DrawArgs {
     int itype = 0;            // NVNindexType: byte, short, int
     int count = 0, first = 0, base_vertex = 0, base_instance = 0, instances = 1;
     uint64_t ibuf = 0;
+    uint64_t pause_body = 0;   // displayed page at the native header draw, zero on ordinary draws
     // indirect: arguments at indirect (stride, up to max), their count at count_addr (or 0)
     uint64_t indirect = 0, count_addr = 0;
     int max = 0, stride = 0;
@@ -71,6 +80,16 @@ struct DrawArgs {
     const FallbackPair* prepared_fallback = nullptr;
 };
 
+// (ProvokingFirst with MeshCountDraws: provoking_fallback's decision for a mesh fallback draw; vk_draw.cpp fallback_rotation)
+struct FallbackRotation {
+    VkBuffer list = VK_NULL_HANDLE;
+    uint64_t corners = 0;
+    const char* kept = nullptr;
+    uint64_t area = 0, records = 0;
+    FallbackRotation() = default;
+    explicit FallbackRotation(uint64_t area_words) : area(area_words), records(area_words) {}
+};
+
 /// A look-ahead draw in the same NVN command stream. Its query is assigned when replay reaches its packet.
 struct FallbackPair {
     NvnState state;
@@ -78,6 +97,7 @@ struct FallbackPair {
     const Program* program = nullptr;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkBuffer records = VK_NULL_HANDLE;
+    FallbackRotation rotation;
     uint64_t records_address = 0, payload_address = 0, indirect_input = 0;
 };
 
@@ -92,6 +112,8 @@ void draw_flush_recording(int slot);
 bool stream_holds(const uint8_t* base, uint64_t at, uint64_t n);
 /// Ends the open render pass. The reason and any guest barrier flags are printed in the pass trace.
 void end_pass(VkCommandBuffer cmd, const char* reason = "renderer work", int64_t guest_barrier_flags = -1);
+/// (RX_VK_CLEAR_LOAD_OP) Clears waiting for a pass go out now, in one of their own; an open pass stays open
+void flush_pending_clears(VkCommandBuffer cmd);
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d);
 /// (longshot) the occlusion queries draw() left unbegun since the last call, by why: the draw returned before drawing, its
 /// vertex input was not all bound, a mesh fallback's task batches (vk_replay.cpp's RX_VK_OCC_LOG line)
@@ -102,7 +124,7 @@ struct Texture;
 Texture* depth_clear_before_copy(NvnState& s, const nvn_p_copy_tt& p);
 void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool depth_mask, uint32_t stencil,
                          uint32_t stencil_mask);
-void clear_stats(int64_t* clears, int64_t* masked);
+void clear_stats(int64_t* clears, int64_t* masked, int64_t* load_op = nullptr);
 /// (longshot, RX_VK_MESH_CONV: mesh_conv.h) Whether this recording converts the indirect mesh draws after each barrier of the
 /// game's at once (2, with mesh shaders); its value; the batch's conversion right after such a barrier, of the draws scanned
 /// after it (none: the last batch let go); and the counts since the last call (vk_draw.cpp mesh_conv_stats)
@@ -128,6 +150,55 @@ bool draw_stats4(int64_t* links, double* link_ms, int64_t* lib_hits, int64_t* li
 void draw_skip_report(double frames);   // (longshot) skips by the line that made them
 void color_store_report(double frames); // (RX_VK_READ_ONLY_COLOR) skipped colour stores and late write splits
 void pass_break_report(double frames);  // (RX_VK_PASS_BREAK_LOG) how the next pass starts after selected pass breaks
+/// (longshot, CountDraws; count_draws.h) Only where the device has no drawIndirectCount (or RX_VK_COUNT_REWRITE=1): the count draws
+/// whose records were rewritten since the last report, a frame over `frames` frames (indexed, 8-bit, tessellated, the passes they
+/// broke, their maxDrawCount) and in all, with those left out. With the frame statistics ("at present N"). Log-only
+void draw_count_report(const char* when, double frames);
+/// (longshot, DrawIdDirect; drawid_direct.h) Only on MoltenVK: the direct draws of programs that read the draw index since the last
+/// report, a frame over `frames` frames: drawn as one-record indirect draws from the stream (indexed among them), and those kept
+/// direct by why (tessellated, fans, a first instance without drawIndirectFirstInstance, not in the stream), with the totals. With
+/// the frame statistics ("at present N"). Log-only
+void draw_drawid_report(const char* when, double frames);
+/// (longshot, ProvokingFirst; provoking.h) Only on a device without provokingVertexLast (MoltenVK): the draws whose rasterized result
+/// depends on the provoking vertex (flat inputs, a layer or viewport written before rasterization) since the last report, a frame over
+/// `frames` frames, of all its draws, by kind and topology, with the totals. With the frame statistics ("at present N"). Log-only
+void draw_provoking_report(const char* when, double frames);
+/// (longshot, FanKey; fan_key.h) Only on MoltenVK: the fan draws (NVN polygons among them), the triangle-class draws whose pipeline was
+/// built with a static topology MoltenVK draws otherwise (a fan on a pipeline a list or strip made, and the other way), the pipelines
+/// drawn both ways, and the graphics pipelines built as fans and with another triangle topology, so far: with the frame statistics
+/// ("at present N") and at close ("at close"). Log-only
+void draw_fan_census_report(const char* when);
+/// (longshot, MeshCountDraws) Where the device draws mesh programs through the compute fallback, or a mesh draw was made: the mesh
+/// draws since the last report, a frame over `frames` frames, by kind (direct, indirect, with a count) and path (native, fallback),
+/// the direct task draws split into batches, count draws' maxDrawCount, the draws left out by reason, and what the fallback's
+/// stages cut on the GPU so far (the census: mesh workgroups past task_cap, slots past the capacity, records past the area). With
+/// the frame statistics ("at present N"). Log-only
+void draw_mesh_report(const char* when, double frames);
+/// (longshot, MeshBatch; mesh_batch.h) Only on MoltenVK where the fallback draws mesh programs and RX_VK_MESH_BATCH is not 0 (or the
+/// bench's B arm batched): the batches since the last report, a frame over `frames` frames: their fallback draws, those that joined one
+/// (dispatches before its pass), the segments made passes of their own, the pass ends saved, the refusals by reason, the records sets
+/// made. With the frame statistics ("at present N"). Log-only
+void draw_mesh_batch_report(const char* when, double frames);
+/// (longshot, FanIndirect; fan_indirect.h) Only on MoltenVK: the indirect fan draws since the last report, a frame over `frames`
+/// frames (indexed, with a count; those of more than one record with their records and the most; those drawn a call a record, with
+/// their calls and the count draws rewritten for it; those kept as one call because their program reads the draw index), and in
+/// all. With the frame statistics ("at present N"). Log-only
+void draw_fan_indirect_report(const char* when, double frames);
+/// (longshot, IndirectQuads) Once any quad draw has been recorded: the quad draws since the last report, a frame over `frames` frames,
+/// and in all: direct (with flat-interpolated inputs, reading the primitive id) and indirect (left out; with a count, indexed). With
+/// the frame statistics ("at present N"). Log-only
+void draw_quad_report(const char* when, double frames);
+/// (longshot, ModeCensus; Apple only, mode_census.h) The graphics pipelines built and draws recorded by polygon mode, and the indexed
+/// strip or fan draws with restart off and those whose indices hold the all-ones value, so far: with the frame statistics ("at present
+/// N") and at close ("at close")
+void draw_mode_census_report(const char* when);
+/// (longshot, device_policy.h index8_size; MoltenVK only) The 8-bit indexed draws so far, direct and indirect, the bytes a direct one binds
+/// and what their pools hold from the indices to their end (MoltenVK widens all a bind to the end holds): with the frame statistics
+void draw_index8_report(const char* when);
+/// (longshot) Once, at close: how many programs set_for_tables gave a descriptor set for their read_write textures and for a stage's
+/// buffers, textures or samplers past a Metal function's tables, and set_for_lengths for their storage buffer lengths (device_policy.h;
+/// vk_draw.cpp layout_pushes)
+void draw_layouts_report();
 void pipe_fast_close();   // (longshot, RX_VK_PIPE_FAST: summary/check counts at shutdown)
 int64_t draw_desc_reused();
 /// (Descriptor reuse) Of those, the reuses the global registrations' generation check would have rebuilt for
@@ -142,6 +213,12 @@ void pass_traces_log(uint64_t frame_lo, uint64_t frame_hi);   // (RX_VK_PASS_TRA
 uint64_t linux_pressure_shortfall(uint64_t* seq = nullptr);
 /// Changes with every uniform update the stream makes (vk_replay.cpp): descriptors bound before may be stale
 uint64_t ub_generation();
+// (vk_draw.cpp, RX_VK_FALLBACK_OVERLAP: the mesh fallback's draws waiting in a batch, for the replay's loop. fallback_overlap.h)
+bool fallback_batch_pending();
+bool fallback_batch_able();
+bool fallback_batch_room(bool indirect);
+uint32_t fallback_batch_capacity();
+void fallback_batch_flush(VkCommandBuffer cmd);
 /// A background thread (shader translation, pipeline builds) reads guest memory from the captures only, never the stream's
 /// uniform updates: that list is the replay's, which grows and is pruned while such a thread runs
 void ub_thread_off();

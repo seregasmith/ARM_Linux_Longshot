@@ -3,8 +3,8 @@
 // `Longshot.exe mod test`: game/crates/modtool/src/testing_game/); `Longshot.exe mod types` writes this file into a
 // mod's types/ folder (types/longshot-testing.d.ts). Types only: a test imports them with `import type`.
 declare module "longshot/testing" {
-  import type { ActorInfo, ActorQuery, Age, ErrorName, Feature, GameState, GrantResult, ItemReason, LiftState,
-    PadButton, PadButtons, Permission, PlayerState, Rotation, Song, SongSource, Stick, Value, Vec3,
+  import type { ActorInfo, ActorQuery, Age, EquipmentSlot, ErrorName, Feature, Gait, GameState, GrantResult, ItemReason, LiftState,
+    PadButton, PadButtons, PauseMenuStockTab, PauseMenuFooterShortcut, Permission, PlayerState, Rotation, Song, SongSource, Stick, Value, Vec3,
     Version } from "longshot";
 
   /** longshot/stats' StatsDetail. */
@@ -16,6 +16,8 @@ declare module "longshot/testing" {
     gameFps?: number;
     frameGeneration?: boolean;
     frameGenerationBy?: string;
+    /** "MFG Unlocker": the renderer found it loaded beside the game (LsFrameStats.framegen_with 1); left out: nothing. */
+    frameGenerationWith?: string;
     targetMs?: number;
     frameMs?: number;
     lowFps?: number;
@@ -391,6 +393,10 @@ declare module "longshot/testing" {
     behaviour?: string | null;
     /** It can be lit (actors.light), as a bomb. */
     shootable?: boolean;
+    /** The game's own number for it (each new actor has its own), a whole number from 0 to 4294967295 (any other
+     *  value is an error): another number puts another actor in its memory, as when the game makes one where one was
+     *  deleted (the same key and the same entry in `actors.list()`); 0, one whose number cannot be read. */
+    serial?: number;
   }
 
   /** A write to an actor the game made (at the actor's next update): its key and the fields written. */
@@ -402,6 +408,8 @@ declare module "longshot/testing" {
     readonly rotation?: Rotation;
     readonly velocity?: Vec3;
     readonly visible?: boolean;
+    /** One of the actor's sound events played (actors.playSound): its key. */
+    readonly sound?: string;
   }
 
   /** A grant in the game's queue (items.grant): queued, given in play, or kept by a save. */
@@ -518,14 +526,25 @@ declare module "longshot/testing" {
      *  host/game/sites.toml; without a checkout, a test gives it here (before the first frame). */
     define(engine: string, def: { thread: "serial" | "worker"; shape: "event" | "filter" | "data"; at?: string;
       canReturn?: boolean; args?: string[] }): FakeSites;
-    /** The game reaches the site: a serial site's listeners run now, in the order they listened, each filter seeing the
-     *  arguments as the one before left them and the answer so far (`answer`: an earlier mod's, false when left out); the
-     *  changed arguments and the last answer given come back. A worker site's are told at the next frame. `off` when
-     *  nothing listens. */
+    /** The game reaches the site: the site's rules run now and may change its arguments, which come back when they
+     *  did (else null); its listeners, serial or worker, are told at the next frame (the fake game has no in-place
+     *  visit, so a filter neither answers nor changes the arguments of this hit; `options.answer` is not used yet).
+     *  `answer` is the rules' when one answered, else what the game's code would do (true at an `allow` site, its
+     *  branch left to the game's own test). `off` when the site is off (nothing listens and no rule is there) or the
+     *  build left it out: the hook is not in the game's code, so `answer` means nothing (the game's own test decides at
+     *  an `allow`). */
     reach(name: string, args?: { [arg: string]: number | bigint | boolean }, options?: { answer?: boolean }): {
       answer: boolean; args: { [arg: string]: number | bigint | boolean } | null; off?: true };
     /** What hooks.setValue set for a data rule site (0: off). */
     value(name: string): number;
+    /** What the calls of a function of the mod's (`[[function]]`) give back from now on: each of its `returns` by name
+     *  (0 or false when left out), and for a pointer argument given as an array, the bytes the function leaves there
+     *  (no more than the array holds: a longer answer, or one for a pointer given as an address, is not written, and
+     *  the log says so). After the first frame. */
+    answer(name: string, results: { [name: string]: number | string | boolean | number[] }): FakeSites;
+    /** The arguments of each call of the function made so far, by name (a pointer's address). A call is made at the
+     *  serial point of the frame hooks.call was called in. After the first frame. */
+    calls(name: string): { [arg: string]: number | string | boolean }[];
     /** Worker visits past the 256 a frame told: dropped. */
     readonly dropped: number;
   }
@@ -635,6 +654,15 @@ declare module "longshot/testing" {
   export type UiTarget = UiTreeNode | number | string;
   /** longshot/ui as the game runs it, headless: UI's own layout, text and drawing (docs/modding/ui.md, "Testing
    *  it"). The UI shows from the end of the first frame; what the player does reaches the mod at its next frame. */
+  /** A map screen up, as the game placed it this frame: its visible area (target px; round: the ellipse inside it),
+   *  its fade, and whether the built-in map cursor takes the pointer over it. */
+  export interface UiMapView {
+    clip: { x: number; y: number; width: number; height: number }; round: boolean; alpha: number; cursor: boolean;
+  }
+  /** Where a MapAnchor or a MapSide is drawn, target px. */
+  export interface UiMapBox {
+    x: number; y: number; width: number; height: number;
+  }
   export interface UiWindow {
     mod: number; root: number; title: string; open: boolean; focused: boolean;
     x: number; y: number; width: number; height: number;
@@ -657,6 +685,11 @@ declare module "longshot/testing" {
     /** The pointer pressed and let go over it. */
     press(target: UiTarget): void;
     click(target: UiTarget): void;
+    /** The pointer's left button pressed over it and held, the frames presenting it held, until up(): a click the mod
+     *  draws between. */
+    down(target: UiTarget): void;
+    /** The left button held since down() let go where it went down. */
+    up(): void;
     /** A control given a value by the player at once: a Slider's or a Choice's number, a Tabs' tab, a List's row, a
      *  TextInput's text, a Keybind's key. */
     change(target: UiTarget, value: number | string): void;
@@ -690,16 +723,29 @@ declare module "longshot/testing" {
     reorder(target: UiTarget, to: number): void;
     /** The player presses the left button on `target`'s middle (a list's handle), drags to `onto`'s and lets go. */
     drag(target: UiTarget, onto: UiTarget): void;
-    /** The window (or hosted page) with the focus and its focused control, by their ids. */
-    focused(): { window: number | null; control: number | null; pointer: boolean };
+    /** The window (or hosted page) with the focus, its focused control, and the focusEnter row entered with Confirm that
+     *  it is in, by their ids. */
+    focused(): { window: number | null; control: number | null; pointer: boolean; entered: number | null };
     /** The controls the focus reaches by Up, Down, Left and Right from where it is, as the player's keys and pad move it
-     *  (Left and Right are not tried on a Slider, a Choice, a Compare or a Tabs: they change it; nothing is pressed): every
+     *  (Left and Right are not tried on a Slider, a Choice, a Compare or a Tabs: they change it; nothing is pressed, and a
+     *  focusEnter row is entered and left as they do): every
      *  enabled Pressable, Choice, Slider, Compare, TextInput, Keybind, List and Tabs of the roots shown (a surface's
      *  alone, when given; focusKeyOnly: those with a focusKey), reached or missed. Synchronous: no frame passes. */
     reachable(options?: { surface?: string; focusKeyOnly?: boolean; maxSteps?: number }):
       { reached: UiTreeNode[]; missed: UiTreeNode[] };
     /** The pointer moved onto a node's middle (null: off every window). */
     hover(target: UiTarget | null): void;
+    /** The player turns the mouse wheel over target's middle (the pointer moved there now), or where the pointer is
+     *  (null or left out: where the last hover, press, click or drag left it; it throws when that is off the picture).
+     *  notches: down (1 when left out; up negative; a number, not 0, at most 100 either way). The UI gets it with the
+     *  next frame's present, as the game's does, so step a frame before reading scroll(): it scrolls the Scroll or
+     *  List under that place. A whole number is a mouse's notches: each flings it, gliding about 100 virtual px over
+     *  the frames after. A fraction is the fake game's alone (the game's renderer gives the UI whole notches): a
+     *  touchpad's move, 40 virtual px a unit at once, then a glide reckoned over the frame's dt; its fraction more than
+     *  0.001 as the UI gets it, in f32 (the UI takes less as whole notches). Turned again before that frame: at
+     *  another place it throws; at the same place the two add up, and their sum is held to the same cutoff (1.5 then
+     *  1.5005 throws: 3.0005 is no touchpad move the UI can tell). */
+    wheel(target?: UiTarget | null, notches?: number): void;
     /** The hints the page gives the host's controller bar now (its nodes' `hints`, the focused control's nearest). */
     hints(): { action: string; label: string; keyName: string | null }[];
     /** The row the focus lights now (the keys' and the pad's mode: the focused control's labelled row, label and
@@ -729,13 +775,25 @@ declare module "longshot/testing" {
     /** Each World root and where the game's host placed it this frame (x, y target px; point its world point). */
     worlds(): { mod: number; root: UiTreeNode; visible: boolean; x: number; y: number; fx: number; fy: number;
       depth: number; alpha: number; point: { x: number; y: number; z: number } | null }[];
+    /** The map screens up (clip target px; null while down) and each map root (mount(el, { surface: "map" })): the map
+     *  it shows on now (null: hidden), its MapAnchors shown, each at its spot's point with the box it is drawn in (one
+     *  not listed is hidden: off the map, another page or floor), and its MapSides drawn with theirs (all target px). */
+    maps(): {
+      pause: UiMapView | null; minimap: UiMapView | null;
+      roots: { mod: number; root: UiTreeNode; on: "pause" | "minimap" | null;
+        anchors: { node: number; x: number; y: number; box: UiMapBox | null }[];
+        sides: { node: number; box: UiMapBox }[] }[];
+    };
     /** A window by its title, open or closed by the player; null none. */
     window(title: string): UiWindow | null;
-    /** The player presses its close box. */
+    /** The player presses its close box. A window with titleBar false has none (an error): focus it and nav("back"),
+     *  or press the mod's own Close control. */
     close(window: UiWindow | string): void;
-    /** The player drags its title bar by dx, dy target px. */
+    /** The player drags its title bar by dx, dy target px. A window with titleBar false has none (an error): the
+     *  player cannot move it; its place is its x, y or dock. */
     move(window: UiWindow | string, dx: number, dy: number): void;
-    /** The player drags its resize grip by dx, dy target px. */
+    /** The player drags its resize grip by dx, dy target px. Only a resizable window, not fullscreen and not popped
+     *  out, has one (an error otherwise). */
     resize(window: UiWindow | string, dx: number, dy: number): void;
     /** The player clicks where no window is: the input back to the game, the windows left open. */
     clickOutside(): void;
@@ -778,6 +836,12 @@ declare module "longshot/testing" {
     readonly stopped: boolean;
     /** longshot/ui as the game runs it: UI's trees, layout and picture, and the player's side. */
     readonly ui: FakeUi;
+    /** The menus' languages and the pause menu's buttons; for the system mods that draw it, the Insert menu as the
+     *  renderer hosts it. */
+    readonly menu: FakeMenu;
+    /** The map screens (longshot/map): the pages a test opens, the mods' markers as the game draws them, the cursor,
+     *  Navi's lines. */
+    readonly map: FakeMap;
     /** The controller and the camera. */
     readonly input: FakeInput;
     readonly camera: FakeCamera;
@@ -797,17 +861,35 @@ declare module "longshot/testing" {
     /** The mod holds the game still (game.pause), or hides its HUD (hideGameHud). */
     readonly paused: boolean;
     readonly hudHidden: boolean;
+    /** The marks the game's marker reader takes now (longshot/mods' registry `markers`): the running mods' entries on
+     *  the map Link is in or on every map. An entry the reader refuses (a key it does not know, a label past 64 UTF-8
+     *  bytes) is not there, though the registry holds it. The world layer then draws the first 256 of them, each only
+     *  within 150 m of the camera: one here may still not be on screen. */
+    readonly markers: readonly { readonly x: number; readonly y: number; readonly z: number;
+      readonly map: string | null; readonly label: string | null }[];
+    /** What the game reads every frame for the running mods now: `flags`, how many flags (flagChanged's and
+     *  flagsChanged's, all mods together); `items`, whether it compares the save's places (the items' watch, on while a
+     *  running mod listens to items.checked, checksReset or granted, or holds items.grant). What a mod costs the game's
+     *  frame while it only waits. */
+    readonly watched: { readonly flags: number; readonly items: boolean };
     /** The command the action ring shows for a mod (longshot/ui showActionPrompt): its Switch button and its command,
      *  null while none is held (the newest prompt held, of all mods, is the one shown). */
     readonly actionPrompt: { readonly button: "A" | "B" | "X" | "Y"; readonly command: string } | null;
+    /** The game's lock-on cursor (its four arrows and its 2D screen) hidden for a mod: longshot/ui's
+     *  setHudVisibility("lockOn", false), the newest request of all mods' a hide. */
+    readonly lockOnHidden: boolean;
     /** game.pause and hideGameHud there (the default) or not (false: a game build without them). */
     allowPause(on?: boolean): this;
     allowHideHud(on?: boolean): this;
     /** The action ring takes a mod's prompt (showActionPrompt) there (the default) or not (false: a game build without
      *  the ring's sites, where showActionPrompt throws NotAvailableError). */
     allowActionPrompt(on?: boolean): this;
-    /** The game's own pause (its pause menu, or the game over screen) held or let go: game.paused tells it at the next
-     *  frame. state().mode is the test's to set (setState). */
+    /** The lock-on cursor can be hidden (setHudVisibility("lockOn", ...)) there (the default) or not (false: a game
+     *  build without its two sites, where has("ui.hud.lockOn") is false and the call throws NotAvailableError). */
+    allowHideLockOn(on?: boolean): this;
+    /** Change the native pause state without building or destroying a menu. game.paused observes it on the next
+     *  frame. After menu.openPause(), use false then true with a frame between to simulate a cached screen
+     *  closing and reopening. state().mode is the test's to set (setState). */
     setGamePaused(on?: boolean): this;
     /** The game shows or hides its own HUD (a cutscene's): HUD roots mounted with hideWithGame (the default) are hidden
      *  while it is hidden (ui.hud() leaves them out). */
@@ -831,6 +913,8 @@ declare module "longshot/testing" {
     giftCountFor(item: string, where?: { map?: string | null; giver?: string | null }, count?: number): number;
     /** The mod's grants (items.grant) as the game's queue keeps them. */
     readonly grants: readonly GrantRecord[];
+    /** The game's pickup windows shown (a grant's `show`), oldest first; `frame` is the fake game's frame. */
+    readonly pickUpWindows: readonly { item: string; frame: number }[];
     /** Confirm a Quick Select Items choice. Null selects native equipment. */
     selectUsable(item: string | null, options?: { cancel?: boolean }): this;
     /** Count and selection supplied by the item, or null if it is unregistered. */
@@ -839,6 +923,21 @@ declare module "longshot/testing" {
     setActor(key: string, actor?: FakeActorSpec): this;
     /** The actor is gone from the game: the next frame's poll reports it removed. */
     removeActor(key: string): this;
+    /** What Link is locked on to with Z-targeting (`player.target()`): an actor's key, or null for nothing. In the real
+     *  game, hold the target button on it instead (`game.hold("zl", frames)`). */
+    setTarget(key: string | null): this;
+    /** One frame of the game's lock-on pick with the target button held (`player.target()` after), its candidates these
+     *  actors' keys in its own order: it takes the first, or the mods' preferred target (`player.preferTarget`) when
+     *  that is one of them; nothing while a block stands (`player.blockLockOn`). Null, the lock-on left as it is, while
+     *  Link is absent or the game is paused (the game's attention system does not run then). The key locked on to, or
+     *  null. Call it again for each frame the button stays held: the game picks again every frame, so a held lock-on
+     *  moves to a target preferred since when it is among the keys. In the real game, the game chooses the candidates
+     *  (those near Link and in front of him; once he is locked on, fewer: what is in front of him) and the button locks
+     *  on. */
+    lockOn(keys: readonly string[]): string | null;
+    /** What Navi attends to (`player.attention()`): an actor's key and the game's kind for it (1 unless given: 1 a
+     *  Kokiri, 2 a sign, 3 an enemy in the real game), or null for nothing. In the real game, walk Link near it instead. */
+    setAttention(key: string | null, kind?: number): this;
     /** A hit, as the game deals it where it writes a life, with the rules it was last given: "Player" (Link, the default)
      *  or an actor's key; `source` the actor's key that hit and `owner` the one that threw it (the life's attacker, as
      *  the game records it), `damageType` what it was dealt with (a DamageType: "smallWeapon", "slingshotBullet").
@@ -847,8 +946,16 @@ declare module "longshot/testing" {
       owner?: string | null; damageType?: string | null }): { life: number; hit: number };
     /** A blocked hit, as the game hands it to the actor that blocked: "Player" (Link, the default) or an actor's key;
      *  `reaction` what it does to that actor (a GuardReaction: "held", the default, "staggered", "knockedBack"),
-     *  `nayrusLove` whether Link's Nayru's Love took it. Told to `actors.guarded` at the next frame. */
-    guard(block: { target?: string; reaction?: string; nayrusLove?: boolean }): this;
+     *  `nayrusLove` whether Link's Nayru's Love took it, `source` the key of what dealt it ("Player" Link, while he is
+     *  in the map; none: the game names no attacker) and `owner` the key of who threw or wielded the source (it
+     *  belongs to the source, so it needs one; none: the source itself). Told to `actors.guarded` at the next frame. */
+    guard(block: {
+      target?: string;
+      reaction?: string;
+      nayrusLove?: boolean;
+      source?: string;
+      owner?: string;
+    }): this;
     /** The maximum life an actor of the type gets when the game sets it up, with the actor-life rules: in `map` (the
      *  host's, as state().map names it) and of the placement whose id is `placement` (16 hex digits), each optional. */
     spawnMaxLife(type: string, maxLife: number, where?: { map?: string | null; placement?: string | null }): number;
@@ -888,6 +995,9 @@ declare module "longshot/testing" {
       slots: { slot: number; name: string | null; rate: number; blend: number; time: number }[];
       variables: Record<string, number | boolean>;
     };
+    /** The actor's sound user has these sound events, by key, in this order: what `actors.sounds` reads and
+     *  `actors.playSound` takes. Each play the game makes is an `actorWrites` record with its `sound`. */
+    setSounds(key: string, keys: readonly string[]): this;
     /** The actor's animation graph has these states too besides its own (`Idle`, `Walk`, `Roll`): the ones whose names
      *  begin `Face` are its face animations. */
     setFaces(key: string, names: readonly string[]): this;
@@ -907,6 +1017,22 @@ declare module "longshot/testing" {
     readonly rules: { side: string; rule: { [field: string]: unknown } }[];
     /** How many times the game was given a table of rules. */
     readonly rulesPublished: number;
+    /** Link's speed rate as his next update takes it with his gait now (1: his own): the Cheats mod's Movement speed
+     *  times the mods' rates on every path and their rates for his gait (player.setSpeedRate), 0.25 to 4. */
+    readonly speedRate: number;
+    /** Link moves at this gait from now, as the game's speed sites would class it (null: not moving, not steered):
+     *  player.state().gait reads it (while a mod requires player.state.gait or holds a rate for a gait, as in the
+     *  game) and speedRate is the rate for it, until another setGait (on a game build whose speeds Longshot does not
+     *  know, setVersion's, the gait is null whatever this says). */
+    setGait(gait: Gait | null): this;
+    /** What Link wears in a slot from now, as the game's PlayerStatus flags show it: `item` an actor's name, null for
+     *  nothing; for the accessory and the boots, `worn` (true when left out) whether it is on. items.equipmentChanged
+     *  tells the change at the next frame. */
+    setEquipment(slot: EquipmentSlot, item: string | null, options?: { worn?: boolean }): this;
+    /** Whether Link's lock-on is held invalid now (a mod's `player.blockLockOn`), as the game reads it: from the frame
+     *  after the block, a lock-on that stood (setTarget) ends, none starts, and Navi attends to nothing
+     *  (setAttention). */
+    readonly lockOnBlocked: boolean;
     /** What a placement drops when the game sets it up: the reward for its location (map/id, or the id), else `item`. */
     dropFor(location: string, item: string): string;
     /** The rewards the game applies now, by placement id. */
@@ -924,11 +1050,35 @@ declare module "longshot/testing" {
       texts?: { readonly [code: string]: { readonly [file: string]: { readonly [label: string]: string } } };
       language?: string;
       components?: { readonly [actor: string]: { readonly [reference: string]: unknown } };
-      /** what read.placements(map) answers: the maps' placements (a map not given answers null) */
+      /** what read.placements(map) answers: the maps' placements (a map not given answers null), whole however many:
+       *  handed over in parts as the game's are; one placement past 256 KiB as JSON is LimitError, as in the game */
       placements?: { readonly [map: string]: readonly { readonly id: string; readonly actor: string; readonly layer?: "dynamic" | "static";
-        readonly position?: readonly [number, number, number]; readonly params?: { readonly [key: string]: unknown } }[] };
+        readonly position?: readonly [number, number, number]; readonly links?: readonly string[]; readonly params?: { readonly [key: string]: unknown } }[] };
       /** the Banc/ folder each map's files are in, for read.mapName (a map not given: its placements' folder) */
       maps?: { readonly [map: string]: string };
+      /** what read.mapFrame(map) answers (a map not given answers null); each frame's picture is one `<Image map>`
+       *  shows, made up: one grey, 72 pixels high, as wide as its edges make it */
+      mapFrames?: { readonly [map: string]: { readonly location: string; readonly picture: string | null; readonly left: number;
+        readonly right: number; readonly top: number; readonly bottom: number;
+        /** a dungeon's floors, top to bottom (left out: none, as an area's); their pictures are shown as `picture` is;
+         *  a floor's height, places and rooms left out: null, none, none */
+        readonly floors?: readonly { readonly name: string; readonly back: string | null; readonly main: string | null;
+          readonly y?: number | null; readonly places?: readonly string[]; readonly rooms?: readonly number[] }[];
+        /** the part of its picture the map is drawn on, in fractions of it (left out: all of it) */
+        readonly drawn?: { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number } } };
+      /** what read.mapParam(page) answers, by page, by the maps file's own keys (`MapMode`, `Facility`, `TBox`, `Floor`,
+       *  `Room`...: a page not given answers null); `page` and `file` are filled in as the game's are (a Master Quest
+       *  page, `<map>_MQ`, from Master Quest's maps file), and `menu`, `capture` and `dungeon` are null unless given.
+       *  read.mapPages lists them, the normal quest's then Master Quest's, each by name, with its `menu` and
+       *  `capture` */
+      mapParams?: { readonly [page: string]: { readonly [key: string]: unknown } };
+      /** the map icons `<Icon mapIcon>` shows (made up: one grey, 16 x 16); another name fails */
+      mapIcons?: readonly string[];
+      /** what read.item(actor) says of the items with a pack (an actor not given has none: null): the actor its name
+       *  is under (`alias`), the actors it bundles, and the actor whose icon the game has (`icon`; null: none). Its
+       *  name is read from `texts`, under its alias, else its own */
+      items?: { readonly [actor: string]: { readonly alias?: string; readonly bundle?: readonly string[];
+        readonly icon?: string | null } };
     }): this;
     /** What the game cannot do yet, done as a later game would: game.textShown's filters (showText). */
     allowTextShown(): this;
@@ -985,13 +1135,17 @@ declare module "longshot/testing" {
     /** What game.state() says from now: the map, age, time of day and mode given; `loading` the game's load flag alone
      *  (a save's load from the title's file list, the mode still "title"), after the mode, which sets it too. */
     setState(partial: Partial<Omit<GameState, "frame">>): this;
-    /** Link's fields (he is there from then on); null takes him away, as on the title screen. */
+    /** Link's fields (he is there from then on); null takes him away, as on the title screen. `velocity` and `airPeakY`
+     *  (the top of a jump he is in) are the fake game's only: in the real game they throw FakeOnlyError. */
     setPlayer(partial: null | (Partial<{ [K in Exclude<keyof PlayerState, "frame" | "position" | "velocity">]: number }>
       & { position?: Partial<Vec3>; velocity?: Partial<Vec3> })): this;
     /** Link in a map, in play: after setState({ mode: "loading" }) the load's end (game.mapLoaded at the next frame), else a
      *  map change no load was seen for (mapLoading and mapLoaded together). */
     enterMap(map: string, options?: { age?: Age; timeOfDay?: number }): this;
     toTitle(): this;
+    /** A flag of the game's set (made when new, of `kind` or of the value's type): `flagChanged` tells it at the next
+     *  frame to a listener that named it, and `flagsChanged` to a listener whose list names it, the flags set in one
+     *  frame in one call. */
     setFlag(name: string | number, value: number, options?: { kind?: FlagKind }): this;
     /** A flag's value now (after the mod's writes), or undefined when the fake game has no such flag. */
     flag(name: string | number): number | undefined;
@@ -1007,7 +1161,9 @@ declare module "longshot/testing" {
      *  `setFlag(name, "Step01", { kind: "enum" })`. */
     setGameDataList(list: { enums?: Record<string, string[]>; boolExps?: Record<string, (string | number)[][]> }): this;
     /** One of the mod's declared settings (mod.toml "settings") changed as by the player in the Mods tab (null: its
-     *  default): settings.changed (by "player") and useSetting see it at the next frame. Not one of its values: throws. */
+     *  default): settings.changed (by "player") and useSetting see it at the next frame. Not one of its values, or its
+     *  row locked (lockedBy while that setting is on, setLocked): throws, as the Mods tab takes no such change. Given
+     *  before the game starts (or after fresh()), it is the player's stored value: kept whatever locks its row then. */
     setSetting(id: string, value: Value): this;
     /** A declared setting's value now: what settings.get gives the mod. */
     setting(id: string): Value;
@@ -1047,6 +1203,14 @@ declare module "longshot/testing" {
     checkPlace(id: string, options?: { map?: string; resets?: boolean }): this;
     takeItem(item: string, count?: number, reason?: ItemReason): this;
     setHeld(item: string, count: number): this;
+    /** The pouch's add of the item, a grant's, is never reached (`none` false: reached again): the action finishes
+     *  having added none, as the game's for a name its add does not take. (The pouch also takes none of a name the
+     *  PouchActorInfo `contentData` gives has no row of, as the game's has no content of it; without that table it
+     *  takes every name.) For ammunition with no room, as the game's bags hold it, use `setMost`. */
+    setNoRoom(item: string, none?: boolean): this;
+    /** The most Link holds of the item (`null`, or left out: no most), as the game's bag holds its ammunition: the
+     *  pouch's add past it is taken and adds what fits (none when he holds that many). */
+    setMost(item: string, most?: number | null): this;
     /** Before start(): what `version` says for the session. */
     setVersion(partial: Partial<Omit<Version, "api">>): this;
     hasFeature(name: string): boolean;
@@ -1196,6 +1360,262 @@ declare module "longshot/testing" {
     give(item: string, count?: number): Promise<GrantResult>;
     /** Ends the test as skipped, saying why (a feature this build lacks: `if (!game.hasFeature("world.ray"))`). */
     skip(reason: string): never;
+  }
+
+  /** A text of a menu declaration: a literal, or a text by its key (the key is what the fake menu shows). */
+  export type FakeMenuText = string | { key: string; vars?: Record<string, unknown> };
+
+  /** The inputs `game.menu.declare` makes a setting of. */
+  export type FakeMenuDeclKind = "toggle" | "choice" | "slider" | "button" | "text" | "keybind" | "binding";
+
+  /** A setting `game.menu.declare` takes: its key (its line in the profile's settings), one of the inputs it makes, a
+   *  label, and its tab (`page`) unless it is `hidden` (a setting the menu never shows: no row), with what else its
+   *  row says; or an entry of the menu's layout, which it skips. */
+  export type FakeMenuDeclaration =
+    | (FakeMenuRowFields & { key: string; kind: FakeMenuDeclKind; label: FakeMenuText; page: string; hidden?: false })
+    | (FakeMenuRowFields & { key: string; kind: FakeMenuDeclKind; label: FakeMenuText; page?: string; hidden: true })
+    | FakeMenuLayoutEntry;
+
+  /** An entry of the menu mod's own layout (a tab, a page, a heading, a link, a line, a question), which
+   *  `game.menu.declare` skips: they are never settings, so a list of the layout's entries and rows may be given whole. */
+  export interface FakeMenuLayoutEntry {
+    kind: "tab" | "page" | "heading" | "link" | "line" | "question";
+    [field: string]: unknown;
+  }
+
+  /** A row of the Insert menu the system mods beside the tested one declare, as `game.menu.systemSettings` gives it:
+   *  their manifest's setting, with its mod, its place and its conditions. A number or a color is no input `declare`
+   *  makes. */
+  export interface FakeMenuDecl extends FakeMenuRowFields {
+    mod: string;
+    key: string;
+    kind: FakeMenuDeclKind | "number" | "color";
+    label: string;
+    page: string;
+    section: string;
+    after: string | null;
+    before: string | null;
+    order: number;
+    /** Its conditions, as the manifest gives them. */
+    needs?: unknown;
+    shownIf?: unknown;
+    choiceNeeds?: unknown;
+  }
+
+  /** What a row of the Insert menu says beyond its key, its input, its label and its tab
+   *  (docs/dev/reference/settings-declarations.md). */
+  export interface FakeMenuRowFields {
+    /** Its place in its tab: its section's heading, the row it comes after or before, its order there. */
+    section?: string;
+    after?: string | null;
+    before?: string | null;
+    order?: number;
+    help?: FakeMenuText;
+    /** A choice's options (else 0 to hi, as numbers), and a hint for each. */
+    choices?: readonly FakeMenuText[];
+    choiceHints?: readonly FakeMenuText[];
+    /** A slider's range and step (a choice with no choices: its last value); its default (a keybind's: a key's name). */
+    lo?: number;
+    hi?: number;
+    step?: number;
+    default?: number | string;
+    unit?: string;
+    defaultText?: string;
+    verb?: FakeMenuText;
+    confirm?: FakeMenuText;
+    picks?: FakeMenuText;
+    headings?: unknown;
+    /** A list this PC's capabilities continue its choices with, and how its options-file line is written. */
+    choicesFrom?: string;
+    codec?: string;
+    /** The row's data, as the area mods declare it (settings-declarations.md). A declaration that gives none takes the
+     *  data of the system mods' row of its key. */
+    hintWhen?: unknown;
+    textWhen?: unknown;
+    noteWhen?: unknown;
+    lockedWhen?: unknown;
+    hideWhen?: unknown;
+    valueFrom?: unknown;
+    restartWhen?: unknown;
+    restartLabel?: unknown;
+    shownOrder?: unknown;
+    presets?: unknown;
+  }
+
+  /** What the renderer does now, as `settingsHost.status` gives it to the menu (`game.menu.status`). */
+  export interface FakeMenuStatus {
+    /** The renderer's question: a restart to apply settings, or a change to keep ("": none). */
+    question?: "restart" | "keep" | "";
+    previewSeconds?: number;
+    /** The settings a restart applies, by key ("mods": the mods changed). */
+    restart?: readonly string[];
+    micState?: number;
+    /** The microphone test's levels: [in, out]. */
+    micLevels?: readonly [number, number];
+    /** The latest save-now request: its number, its state ("" none yet, "saving", "saved", "failed") and, failed, why
+     *  ("title", "loading", "cutscene", "paused", "busy"). */
+    save?: { run?: number; state?: "" | "saving" | "saved" | "failed"; why?: string };
+  }
+
+  /** The host's input recordings, as the Play recording page reads them (`game.menu.setRecordings`). */
+  export interface FakeMenuRecordings {
+    /** The recordings' paths, newest first. */
+    files?: readonly string[];
+    /** 0 none, 1 recording, 2 playing. */
+    mode?: 0 | 1 | 2;
+    started?: boolean;
+    held?: boolean;
+    diverged?: boolean;
+    frame?: number;
+    end?: number;
+    syncs?: number;
+    largest?: number;
+    path?: string;
+    why?: string;
+    /** How the last playback ended, kept until the next play. */
+    last?: { clean?: boolean; diverged?: boolean; frame?: number; end?: number; syncs?: number };
+    /** What a playback's start answers (1 when left out). */
+    playAnswer?: number;
+  }
+
+  /** A marker as the game draws it (`game.map.markers`). */
+  export interface FakeMapMarker {
+    readonly layer: string;
+    readonly order: number;
+    readonly id: string;
+    readonly page: string;
+    readonly xz: readonly [number, number];
+    readonly floor: number | null;
+    /** `{ game }`, one of the game's map icons; `{ texture }`, a mod's PNG by its UI image's key. */
+    readonly icon: { readonly game: string } | { readonly texture: number };
+    readonly done: { readonly game: string } | { readonly texture: number } | null;
+    readonly state: "todo" | "done" | "hidden";
+    readonly pause: boolean;
+    readonly minimap: boolean;
+    readonly scale: number;
+    /** Its heart badges, as the game draws them. */
+    readonly badges: readonly { readonly done: boolean }[];
+  }
+
+  /** The fake game's map screens. A page's map space is the world's x and z (a world point is at `[x, z]` on any
+   *  page); the pause map draws it from (640, 360) HUD pixels at 1 pixel a metre, the minimap from (1180, 140) at a
+   *  quarter, unless `origin` and `scale` say otherwise. Each change of a screen is `map.changed` at the next frame. */
+  export interface FakeMap {
+    /** The pause map opens on a page (its first floor unless `floor` says; `view` "area" unless "world"); `null`: it
+     *  closes. */
+    open(page: string | null, options?: { floor?: number; view?: "area" | "world";
+      origin?: readonly [number, number]; scale?: number }): this;
+    close(): this;
+    /** The minimap shows a page; `null`: it is hidden. */
+    minimap(page: string | null, options?: { floor?: number; origin?: readonly [number, number]; scale?: number }): this;
+    /** A page's floors and the game's icons on it (`map.gameIcons`), each shown and not done unless said. */
+    page(page: string, options?: { floors?: readonly number[]; icons?: readonly { readonly kind: string;
+      readonly xz: readonly [number, number]; readonly placement?: string; readonly floor?: number;
+      readonly shown?: boolean; readonly done?: boolean }[] }): this;
+    /** What `map.pageAt` answers, by the map asked (`"*"`: any map); null for one not given. */
+    places(places: { readonly [map: string]: { readonly page: string; readonly floor?: number } }): this;
+    /** Every marker the mods' layers handed the game (at the end of each frame), by layer. */
+    readonly markers: readonly FakeMapMarker[];
+    /** The overrides of the game's icons, and the counters' totals. */
+    readonly overrides: { readonly icons: readonly { readonly kind?: string; readonly placement?: string;
+      readonly show: "game" | "always" | "never"; readonly done: boolean | null }[]; readonly totals: boolean };
+    /** The cursor: on while a mod enables it; `at` while the pause map is open on an area page and it was moved. */
+    readonly cursor: { readonly on: boolean; readonly snap: boolean; readonly at: { readonly x: number; readonly y: number } | null };
+    /** The player moves the cursor there (it must be on, the pause map open): `map.focused` at the next frame when
+     *  what it is on (within 24 pixels) changed. */
+    moveCursor(point: { x: number; y: number }): this;
+    /** The player chooses what the cursor is on: `map.chosen` at the next frame. False when it is on nothing. */
+    choose(): boolean;
+    /** Navi's lines from now on (`hey`, `listen`, `look`, `watchOut` until set). */
+    naviLines(lines: readonly string[]): this;
+    /** What Navi was asked to say, in order. */
+    readonly naviSaid: readonly { readonly line: string; readonly ifIdle: boolean }[];
+  }
+
+  /** A stock tab by name or a mod page with its current caption. */
+  export type FakePausePage = PauseMenuStockTab | { readonly owner: string; readonly id: string; readonly label: string };
+  /** Omitting owner selects a page belonging to the mod under test. */
+  export type FakePauseTarget = PauseMenuStockTab | { readonly owner?: string; readonly id: string };
+
+  /** The fake game's menus (`game.menu`). Any mod can set the language and test the pause menu.
+   *  The Insert menu controls are for system mods that draw or read it through `longshot/settings-host`
+   *  (`settings.host`, docs/modding/system-mods.md). Chain actions with `game.menu.declare(decls).open()`. */
+  export interface FakeMenu {
+    /** The menu's language as a code ("pt-BR"): what longshot/i18n's t looks texts up in ("en" until set). */
+    setLang(code: string): this;
+    /** The language the game runs in, one of its codes ("fr"): longshot/i18n's tGame and gameLang, and content.read's
+     *  own ("en-US" until set). A mod reads it at its start, so set it before the first frame. */
+    setGameLang(code: string): this;
+    /** The mod buttons added to the stock System page with pauseMenu.addButton(), in display order. */
+    readonly pauseButtons: readonly string[];
+    /** Visible pause tabs in navigation order. */
+    readonly pausePages: readonly FakePausePage[];
+    /** The selected tab, or null when the pause menu is closed. */
+    readonly activePage: FakePausePage | null;
+    /** Open a fresh pause menu on a tab (default Items). Use await game.frames(1) to deliver events. */
+    openPause(page?: FakePauseTarget): this;
+    /** Select a visible tab on the open menu. The fake game completes the turn immediately. */
+    selectPage(page: FakePauseTarget): this;
+    /** Close the current pause menu and discard pending presses. Advance a frame to deliver onExit. */
+    closePause(): this;
+    /** Visible mod actions on the selected page, starting next to Back. Includes disabled actions.
+     *  Omits Back itself. Empty when closed or on a stock tab. */
+    readonly pauseFooter: readonly {
+      readonly label: string;
+      readonly button: PauseMenuFooterShortcut | null;
+      readonly enabled: boolean;
+    }[];
+    /** Click a visible action by zero-based index in pauseFooter. A click cancels a held row, closes
+     *  the dropdown and finishes editing. An unavailable action has no effect. Advance a frame to deliver pressed. */
+    pressFooter(index: number): this;
+    /** Press and release a footer shortcut on the selected page. */
+    pressFooterButton(button: PauseMenuFooterShortcut): this;
+    /** System mods: the test's own settings from now on (a native mod's, `system/menu-test`), each at its default:
+     *  the rows the menu reads from settingsHost. */
+    declare(decls: readonly FakeMenuDeclaration[]): this;
+    /** System mods: every Insert menu row the system mods beside the tested one declare (their manifests, read as the
+     *  game reads them), each with its mod, place and conditions: the rows the menu lays out in the game. A hidden
+     *  setting is not in it. */
+    systemSettings(): FakeMenuDecl[];
+    /** System mods: the system mods' settings with no place (a row of their mod's own page alone). */
+    unplacedSettings(): { mod: string; key: string; kind: string }[];
+    /** System mods: the lines of the settings page's table (docs/user/graphics-and-controls.md), each its cells
+     *  [tab, option, choices, default], the tab only on a tab's first line. Read from the checkout around the mod. */
+    settingsTable(): string[][];
+    /** System mods: a declared setting's value (a toggle's 0 or 1, a choice's index) and why its mod locks it ("": not
+     *  locked). */
+    setRow(key: string, state: { value?: number; locked?: FakeMenuText }): this;
+    /** System mods: a control's inputs as the host holds them (key: bind_a, bind_sprint...): two pad buttons (-1
+     *  none) and two keys (Windows virtual-key codes, 0 none); isDefault true when left out. */
+    setBinding(key: string, binding: { pad?: readonly [number, number]; keys?: readonly [number, number];
+      isDefault?: boolean }): this;
+    /** System mods: the host's input recordings. */
+    setRecordings(recordings: FakeMenuRecordings): this;
+    /** System mods: what the renderer does now, and the settings a restart applies, from now on; null: no status (a
+     *  renderer that gives none). */
+    status(status: FakeMenuStatus | null): this;
+    /** System mods: the Insert menu open (true when left out) or closed, as the renderer says it. */
+    open(on?: boolean): this;
+    /** System mods: what the renderer answers the Output resolution's preview: its request taken (true when left
+     *  out), the seconds left (-1 waiting, the default; positive shown; -2 ended; 0 refused), a keep taken (true when
+     *  left out). The game then starts at 1280x720, docked, the size a preview starts from. */
+    preview(answer: { take?: boolean; seconds?: number; keep?: boolean }): this;
+    /** System mods: what this PC can run: each output size [width, height, pictureWidth, pictureHeight, "native" (the
+     *  monitor's own) or "custom"], after the game's own ([0, 0, 0, 0, "custom"]: Custom with no size yet). */
+    caps(caps: { sizes?: readonly (readonly [number, number, number?, number?, ("native" | "custom")?])[] }): this;
+    /** System mods: the vendor's upscaler the renderer runs (null: none). */
+    upscaler(id: "dlss" | "fsr" | "xess" | null): this;
+    /** System mods: what the mod asked, grouped by kind, not as one timeline. First its changes of the test's settings
+     *  ("set <key> <value>"), the renderer's buttons it pressed ("press <key>", "close") and the Output resolution's
+     *  preview kept or put back ("preview keep", "preview revert"), gathered at each look (this one, pagesTold) in
+     *  that order; then every answer to the renderer's question ("answer <0|1>"); then what it asked of the recordings
+     *  ("record 1", "play <path> <sync>", "stop"). Each kind is in order; compare across kinds by what is there, not
+     *  by place. */
+    readonly asked: readonly string[];
+    /** System mods: the pages the renderer was told the menu shows, in order. */
+    readonly pagesTold: readonly string[];
+    /** System mods: how often the mod read the settings: declarations, rows and texts. */
+    readonly reads: { decls: number; rows: number; texts: number };
   }
 
   /** A test with options: where it runs (`fake: true` the fake game only, `game: true` the real game only), its timeout in

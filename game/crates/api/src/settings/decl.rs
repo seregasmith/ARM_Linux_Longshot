@@ -111,7 +111,7 @@ pub enum Reader {
 named_enum::named_enum!(Reader { Renderer => "renderer", Host => "host" });
 
 /// How a setting's value is written in `longshot_options.ini` and in the snapshot, when not as its whole number.
-/// Every form is the one the renderer's file had, so a player's file reads the same (`tests/test_menu_ini_keys.py`).
+/// Every form is the one the renderer's file had, so a player's file reads the same (`game/crates/api/tests/settings_keys.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum Codec {
     /// `key=<number>` (a toggle's 0 or 1; a choice's `first` plus its index).
@@ -127,7 +127,9 @@ pub enum Codec {
     Mic,
     /// `gpu_device=<n>` and `gpu_device_id=<card>`.
     Gpu,
-    /// The Aspect ratio: `ultrawide=1` for the monitor's own shape, else `0` (the shape itself is `output_res`'s).
+    /// The Aspect ratio: `ultrawide=1` for the monitor's own shape, `0` the game's 16:9, `2` on a shape of the Output
+    /// resolution's sizes (`output::Output::aspect_shapes`), which the host reads as `!= 0`, as it did the list #2822
+    /// offered. An `output_res` of a shape of its own draws that shape whatever the line says, and the row shows it.
     Aspect,
     /// Not kept: a view of another setting (Dynamic resolution of Resolution, the multiplier of Frame generation,
     /// Custom output size of Output resolution).
@@ -255,6 +257,18 @@ pub const CHOICE_LISTS: &[&str] = &[
     "nfcTags",
 ];
 
+/// A named value a slider offers beside its own scale (`"presets"`): the menu lists them in a dropdown with a Custom
+/// after them, and shows the slider's field under it while the value is none of them (Custom).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preset {
+    /// Its text (a translation key, as an option's label).
+    pub label: String,
+    /// The slider's value it stands for.
+    pub value: i64,
+    /// Its line of help, `""` for none.
+    pub hint: String,
+}
+
 /// What Longshot's own area mods (`system/graphics`, `system/audio`, ...) say of a setting beyond any mod's fields:
 /// who reads it natively, what it needs of the PC, how it is written. Empty for every other mod's setting.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -285,6 +299,8 @@ pub struct NativeUse {
     /// The headings of a choice's options on a picking button's page (`"headings"`): each a title and the first option
     /// under it, in order.
     pub headings: Vec<(String, i64)>,
+    /// A button whose press closes the Insert menu first (`"closesMenu"`): what it opens is shown over the game.
+    pub closes_menu: bool,
     /// A choice held at its ends, as a slider (`"stopsAtEnds"`).
     pub stops_at_ends: bool,
     /// A slider that goes round past its ends (`"wraps"`).
@@ -297,6 +313,13 @@ pub struct NativeUse {
     /// A choice's options in the order its list shows them (`"shownOrder"`: each option's index once); empty, as declared.
     /// Only the list's order: the values, the saved settings and what names them by index stay as they are.
     pub shown_order: Vec<i64>,
+    /// A slider's named values (`"presets"`), in the order the menu lists them; empty for none. With them the slider
+    /// is a choice of them and Custom, whose own value is the slider's number: one setting, no companion.
+    pub presets: Vec<Preset>,
+    /// A slider that was a choice (`"legacyChoice"`): its id before, and each of that choice's options as its label and
+    /// the slider's value it meant, in the choice's order. A value kept under the old id (an option's index in the
+    /// options file, its name in the settings file) and none under this one is read as that option's number.
+    pub legacy_choice: Option<(String, Vec<(String, i64)>)>,
     /// The capability whose number its values stop at (`"choiceTop"`: [`CHOICE_TOPS`], [`choice_top`]).
     pub choice_top: Option<String>,
     /// No row anywhere (`"hidden"`): a setting the game or a native side keeps for itself (Auto (this PC)'s
@@ -334,15 +357,12 @@ pub struct NativeUse {
     pub restart_label: Option<String>,
 }
 
-/// A switch's off value (`0`, `off`, `false`, `no`, or empty).
-#[must_use]
-pub fn switch_off(text: &str) -> bool {
-    matches!(text.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")
-}
-
 /// The value, as an options-file line writes it, that environment switch text `text` gives setting `d`
-/// ([`NativeUse::switch`]); `Err` says why it gives none.
+/// ([`NativeUse::switch`]); `Err` says why it gives none. A toggle's off and a choice of Auto, Off, On's Off are the
+/// switches' one rule's ([`host_sys::paths::switch_value_off`]).
+#[cfg(feature = "runtime")]
 pub fn switch_value(d: &SettingDecl, text: &str) -> Result<String, String> {
+    use host_sys::paths::switch_value_off as switch_off;
     let t = text.trim();
     let n = &d.native;
     match &d.kind {
@@ -474,7 +494,7 @@ pub struct Section {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingDecl {
     /// Its key: the line in `longshot_options.ini` for [`Store::Options`] (never changed: players' files and
-    /// `tests/test_menu_ini_keys.py`'s FROZEN hold it), else its id in `mod.toml`.
+    /// `game/crates/api/tests/settings_keys.rs`'s FROZEN hold it), else its id in `mod.toml`.
     pub key: Cow<'static, str>,
     /// What it holds.
     pub kind: SettingKind,
@@ -527,12 +547,18 @@ pub fn own_page() -> Section {
     Section { tab: Cow::Borrowed("mods"), heading: Cow::Borrowed(""), order: 0, after: None, before: None }
 }
 
+/// Whether a slider of these bounds and step is one of whole numbers, the menu's slider ([`SettingKind::Slider`]); else
+/// it is a number ([`SettingKind::Number`]).
+#[must_use]
+pub fn whole_slider(min: f64, max: f64, step: f64) -> bool {
+    [min, max, step].iter().all(|v| v.fract() == 0.0 && v.abs() < 9e15)
+}
+
 /// A setting as `mod.toml` declares it (read and checked: [`crate::manifest::setting::read`]), as the settings service
 /// and the menu's rows take it. A slider of whole numbers is the menu's slider; one with a step that is not whole, a
 /// number.
 #[must_use]
 pub fn decl_of(s: &SettingSpec) -> SettingDecl {
-    let whole = |v: f64| v.fract() == 0.0 && v.abs() < 9e15;
     let num = |v: &serde_json::Value| v.as_f64().unwrap_or(0.0);
     #[allow(clippy::cast_possible_truncation, reason = "whole numbers of at most 9e15, checked")]
     let (kind, default, unit) = match &s.kind {
@@ -545,7 +571,7 @@ pub fn decl_of(s: &SettingSpec) -> SettingDecl {
             SettingValue::Int(num(&s.default) as i64),
             None,
         ),
-        SettingType::Slider { min, max, step, unit } if whole(*min) && whole(*max) && whole(*step) => (
+        SettingType::Slider { min, max, step, unit } if whole_slider(*min, *max, *step) => (
             SettingKind::Slider { lo: *min as i64, hi: *max as i64, step: *step as i64 },
             SettingValue::Int(num(&s.default) as i64),
             unit.as_deref(),
@@ -620,11 +646,13 @@ pub fn choice_name(label: &str) -> String {
 
 impl SettingDecl {
     /// A choice setting's names in the player's settings file ([`choice_name`]), `None` when it keeps a number (its
-    /// list from the PC, or names that are not each one's own: two alike, an empty one, one that reads as a number).
+    /// list from the PC, a number the host reads as it is (the Aspect ratio), or names that are not each one's own: two
+    /// alike, an empty one, one that reads as a number).
     #[must_use]
     pub fn choice_names(&self) -> Option<Vec<String>> {
         let SettingKind::Choice { choices, .. } = &self.kind else { return None };
-        if self.native.choices_from.is_some() {
+        // (the Aspect ratio's value is the host's number, 0 or not: its shapes, 2 on, are the list's of the moment)
+        if self.native.choices_from.is_some() || matches!(self.native.codec, Codec::Aspect) {
             return None;
         }
         let names: Vec<String> = choices.iter().map(|c| choice_name(c)).collect();

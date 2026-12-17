@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use super::*;
-use crate::disk::MemDisk;
+use crate::disk::{EditLock, MemDisk};
 use crate::mods::{Manifest, ModCx, ModError};
 use crate::script::StartError;
 use crate::value::Value;
@@ -189,10 +189,99 @@ fn rows_follow_the_list_and_scripts_start_one_a_frame() {
     assert_eq!(snap.rows[0].note, "Running.");
 }
 
+/// The start's count ([`TabSnapshot::startup_failed`]): the mods on that did not load or start, given once every mod
+/// has had its start. A switch is not a failure, made while others are still starting or later.
+#[test]
+fn the_starts_failures_are_counted_once_every_mod_has_had_its_start() {
+    let disk = Arc::new(MemDisk::new());
+    for id in ["a/lib", "a/user", "a/base", "a/after", "a/bad", "a/off"] {
+        disk.put(format!("/p/mods/{id}/main.js"), "");
+    }
+    for id in ["a/lib", "a/base", "a/bad", "a/off"] {
+        disk.put(format!("/p/mods/{id}/mod.toml"), script_mod(id, ""));
+    }
+    disk.put("/p/mods/a/user/mod.toml", script_mod("a/user", "") + "dependencies = [\"a/lib\"]\n");
+    disk.put("/p/mods/a/after/mod.toml", script_mod("a/after", "") + "dependencies = [\"a/base\"]\n");
+    disk.put("/p/mods/a/needs/mod.toml", script_mod("a/needs", "") + "dependencies = [\"a/missing\"]\n");
+    disk.put("/p/mods/a/needs/main.js", "");
+    disk.put("/p/mods/a/waits/mod.toml", script_mod("a/waits", "\"input.write\""));
+    disk.put("/p/mods/a/waits/main.js", "");
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"a/lib\",\"on\":true},{\"id\":\"a/user\",\"on\":true},{\"id\":\"a/base\",\"on\":true},\
+         {\"id\":\"a/after\",\"on\":true},{\"id\":\"a/bad\",\"on\":true},{\"id\":\"a/needs\",\"on\":true},\
+         {\"id\":\"a/waits\",\"on\":true},{\"id\":\"a/off\",\"on\":false}]}",
+    );
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    prompting(&services);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.start(&main, &mut services);
+    assert_eq!(l.tab().snapshot(false).startup_failed, None, "none has had its start");
+    let mut s = Scripts { fail: Some("a/bad".into()), ..Scripts::default() };
+    l.frame(&main, &mut services, &mut s);
+    l.frame(&main, &mut services, &mut s);
+    assert_eq!(s.started, ["a/lib", "a/user"]);
+    // (while others still start: a/lib off stops a/user, which had started, and a/base off before a/after's turn)
+    l.tab().edit(Edit::Switch { id: "a/lib".into(), on: false });
+    l.tab().edit(Edit::Switch { id: "a/base".into(), on: false });
+    assert_eq!(l.tab().snapshot(false).startup_failed, None, "others still to start");
+    for _ in 0..6 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    let state = |l: &Loader, id: &str| l.rows()[l.row(id).unwrap()].state;
+    assert_eq!(state(&l, "a/user"), State::NotLoaded);
+    assert_eq!(state(&l, "a/after"), State::NotLoaded);
+    // (a/bad's entry threw and a/needs lacks a mod; a/waits waits for the player and a/off is off)
+    assert_eq!(l.tab().snapshot(false).startup_failed, Some(2));
+    // (nor does a switch afterwards move it)
+    l.tab().edit(Edit::Switch { id: "a/bad".into(), on: false });
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.tab().snapshot(false).startup_failed, Some(2));
+}
+
+/// A mod that failed and is switched off while others still start is off, not a failure to tell of: one the start ruled
+/// out, and one whose own start failed.
+#[test]
+fn a_failed_mod_switched_off_before_the_count_is_given_is_left_out() {
+    let disk = Arc::new(MemDisk::new());
+    for id in ["a/bad", "a/one", "a/two", "a/needs", "a/kept"] {
+        disk.put(format!("/p/mods/{id}/main.js"), "");
+    }
+    for id in ["a/bad", "a/one", "a/two"] {
+        disk.put(format!("/p/mods/{id}/mod.toml"), script_mod(id, ""));
+    }
+    for id in ["a/needs", "a/kept"] {
+        disk.put(format!("/p/mods/{id}/mod.toml"), script_mod(id, "") + "dependencies = [\"a/missing\"]\n");
+    }
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"a/bad\",\"on\":true},{\"id\":\"a/one\",\"on\":true},{\"id\":\"a/two\",\"on\":true},\
+         {\"id\":\"a/needs\",\"on\":true},{\"id\":\"a/kept\",\"on\":true}]}",
+    );
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.start(&main, &mut services);
+    let mut s = Scripts { fail: Some("a/bad".into()), ..Scripts::default() };
+    l.frame(&main, &mut services, &mut s);
+    assert_eq!(l.rows()[l.row("a/bad").unwrap()].state, State::Failed);
+    l.tab().edit(Edit::Switch { id: "a/bad".into(), on: false });
+    l.tab().edit(Edit::Switch { id: "a/needs".into(), on: false });
+    assert_eq!(l.tab().snapshot(false).startup_failed, None, "others still to start");
+    for _ in 0..4 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(s.started, ["a/one", "a/two"]);
+    assert_eq!(l.tab().snapshot(false).startup_failed, Some(1), "a/kept alone");
+}
+
 #[test]
 fn a_mod_without_its_grant_waits_and_the_prompt_asks() {
     let disk = Arc::new(MemDisk::new());
-    disk.put("/p/mods/a/hud/mod.toml", script_mod("a/hud", "\"storage\""));
+    disk.put("/p/mods/a/hud/mod.toml", script_mod("a/hud", "\"storage\", \"input.write\""));
     disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/hud\",\"on\":true}]}");
     let main = MainThread::for_tests();
     let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
@@ -201,7 +290,8 @@ fn a_mod_without_its_grant_waits_and_the_prompt_asks() {
     l.start(&main, &mut services);
     let r = &l.rows()[0];
     assert_eq!(r.state, State::Waits);
-    assert!(r.why.starts_with("it waits for the player to grant: storage."), "{}", r.why);
+    // (a medium one: the low one beside it is asked too, as the mod is not quiet)
+    assert!(r.why.starts_with("it waits for the player to grant: storage, input.write."), "{}", r.why);
     let prompt = l.tab().snapshot(false).prompt.clone().expect("the game asks");
     assert_eq!(prompt.mod_id, "a/hud");
     services.perms.borrow().answer(prompt.serial, true);
@@ -209,8 +299,134 @@ fn a_mod_without_its_grant_waits_and_the_prompt_asks() {
     l.frame(&main, &mut services, &mut s);
     l.frame(&main, &mut services, &mut s);
     assert_eq!(s.started, ["a/hud"]);
-    let written = disk.text("/p/profile.json").unwrap();
-    assert!(written.contains("\"granted\": [\"storage\"]"), "{written}");
+    assert_eq!(granted_in_file(&disk, "a/hud"), ["input.write", "storage"]);
+}
+
+/// The names `profile.json` grants the mod `id` (its `"granted"`).
+fn granted_in_file(disk: &MemDisk, id: &str) -> Vec<String> {
+    let text = disk.text("/p/profile.json").expect("profile.json");
+    let list = list::ModsList::parse(text.as_bytes()).expect("a list");
+    list.entry(id).and_then(|m| m.raw("granted")).map(trust::names).unwrap_or_default()
+}
+
+/// The names of the profile.json entry of `id`'s `"unasked"`: what was given it without asking (#4048).
+fn unasked_in_file(disk: &MemDisk, id: &str) -> Vec<String> {
+    let text = disk.text("/p/profile.json").expect("profile.json");
+    let list = list::ModsList::parse(text.as_bytes()).expect("a list");
+    list.entry(id).and_then(|m| m.raw("unasked")).map(trust::names).unwrap_or_default()
+}
+
+/// A mod whose permissions are all of the low risk, with no way off the PC (#4048): neither its start nor its switch in
+/// the Mods tab asks; what it is given is kept in profile.json's "unasked", never in "granted", which an older Longshot
+/// reads as the player's yes.
+#[test]
+fn a_quiet_mod_starts_and_is_switched_on_with_no_prompt_its_grants_kept() {
+    let disk = Arc::new(MemDisk::new());
+    disk.put("/p/mods/a/map/mod.toml", script_mod("a/map", "\"state.read\", \"map.draw\", \"ui.hud\""));
+    disk.put("/p/mods/a/map/main.js", "");
+    disk.put("/p/mods/a/later/mod.toml", script_mod("a/later", "\"storage\""));
+    disk.put("/p/mods/a/later/main.js", "");
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/map\",\"on\":true},{\"id\":\"a/later\",\"on\":false}]}");
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    prompting(&services);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.start(&main, &mut services);
+    assert_eq!(l.rows()[l.row("a/map").unwrap()].state, State::Pending, "{}", l.rows()[0].why);
+    assert!(l.tab().snapshot(false).prompt.is_none(), "nothing asked");
+    assert_eq!(unasked_in_file(&disk, "a/map"), ["map.draw", "state.read", "ui.hud"], "kept apart");
+    assert!(granted_in_file(&disk, "a/map").is_empty(), "never as the player's yes");
+    let mut s = Scripts::default();
+    l.frame(&main, &mut services, &mut s);
+    assert_eq!(s.started, ["a/map"]);
+    // (turned on in the Mods tab: on at once, granted, no prompt)
+    l.tab().edit(Edit::Switch { id: "a/later".into(), on: true });
+    l.frame(&main, &mut services, &mut s);
+    assert!(l.tab().snapshot(false).prompt.is_none(), "nothing asked");
+    assert!(l.rows()[l.row("a/later").unwrap()].enabled);
+    assert_eq!(unasked_in_file(&disk, "a/later"), ["storage"]);
+}
+
+/// A permission the player took back that a mod now requires is asked for, never given without asking again (#4048):
+/// at the start, and at the switch in the Mods tab.
+#[test]
+fn a_quiet_mod_is_asked_for_a_taken_back_one_it_now_requires() {
+    let disk = Arc::new(MemDisk::new());
+    disk.put("/p/mods/a/map/mod.toml", script_mod("a/map", "\"state.read\", \"ui.hud\""));
+    disk.put("/p/mods/a/map/main.js", "");
+    disk.put("/p/mods/a/later/mod.toml", script_mod("a/later", "\"storage\""));
+    disk.put("/p/mods/a/later/main.js", "");
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"a/map\",\"on\":true,\"takenBack\":[\"ui.hud\"]},\
+         {\"id\":\"a/later\",\"on\":false,\"takenBack\":[\"storage\"]}]}",
+    );
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    prompting(&services);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.start(&main, &mut services);
+    let r = &l.rows()[l.row("a/map").unwrap()];
+    assert_eq!(r.state, State::Waits, "{}", r.why);
+    assert!(r.why.starts_with("it waits for the player to grant: ui.hud."), "{}", r.why);
+    let prompt = l.tab().snapshot(false).prompt.clone().expect("the game asks at the start");
+    assert_eq!(prompt.asked.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["ui.hud"]);
+    assert_eq!(unasked_in_file(&disk, "a/map"), ["state.read"], "the other one given without asking");
+    services.perms.borrow().answer(prompt.serial, false);
+    let mut s = Scripts::default();
+    l.frame(&main, &mut services, &mut s);
+    // (turned on in the Mods tab: asked, not switched on before the answer)
+    l.tab().edit(Edit::Switch { id: "a/later".into(), on: true });
+    l.frame(&main, &mut services, &mut s);
+    let prompt = l.tab().snapshot(false).prompt.clone().expect("the game asks at the switch");
+    assert_eq!(prompt.mod_id, "a/later");
+    assert!(!l.rows()[l.row("a/later").unwrap()].enabled);
+}
+
+/// A quiet mod's grants are kept apart as given unasked (#4048): its next version, which may reach a server, is asked
+/// for everything it requires, the reads granted unasked before included, and a yes makes them the player's.
+#[test]
+fn a_quiet_mods_update_that_may_reach_a_server_is_asked_for_what_it_had_unasked() {
+    let disk = Arc::new(MemDisk::new());
+    let reads = "\"state.read\", \"map.draw\"";
+    disk.put("/p/mods/a/map/mod.toml", script_mod("a/map", reads));
+    disk.put("/p/mods/a/map/main.js", "");
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/map\",\"on\":true}]}");
+    let main = MainThread::for_tests();
+    {
+        let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+        prompting(&services);
+        let mut l = Loader::new(config(&disk, &[]));
+        l.start(&main, &mut services);
+        assert_eq!(l.rows()[0].state, State::Pending, "{}", l.rows()[0].why);
+    }
+    let text = disk.text("/p/profile.json").unwrap();
+    let list = list::ModsList::parse(text.as_bytes()).unwrap();
+    let unasked = list.entry("a/map").and_then(|m| m.raw("unasked")).map(trust::names).unwrap_or_default();
+    assert_eq!(unasked, ["map.draw", "state.read"], "kept apart as given unasked: {text}");
+    // (version 2: the same reads, and a server it may reach)
+    let v2 = script_mod("a/map", reads).replace("1.0.0", "2.0.0") + "optionalPermissions = [\"net:https://x.org\"]\n";
+    disk.put("/p/mods/a/map/mod.toml", v2);
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    prompting(&services);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.start(&main, &mut services);
+    let r = &l.rows()[0];
+    assert_eq!(r.state, State::Waits, "not started on grants the player never gave");
+    assert!(r.why.starts_with("it waits for the player to grant: state.read, map.draw."), "{}", r.why);
+    let prompt = l.tab().snapshot(false).prompt.clone().expect("the game asks");
+    let mut asked: Vec<&str> = prompt.asked.iter().map(|a| a.name.as_str()).collect();
+    asked.sort_unstable();
+    assert_eq!(asked, ["map.draw", "state.read"], "the reads it had unasked are listed");
+    services.perms.borrow().answer(prompt.serial, true);
+    let mut s = Scripts::default();
+    l.frame(&main, &mut services, &mut s);
+    l.frame(&main, &mut services, &mut s);
+    assert_eq!(s.started, ["a/map"]);
+    assert_eq!(granted_in_file(&disk, "a/map"), ["map.draw", "state.read"]);
+    let text = disk.text("/p/profile.json").unwrap();
+    let list = list::ModsList::parse(text.as_bytes()).unwrap();
+    assert!(list.entry("a/map").unwrap().raw("unasked").is_none(), "the player's yes now: {text}");
 }
 
 /// A host whose renderer draws no permission prompt (`Drawn::prompts` false): a mod that lacks a grant waits, saying
@@ -218,7 +434,7 @@ fn a_mod_without_its_grant_waits_and_the_prompt_asks() {
 #[test]
 fn with_no_prompt_drawn_a_mod_without_its_grant_says_where_to_grant_it() {
     let disk = Arc::new(MemDisk::new());
-    disk.put("/p/mods/a/hud/mod.toml", script_mod("a/hud", "\"storage\""));
+    disk.put("/p/mods/a/hud/mod.toml", script_mod("a/hud", "\"input.write\""));
     disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/hud\",\"on\":true}]}");
     let main = MainThread::for_tests();
     let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
@@ -227,7 +443,7 @@ fn with_no_prompt_drawn_a_mod_without_its_grant_says_where_to_grant_it() {
     let r = &l.rows()[0];
     assert_eq!(r.state, State::Waits);
     assert!(r.why.contains("cannot ask"), "{}", r.why);
-    assert!(r.why.contains("\"granted\": [\"storage\"]"), "{}", r.why);
+    assert!(r.why.contains("\"granted\": [\"input.write\"]"), "{}", r.why);
     assert!(l.tab().snapshot(false).prompt.is_none(), "no prompt waits for an answer that cannot come");
 }
 
@@ -306,7 +522,7 @@ fn with_a_list_sink_the_tab_sends_its_switches_and_writes_nothing() {
     let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
     let cfg = config(&disk, &[]);
     let mut l = Loader::new(cfg);
-    type Sent = Vec<Vec<(String, bool, Option<String>)>>;
+    type Sent = Vec<Vec<super::SinkEntry>>;
     let sent: Arc<std::sync::Mutex<Sent>> = Arc::default();
     let s = Arc::clone(&sent);
     l.set_list_sink(Box::new(move |m| {
@@ -319,7 +535,10 @@ fn with_a_list_sink_the_tab_sends_its_switches_and_writes_nothing() {
     l.frame(&main, &mut services, &mut scripts);
     assert_eq!(
         sent.lock().unwrap().last().cloned(),
-        Some(vec![("local/trees".to_owned(), false, None), ("local/grass".to_owned(), true, None)])
+        Some(vec![
+            ("local/trees".to_owned(), false, None, crate::perms::GrantExtras::default()),
+            ("local/grass".to_owned(), true, None, crate::perms::GrantExtras::default())
+        ])
     );
     assert_eq!(disk.text("/p/profile.json").unwrap(), profile, "the builder writes the profile");
     assert!(!l.tab().snapshot(false).unsaved);
@@ -563,7 +782,7 @@ fn a_mod_switched_off_while_the_game_runs_stops_alone() {
 #[test]
 fn a_switch_while_the_game_runs_never_starts_a_mod_that_waits_for_its_permissions() {
     let disk = Arc::new(MemDisk::new());
-    disk.put("/p/mods/a/one/mod.toml", script_mod("a/one", "\"state.read\""));
+    disk.put("/p/mods/a/one/mod.toml", script_mod("a/one", "\"input.write\""));
     disk.put("/p/mods/a/one/main.js", "");
     disk.put("/p/mods/a/two/mod.toml", script_mod("a/two", ""));
     disk.put("/p/mods/a/two/main.js", "");
@@ -576,7 +795,7 @@ fn a_switch_while_the_game_runs_never_starts_a_mod_that_waits_for_its_permission
     l.frame(&main, &mut services, &mut s);
     l.frame(&main, &mut services, &mut s);
     let (one, two) = (l.row("a/one").expect("its row"), l.row("a/two").expect("its row"));
-    assert_eq!(l.rows()[one].state, State::Waits, "a/one waits for state.read: {}", l.rows()[one].why);
+    assert_eq!(l.rows()[one].state, State::Waits, "a/one waits for input.write: {}", l.rows()[one].why);
     assert_eq!(l.rows()[two].state, State::Running, "{}", l.rows()[two].why);
     l.tab().edit(Edit::Switch { id: "a/two".into(), on: false });
     l.frame(&main, &mut services, &mut s);
@@ -995,6 +1214,902 @@ fn a_mods_own_sites_wait_for_the_players_yes_then_for_a_build() {
     assert!(!row.asks && !row.build);
 }
 
+/// A mod folder `dir` as `mod import` writes an ExeFS mod (`permissions = ["exefs"]`, a patch, a RomFS file), on in the
+/// profile's list.
+fn exefs_mod(disk: &MemDisk, dir: &str, id: &str, patch: &str) {
+    disk.put(
+        format!("{dir}/mod.toml"),
+        format!("id = \"{id}\"\nname = \"{id}\"\nversion = \"1.0.0\"\npermissions = [\"exefs\"]\n"),
+    );
+    disk.put(format!("{dir}/exefs/0123456789abcdef.ips"), patch);
+    disk.put(format!("{dir}/romfs/a.bin"), "a");
+}
+
+/// A mod's row as the Mods tab reads it: whether its code asks, and its permissions granted, by name.
+fn granted_row(l: &Loader, id: &str) -> (bool, Vec<String>) {
+    let snap = l.tab().snapshot(false);
+    let row = snap.rows.iter().find(|r| r.id == id).expect("its row");
+    let page = row.page.as_ref().expect("its page");
+    let mut g: Vec<String> = page.permissions.iter().filter(|p| p.granted).map(|p| p.name.clone()).collect();
+    g.sort();
+    (row.asks, g)
+}
+
+/// A loader started on `cfg`, its first frame done.
+fn started_on(disk: &Arc<MemDisk>, cfg: LoaderConfig) -> (Loader, Services) {
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(disk) as Arc<dyn Disk>);
+    let mut l = Loader::new(cfg);
+    l.start(&main, &mut services);
+    l.frame(&main, &mut services, &mut Scripts::default());
+    (l, services)
+}
+
+/// The trust file's entry of `id`'s copy in `dir`: its `"accepted"` and `"granted"`.
+fn trust_entry(disk: &MemDisk, id: &str, dir: &str) -> (Option<String>, Option<String>) {
+    let list = list::ModsList::parse(disk.text("/p/trust.json").expect("a trust file").as_bytes()).unwrap();
+    let e = trust::entry(&list, id, &disk_from(disk, dir));
+    (e.and_then(|e| e.string("accepted")).flatten(), e.and_then(|e| e.raw("granted")).map(str::to_owned))
+}
+
+/// #3316: a mod with ExeFS code and no script (as `mod import` writes one) accepted in the Mods tab is granted `exefs`
+/// with that yes, kept in the trust file beside the hash, so its page and the launcher do not say `exefs` is still to
+/// grant, where nothing can grant it (a required permission has no switch, and the code is not asked for again). The
+/// change is made from the file as it is then: a grant another program kept since the start stays, and `profile.json`
+/// is not written.
+#[test]
+fn accepting_a_mods_exefs_code_grants_it_exefs() {
+    let disk = Arc::new(MemDisk::new());
+    let dir = "/p/mods/local~freecam";
+    exefs_mod(&disk, dir, "local/freecam", "PATCHEOF");
+    let list = "{\"mods\":[{\"id\":\"local/freecam\",\"on\":true}]}";
+    disk.put("/p/profile.json", list);
+    let main = MainThread::for_tests();
+    let (mut l, mut services) = started_on(&disk, config(&disk, &[]));
+    assert_eq!(granted_row(&l, "local/freecam"), (true, vec![]), "its code waits for the player's yes");
+    // (the launcher keeps a grant of the copy's while the game runs)
+    let from = disk_from(&*disk, dir);
+    disk.put(
+        "/p/trust.json",
+        format!("{{\"mods\":[{{\"id\":\"local/freecam\",\"from\":\"{from}\",\"granted\":[\"memory.read\"]}}]}}"),
+    );
+    l.tab().edit(Edit::Accept { id: "local/freecam".into() });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    assert_eq!(granted_row(&l, "local/freecam"), (false, vec!["exefs".to_owned()]), "granted with the yes");
+    let (accepted, granted) = trust_entry(&disk, "local/freecam", dir);
+    assert!(accepted.is_some_and(|h| h.starts_with("sha256:")));
+    assert_eq!(granted.as_deref(), Some("[\"memory.read\",\"exefs\"]"), "added to what the file holds now");
+    assert_eq!(disk.text("/p/profile.json").as_deref(), Some(list), "profile.json not written");
+    // (the next start, as after the build: still granted, nothing to ask)
+    let (l, _) = started_on(&disk, config(&disk, &[]));
+    assert_eq!(granted_row(&l, "local/freecam"), (false, vec!["exefs".to_owned()]));
+}
+
+/// #3316: a mod whose ExeFS code a player accepted in the Mods tab before the Accept granted `exefs` (its trust file
+/// entry has the hash alone) is granted it at the next start, kept in the trust file: the yes to its code was that
+/// grant, and nothing would ask for it again. Code changed since (another hash) is not accepted and gets nothing. A
+/// confined start and the test mode's write nothing, and the change is made only while the file still holds the yes.
+#[test]
+fn code_accepted_without_its_grant_is_granted_it_at_the_next_start() {
+    let disk = Arc::new(MemDisk::new());
+    let mods = [
+        ("local~freecam", "local/freecam", "PATCHEOF"),
+        ("local~other", "local/other", "PATCHEOF"),
+        ("local~changed", "local/changed", "NEWBYTES"),
+    ];
+    let hash = code_hash(&[("exefs/0123456789abcdef.ips".into(), b"PATCHEOF".to_vec())]);
+    let mut entries = Vec::new();
+    let mut list = Vec::new();
+    for (folder, id, patch) in mods {
+        let dir = format!("/p/mods/{folder}");
+        exefs_mod(&disk, &dir, id, patch);
+        // (the hash of the patch the player said yes to: the second mod's patch has changed since)
+        entries.push(format!("{{\"id\":\"{id}\",\"from\":\"{}\",\"accepted\":\"{hash}\"}}", disk_from(&*disk, &dir)));
+        list.push(format!("{{\"id\":\"{id}\",\"on\":true}}"));
+    }
+    let alone = format!("{{\"mods\":[{}]}}", entries.join(","));
+    disk.put("/p/trust.json", alone.clone());
+    disk.put("/p/profile.json", format!("{{\"mods\":[{}]}}", list.join(",")));
+    // (a confined start: nothing granted, nothing written)
+    let mut cfg = config(&disk, &[]);
+    cfg.sandboxed = confined;
+    let (l, _) = started_on(&disk, cfg);
+    assert_eq!(granted_row(&l, "local/freecam"), (false, vec![]));
+    assert_eq!(disk.text("/p/trust.json").as_deref(), Some(alone.as_str()), "a confined start writes nothing");
+    // (the test mode, the same mod as the development mod it tests: nothing written)
+    exefs_mod(&disk, "/t/freecam", "local/freecam", "PATCHEOF");
+    let mut cfg = config(&disk, &[]);
+    cfg.switch = |name| (name == "HOS_MOD_TESTS").then(|| "/t/freecam".into());
+    cfg.dev_mods = vec!["/t/freecam".into()];
+    let (l, _) = started_on(&disk, cfg);
+    assert!(l.tests_on());
+    assert_eq!(disk.text("/p/trust.json").as_deref(), Some(alone.as_str()), "the test mode writes nothing");
+    // (a start of the player's game: the yes grants it now, both mods in one change of the file, one lock)
+    let locks = Arc::new(Locks::new(&disk, false));
+    let mut cfg = config(&disk, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let (mut l, _) = started_on(&disk, cfg);
+    assert_eq!(locks.taken.load(std::sync::atomic::Ordering::Relaxed), 1, "the lock taken once for both");
+    assert_eq!(granted_row(&l, "local/freecam"), (false, vec!["exefs".to_owned()]), "accepted before: granted now");
+    assert_eq!(granted_row(&l, "local/other"), (false, vec!["exefs".to_owned()]));
+    assert_eq!(granted_row(&l, "local/changed"), (true, vec![]), "its code changed: asked again, nothing granted");
+    let (_, granted) = trust_entry(&disk, "local/freecam", "/p/mods/local~freecam");
+    assert_eq!(granted.as_deref(), Some("[\"exefs\"]"), "kept");
+    assert_eq!(trust_entry(&disk, "local/changed", "/p/mods/local~changed").1, None);
+    // (the change is made from the file as it is: a yes taken back since leaves nothing to grant)
+    disk.put("/p/trust.json", "{\"mods\":[]}");
+    let change = TrustChange { id: "local/freecam".into(), hash, accept: false, grants: vec!["exefs".into()] };
+    assert_eq!(l.trust_grant(&[change]), [Kept::No]);
+    assert_eq!(disk.text("/p/trust.json").as_deref(), Some("{\"mods\":[]}"), "nothing written");
+}
+
+/// The start's grants never take the trust file to the size its readers refuse ([`list::LIST_MAX`]): of two mods due,
+/// with room in the file for one grant, one is written and the other waits, and the file stays one every reader reads.
+#[test]
+fn the_starts_grants_keep_the_trust_file_readable() {
+    let disk = Arc::new(MemDisk::new());
+    let hash = code_hash(&[("exefs/0123456789abcdef.ips".into(), b"PATCHEOF".to_vec())]);
+    let mut text: Option<String> = None;
+    for (folder, id) in [("local~freecam", "local/freecam"), ("local~other", "local/other")] {
+        let dir = format!("/p/mods/{folder}");
+        exefs_mod(&disk, &dir, id, "PATCHEOF");
+        let from = disk_from(&*disk, &dir);
+        text = Some(trust::edit(text.as_deref().map(str::as_bytes), id, &from, "accepted", &hash).unwrap());
+    }
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/freecam\",\"on\":true},{\"id\":\"local/other\",\"on\":true}]}",
+    );
+    // (what one grant adds to the file compact, as an edit writes one near the limit, and a padding entry that leaves
+    // room for one and a half)
+    let one = text.clone().unwrap();
+    let from = disk_from(&*disk, "/p/mods/local~freecam");
+    let with = trust::edit(Some(one.as_bytes()), "local/freecam", &from, "granted", "[\"exefs\"]").unwrap();
+    let grant = trust::compact(&with).len() - trust::compact(&one).len();
+    let pad = format!("content:sha256:{}", "2".repeat(64));
+    let padded = |n: usize| {
+        let t = trust::edit(
+            Some(one.as_bytes()),
+            "pad/x",
+            &pad,
+            "net",
+            &format!("[\"net:https://{}.example\"]", "a".repeat(n)),
+        );
+        trust::compact(&t.unwrap())
+    };
+    let base = padded(0).len();
+    let full = padded(list::LIST_MAX - 1 - grant - grant / 2 - base);
+    assert!(full.len() + grant < list::LIST_MAX && full.len() + 2 * grant >= list::LIST_MAX);
+    disk.put("/p/trust.json", full.clone());
+    let (l, _) = started_on(&disk, config(&disk, &[]));
+    let rows = [granted_row(&l, "local/freecam"), granted_row(&l, "local/other")];
+    let exefs = (false, vec!["exefs".to_owned()]);
+    assert_eq!(rows.iter().filter(|r| **r == exefs).count(), 1, "one granted, the other waits: {rows:?}");
+    let now = disk.text("/p/trust.json").unwrap();
+    assert!(now.len() < list::LIST_MAX, "still a file its readers read");
+    assert_eq!(now.len(), full.len() + grant);
+    let list = list::ModsList::parse(now.as_bytes()).expect("a list");
+    assert!(list.entry("local/freecam").is_some() && list.entry("local/other").is_some(), "both yeses kept");
+}
+
+/// A disk whose profile's edit lock another program holds for the whole wait (`held`), else free, counting the times
+/// it is taken.
+struct Locks {
+    mem: Arc<MemDisk>,
+    held: std::sync::atomic::AtomicBool,
+    taken: std::sync::atomic::AtomicUsize,
+    /// Each write in place of the trust file takes this long (ms) once it has begun, `writes` counting those begun.
+    stall_ms: std::sync::atomic::AtomicU64,
+    writes: std::sync::atomic::AtomicUsize,
+    /// Each read of the trust file takes this long (ms).
+    read_stall_ms: std::sync::atomic::AtomicU64,
+    /// The trust writer's reads of the trust file wait while this is set, `reads_held` counting those that waited.
+    read_hold: std::sync::atomic::AtomicBool,
+    reads_held: std::sync::atomic::AtomicUsize,
+    /// The trust file's write of this number (1 the first) leaves the file part new, part old (its new bytes over the
+    /// old, uncut), and waits there while `tear_hold` is set (`torn` set while it waits), then finishes; 0 none.
+    tear_at: std::sync::atomic::AtomicUsize,
+    tear_hold: std::sync::atomic::AtomicBool,
+    torn: std::sync::atomic::AtomicBool,
+    /// The trust file's write of this number (1 the first) is refused, the file as it was; 0 none.
+    refuse_at: std::sync::atomic::AtomicUsize,
+    /// Every write of the trust file refused.
+    refuse_all: std::sync::atomic::AtomicBool,
+    /// The trust file's writes refused by number: bit `n` the write `n` (1 the first).
+    refuse_mask: std::sync::atomic::AtomicU64,
+    /// The trust writer's reads of the trust file: one a change, confined (before its request to the builder) or not.
+    worker_reads: std::sync::atomic::AtomicUsize,
+}
+
+/// Waits (ten seconds at most) until `done`.
+fn wait_until(done: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+impl Locks {
+    fn new(mem: &Arc<MemDisk>, held: bool) -> Self {
+        Locks {
+            mem: Arc::clone(mem),
+            held: std::sync::atomic::AtomicBool::new(held),
+            taken: std::sync::atomic::AtomicUsize::new(0),
+            stall_ms: std::sync::atomic::AtomicU64::new(0),
+            writes: std::sync::atomic::AtomicUsize::new(0),
+            read_stall_ms: std::sync::atomic::AtomicU64::new(0),
+            read_hold: std::sync::atomic::AtomicBool::new(false),
+            reads_held: std::sync::atomic::AtomicUsize::new(0),
+            tear_at: std::sync::atomic::AtomicUsize::new(0),
+            tear_hold: std::sync::atomic::AtomicBool::new(false),
+            torn: std::sync::atomic::AtomicBool::new(false),
+            refuse_at: std::sync::atomic::AtomicUsize::new(0),
+            refuse_all: std::sync::atomic::AtomicBool::new(false),
+            refuse_mask: std::sync::atomic::AtomicU64::new(0),
+            worker_reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Disk for Locks {
+    fn read(&self, path: &Path, limit: usize) -> Result<Vec<u8>, crate::disk::DiskError> {
+        // (the trust file's reads alone: a job that reaches its write late)
+        if path.ends_with("trust.json") {
+            let ms = self.read_stall_ms.load(std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            if std::thread::current().name() == Some("mods-trust") {
+                self.worker_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if std::thread::current().name() == Some("mods-trust")
+                && self.read_hold.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.reads_held.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                wait_until(|| !self.read_hold.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
+        self.mem.read(path, limit)
+    }
+    fn read_inside(&self, root: &Path, rel: &str, limit: usize) -> Result<Vec<u8>, crate::disk::DiskError> {
+        self.mem.read_inside(root, rel, limit)
+    }
+    fn list(&self, dir: &Path) -> Option<Vec<crate::disk::Entry>> {
+        self.mem.list(dir)
+    }
+    fn kind(&self, path: &Path) -> Option<EntryKind> {
+        self.mem.kind(path)
+    }
+    fn write_atomic(&self, path: &Path, data: &[u8]) -> bool {
+        self.mem.write_atomic(path, data)
+    }
+    fn write_in_place(&self, path: &Path, data: &[u8]) -> bool {
+        // (the trust file's writes alone: the profile's own are the frame's)
+        if path.ends_with("trust.json") {
+            let n = self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let ms = self.stall_ms.load(std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            if n == self.refuse_at.load(std::sync::atomic::Ordering::Relaxed)
+                || self.refuse_all.load(std::sync::atomic::Ordering::Relaxed)
+                || (n < 64 && self.refuse_mask.load(std::sync::atomic::Ordering::Relaxed) & (1 << n) != 0)
+            {
+                return false;
+            }
+            if n == self.tear_at.load(std::sync::atomic::Ordering::Relaxed) {
+                // (the new bytes over the old, not yet cut: what a reader without the lock sees part way)
+                let mut torn = data.to_vec();
+                let old = self.mem.get(path).unwrap_or_default();
+                torn.extend_from_slice(old.get(data.len()..).unwrap_or_default());
+                torn.extend_from_slice(b"}]");
+                self.mem.put(path, torn);
+                self.torn.store(true, std::sync::atomic::Ordering::Relaxed);
+                wait_until(|| !self.tear_hold.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
+        self.mem.write_in_place(path, data)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> bool {
+        self.mem.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> bool {
+        self.mem.remove_file(path)
+    }
+    fn remove_dir(&self, path: &Path) -> bool {
+        self.mem.remove_dir(path)
+    }
+    fn make_dirs(&self, path: &Path) -> bool {
+        self.mem.make_dirs(path)
+    }
+    fn edit_lock(&self, _profile: &Path) -> Option<EditLock> {
+        self.taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (!self.held.load(std::sync::atomic::Ordering::Relaxed)).then(EditLock::none)
+    }
+}
+
+/// The trust file is changed only under the profile's edit lock, through the game's disk as the game makes it: while
+/// another program holds it, neither the start's grant nor the Accept writes it (the Accept's yes and grant last the
+/// run).
+#[test]
+fn the_trust_file_waits_for_the_profiles_edit_lock() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/local~freecam";
+    exefs_mod(&mem, dir, "local/freecam", "PATCHEOF");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"local/freecam\",\"on\":true}]}");
+    let hash = code_hash(&[("exefs/0123456789abcdef.ips".into(), b"PATCHEOF".to_vec())]);
+    let alone = format!(
+        "{{\"mods\":[{{\"id\":\"local/freecam\",\"from\":\"{}\",\"accepted\":\"{hash}\"}}]}}",
+        disk_from(&*mem, dir)
+    );
+    mem.put("/p/trust.json", alone.clone());
+    let main = MainThread::for_tests();
+    // (the game's disk: the system's under the mod store's and the system mods', each passing the lock on)
+    let disk: Arc<dyn Disk> = Arc::new(crate::system_disk::SystemDisk::new(
+        Arc::new(crate::store_disk::StoreDisk::new(Arc::new(Locks::new(&mem, true)), Path::new("/s"))),
+        Path::new("/g/system_mods"),
+        Vec::new(),
+    ));
+    assert!(disk.edit_lock(Path::new("/p")).is_none(), "the system disk's answer, passed on");
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&disk);
+    let (l, _) = started_on(&mem, cfg);
+    assert_eq!(granted_row(&l, "local/freecam"), (false, vec![]), "not granted: the file was not changed");
+    assert_eq!(mem.text("/p/trust.json").as_deref(), Some(alone.as_str()), "the start's grant waits");
+    // (a mod not accepted yet: the Accept keeps nothing, its yes and grant last the run)
+    mem.put("/p/trust.json", "{\"mods\":[]}");
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = disk;
+    let mut services = Services::for_tests(Arc::clone(&mem) as Arc<dyn Disk>);
+    let mut l = Loader::new(cfg);
+    l.start(&main, &mut services);
+    l.tab().edit(Edit::Accept { id: "local/freecam".into() });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    assert_eq!(granted_row(&l, "local/freecam"), (false, vec!["exefs".to_owned()]), "for this run");
+    assert_eq!(mem.text("/p/trust.json").as_deref(), Some("{\"mods\":[]}"), "the Accept waits too");
+}
+
+/// An unsafe permission granted in the game (a switch on the mod's page, the prompt's yes) is kept in the trust file
+/// only under the profile's edit lock, as the Accept's is: while another program holds it, the file is not written
+/// (another program's change in between would be undone); once it is free, the grant is kept.
+#[test]
+fn an_unsafe_grant_in_the_game_waits_for_the_profiles_edit_lock() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    let main = MainThread::for_tests();
+    for held in [true, false] {
+        mem.put("/p/trust.json", "{\"mods\":[]}");
+        let locks = Arc::new(Locks::new(&mem, held));
+        let mut cfg = config(&mem, &[]);
+        cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+        let (mut l, mut services) = started_on(&mem, cfg);
+        let before = locks.taken.load(std::sync::atomic::Ordering::Relaxed);
+        l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+        l.frame(&main, &mut services, &mut Scripts::default());
+        if held {
+            assert_eq!(mem.text("/p/trust.json").as_deref(), Some("{\"mods\":[]}"), "held: the file not written");
+        } else {
+            frames_until(&mut l, &main, &mut services, || {
+                trust_entry(&mem, "a/peek", dir).1.as_deref() == Some("[\"memory.read\"]")
+            });
+            assert_eq!(trust_entry(&mem, "a/peek", dir).1.as_deref(), Some("[\"memory.read\"]"), "free: kept");
+        }
+        // (the change is made off the frame: its lock asked for at a later one)
+        frames_until(&mut l, &main, &mut services, || locks.taken.load(std::sync::atomic::Ordering::Relaxed) > before);
+        assert!(locks.taken.load(std::sync::atomic::Ordering::Relaxed) > before, "held {held}: the lock asked for");
+    }
+}
+
+/// Frames until `done` says so, ten seconds at most: a change the loader keeps off the frame (the trust file's) lands
+/// in the frames after the one that made it.
+fn frames_until(l: &mut Loader, main: &MainThread, services: &mut Services, mut done: impl FnMut() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() && std::time::Instant::now() < until {
+        l.frame(main, services, &mut Scripts::default());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// An unsafe permission taken back in the game while another program holds the profile's edit lock is not lost (else
+/// the mod has it again at the next start): the change waits, off the frame, and is made in the mod's entry of the file
+/// as it is once the lock is free. One that cannot be saved while the lock stays held is said in the Mods tab.
+#[test]
+fn an_unsafe_revocation_waits_for_the_edit_lock_and_is_kept() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    let granted = format!(
+        "{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"{}\",\"granted\":[\"memory.read\"]}}]}}",
+        disk_from(&*mem, dir)
+    );
+    let has_it = |mem: &MemDisk| trust_entry(mem, "a/peek", dir).1.is_some_and(|g| g.contains("memory.read"));
+    let main = MainThread::for_tests();
+    for frees in [true, false] {
+        mem.put("/p/trust.json", granted.clone());
+        let locks = Arc::new(Locks::new(&mem, true));
+        let mut cfg = config(&mem, &[]);
+        cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+        let (mut l, mut services) = started_on(&mem, cfg);
+        assert!(has_it(&mem));
+        l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: false });
+        l.frame(&main, &mut services, &mut Scripts::default());
+        assert!(has_it(&mem), "held: not written yet");
+        if frees {
+            locks.held.store(false, std::sync::atomic::Ordering::Relaxed);
+            frames_until(&mut l, &main, &mut services, || !has_it(&mem));
+            assert!(!has_it(&mem), "taken back in the file once the lock is free: {:?}", mem.text("/p/trust.json"));
+            assert!(!l.list_note().contains("trust.json"), "saved: nothing said");
+        } else {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !l.list_note().contains("trust.json") && std::time::Instant::now() < until {
+                l.frame(&main, &mut services, &mut Scripts::default());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(l.list_note().contains("trust.json"), "not saved: said in the Mods tab ({})", l.list_note());
+            assert!(has_it(&mem), "the file as it was");
+        }
+    }
+}
+
+/// A change of a mod's unsafe grants is made in its entry as the file holds it when written, not as it was when asked:
+/// a grant another change made since (the Accept's `exefs`) stays, and only what the change took back goes.
+#[test]
+fn a_queued_change_of_grants_keeps_what_another_change_added_since() {
+    let from = "content:sha256:1";
+    let text =
+        format!("{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"{from}\",\"granted\":[\"exefs\",\"memory.read\"]}}]}}");
+    let job = |before: &str, value: &str| super::TrustJob {
+        path: PathBuf::from("/p/trust.json"),
+        id: "a/peek".into(),
+        from: from.into(),
+        key: "granted".into(),
+        value: value.into(),
+        before: before.into(),
+        file_from: None,
+        confined: false,
+        seq: 0,
+        follow_up: false,
+    };
+    // (memory.read taken back while the Accept added exefs)
+    assert_eq!(super::granted_now(Some(text.as_bytes()), &job("[\"memory.read\"]", "[]")), "[\"exefs\"]");
+    // (hooks.unsafe granted: the rest kept, it after them)
+    assert_eq!(
+        super::granted_now(Some(text.as_bytes()), &job("[\"memory.read\"]", "[\"memory.read\",\"hooks.unsafe\"]")),
+        "[\"exefs\",\"memory.read\",\"hooks.unsafe\"]"
+    );
+    // (no entry yet: the change alone)
+    assert_eq!(super::granted_now(None, &job("[]", "[\"memory.read\"]")), "[\"memory.read\"]");
+}
+
+/// The Mods tab says a mod's change of its unsafe grants was not saved until a later change of that mod is: another
+/// mod's change saved since does not hide it, and the failed value is not taken as asked (the next change of it is
+/// made, compared with the file).
+#[test]
+fn a_failed_change_of_grants_is_said_until_that_mod_is_saved() {
+    let mem = Arc::new(MemDisk::new());
+    let mut entries = Vec::new();
+    for id in ["a/peek", "b/peek"] {
+        let dir = format!("/p/mods/{id}");
+        mem.put(format!("{dir}/mod.toml"), script_mod(id, "\"memory.read\""));
+        mem.put(format!("{dir}/main.js"), "");
+        entries
+            .push(format!("{{\"id\":\"{id}\",\"from\":\"{}\",\"granted\":[\"memory.read\"]}}", disk_from(&*mem, &dir)));
+    }
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true},{\"id\":\"b/peek\",\"on\":true}]}");
+    mem.put("/p/trust.json", format!("{{\"mods\":[{}]}}", entries.join(",")));
+    let has = |id: &str| trust_entry(&mem, id, &format!("/p/mods/{id}")).1.is_some_and(|g| g.contains("memory.read"));
+    let main = MainThread::for_tests();
+    let locks = Arc::new(Locks::new(&mem, true));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let (mut l, mut services) = started_on(&mem, cfg);
+    let permission = |id: &str, on| Edit::Permission { id: id.into(), name: "memory.read".into(), on };
+    let said = |l: &Loader| l.list_note().contains("trust.json");
+    // (a/peek's revocation fails while the lock stays held)
+    l.tab().edit(permission("a/peek", false));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !said(&l) && std::time::Instant::now() < until {
+        l.frame(&main, &mut services, &mut Scripts::default());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(said(&l) && has("a/peek"), "not saved, and said");
+    // (b/peek's saved once the lock is free: a/peek's failure still said)
+    locks.held.store(false, std::sync::atomic::Ordering::Relaxed);
+    l.tab().edit(permission("b/peek", false));
+    frames_until(&mut l, &main, &mut services, || !has("b/peek"));
+    for _ in 0..5 {
+        l.frame(&main, &mut services, &mut Scripts::default());
+    }
+    assert!(!has("b/peek") && said(&l), "another mod's save does not hide a/peek's failure");
+    // (a/peek taken back again: made, not skipped as asked already, and the note goes)
+    l.tab().edit(permission("a/peek", true));
+    l.frame(&main, &mut services, &mut Scripts::default());
+    l.tab().edit(permission("a/peek", false));
+    frames_until(&mut l, &main, &mut services, || !has("a/peek"));
+    for _ in 0..5 {
+        l.frame(&main, &mut services, &mut Scripts::default());
+    }
+    assert!(!has("a/peek"), "a/peek's revocation made: {:?}", mem.text("/p/trust.json"));
+    assert!(!said(&l), "saved: nothing said");
+}
+
+/// A trust file the writer cannot read (one too large for its readers) is left as it is by a change of a mod's grants:
+/// never taken as no file and written over with that one entry. The change is said not saved.
+#[test]
+fn a_trust_file_too_large_to_read_is_left_as_it_is() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    let big = format!("{{\"mods\":[],\"pad\":\"{}\"}}", "x".repeat(list::LIST_MAX));
+    mem.put("/p/trust.json", big.clone());
+    let main = MainThread::for_tests();
+    let (mut l, mut services) = started_on(&mem, config(&mem, &[]));
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !l.list_note().contains("trust.json") && std::time::Instant::now() < until {
+        l.frame(&main, &mut services, &mut Scripts::default());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(mem.text("/p/trust.json").as_deref() == Some(big.as_str()), "left as it is");
+    assert!(l.list_note().contains("trust.json"), "said not saved: {}", l.list_note());
+}
+
+/// A change asked for a mod's copy whose entry in the trust file is another copy's by the time it is written (the mod
+/// was replaced and the new copy accepted meanwhile) leaves that entry as it is: the replacement's acceptance and
+/// grants are not taken.
+#[test]
+fn a_queued_change_for_a_replaced_copy_leaves_the_new_copys_entry() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    mem.put(
+        "/p/trust.json",
+        format!(
+            "{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"{}\",\"granted\":[\"memory.read\"]}}]}}",
+            disk_from(&*mem, dir)
+        ),
+    );
+    let main = MainThread::for_tests();
+    let locks = Arc::new(Locks::new(&mem, true));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let (mut l, mut services) = started_on(&mem, cfg);
+    // (the revocation waits for the lock; meanwhile the mod is replaced and its new copy accepted and granted)
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: false });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    let replaced = format!(
+        "{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"content:sha256:{}\",\"accepted\":\"sha256:{}\",\"granted\":[\"memory.read\"]}}]}}",
+        "2".repeat(64),
+        "b".repeat(64)
+    );
+    mem.put("/p/trust.json", replaced.clone());
+    locks.held.store(false, std::sync::atomic::Ordering::Relaxed);
+    // (the writer finished: the change made, or left)
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert_eq!(mem.text("/p/trust.json").as_deref(), Some(replaced.as_str()), "the new copy's entry as it was");
+}
+
+/// The first unsafe grant made in the game after a mod was updated is kept: the file's entry still names the old copy,
+/// and is the new copy's to take over (never taken as a replacement's left as it is).
+#[test]
+fn a_grant_after_an_update_takes_over_the_old_copys_entry() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    let old = format!("content:sha256:{}", "3".repeat(64));
+    mem.put("/p/trust.json", format!("{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"{old}\",\"granted\":[]}}]}}"));
+    let main = MainThread::for_tests();
+    let (mut l, mut services) = started_on(&mem, config(&mem, &[]));
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert_eq!(trust_entry(&mem, "a/peek", dir).1.as_deref(), Some("[\"memory.read\"]"), "the new copy's, granted");
+}
+
+/// A replacement's entry the loader has read already (the mod replaced and its new copy accepted while the old copy
+/// stays loaded until a restart) is not the old copy's to take over: a grant made for the old copy then leaves it.
+#[test]
+fn a_grant_for_a_loaded_old_copy_leaves_the_replacements_entry_seen_since() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    let old = disk_from(&*mem, dir);
+    mem.put("/p/trust.json", format!("{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"{old}\",\"granted\":[]}}]}}"));
+    let main = MainThread::for_tests();
+    let (mut l, mut services) = started_on(&mem, config(&mem, &[]));
+    let replaced = format!(
+        "{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"content:sha256:{}\",\"accepted\":\"sha256:{}\",\"granted\":[\"memory.read\"]}}]}}",
+        "4".repeat(64),
+        "c".repeat(64)
+    );
+    mem.put("/p/trust.json", replaced.clone());
+    // (the loader reads the file again, as a rescan or another kept change has it: the replacement's entry seen)
+    l.read_trust();
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert_eq!(mem.text("/p/trust.json").as_deref(), Some(replaced.as_str()), "the replacement's entry as it was");
+}
+
+/// A write under way when the game's close stops waiting is finished before the close returns, however long it takes:
+/// the file is never left part written at exit. Only changes not started by then are given up.
+#[test]
+fn the_close_waits_for_a_write_under_way_past_its_deadline() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    mem.put("/p/trust.json", "{\"mods\":[]}");
+    let main = MainThread::for_tests();
+    let locks = Arc::new(Locks::new(&mem, false));
+    locks.stall_ms.store(1500, std::sync::atomic::Ordering::Relaxed);
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let (mut l, mut services) = started_on(&mem, cfg);
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    frames_until(&mut l, &main, &mut services, || locks.writes.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    // (the write under way: a deadline far shorter than it)
+    let t = std::time::Instant::now();
+    assert_eq!(l.trust_close(std::time::Duration::from_millis(100)), 0, "the write under way finished");
+    assert!(t.elapsed() >= std::time::Duration::from_millis(1000), "waited past the deadline: {:?}", t.elapsed());
+    assert_eq!(trust_entry(&mem, "a/peek", dir).1.as_deref(), Some("[\"memory.read\"]"), "the file whole, written");
+}
+
+/// A write under way when the game's close stops waiting is waited for until it returns, however long: past the grace
+/// too (only said in the log), never left part written at exit.
+#[test]
+fn the_close_waits_for_a_write_under_way_past_its_grace() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    mem.put("/p/trust.json", "{\"mods\":[]}");
+    let main = MainThread::for_tests();
+    let locks = Arc::new(Locks::new(&mem, false));
+    locks.stall_ms.store(1500, std::sync::atomic::Ordering::Relaxed);
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let (mut l, mut services) = started_on(&mem, cfg);
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    frames_until(&mut l, &main, &mut services, || locks.writes.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    // (a deadline and a grace both far shorter than the write)
+    l.trust_grace(std::time::Duration::from_millis(100));
+    let t = std::time::Instant::now();
+    assert_eq!(l.trust_close(std::time::Duration::from_millis(100)), 0, "the write under way finished");
+    assert!(t.elapsed() >= std::time::Duration::from_millis(1000), "waited past the grace: {:?}", t.elapsed());
+    assert_eq!(trust_entry(&mem, "a/peek", dir).1.as_deref(), Some("[\"memory.read\"]"), "the file whole, written");
+}
+
+/// The close's deadline admits no write from it on, even before the close has woken to stop them: the rule a write's
+/// admission checks under the writer's lock.
+#[test]
+fn no_trust_write_is_admitted_past_the_closes_deadline() {
+    let now = std::time::Instant::now();
+    let mut st = super::TrustState::default();
+    assert!(st.admits(now), "no close: admitted");
+    st.deadline = Some(now + std::time::Duration::from_millis(10));
+    assert!(st.admits(now), "before the deadline");
+    assert!(!st.admits(now + std::time::Duration::from_millis(20)), "past it, the close not woken yet: refused");
+    st.deadline = None;
+    st.stopped = true;
+    assert!(!st.admits(now), "stopped");
+}
+
+/// A change that reaches its write only after the close's deadline (its read of the file slow) starts none: the file is
+/// as it was, and no write is begun after the close returned.
+#[test]
+fn a_change_reaching_its_write_past_the_closes_deadline_writes_nothing() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    mem.put("/p/trust.json", "{\"mods\":[]}");
+    let main = MainThread::for_tests();
+    let locks = Arc::new(Locks::new(&mem, false));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let (mut l, mut services) = started_on(&mem, cfg);
+    // (the writer's read of the file held until the close's deadline has passed)
+    locks.read_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    wait_until(|| locks.reads_held.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert_eq!(l.trust_close(std::time::Duration::from_millis(1)), 1, "given up at the deadline");
+    locks.read_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    // (the change answered once its read returns: closed already, it waits no more)
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert_eq!(locks.writes.load(std::sync::atomic::Ordering::Relaxed), 0, "no write begun after the deadline");
+    assert_eq!(mem.text("/p/trust.json").as_deref(), Some("{\"mods\":[]}"), "the file as it was");
+}
+
+/// A revocation made while another mod's change is part way through its write is kept: the loader takes its view of
+/// the file from what the writer wrote under the lock, never from a reading without it, which could find the file part
+/// written, take the saved grant as none, and skip the revocation.
+#[test]
+fn a_revocation_made_while_another_write_is_part_way_is_kept() {
+    let mem = Arc::new(MemDisk::new());
+    for id in ["a/one", "b/two"] {
+        mem.put(format!("/p/mods/{id}/mod.toml"), script_mod(id, "\"memory.read\""));
+        mem.put(format!("/p/mods/{id}/main.js"), "");
+    }
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/one\",\"on\":true},{\"id\":\"b/two\",\"on\":true}]}");
+    mem.put(
+        "/p/trust.json",
+        format!(
+            "{{\"mods\":[{{\"id\":\"b/two\",\"from\":\"{}\",\"granted\":[\"memory.read\"]}}]}}",
+            disk_from(&*mem, "/p/mods/b/two")
+        ),
+    );
+    let has = |id: &str| trust_entry(&mem, id, &format!("/p/mods/{id}")).1.is_some_and(|g| g.contains("memory.read"));
+    let main = MainThread::for_tests();
+    let locks = Arc::new(Locks::new(&mem, false));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let (mut l, mut services) = started_on(&mem, cfg);
+    // (a/one granted, then b/two's grant taken back: b/two's write, the second, held part way)
+    locks.tear_at.store(2, std::sync::atomic::Ordering::Relaxed);
+    locks.tear_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    l.tab().edit(Edit::Permission { id: "a/one".into(), name: "memory.read".into(), on: true });
+    l.tab().edit(Edit::Permission { id: "b/two".into(), name: "memory.read".into(), on: false });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    wait_until(|| locks.torn.load(std::sync::atomic::Ordering::Relaxed));
+    // (a/one's answer taken while the file is part written, and its grant taken back)
+    l.frame(&main, &mut services, &mut Scripts::default());
+    l.tab().edit(Edit::Permission { id: "a/one".into(), name: "memory.read".into(), on: false });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    locks.tear_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert!(!has("b/two"), "b/two's revocation kept: {:?}", mem.text("/p/trust.json"));
+    assert!(!has("a/one"), "a/one's revocation kept: {:?}", mem.text("/p/trust.json"));
+}
+
+/// The loader's view of the trust file is not lost to a reading without the lock that finds another program's write
+/// part way (a change that never got the lock is read again after it): a file that is not a list then leaves the view
+/// as it was, and a revocation made after it is kept.
+#[test]
+fn a_reading_part_way_through_another_programs_write_keeps_the_view() {
+    let mem = Arc::new(MemDisk::new());
+    for id in ["a/one", "b/two"] {
+        mem.put(format!("/p/mods/{id}/mod.toml"), script_mod(id, "\"memory.read\""));
+        mem.put(format!("/p/mods/{id}/main.js"), "");
+    }
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/one\",\"on\":true},{\"id\":\"b/two\",\"on\":true}]}");
+    let whole = format!(
+        "{{\"mods\":[{{\"id\":\"b/two\",\"from\":\"{}\",\"granted\":[\"memory.read\"]}}]}}",
+        disk_from(&*mem, "/p/mods/b/two")
+    );
+    mem.put("/p/trust.json", whole.clone());
+    let has = |id: &str| trust_entry(&mem, id, &format!("/p/mods/{id}")).1.is_some_and(|g| g.contains("memory.read"));
+    let main = MainThread::for_tests();
+    let locks = Arc::new(Locks::new(&mem, false));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let (mut l, mut services) = started_on(&mem, cfg);
+    // (another program holds the lock and is part way through its write: a/one's grant never gets the lock)
+    locks.held.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut torn = whole.clone().into_bytes();
+    torn.truncate(whole.len() / 2);
+    mem.put("/p/trust.json", torn);
+    l.tab().edit(Edit::Permission { id: "a/one".into(), name: "memory.read".into(), on: true });
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    l.frame(&main, &mut services, &mut Scripts::default());
+    while !l.trust_queued.is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        l.frame(&main, &mut services, &mut Scripts::default());
+    }
+    assert!(l.trust_queued.is_empty(), "a/one's change answered");
+    // (the other program's write done, the lock let go: b/two's grant taken back)
+    mem.put("/p/trust.json", whole);
+    locks.held.store(false, std::sync::atomic::Ordering::Relaxed);
+    l.tab().edit(Edit::Permission { id: "b/two".into(), name: "memory.read".into(), on: false });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert!(!has("b/two"), "b/two's revocation kept: {:?}", mem.text("/p/trust.json"));
+}
+
+/// The game's close finishes the trust writer: a change waiting for the profile's edit lock waits no more (said not
+/// kept, the file as it was), and one that can be written is written before the close returns, never cut short.
+#[test]
+fn closing_the_game_finishes_the_trust_writer() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    let has = |mem: &MemDisk| trust_entry(mem, "a/peek", dir).1.is_some_and(|g| g.contains("memory.read"));
+    let main = MainThread::for_tests();
+    for held in [true, false] {
+        mem.put("/p/trust.json", "{\"mods\":[]}");
+        let locks = Arc::new(Locks::new(&mem, held));
+        let mut cfg = config(&mem, &[]);
+        cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+        let (mut l, mut services) = started_on(&mem, cfg);
+        l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+        l.frame(&main, &mut services, &mut Scripts::default());
+        let t = std::time::Instant::now();
+        let left = l.trust_close(std::time::Duration::from_secs(5));
+        assert_eq!(left, 0, "held {held}: every change finished or given up");
+        if held {
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "no more waits for the lock: {:?}", t.elapsed());
+            assert!(!has(&mem), "held: the file as it was");
+        } else {
+            assert!(has(&mem), "free: written before the close returned");
+        }
+    }
+}
+
+/// A confined game cannot write the trust file: its in-game grant is the builder's to keep, asked at once, with no wait
+/// for the profile's edit lock on the frame thread first (another program holding it would hold the frame too).
+#[test]
+fn a_confined_games_unsafe_grant_takes_no_edit_lock() {
+    let mem = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/peek";
+    mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/peek\",\"on\":true}]}");
+    mem.put("/p/trust.json", "{\"mods\":[]}");
+    let main = MainThread::for_tests();
+    let locks = Arc::new(Locks::new(&mem, false));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    cfg.sandboxed = confined;
+    let (mut l, mut services) = started_on(&mem, cfg);
+    let before = locks.taken.load(std::sync::atomic::Ordering::Relaxed);
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    // (the change made off the frame: finished before the lock is counted)
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert_eq!(locks.taken.load(std::sync::atomic::Ordering::Relaxed), before, "no edit lock waited for");
+    assert_eq!(mem.text("/p/trust.json").as_deref(), Some("{\"mods\":[]}"), "not the game's to write");
+}
+
+/// A yes to a mod's code grants `exefs`, and nothing more: not `hooks.unsafe` for its `sites.toml` (a table may name
+/// only the game's own sites), nor `memory.write`, which the code warning does not name. Those stay the permission
+/// prompt's, after the Accept and at a start from the hash alone.
+#[test]
+fn a_yes_to_a_mods_code_grants_exefs_alone() {
+    let disk = Arc::new(MemDisk::new());
+    let dir = "/p/mods/a/hook";
+    disk.put(
+        format!("{dir}/mod.toml"),
+        script_mod("a/hook", "\"hooks.change\", \"hooks.unsafe\", \"memory.write\", \"exefs\""),
+    );
+    disk.put(format!("{dir}/sites.toml"), "[sites.pouch]\nsite = \"items.pouchAdd\"\n");
+    disk.put(format!("{dir}/exefs/0123456789abcdef.ips"), "PATCHEOF");
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/hook\",\"on\":true}]}");
+    let main = MainThread::for_tests();
+    let (mut l, mut services) = started_on(&disk, config(&disk, &[]));
+    assert!(granted_row(&l, "a/hook").0, "its code waits for the player's yes");
+    l.tab().edit(Edit::Accept { id: "a/hook".into() });
+    l.frame(&main, &mut services, &mut Scripts::default());
+    assert_eq!(granted_row(&l, "a/hook"), (false, vec!["exefs".to_owned()]), "exefs, not hooks.unsafe or memory.write");
+    let (accepted, granted) = trust_entry(&disk, "a/hook", dir);
+    assert_eq!(granted.as_deref(), Some("[\"exefs\"]"));
+    // (its entry the hash alone, as before the Accept granted anything: the start grants exefs, and nothing else)
+    let hash = accepted.expect("the yes is kept");
+    disk.put(
+        "/p/trust.json",
+        format!("{{\"mods\":[{{\"id\":\"a/hook\",\"from\":\"{}\",\"accepted\":\"{hash}\"}}]}}", disk_from(&*disk, dir)),
+    );
+    let (l, _) = started_on(&disk, config(&disk, &[]));
+    assert_eq!(granted_row(&l, "a/hook"), (false, vec!["exefs".to_owned()]));
+    assert_eq!(trust_entry(&disk, "a/hook", dir).1.as_deref(), Some("[\"exefs\"]"));
+}
+
 #[test]
 fn an_observe_only_mods_sites_ask_for_no_acceptance_and_show_no_warning() {
     let disk = Arc::new(MemDisk::new());
@@ -1031,7 +2146,7 @@ fn an_observe_only_mods_sites_ask_for_no_acceptance_and_show_no_warning() {
 #[test]
 fn the_prompts_answer_is_an_edit_made_at_the_next_frame() {
     let disk = Arc::new(MemDisk::new());
-    disk.put("/p/mods/a/hud/mod.toml", script_mod("a/hud", "\"storage\""));
+    disk.put("/p/mods/a/hud/mod.toml", script_mod("a/hud", "\"input.write\""));
     disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/hud\",\"on\":true}]}");
     let main = MainThread::for_tests();
     let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
@@ -1082,7 +2197,7 @@ fn the_mods_tab_says_an_archive_is_served_as_one() {
     disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"local/a\"},{\"id\":\"local/b\"}]}");
     let mut game = std::collections::BTreeMap::new();
     game.insert(pack.to_owned(), content::sarc::build(&[("a", b"A"), ("c", b"C")]).unwrap());
-    let rom = DiskRom { disk: Arc::clone(&disk), game };
+    let rom = DiskRom { disk: Arc::clone(&disk), game, ..Default::default() };
     let mut l = Loader::new(config(&disk, &[]));
     l.scan();
     let layers = content::layers::Layers::new();
@@ -1544,9 +2659,25 @@ fn shift_f8_reloads_every_watched_folder_mod_once_a_press() {
 // ---- the content stage and the merged files
 
 /// The game's files in memory, the host's on the test's disk (a `.zs` kept decoded).
+#[derive(Default, Clone)]
 struct DiskRom {
     disk: Arc<MemDisk>,
     game: std::collections::BTreeMap<String, Vec<u8>>,
+    /// The paths written as a zstd frame (`write`'s `zs`), every clone's.
+    zs: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    /// A path whose write fails, as on a full disk.
+    refuse: Arc<std::sync::Mutex<Option<String>>>,
+    /// The game's build ([`content::merge::Rom::game_build`]).
+    build: String,
+    /// The host files read, every clone's, in their order.
+    host_reads: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+}
+
+impl DiskRom {
+    /// The game as one start's stage reads it (a copy: the test may change the game between starts).
+    fn stage(&self) -> Arc<dyn content::merge::Rom> {
+        Arc::new(self.clone())
+    }
 }
 
 impl content::merge::Rom for DiskRom {
@@ -1568,13 +2699,23 @@ impl content::merge::Rom for DiskRom {
     fn game_size(&self, rel: &str) -> Option<u64> {
         self.game(rel).map(|d| d.len() as u64)
     }
+    fn game_build(&self) -> String {
+        self.build.clone()
+    }
     fn host(&self, path: &Path, _zs: bool) -> Option<Vec<u8>> {
+        self.host_reads.lock().unwrap().push(path.to_path_buf());
         self.disk.get(path)
     }
     fn exists(&self, path: &Path) -> bool {
         self.disk.get(path).is_some()
     }
-    fn write(&self, path: &Path, data: &[u8], _zs: bool) -> bool {
+    fn write(&self, path: &Path, data: &[u8], zs: bool) -> bool {
+        if self.refuse.lock().unwrap().as_deref().is_some_and(|r| path.to_string_lossy().ends_with(r)) {
+            return false;
+        }
+        if zs {
+            self.zs.lock().unwrap().push(path.to_path_buf());
+        }
         path.parent().is_some_and(|p| self.disk.make_dirs(p)) && self.disk.write_atomic(path, data)
     }
 }
@@ -1621,6 +2762,43 @@ impl crate::script::ContentRunner for Declares {
                 "item" => ContentApi::item(services, &mut cx, &def).map(drop),
                 "patch" => ContentApi::patch(services, &mut cx, &def),
                 "sound" => ContentApi::sound(services, &mut cx, &def).map(drop),
+                "alias" => ContentApi::alias(services, &mut cx, &def).map(drop),
+                "copy" => {
+                    // (`{"from": <row>, "to": <row>}`: the actor table's row `from` read at the call (`read.rowSync`),
+                    // its Size said in `ran` and set into the row `to` by a patch)
+                    let at = |k: &str| {
+                        serde_json::from_str::<serde_json::Value>(def.as_str()).ok()?[k].as_str().map(str::to_owned)
+                    };
+                    let (from, to) = (at("from").unwrap_or_default(), at("to").unwrap_or_default());
+                    let row = crate::bindings::ContentReadApi::row_sync(services, &mut cx, "ActorInfo", &from)
+                        .map_err(|e| e.message)?;
+                    let size = serde_json::from_str::<serde_json::Value>(row.as_str()).ok().map(|r| r["Size"].clone());
+                    let size = size.unwrap_or(serde_json::Value::Null);
+                    self.ran.push(format!("read {size}"));
+                    let patch = serde_json::json!({ "target": ACTOR_INFO,
+                        "rows": [{ "op": "set", "key": to, "path": "Size", "value": size }] });
+                    let patch = crate::value::Json::parse(&patch.to_string()).map_err(|e| e.message)?;
+                    ContentApi::patch(services, &mut cx, &patch)
+                }
+                "named" => {
+                    // (`{"from": <row>}`: the actor table's row `from` read at the call, an item `size<Size>` declared)
+                    let from = serde_json::from_str::<serde_json::Value>(def.as_str())
+                        .ok()
+                        .and_then(|d| d["from"].as_str().map(str::to_owned));
+                    let row = crate::bindings::ContentReadApi::row_sync(
+                        services,
+                        &mut cx,
+                        "ActorInfo",
+                        &from.unwrap_or_default(),
+                    )
+                    .map_err(|e| e.message)?;
+                    let size = serde_json::from_str::<serde_json::Value>(row.as_str()).ok().map(|r| r["Size"].clone());
+                    let size = size.unwrap_or(serde_json::Value::Null);
+                    self.ran.push(format!("read {size}"));
+                    let item = serde_json::json!({ "id": format!("size{size}"), "from": "Item_Boots_Iron" });
+                    let item = crate::value::Json::parse(&item.to_string()).map_err(|e| e.message)?;
+                    ContentApi::item(services, &mut cx, &item).map(drop)
+                }
                 _ => return Err(format!("no kind {kind}")),
             };
             r.map_err(|e| e.message)?;
@@ -1671,7 +2849,7 @@ fn boots_game(disk: &Arc<MemDisk>) -> DiskRom {
     let mut game = std::collections::BTreeMap::new();
     game.insert(ACTOR_INFO.to_owned(), table(&["Enemy_Octorok", "Item_Boots_Iron"]));
     game.insert("Pack/Actor/Item_Boots_Iron.pack.zs".to_owned(), actor_pack("Item_Boots_Iron"));
-    DiskRom { disk: Arc::clone(disk), game }
+    DiskRom { disk: Arc::clone(disk), game, ..Default::default() }
 }
 
 /// The bytes the layers serve at a path, `None` the game's own.
@@ -1690,7 +2868,7 @@ fn a_content_mod_s_item_is_declared_its_outputs_served_and_its_name_resolves() {
     let mut l = Loader::new(config(&disk, &[]));
     l.scan();
     assert!(l.has_content_modules());
-    assert_eq!(l.content_stage(&mut stage, &mut run, &rom), 1);
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 1);
     assert_eq!(run.ran, ["mooki/boots"]);
     let id = ModId::new("mooki/boots");
     let name = stage.content_resolve(&id, ":boots").expect("the stage's name");
@@ -1750,12 +2928,124 @@ fn a_content_sound_is_made_the_games_stream_and_served() {
     let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
     let mut l = Loader::new(config(&disk, &[]));
     l.scan();
-    assert_eq!(l.content_stage(&mut stage, &mut run, &rom), 1);
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 1);
     let layers = content::layers::Layers::new();
     l.publish_layers(&layers, Some(&rom), None);
     let made = served(&layers, &disk, STREAM).expect("the stream is served the mod's");
     let s = content::assets::bwav::stream(STREAM, &made).expect("a stream's BWAV");
     assert_eq!(s, content::assets::bwav::Stream { channels: 2, loops: true }, "the game's channels and loop");
+}
+
+/// A mod whose content module declares `aliases` (each `(from, to)`), granted `content.add`.
+fn alias_mod(disk: &MemDisk, aliases: &[(&str, &str)]) {
+    let lines: Vec<String> =
+        aliases.iter().map(|(f, t)| format!("alias {{\"from\": \"{f}\", \"to\": \"{t}\"}}")).collect();
+    content_mod(disk, "mooki/alias", &lines.join("\n"), "\"content.add\"");
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"mooki/alias\",\"granted\":[\"content.add\"]}]}");
+}
+
+/// One start's content stage and layers: what is served at `rel` (and at `also`), and the stage's folder.
+fn alias_start(disk: &Arc<MemDisk>, rom: &DiskRom, run: &mut Declares, rel: &str) -> (Option<Vec<u8>>, PathBuf) {
+    let (made, _, out) = alias_start_two(disk, rom, run, rel, rel);
+    (made, out)
+}
+
+fn alias_start_two(
+    disk: &Arc<MemDisk>,
+    rom: &DiskRom,
+    run: &mut Declares,
+    rel: &str,
+    also: &str,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>, PathBuf) {
+    let mut stage = Services::for_tests(Arc::clone(disk) as Arc<dyn Disk>);
+    let mut l = Loader::new(config(disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, run, rom.stage()), 1);
+    let layers = content::layers::Layers::new();
+    l.publish_layers(&layers, Some(rom), None);
+    let out = l.rows()[l.row("mooki/alias").unwrap()].content_out.clone().unwrap();
+    (served(&layers, disk, rel), served(&layers, disk, also), out)
+}
+
+#[test]
+fn a_content_alias_serves_the_players_game_file_at_its_path_and_a_missing_one_nowhere() {
+    const FROM: &str = "Model/Hero_Demo.Skeleton.bfres.zs";
+    const TO: &str = "Model/Hero_Ride.Skeleton.bfres.zs";
+    let disk = Arc::new(MemDisk::new());
+    alias_mod(&disk, &[(FROM, TO), ("Model/None.bin.zs", "Model/Gone.bin.zs"), ("Made/Upper.ZS", "Made/Lower.zs")]);
+    let mut rom = boots_game(&disk);
+    rom.game.insert(FROM.to_owned(), b"the game's skeleton".to_vec());
+    rom.game.insert("Made/Upper.ZS".to_owned(), b"upper".to_vec());
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let (made, gone, out) = alias_start_two(&disk, &rom, &mut run, TO, "Model/Gone.bin.zs");
+    assert_eq!(made.as_deref(), Some(&b"the game's skeleton"[..]), "the player's own game file, at the alias's path");
+    assert_eq!(gone, None, "a game file the game lacks is not served");
+    let zs = rom.zs.lock().unwrap();
+    assert!(zs.contains(&out.join("romfs").join(TO)), "a .zs is written as a zstd frame");
+    assert!(zs.contains(&out.join("romfs/Made/Lower.zs")), "in any case: .ZS is one too");
+    assert!(disk.get(out.join("romfs/Model/Gone.bin.zs")).is_none(), "a game file the game lacks is not made");
+}
+
+#[test]
+fn a_content_alias_is_made_again_when_the_game_file_changes_or_its_write_failed() {
+    const FROM: &str = "Made/Source.bin";
+    const TO: &str = "Made/Copy.bin";
+    let disk = Arc::new(MemDisk::new());
+    alias_mod(&disk, &[(FROM, TO)]);
+    let mut rom = boots_game(&disk);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    // (missing, then empty: two keys, the empty file served)
+    let (none, out_missing) = alias_start(&disk, &rom, &mut run, TO);
+    assert_eq!(none, None);
+    rom.game.insert(FROM.to_owned(), Vec::new());
+    let (empty, out_empty) = alias_start(&disk, &rom, &mut run, TO);
+    assert_ne!(out_missing, out_empty, "a file the game lacks and an empty one are not one key");
+    assert_eq!(empty.as_deref(), Some(&b""[..]));
+    // (other bytes of the same size: made again)
+    rom.game.insert(FROM.to_owned(), b"abc".to_vec());
+    let (first, _) = alias_start(&disk, &rom, &mut run, TO);
+    rom.game.insert(FROM.to_owned(), b"xyz".to_vec());
+    let (second, _) = alias_start(&disk, &rom, &mut run, TO);
+    assert_eq!((first.as_deref(), second.as_deref()), (Some(&b"abc"[..]), Some(&b"xyz"[..])));
+    // (a write that failed: no plan, so the next start makes it)
+    rom.game.insert(FROM.to_owned(), b"new".to_vec());
+    *rom.refuse.lock().unwrap() = Some(TO.to_owned());
+    let (_, out) = alias_start(&disk, &rom, &mut run, TO);
+    assert!(disk.get(out.join("plan.json")).is_none(), "a folder with an alias not made keeps no plan");
+    *rom.refuse.lock().unwrap() = None;
+    let (again, out2) = alias_start(&disk, &rom, &mut run, TO);
+    assert_eq!(out, out2);
+    assert_eq!(again.as_deref(), Some(&b"new"[..]), "made at the next start");
+    assert!(disk.get(out2.join("plan.json")).is_some());
+}
+
+#[test]
+fn a_kept_plan_is_not_used_once_a_grant_its_declarations_need_is_taken_back() {
+    let disk = Arc::new(MemDisk::new());
+    disk.put(
+        "/p/mods/mooki/alias/mod.toml",
+        "id = \"mooki/alias\"\nname = \"a\"\nversion = \"1.0.0\"\napi = \"0.3\"\nruntime = \"js\"\nmultiplayer = \
+         \"all\"\ncontent = \"content.js\"\npermissions = [\"content.patch\"]\noptionalPermissions = [\"content.add\"]\n",
+    );
+    disk.put("/p/mods/mooki/alias/content.js", "alias {\"from\": \"Made/A.bin\", \"to\": \"Made/B.bin\"}");
+    let grant =
+        |g: &str| disk.put("/p/profile.json", format!("{{\"mods\":[{{\"id\":\"mooki/alias\",\"granted\":[{g}]}}]}}"));
+    let mut rom = boots_game(&disk);
+    rom.game.insert("Made/A.bin".to_owned(), b"a".to_vec());
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let start = |run: &mut Declares| {
+        let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+        let mut l = Loader::new(config(&disk, &[]));
+        l.scan();
+        l.content_stage(&mut stage, run, rom.stage());
+    };
+    grant("\"content.patch\", \"content.add\"");
+    start(&mut run);
+    start(&mut run);
+    assert_eq!(run.ran.len(), 1, "the kept plan is used while the grants are the same");
+    grant("\"content.patch\"");
+    start(&mut run);
+    assert_eq!(run.ran.len(), 2, "content.add taken back: the module runs again, its alias refused");
 }
 
 #[test]
@@ -1768,7 +3058,7 @@ fn the_plan_is_kept_and_a_start_with_the_same_files_runs_no_module() {
     let start = |run: &mut Declares| {
         let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
         let mut l = Loader::new(config(&disk, &[]));
-        assert_eq!(l.content_stage(&mut stage, run, &rom), 1);
+        assert_eq!(l.content_stage(&mut stage, run, rom.stage()), 1);
         let out = l.rows()[l.row("mooki/boots").unwrap()].content_out.clone().unwrap();
         (stage.content_resolve(&ModId::new("mooki/boots"), ":boots"), out)
     };
@@ -1798,7 +3088,7 @@ fn a_content_module_that_fails_or_lacks_its_grant_adds_nothing() {
     let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
     let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
     let mut l = Loader::new(config(&disk, &[]));
-    assert_eq!(l.content_stage(&mut stage, &mut run, &rom), 0);
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 0);
     assert_eq!(run.ran, ["a/fails"], "a module whose permissions are not granted is not run");
     assert!(!stage.content_staged(), "nothing of a failed module is kept");
     assert!(l.rows().iter().all(|r| r.content_out.is_none()));
@@ -1827,6 +3117,407 @@ fn a_mods_patches_folder_rebalances_a_served_file() {
     assert_eq!(served(&layers, &disk, ACTOR_INFO), None);
 }
 
+// ---- the content module's ordered reads (super::view)
+
+/// A typed patch of the actor table: `row`'s Size set to `size`.
+fn size_patch(row: &str, size: i64) -> String {
+    format!(
+        "{{\"target\": \"{ACTOR_INFO}\", \"rows\": [{{\"op\": \"set\", \"key\": \"{row}\", \"path\": \"Size\", \"value\": {size}}}]}}"
+    )
+}
+
+/// A row's Size in a served actor table.
+fn size_in(table: &[u8], row: &str) -> Option<i64> {
+    let doc = content::byml::Document::read(table).unwrap();
+    let root = doc.root.as_ref()?;
+    let r = (0..)
+        .map_while(|i| root.child(i))
+        .find(|r| r.get("__RowId").and_then(content::byml::Node::text) == Some(row))?;
+    match r.get("Size")? {
+        content::byml::Node::Int(n) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+/// Three mods in the list: `local/above` (a patch of the Octorok's Size, 5), `me/reader` (a content module that reads
+/// the Octorok's row at the call, sets the Boots' Size to it, and sets the Octorok's to 7 itself) and `local/below`
+/// (the Octorok's Size, 9).
+fn ordered_mods(disk: &MemDisk) {
+    files_mod(disk, "above");
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 5));
+    content_mod(
+        disk,
+        "me/reader",
+        &format!(
+            "copy {{\"from\": \"Enemy_Octorok\", \"to\": \"Item_Boots_Iron\"}}\npatch {}",
+            size_patch("Enemy_Octorok", 7)
+        ),
+        "\"content.read\", \"content.patch\"",
+    );
+    files_mod(disk, "below");
+    disk.put("/p/mods/below/patches/size.json", size_patch("Enemy_Octorok", 9));
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/above\",\"on\":true},{\"id\":\"me/reader\",\"granted\":[\"content.read\",\
+         \"content.patch\"]},{\"id\":\"local/below\",\"on\":true}]}",
+    );
+}
+
+/// One start: the stage run, the layers published; the served actor table.
+fn ordered_start(disk: &Arc<MemDisk>, rom: &DiskRom, run: &mut Declares) -> Vec<u8> {
+    let mut stage = Services::for_tests(Arc::clone(disk) as Arc<dyn Disk>);
+    let mut l = Loader::new(config(disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, run, rom.stage()), 1);
+    let layers = content::layers::Layers::new();
+    l.publish_layers(&layers, Some(rom), None);
+    served(&layers, disk, ACTOR_INFO).expect("the table is served patched")
+}
+
+/// The reads of `run` so far (`copy`'s `read <size>`).
+fn reads_of(run: &Declares) -> Vec<&str> {
+    run.ran.iter().filter_map(|r| r.strip_prefix("read ")).collect()
+}
+
+/// A content module's sync read sees the game with the changes of the mods above it in the list, never its own nor
+/// a later mod's; what it declares from the read is then merged as any patch is (the mod below still wins).
+#[test]
+fn a_content_modules_sync_read_sees_the_mods_above_it_only() {
+    let disk = Arc::new(MemDisk::new());
+    ordered_mods(&disk);
+    let rom = boots_game(&disk);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let table = ordered_start(&disk, &rom, &mut run);
+    assert_eq!(reads_of(&run), ["5"], "the mod above's 5: not its own 7, not the 9 of the mod below");
+    assert_eq!(size_in(&table, "Item_Boots_Iron"), Some(5), "its patch made of the read");
+    assert_eq!(size_in(&table, "Enemy_Octorok"), Some(9), "the merge: the mod below wins");
+    // (its module run again, its own outputs now in its layer: still not read)
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 6));
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(reads_of(&run), ["5", "6"], "its own earlier 7 is not in what it reads");
+}
+
+/// A patch above that starts with a UTF-8 byte order mark is one the merge applies, so a reader below sees it too
+/// (indexed by its target as the patch itself is read), and a change of it runs the reader again.
+#[test]
+fn a_patch_above_with_a_byte_order_mark_is_in_what_a_reader_sees() {
+    let disk = Arc::new(MemDisk::new());
+    ordered_mods(&disk);
+    let bom = |n: i64| format!("\u{feff}{}", size_patch("Enemy_Octorok", n));
+    disk.put("/p/mods/above/patches/size.json", bom(5));
+    let rom = boots_game(&disk);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let table = ordered_start(&disk, &rom, &mut run);
+    assert_eq!(reads_of(&run), ["5"], "the mod above's patch, after its byte order mark");
+    assert_eq!(size_in(&table, "Item_Boots_Iron"), Some(5));
+    disk.put("/p/mods/above/patches/size.json", bom(6));
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(reads_of(&run), ["5", "6"], "a change of it runs the reader again");
+}
+
+/// The plan of a module that read keeps what it read: a start where nothing it read changed runs no module, nor one
+/// where a mod above or below changed a file it did not read; a mod above that changed a file it read runs it again,
+/// and so does a change of the game's file. A mod below never does.
+#[test]
+fn a_plan_that_read_is_kept_until_a_file_it_read_reads_otherwise() {
+    let disk = Arc::new(MemDisk::new());
+    ordered_mods(&disk);
+    let mut rom = boots_game(&disk);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let runs = |run: &Declares| run.ran.iter().filter(|r| *r == "me/reader").count();
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 1);
+    let plan = disk
+        .list(Path::new("/g/modcache/content/plans"))
+        .unwrap()
+        .into_iter()
+        .find_map(|e| e.name)
+        .and_then(|n| disk.text(Path::new("/g/modcache/content/plans").join(n)))
+        .expect("the plan");
+    assert!(plan.contains("\"reads\"") && plan.contains(ACTOR_INFO), "the plan names what it read: {plan}");
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 1, "nothing changed: the plan is taken");
+    // (a patch above of another file, a patch below of this one: nothing it read reads otherwise)
+    disk.put("/p/mods/above/patches/other.json", "{\"target\": \"Other/File.byml\", \"ops\": []}");
+    disk.put("/p/mods/below/patches/size.json", size_patch("Enemy_Octorok", 10));
+    let made = ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 1, "an unrelated file above, and the mod below: the plan is taken");
+    assert_eq!(size_in(&made, "Item_Boots_Iron"), Some(5));
+    // (the mod above changes the file it read: run again, its patch made of the new value)
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 3));
+    let made = ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 2);
+    assert_eq!(size_in(&made, "Item_Boots_Iron"), Some(3));
+    // (a whole copy above of the file, then the game's own file of another size: each runs it again)
+    disk.put(format!("/p/mods/above/romfs/{ACTOR_INFO}"), table(&["Enemy_Octorok", "Item_Boots_Iron", "Extra"]));
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 3);
+    disk.remove_file(Path::new(&format!("/p/mods/above/romfs/{ACTOR_INFO}")));
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 4, "the copy gone");
+    rom.game.insert(ACTOR_INFO.to_owned(), table(&["Enemy_Octorok", "Item_Boots_Iron", "Enemy_Keese"]));
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 5, "the game's file changed");
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 5);
+}
+
+/// The view of a file with every layer over it is the file the merge serves for the same layers: a whole copy lower
+/// in the list over the patches above it, then its own and later patches in their order.
+#[test]
+fn the_view_of_every_layer_is_the_merged_file() {
+    use crate::services::served::Served as _;
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "c");
+    disk.put("/p/mods/c/patches/size.json", size_patch("Enemy_Octorok", 2));
+    files_mod(&disk, "a");
+    disk.put(format!("/p/mods/a/romfs/{ACTOR_INFO}"), table(&["Enemy_Octorok", "Enemy_Keese", "Item_Boots_Iron"]));
+    disk.put("/p/mods/a/patches/size.json", size_patch("Enemy_Octorok", 4));
+    files_mod(&disk, "b");
+    disk.put("/p/mods/b/patches/a.json", size_patch("Enemy_Keese", 6));
+    disk.put("/p/mods/b/patches/b.json", size_patch("Enemy_Octorok", 8));
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/c\",\"on\":true},{\"id\":\"local/a\",\"on\":true},{\"id\":\"local/b\",\"on\":true}]}",
+    );
+    let rom = boots_game(&disk);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    let layers = content::layers::Layers::new();
+    l.publish_layers(&layers, Some(&rom), None);
+    let merged = served(&layers, &disk, ACTOR_INFO).expect("the merged table");
+    let sources = l.layer_sources();
+    let view = super::view::StageView::new(rom.stage(), Arc::clone(&disk) as Arc<dyn Disk>, &sources);
+    let seen = view.file(ACTOR_INFO).expect("the view's table");
+    assert_eq!(*seen, merged, "the view is the merged file");
+    assert_eq!((size_in(&seen, "Enemy_Octorok"), size_in(&seen, "Enemy_Keese")), (Some(8), Some(6)));
+    // (the view over the first two layers: a's copy and patch, c's patch taken by a's copy)
+    let view = super::view::StageView::new(rom.stage(), Arc::clone(&disk) as Arc<dyn Disk>, &sources[..2]);
+    let seen = view.file(ACTOR_INFO).unwrap();
+    assert_eq!((size_in(&seen, "Enemy_Octorok"), size_in(&seen, "Enemy_Keese")), (Some(4), Some(1)));
+}
+
+/// The plan's key holds the `content.read` grant: an optional one granted after a start runs the module again (the plan
+/// it made without reads is not kept), and taking it back never takes the plan made with it.
+#[test]
+fn a_kept_plan_is_not_used_once_content_read_is_granted_or_taken_back() {
+    let disk = Arc::new(MemDisk::new());
+    disk.put(
+        "/p/mods/me/reader/mod.toml",
+        "id = \"me/reader\"\nname = \"r\"\nversion = \"1.0.0\"\napi = \"0.3\"\nruntime = \"js\"\nmultiplayer = \
+         \"all\"\ncontent = \"content.js\"\npermissions = [\"content.patch\"]\noptionalPermissions = [\"content.read\"]\n",
+    );
+    disk.put("/p/mods/me/reader/content.js", format!("patch {}", size_patch("Enemy_Octorok", 3)));
+    let grant =
+        |g: &str| disk.put("/p/profile.json", format!("{{\"mods\":[{{\"id\":\"me/reader\",\"granted\":[{g}]}}]}}"));
+    let rom = boots_game(&disk);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let start = |run: &mut Declares| {
+        let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+        let mut l = Loader::new(config(&disk, &[]));
+        l.scan();
+        assert_eq!(l.content_stage(&mut stage, run, rom.stage()), 1);
+    };
+    grant("\"content.patch\"");
+    start(&mut run);
+    start(&mut run);
+    assert_eq!(run.ran.len(), 1, "the kept plan is used while the grants are the same");
+    grant("\"content.patch\", \"content.read\"");
+    start(&mut run);
+    assert_eq!(run.ran.len(), 2, "content.read granted: the module runs again, with its reads");
+    start(&mut run);
+    assert_eq!(run.ran.len(), 2);
+    // (taken back: the key is the first plan's again, made without reads, never the one made with them)
+    grant("\"content.patch\"");
+    start(&mut run);
+    assert_eq!(run.ran.len(), 2, "content.read taken back: the plan made without it is taken");
+    disk.put("/p/mods/me/reader/content.js", format!("patch {}", size_patch("Enemy_Octorok", 4)));
+    start(&mut run);
+    grant("\"content.patch\", \"content.read\"");
+    start(&mut run);
+    assert_eq!(run.ran.len(), 4, "a plan made without content.read is not taken once it is granted");
+}
+
+/// A map looked for in every `Banc/` folder notes each folder's listing once, not each file it looked for: a module
+/// that reads many maps keeps a read set far under `content::plan::READS`. A map file put in a folder later still
+/// reads otherwise.
+#[test]
+fn a_read_through_many_maps_notes_each_folder_once() {
+    let disk = Arc::new(MemDisk::new());
+    let mut rom = DiskRom { disk: Arc::clone(&disk), ..Default::default() };
+    for f in 0..120 {
+        rom.game.insert(format!("Banc/F{f}/F{f}.bin"), b"x".to_vec());
+    }
+    let view = |rom: &DiskRom| super::view::StageView::new(rom.stage(), Arc::clone(&disk) as Arc<dyn Disk>, &[]);
+    let first = view(&rom);
+    // (100 maps with no placement file: each looked for in all 120 folders, twice, 24000 files)
+    for m in 0..100 {
+        let read = crate::services::served::placements(&first, &format!("M{m}"), None, None, false);
+        assert!(read.unwrap().is_none());
+    }
+    let reads = first.take_reads();
+    assert_eq!(reads.len(), 121, "each folder's listing and Banc/'s");
+    assert_eq!(view(&rom).changed(&reads), None, "nothing changed");
+    rom.game.insert("Banc/F7/M3_Static.bcett.byml.zs".to_owned(), b"x".to_vec());
+    assert_eq!(view(&rom).changed(&reads), Some("Banc/F7/"), "a map file put in later: its folder reads otherwise");
+}
+
+/// The view's tables are the game's and those the layers above add: a newer version of a table a mod above ships is
+/// the one read, as the game's reader reads it, and the listing is noted.
+#[test]
+fn the_view_reads_a_newer_table_a_mod_above_ships() {
+    use crate::services::host::{ReadJob, StageReader as _};
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "a");
+    disk.put("/p/mods/a/romfs/RSDB/ActorInfo.Product.110.rstbl.byml.zs", table(&["Enemy_Octorok", "Enemy_Keese"]));
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"local/a\",\"on\":true}]}");
+    let rom = boots_game(&disk);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    let sources = l.layer_sources();
+    let keese = ReadJob::Row { table: "ActorInfo".to_owned(), key: "Enemy_Keese".to_owned() };
+    let game = super::view::StageView::new(rom.stage(), Arc::clone(&disk) as Arc<dyn Disk>, &[]);
+    assert_eq!(game.read(&keese).unwrap(), None, "the game's own version has no such row");
+    let above = super::view::StageView::new(rom.stage(), Arc::clone(&disk) as Arc<dyn Disk>, &sources);
+    assert!(above.read(&keese).unwrap().is_some(), "the mod above's version 110 is read");
+    let reads = above.take_reads();
+    assert!(reads.iter().any(|r| r.target == "RSDB/"), "the tables' listing is noted");
+    assert!(reads.iter().any(|r| r.target.ends_with("Product.110.rstbl.byml.zs")));
+}
+
+/// A table only a mod above adds is read by name, as the game's reader reads it (`longshot-game::reader`'s
+/// `a_table_a_mods_layer_adds_is_read`, the same table): both find the tables by `served::table_files`.
+#[test]
+fn a_table_a_mod_above_adds_is_read_by_both_readers() {
+    use crate::services::host::{ReadJob, StageReader as _};
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "a");
+    disk.put("/p/mods/a/romfs/RSDB/ModTable.Product.100.rstbl.byml.zs", table(&["Mod_Row"]));
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"local/a\",\"on\":true}]}");
+    let rom = boots_game(&disk);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    let sources = l.layer_sources();
+    let job = ReadJob::Row { table: "ModTable".to_owned(), key: "Mod_Row".to_owned() };
+    let game = super::view::StageView::new(rom.stage(), Arc::clone(&disk) as Arc<dyn Disk>, &[]);
+    assert_eq!(game.read(&job).unwrap_err().0, crate::error::ErrorClass::UnknownName, "the game has no such table");
+    let above = super::view::StageView::new(rom.stage(), Arc::clone(&disk) as Arc<dyn Disk>, &sources);
+    assert!(above.read(&job).unwrap().is_some(), "the mod above's new table is read");
+}
+
+/// A kept plan is not taken on another game build, though every file it read keeps its size: a game update reads
+/// otherwise with no game file read.
+#[test]
+fn a_game_update_that_keeps_the_files_sizes_runs_the_reader_again() {
+    let disk = Arc::new(MemDisk::new());
+    ordered_mods(&disk);
+    let mut rom = boots_game(&disk);
+    rom.build = "0123abcd".to_owned();
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let runs = |run: &Declares| run.ran.iter().filter(|r| *r == "me/reader").count();
+    ordered_start(&disk, &rom, &mut run);
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 1, "the same game: the plan is taken");
+    rom.build = "4567cdef".to_owned();
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 2, "another build of the game: its module runs again");
+    ordered_start(&disk, &rom, &mut run);
+    assert_eq!(runs(&run), 2);
+}
+
+/// A map is found where the merge serves it: an asset patch of it in an earlier `Banc/` folder whose game file is not
+/// there serves nothing (the merge passes over it), so the map's file in a later folder is the one read. The patch is
+/// in what was read: changed, it reads otherwise.
+#[test]
+fn an_asset_patch_that_serves_nothing_does_not_hide_a_map() {
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "a");
+    let patch = "/p/mods/a/romfs/Banc/F1/M_Dynamic.bcett.byml.zs.lspatch";
+    disk.put(patch, "not a patch of this game");
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"local/a\",\"on\":true}]}");
+    let mut rom = DiskRom { disk: Arc::clone(&disk), ..Default::default() };
+    rom.game.insert("Banc/F1/Other.bin".to_owned(), b"x".to_vec());
+    rom.game.insert("Banc/F2/M_Dynamic.bcett.byml.zs".to_owned(), b"x".to_vec());
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    let sources = l.layer_sources();
+    let view = |rom: &DiskRom| super::view::StageView::new(rom.stage(), Arc::clone(&disk) as Arc<dyn Disk>, &sources);
+    let first = view(&rom);
+    let files = crate::services::served::map_files(&first, "M").unwrap();
+    assert_eq!(files, [("dynamic", "Banc/F2/M_Dynamic.bcett.byml.zs".to_owned())], "the later folder's, as merged");
+    let reads = first.take_reads();
+    assert!(reads.iter().any(|r| r.target == "Banc/F1/M_Dynamic.bcett.byml.zs"), "the patch's path is read");
+    assert_eq!(view(&rom).changed(&reads), None);
+    disk.put(patch, "another patch, of another size");
+    assert_eq!(view(&rom).changed(&reads), Some("Banc/F1/M_Dynamic.bcett.byml.zs"), "the patch changed");
+}
+
+/// The modules of one staging pass share the patch folders read: two readers below a mod read its patch once.
+#[test]
+fn a_staging_pass_reads_each_patch_file_once() {
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "above");
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 5));
+    let perms = "\"content.read\", \"content.patch\"";
+    content_mod(&disk, "me/b", "copy {\"from\": \"Enemy_Octorok\", \"to\": \"Item_Boots_Iron\"}", perms);
+    content_mod(&disk, "me/c", "copy {\"from\": \"Enemy_Octorok\", \"to\": \"Item_Boots_Iron\"}", perms);
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/above\",\"on\":true},{\"id\":\"me/b\",\"granted\":[\"content.read\",\
+         \"content.patch\"]},{\"id\":\"me/c\",\"granted\":[\"content.read\",\"content.patch\"]}]}",
+    );
+    let rom = boots_game(&disk);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 2);
+    assert_eq!(reads_of(&run), ["5", "5"]);
+    let above = Path::new("/p/mods/above/patches/size.json");
+    let n = rom.host_reads.lock().unwrap().iter().filter(|p| p.as_path() == above).count();
+    assert_eq!(n, 1, "read once for both modules");
+}
+
+/// A pass indexes each patch folder by its patches' targets, read alone: a module's read parses only the patches of
+/// the file it reads, and a kept plan's check (which hashes their texts) parses none.
+#[test]
+fn a_staging_pass_parses_only_the_patches_a_read_needs() {
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "above");
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 5));
+    for n in 0..3 {
+        disk.put(
+            format!("/p/mods/above/patches/other{n}.json"),
+            format!(
+                "{{\"target\": \"UI/other{n}.bgyml\", \"ops\": [{{\"op\": \"set\", \"path\": \"A\", \"value\": 1}}]}}"
+            ),
+        );
+    }
+    let perms = "\"content.read\", \"content.patch\"";
+    content_mod(&disk, "me/b", "copy {\"from\": \"Enemy_Octorok\", \"to\": \"Item_Boots_Iron\"}", perms);
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/above\",\"on\":true},{\"id\":\"me/b\",\"granted\":[\"content.read\",\
+         \"content.patch\"]}]}",
+    );
+    let rom = boots_game(&disk);
+    let parsed = || super::view::PARSED.with(std::cell::Cell::get);
+    let stage = |run: &mut Declares| {
+        let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+        let mut l = Loader::new(config(&disk, &[]));
+        l.scan();
+        let before = parsed();
+        assert_eq!(l.content_stage(&mut services, run, rom.stage()), 1);
+        parsed() - before
+    };
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    assert_eq!(stage(&mut run), 1, "the actor table's patch alone");
+    assert_eq!(reads_of(&run), ["5"]);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    assert_eq!(stage(&mut run), 0, "the kept plan's check parses no patch");
+    assert!(run.ran.is_empty(), "its plan was kept");
+}
+
 // ---- hot reload's rebuild of the layers
 
 /// The game's parts a rebuild needs, over the test's disk and layers.
@@ -1842,13 +3533,16 @@ impl super::LayersHost for TestLayers {
     fn rom(&self) -> &dyn content::merge::Rom {
         &self.rom
     }
+    fn stage_rom(&self) -> Arc<dyn content::merge::Rom> {
+        self.rom.stage()
+    }
     fn sizes(&self) -> Option<&dyn content::restbl::SizeHost> {
         None
     }
     fn stage(&self, loader: &mut Loader, id: &str) -> bool {
         let mut stage = Services::for_tests(Arc::clone(&self.rom.disk) as Arc<dyn Disk>);
         let mut run = Declares { disk: Arc::clone(&self.rom.disk), ran: Vec::new() };
-        loader.content_stage_one(&mut stage, &mut run, &self.rom, id)
+        loader.content_stage_one(&mut stage, &mut run, self.rom.stage(), id)
     }
 }
 
@@ -1861,7 +3555,7 @@ fn a_changed_folder_rebuilds_the_layers_while_the_game_runs() {
     disk.put("/p/mods/b/romfs/UI/other.bin", "b");
     let mut l = Loader::new(config(&disk, &[]));
     l.scan();
-    let rom = DiskRom { disk: Arc::clone(&disk), game: std::collections::BTreeMap::new() };
+    let rom = DiskRom { disk: Arc::clone(&disk), ..Default::default() };
     l.publish_layers(&LAYERS, Some(&rom), None);
     l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom }));
     assert_eq!(served(&LAYERS, &disk, "UI/x.bin").as_deref(), Some(&b"one"[..]));
@@ -1925,7 +3619,7 @@ fn running_layers(
     let mut services = Services::for_tests(Arc::clone(disk) as Arc<dyn Disk>);
     let mut l = Loader::new(config(disk, &[]));
     l.scan();
-    let rom = DiskRom { disk: Arc::clone(disk), game: std::collections::BTreeMap::new() };
+    let rom = DiskRom { disk: Arc::clone(disk), ..Default::default() };
     l.publish_layers(layers, Some(&rom), None);
     l.set_layers_host(Box::new(TestLayers { layers, rom }));
     l.start(&main, &mut services);
@@ -2117,7 +3811,7 @@ fn a_merged_file_of_a_removed_mod_leaves_the_held_layers() {
     l.scan();
     let base = content::sarc::build(&[("one.bin", b"game"), ("two.bin", b"game")]).unwrap();
     let game = std::collections::BTreeMap::from([("Pack/Made.pack.zs".to_owned(), base)]);
-    let rom = DiskRom { disk: Arc::clone(&disk), game };
+    let rom = DiskRom { disk: Arc::clone(&disk), game, ..Default::default() };
     l.publish_layers(&LAYERS, Some(&rom), None);
     l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom }));
     let (main, mut s) = (MainThread::for_tests(), Scripts::default());
@@ -2243,7 +3937,7 @@ fn a_size_table_that_cannot_be_checked_holds_every_changed_file() {
     disk.put("/p/mods/a/romfs/UI/x.bin", "one");
     let mut l = Loader::new(config(&disk, &[]));
     l.scan();
-    let rom = DiskRom { disk: Arc::clone(&disk), game: std::collections::BTreeMap::new() };
+    let rom = DiskRom { disk: Arc::clone(&disk), ..Default::default() };
     l.publish_layers(&LAYERS, Some(&rom), None);
     l.start_sizes = Some(None);
     l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom }));
@@ -2271,7 +3965,7 @@ fn the_mods_tab_counts_the_archive_served_not_one_held_back() {
     )]);
     let mut l = Loader::new(config(&disk, &[]));
     l.scan();
-    let rom = DiskRom { disk: Arc::clone(&disk), game };
+    let rom = DiskRom { disk: Arc::clone(&disk), game, ..Default::default() };
     l.publish_layers(&LAYERS, Some(&rom), None);
     l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom }));
     let main = MainThread::for_tests();
@@ -2319,7 +4013,7 @@ fn a_content_mods_changed_module_runs_again_and_its_outputs_are_served() {
     let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
     let mut l = Loader::new(config(&disk, &[]));
     l.scan();
-    assert_eq!(l.content_stage(&mut stage, &mut run, &rom), 1);
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 1);
     l.publish_layers(&LAYERS, Some(&rom), None);
     l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom: boots_game(&disk) }));
     let main = MainThread::for_tests();
@@ -2335,6 +4029,333 @@ fn a_content_mods_changed_module_runs_again_and_its_outputs_are_served() {
     let more = services.content_resolve(&ModId::new("x/y"), "mooki/boots:more").expect("its new declaration resolves");
     assert_eq!(services.content_resolve(&ModId::new("x/y"), "mooki/boots:boots"), Some(first));
     assert!(served(&LAYERS, &disk, &format!("Pack/Actor/{more}.pack.zs")).is_some(), "its pack served anew");
+}
+
+/// Hot reload of a mod above a content module that read a file the change touches runs that module again: what it
+/// declares from the new read is served.
+#[test]
+fn hot_reload_runs_a_reader_below_a_changed_mod_again() {
+    static LAYERS: content::layers::Layers = content::layers::Layers::new();
+    let disk = Arc::new(MemDisk::new());
+    ordered_mods(&disk);
+    let rom = boots_game(&disk);
+    let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 1);
+    l.publish_layers(&LAYERS, Some(&rom), None);
+    l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom: boots_game(&disk) }));
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.start(&main, &mut services);
+    let table = served(&LAYERS, &disk, ACTOR_INFO).unwrap();
+    assert_eq!(size_in(&table, "Item_Boots_Iron"), Some(5));
+    // (the mod above, a folder of files with no module, changes the size the reader read)
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 2));
+    assert!(l.hot_layers(&mut services, &[PathBuf::from("/p/mods/above")]).is_some());
+    let table = served(&LAYERS, &disk, ACTOR_INFO).unwrap();
+    assert_eq!(size_in(&table, "Item_Boots_Iron"), Some(2), "the reader ran again and its new patch is served");
+    assert_eq!(size_in(&table, "Enemy_Octorok"), Some(9), "the mod below still wins");
+}
+
+/// The content stage's declarations, each module's plan, in their order.
+fn plans(l: &Loader) -> Vec<(String, String)> {
+    l.content_kept.iter().map(|(m, c)| (m.as_str().to_owned(), c.plan())).collect()
+}
+
+/// Hot reload whose rebuild holds a path back (here: the size table cannot be checked, every changed file is held) with
+/// content modules staged anew: none of what they staged is published. Every module's outputs and declarations are as
+/// before the reload, a reader whose module fails on the new whole copy above it included, the old files stay served,
+/// and the restart is offered.
+#[test]
+fn hot_reload_that_holds_a_path_publishes_none_of_its_content_stage() {
+    static LAYERS: content::layers::Layers = content::layers::Layers::new();
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "above");
+    disk.put(format!("/p/mods/above/romfs/{ACTOR_INFO}"), table(&["Enemy_Octorok", "Item_Boots_Iron"]));
+    content_mod(&disk, "me/reader", "named {\"from\": \"Enemy_Octorok\"}", "\"content.read\", \"content.add\"");
+    content_mod(&disk, "mooki/boots", "item {\"id\": \"boots\", \"from\": \"Item_Boots_Iron\"}", "\"content.add\"");
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/above\",\"on\":true},{\"id\":\"me/reader\",\"granted\":[\"content.read\",\
+         \"content.add\"]},{\"id\":\"mooki/boots\",\"granted\":[\"content.add\"]}]}",
+    );
+    let rom = boots_game(&disk);
+    let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 2);
+    l.publish_layers(&LAYERS, Some(&rom), None);
+    l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom: boots_game(&disk) }));
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.start(&main, &mut services);
+    let other = ModId::new("x/y");
+    let size1 = services.content_resolve(&other, "me/reader:size1").expect("the reader's item");
+    let boots = services.content_resolve(&other, "mooki/boots:boots").expect("the boots");
+    let outs = [row(&l, "me/reader").content_out.clone(), row(&l, "mooki/boots").content_out.clone()];
+    let kept = plans(&l);
+    let table = served(&LAYERS, &disk, ACTOR_INFO);
+    assert_eq!(l.changed(), 0);
+    // (the whole copy above replaced by one the reader's module fails on, and a second item for the boots, while every
+    // changed file is held)
+    l.start_sizes = Some(None);
+    disk.put(format!("/p/mods/above/romfs/{ACTOR_INFO}"), "not a table");
+    disk.put(
+        "/p/mods/mooki/boots/content.js",
+        "item {\"id\": \"boots\", \"from\": \"Item_Boots_Iron\"}\nitem {\"id\": \"more\", \"from\": \"Item_Boots_Iron\"}",
+    );
+    let roots = [PathBuf::from("/p/mods/above"), PathBuf::from("/p/mods/mooki/boots")];
+    assert_eq!(l.hot_layers(&mut services, &roots), None, "held: the reload waits");
+    assert_eq!(served(&LAYERS, &disk, ACTOR_INFO), table, "the old copy is served");
+    assert_eq!(services.content_resolve(&other, "me/reader:size1"), Some(size1), "the failed reader's declarations");
+    assert_eq!(services.content_resolve(&other, "mooki/boots:boots"), Some(boots.clone()));
+    assert_eq!(services.content_resolve(&other, "mooki/boots:more"), None, "nothing staged now is declared");
+    assert_eq!(
+        [row(&l, "me/reader").content_out.clone(), row(&l, "mooki/boots").content_out.clone()],
+        outs,
+        "the outputs from before"
+    );
+    assert_eq!(plans(&l), kept, "the stage's declarations from before");
+    assert!(served(&LAYERS, &disk, &format!("Pack/Actor/{boots}.pack.zs")).is_some(), "the boots' pack still served");
+    assert_ne!(l.changed(), 0, "the restart is offered");
+}
+
+/// Hot reload that holds a path while a content module is staged anew publishes no file either: a change above a reader
+/// that fits (its patch on the actor table) waits with the unrelated file that does not, so the reader's declarations
+/// stay those of the table served (review F20). Once nothing is held, both are published together.
+#[test]
+fn hot_reload_that_holds_one_path_publishes_no_file_a_reader_read() {
+    static LAYERS: content::layers::Layers = content::layers::Layers::new();
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "above");
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 5));
+    content_mod(&disk, "me/reader", "named {\"from\": \"Enemy_Octorok\"}", "\"content.read\", \"content.add\"");
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/above\",\"on\":true},{\"id\":\"me/reader\",\"granted\":[\"content.read\",\
+         \"content.add\"]}]}",
+    );
+    let rom = boots_game(&disk);
+    let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 1);
+    l.publish_layers(&LAYERS, Some(&rom), None);
+    l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom: boots_game(&disk) }));
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.start(&main, &mut services);
+    let other = ModId::new("x/y");
+    let size = |services: &Services| {
+        (services.content_resolve(&other, "me/reader:size5"), services.content_resolve(&other, "me/reader:size7"))
+    };
+    let five = size(&services).0.expect("the reader's item of the table served");
+    let table = || served(&LAYERS, &disk, ACTOR_INFO).expect("the actor table");
+    assert_eq!(size_in(&table(), "Enemy_Octorok"), Some(5));
+    assert_eq!(l.changed(), 0);
+    // (the patch above changed, which fits, and a file of its own added, which is held)
+    l.hold_only = Some(vec!["UI/big.bin".to_owned()]);
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 7));
+    disk.put("/p/mods/above/romfs/UI/big.bin", "big");
+    let above = [PathBuf::from("/p/mods/above")];
+    assert_eq!(l.hot_layers(&mut services, &above), None, "nothing rebuilt: the reload waits");
+    assert_eq!(size_in(&table(), "Enemy_Octorok"), Some(5), "the table the reader's declarations were made of");
+    assert!(served(&LAYERS, &disk, "UI/big.bin").is_none(), "the held file is not served");
+    assert_eq!(size(&services), (Some(five), None), "the reader's declarations from before");
+    assert_ne!(l.changed(), 0, "the restart is offered");
+    // (nothing held: the next reload publishes both, the reader staged again)
+    l.hold_only = None;
+    disk.put("/p/mods/above/romfs/UI/new.bin", "new");
+    assert!(l.hot_layers(&mut services, &above).is_some_and(|n| n > 0));
+    assert_eq!(size_in(&table(), "Enemy_Octorok"), Some(7));
+    assert_eq!(served(&LAYERS, &disk, "UI/big.bin").as_deref(), Some(&b"big"[..]));
+    let (gone, seven) = size(&services);
+    assert!(gone.is_none() && seven.is_some(), "the reader's declarations of the table served now");
+    assert_eq!(l.changed(), 0, "nothing waits");
+}
+
+/// Hot reload whose rebuild holds nothing publishes its content stage live, and stages again the modules a reload that
+/// held a path left waiting: their content is published once nothing is held, and the restart is no longer offered.
+#[test]
+fn hot_reload_that_holds_nothing_publishes_its_content_stage_live() {
+    static LAYERS: content::layers::Layers = content::layers::Layers::new();
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "above");
+    content_mod(&disk, "mooki/boots", "item {\"id\": \"boots\", \"from\": \"Item_Boots_Iron\"}", "\"content.add\"");
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/above\",\"on\":true},{\"id\":\"mooki/boots\",\"granted\":[\"content.add\"]}]}",
+    );
+    let rom = boots_game(&disk);
+    let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 1);
+    l.publish_layers(&LAYERS, Some(&rom), None);
+    l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom: boots_game(&disk) }));
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.start(&main, &mut services);
+    let other = ModId::new("x/y");
+    let boots = [PathBuf::from("/p/mods/mooki/boots")];
+    let item = |n: &str| format!("item {{\"id\": \"{n}\", \"from\": \"Item_Boots_Iron\"}}");
+    // (a second item, nothing held: declared and served at once)
+    disk.put("/p/mods/mooki/boots/content.js", format!("{}\n{}", item("boots"), item("more")));
+    assert!(l.hot_layers(&mut services, &boots).is_some_and(|n| n > 0));
+    let more = services.content_resolve(&other, "mooki/boots:more").expect("declared at once");
+    assert!(served(&LAYERS, &disk, &format!("Pack/Actor/{more}.pack.zs")).is_some(), "its pack served at once");
+    assert_eq!(l.changed(), 0, "no restart offered");
+    // (a third while every changed file is held: it waits, offered)
+    l.start_sizes = Some(None);
+    disk.put("/p/mods/mooki/boots/content.js", format!("{}\n{}\n{}", item("boots"), item("more"), item("third")));
+    assert_eq!(l.hot_layers(&mut services, &boots), None, "held: the reload waits");
+    assert_eq!(services.content_resolve(&other, "mooki/boots:third"), None);
+    assert_ne!(l.changed(), 0, "the restart is offered");
+    // (the table no longer checked: a change of the mod above, nothing held, stages the waiting module again)
+    l.start_sizes = None;
+    disk.put("/p/mods/above/romfs/UI/new.bin", "new");
+    assert!(l.hot_layers(&mut services, &[PathBuf::from("/p/mods/above")]).is_some_and(|n| n > 0));
+    let third = services.content_resolve(&other, "mooki/boots:third").expect("staged again and declared");
+    assert!(served(&LAYERS, &disk, &format!("Pack/Actor/{third}.pack.zs")).is_some());
+    assert_eq!(l.changed(), 0, "nothing waits");
+}
+
+/// A mod switched while the game runs that changes a file a content module below it read waits for the next start: one
+/// turned on is not served, one turned off stays served; a mod that changes nothing it read is switched at once.
+#[test]
+fn a_switch_that_changes_what_a_reader_read_waits_for_the_next_start() {
+    static LAYERS: content::layers::Layers = content::layers::Layers::new();
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "above");
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 5));
+    files_mod(&disk, "late");
+    disk.put("/p/mods/late/patches/size.json", size_patch("Enemy_Octorok", 3));
+    files_mod(&disk, "plain");
+    disk.put("/p/mods/plain/romfs/UI/plain.bin", "plain");
+    content_mod(
+        &disk,
+        "me/reader",
+        "copy {\"from\": \"Enemy_Octorok\", \"to\": \"Item_Boots_Iron\"}",
+        "\"content.read\", \"content.patch\"",
+    );
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/above\",\"on\":true},{\"id\":\"local/late\",\"on\":false},{\"id\":\"local/plain\",\
+         \"on\":false},{\"id\":\"me/reader\",\"granted\":[\"content.read\",\"content.patch\"]}]}",
+    );
+    let rom = boots_game(&disk);
+    let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 1);
+    l.publish_layers(&LAYERS, Some(&rom), None);
+    l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom: boots_game(&disk) }));
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.start(&main, &mut services);
+    let mut s = Scripts::default();
+    for _ in 0..2 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    let table = served(&LAYERS, &disk, ACTOR_INFO).unwrap();
+    assert_eq!(size_in(&table, "Item_Boots_Iron"), Some(5));
+    switch(&mut l, &main, &mut services, &mut s, "local/plain", true);
+    assert_eq!(served(&LAYERS, &disk, "UI/plain.bin").as_deref(), Some(&b"plain"[..]), "{}", note(&l, "local/plain"));
+    switch(&mut l, &main, &mut services, &mut s, "local/late", true);
+    assert!(note(&l, "local/late").contains("a content module read"), "{}", note(&l, "local/late"));
+    assert_eq!(served(&LAYERS, &disk, ACTOR_INFO).as_ref(), Some(&table), "late's patch is not served");
+    switch(&mut l, &main, &mut services, &mut s, "local/above", false);
+    assert_eq!(served(&LAYERS, &disk, ACTOR_INFO).as_ref(), Some(&table), "above's patch stays served");
+    assert_ne!(l.changed(), 0, "the restart is offered");
+}
+
+/// A content module that read more files than a plan keeps has no read set: it counts as having read every file, so
+/// a switch of a mod above it waits for the next start, whatever the mod changes.
+#[test]
+fn a_switch_above_a_reader_past_the_read_limit_waits_for_the_next_start() {
+    static LAYERS: content::layers::Layers = content::layers::Layers::new();
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "plain");
+    disk.put("/p/mods/plain/romfs/UI/plain.bin", "plain");
+    content_mod(
+        &disk,
+        "me/reader",
+        "copy {\"from\": \"Enemy_Octorok\", \"to\": \"Item_Boots_Iron\"}",
+        "\"content.read\", \"content.patch\"",
+    );
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/plain\",\"on\":false},{\"id\":\"me/reader\",\"granted\":[\"content.read\",\
+         \"content.patch\"]}]}",
+    );
+    let rom = boots_game(&disk);
+    let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 1);
+    // (its module read past the limit: as the stage keeps it, with no read set)
+    let reader = ModId::new("me/reader");
+    let kept = &mut l.content_kept.iter_mut().find(|(m, _)| *m == reader).unwrap().1;
+    let many = (0..=content::plan::READS).map(|n| content::plan::Read { target: format!("UI/f{n}.bin"), view: 0 });
+    assert!(!kept.set_reads(many.collect()));
+    assert!(kept.reads().is_empty() && kept.reads_over());
+    l.publish_layers(&LAYERS, Some(&rom), None);
+    l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom: boots_game(&disk) }));
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.start(&main, &mut services);
+    let mut s = Scripts::default();
+    for _ in 0..2 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    switch(&mut l, &main, &mut services, &mut s, "local/plain", true);
+    assert!(note(&l, "local/plain").contains("a content module read"), "{}", note(&l, "local/plain"));
+    assert_eq!(served(&LAYERS, &disk, "UI/plain.bin"), None, "plain's file waits");
+}
+
+/// Hot reload of two changed mods with a content module between them stages in the list's order: the lower changed
+/// module reads what the one between made anew, never its outputs from before.
+#[test]
+fn hot_reload_restages_changed_and_reading_mods_in_the_lists_order() {
+    static LAYERS: content::layers::Layers = content::layers::Layers::new();
+    let disk = Arc::new(MemDisk::new());
+    files_mod(&disk, "above");
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 5));
+    let perms = "\"content.read\", \"content.patch\"";
+    // (b: the Boots' Size from the Octorok's; c, changed too: the Octorok's from the Boots')
+    content_mod(&disk, "me/b", "copy {\"from\": \"Enemy_Octorok\", \"to\": \"Item_Boots_Iron\"}", perms);
+    content_mod(&disk, "me/c", "copy {\"from\": \"Item_Boots_Iron\", \"to\": \"Enemy_Octorok\"}", perms);
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"local/above\",\"on\":true},{\"id\":\"me/b\",\"granted\":[\"content.read\",\
+         \"content.patch\"]},{\"id\":\"me/c\",\"granted\":[\"content.read\",\"content.patch\"]}]}",
+    );
+    let rom = boots_game(&disk);
+    let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 2);
+    l.publish_layers(&LAYERS, Some(&rom), None);
+    l.set_layers_host(Box::new(TestLayers { layers: &LAYERS, rom: boots_game(&disk) }));
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.start(&main, &mut services);
+    let table = served(&LAYERS, &disk, ACTOR_INFO).unwrap();
+    assert_eq!((size_in(&table, "Item_Boots_Iron"), size_in(&table, "Enemy_Octorok")), (Some(5), Some(5)));
+    disk.put("/p/mods/above/patches/size.json", size_patch("Enemy_Octorok", 2));
+    let changed = [PathBuf::from("/p/mods/above"), PathBuf::from("/p/mods/me/c")];
+    assert!(l.hot_layers(&mut services, &changed).is_some());
+    let table = served(&LAYERS, &disk, ACTOR_INFO).unwrap();
+    assert_eq!(size_in(&table, "Item_Boots_Iron"), Some(2), "b read the new 2");
+    assert_eq!(size_in(&table, "Enemy_Octorok"), Some(2), "c read b's new outputs, staged after b");
 }
 
 #[test]
@@ -2816,9 +4837,11 @@ fn a_confined_game_sends_the_player_elsewhere_to_accept_code() {
     assert!(!l.accepts_here());
     let row = l.tab().snapshot(false).rows.iter().find(|r| r.id == "a/hook").unwrap().clone();
     assert!(row.warning.ends_with(ACCEPT_ELSEWHERE), "{}", row.warning);
-    l.accept("a/hook");
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.accept(&mut services, "a/hook");
     assert!(disk.get("/p/trust.json").is_none(), "nothing kept");
     assert!(l.rows()[l.row("a/hook").unwrap()].asks, "still asks");
+    assert!(services.perms.borrow().granted("a/hook").iter().next().is_none(), "nor its unsafe tier granted");
 }
 
 /// The tests' mod store (a real folder: the store is files), made once for the process: `owner/pinned` at 1.2.0 and
@@ -2938,6 +4961,9 @@ impl Disk for InPlaceOnly {
     fn make_dirs(&self, path: &Path) -> bool {
         self.0.make_dirs(path)
     }
+    fn edit_lock(&self, profile: &Path) -> Option<EditLock> {
+        self.0.edit_lock(profile)
+    }
 }
 
 /// The Mods tab's switch of a mod is kept in the profile's `profile.json`, on and off, written in place (a confined
@@ -3045,7 +5071,7 @@ fn a_built_in_mod_stopped_by_its_faults_starts_again_once_after_a_pause_then_sta
         lines.iter().any(|t| t.contains("system/menu: a built-in mod stopped by its faults: it starts again")),
         "{lines:?}"
     );
-    // (stopped by its faults again: it stays stopped for the session, and the menu's fallback shows)
+    // (stopped by its faults again inside cooldown: stays stopped during cooldown, then recovers once cooldown elapses)
     fault_out(&mut s);
     l.frame(&main, &mut services, &mut s);
     host_sys::fake::advance(10 * SYSTEM_RESTART_NS);
@@ -3055,7 +5081,29 @@ fn a_built_in_mod_stopped_by_its_faults_starts_again_once_after_a_pause_then_sta
     assert_eq!(l.rows()[i].state, State::Stopped);
     assert!(l.rows()[i].why.starts_with("stopped after 3 faults"), "{}", l.rows()[i].why);
     assert_eq!(l.rows()[i].fault_stop.as_ref().map(|f| (f.count, f.at.as_str())), Some((3, "longshot/ui flush")));
-    assert_eq!(s.started.len(), 2, "started again once only");
+    assert_eq!(s.started.len(), 2, "still inside the 60 s cooldown");
+    host_sys::fake::advance(SYSTEM_RESTART_COOLDOWN_NS - 10 * SYSTEM_RESTART_NS);
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[i].state, State::Running, "recovers once cooldown elapses: {}", l.rows()[i].why);
+    assert_eq!(s.started.len(), 3, "restarted after cooldown");
+
+    // (manual restart while a retry timer is pending clears the obsolete timer)
+    fault_out(&mut s);
+    l.frame(&main, &mut services, &mut s);
+    assert_eq!(l.rows()[i].state, State::Stopped);
+    assert!(l.restart("system/menu"));
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[i].state, State::Running, "manual restart recovered it");
+    assert_eq!(s.started.len(), 4);
+    host_sys::fake::advance(SYSTEM_RESTART_COOLDOWN_NS);
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(s.started.len(), 4, "no spurious extra restart from cleared timer");
 }
 
 fn system_mods_dir(name: &str) -> Option<String> {
@@ -3298,6 +5346,431 @@ fn a_themes_mod_of_the_start_is_switched_while_the_game_runs() {
 
 // ---- mods added and removed while the game runs (arrive.rs)
 
+/// A mod added while the game runs, granted, taken away and added again as an update: the update's first unsafe grant
+/// takes over the first copy's entry, which the file named when the update was bound (never taken as a replacement's
+/// and dropped, to be asked again at every start).
+#[test]
+fn a_grant_for_a_copy_joined_while_the_game_runs_takes_over_the_entry_it_was_bound_with() {
+    let disk = Arc::new(MemDisk::new());
+    profile(&disk, &[("a/peek", true)]);
+    disk.put("/p/trust.json", "{\"mods\":[]}");
+    let (main, mut services, mut l, mut s) = running_looks(&disk);
+    let dir = "/p/mods/a/peek";
+    let put = |disk: &MemDisk, body: &str| {
+        disk.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+        disk.put(format!("{dir}/main.js"), body);
+    };
+    let granted = |disk: &MemDisk| trust_entry(disk, "a/peek", dir).1;
+    let grant = |l: &mut Loader, services: &mut Services, s: &mut Scripts, disk: &MemDisk| {
+        l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: true });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while granted(disk).as_deref() != Some("[\"memory.read\"]") && std::time::Instant::now() < until {
+            l.frame(&main, services, s);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for _ in 0..5 {
+            l.frame(&main, services, s);
+        }
+    };
+    put(&disk, "// one");
+    changed_now(&mut l, &main, &mut services, &mut s);
+    grant(&mut l, &mut services, &mut s, &disk);
+    assert_eq!(granted(&disk).as_deref(), Some("[\"memory.read\"]"), "the first copy granted");
+    remove_tree(&disk, Path::new(dir));
+    changed_now(&mut l, &main, &mut services, &mut s);
+    put(&disk, "// two");
+    changed_now(&mut l, &main, &mut services, &mut s);
+    grant(&mut l, &mut services, &mut s, &disk);
+    assert_eq!(
+        granted(&disk).as_deref(),
+        Some("[\"memory.read\"]"),
+        "the update's entry, granted: {:?}",
+        disk.text("/p/trust.json")
+    );
+    // (and back to the first copy: the file names the update now, so its grant is made again, not taken as asked
+    // already from the first time)
+    remove_tree(&disk, Path::new(dir));
+    changed_now(&mut l, &main, &mut services, &mut s);
+    put(&disk, "// one");
+    changed_now(&mut l, &main, &mut services, &mut s);
+    grant(&mut l, &mut services, &mut s, &disk);
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert_eq!(
+        granted(&disk).as_deref(),
+        Some("[\"memory.read\"]"),
+        "the first copy's entry again, granted: {:?}",
+        disk.text("/p/trust.json")
+    );
+}
+
+/// A mod taken away and put back while the revocation of its unsafe grant is part way through its write does not have
+/// the grant again (BeanBot's L17): the loader's view of the file, kept from before the write, still names it, but the
+/// change on its way is what the mod has, before the answer and after.
+#[test]
+fn a_mod_rejoining_while_its_revocation_is_part_way_has_no_grant() {
+    let mem = Arc::new(MemDisk::new());
+    profile(&mem, &[("a/peek", true)]);
+    let dir = "/p/mods/a/peek";
+    let put = |mem: &MemDisk| {
+        mem.put(format!("{dir}/mod.toml"), script_mod("a/peek", "\"memory.read\""));
+        mem.put(format!("{dir}/main.js"), "");
+    };
+    put(&mem);
+    mem.put(
+        "/p/trust.json",
+        format!(
+            "{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"{}\",\"granted\":[\"memory.read\"]}}]}}",
+            disk_from(&*mem, dir)
+        ),
+    );
+    let locks = Arc::new(Locks::new(&mem, false));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&mem) as Arc<dyn Disk>);
+    let mut l = Loader::new(cfg);
+    l.scan();
+    let _ = l.reshade_packs(&[]);
+    l.start(&main, &mut services);
+    let mut s = Scripts::default();
+    for _ in 0..2 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    let has = |services: &Services| services.perms.borrow().has("a/peek", "memory.read");
+    assert!(has(&services), "granted at the start");
+    // (the grant taken back: its write held part way, the file torn)
+    locks.tear_at.store(1, std::sync::atomic::Ordering::Relaxed);
+    locks.tear_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: false });
+    l.frame(&main, &mut services, &mut s);
+    wait_until(|| locks.torn.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!has(&services), "taken back");
+    // (the same copy taken away and put back meanwhile)
+    remove_tree(&mem, Path::new(dir));
+    changed_now(&mut l, &main, &mut services, &mut s);
+    assert!(l.row("a/peek").is_none(), "taken away");
+    put(&mem);
+    changed_now(&mut l, &main, &mut services, &mut s);
+    assert!(l.row("a/peek").is_some(), "back");
+    assert!(!has(&services), "not granted again while its revocation is on its way");
+    // (the write done, and answered)
+    locks.tear_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !l.trust_queued.is_empty() && std::time::Instant::now() < until {
+        l.frame(&main, &mut services, &mut s);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(l.trust_queued.is_empty(), "answered");
+    assert!(!has(&services), "not granted after the answer either");
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert_eq!(trust_entry(&mem, "a/peek", dir).1.as_deref(), Some("[]"), "{:?}", mem.text("/p/trust.json"));
+}
+
+/// A mod put back after the tools cleared its trust entry, while a change of its unsafe grants is on its way, is not
+/// granted from that change (BeanBot's L18): a joining copy starts from the file as read, and the change on its way
+/// only takes away; and the change, once made, adds back none of the names it left as they were.
+#[test]
+fn a_copy_put_back_after_its_entry_was_cleared_has_no_grant_from_a_change_on_its_way() {
+    let mem = Arc::new(MemDisk::new());
+    profile(&mem, &[("a/peek", true)]);
+    let dir = "/p/mods/a/peek";
+    let put = |mem: &MemDisk| {
+        // (both optional: the mod starts with what it is granted)
+        mem.put(
+            format!("{dir}/mod.toml"),
+            format!("{}optionalPermissions = [\"memory.read\", \"memory.write\"]\n", script_mod("a/peek", "")),
+        );
+        mem.put(format!("{dir}/main.js"), "");
+    };
+    put(&mem);
+    mem.put(
+        "/p/trust.json",
+        format!(
+            "{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"{}\",\"granted\":[\"memory.read\",\"memory.write\"]}}]}}",
+            disk_from(&*mem, dir)
+        ),
+    );
+    let locks = Arc::new(Locks::new(&mem, false));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&mem) as Arc<dyn Disk>);
+    let mut l = Loader::new(cfg);
+    l.scan();
+    let _ = l.reshade_packs(&[]);
+    l.start(&main, &mut services);
+    let mut s = Scripts::default();
+    for _ in 0..2 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    let has = |services: &Services, p: &str| services.perms.borrow().has("a/peek", p);
+    assert!(has(&services, "memory.read") && has(&services, "memory.write"), "granted at the start");
+    // (memory.write taken back: its change on its way, the writer's read of the file held)
+    locks.read_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.write".into(), on: false });
+    l.frame(&main, &mut services, &mut s);
+    wait_until(|| locks.reads_held.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(has(&services, "memory.read") && !has(&services, "memory.write"), "memory.write taken back");
+    // (the mod taken away, its entry cleared by the tools, the same copy put back: the file read whole)
+    remove_tree(&mem, Path::new(dir));
+    changed_now(&mut l, &main, &mut services, &mut s);
+    assert!(l.row("a/peek").is_none(), "taken away");
+    mem.put("/p/trust.json", "{\"mods\":[]}");
+    put(&mem);
+    changed_now(&mut l, &main, &mut services, &mut s);
+    assert!(l.row("a/peek").is_some(), "back");
+    assert!(!has(&services, "memory.read"), "not granted from the change on its way");
+    assert!(!has(&services, "memory.write"));
+    // (the change made, and answered)
+    locks.read_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !l.trust_queued.is_empty() && std::time::Instant::now() < until {
+        l.frame(&main, &mut services, &mut s);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(l.trust_queued.is_empty(), "answered");
+    assert!(!has(&services, "memory.read") && !has(&services, "memory.write"), "nor after the answer");
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    let granted = trust_entry(&mem, "a/peek", dir).1;
+    assert!(
+        granted.as_deref().is_none_or(|g| !g.contains("memory.read")),
+        "the cleared grant not written back: {:?}",
+        mem.text("/p/trust.json")
+    );
+}
+
+/// A grant whose write fails while a second permission is switched on and off again behind it is made all the same
+/// (BeanBot's also-noticed on 5e72e7c1f): the newest change asked ends at the failed one's list, but the changes after it
+/// each make only what they changed, so the failed one's own change is made again after them.
+#[test]
+fn a_failed_grant_is_made_again_after_changes_that_end_where_it_did() {
+    let mem = Arc::new(MemDisk::new());
+    profile(&mem, &[("a/peek", true)]);
+    let dir = "/p/mods/a/peek";
+    mem.put(
+        format!("{dir}/mod.toml"),
+        format!("{}optionalPermissions = [\"memory.read\", \"memory.write\"]\n", script_mod("a/peek", "")),
+    );
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put("/p/trust.json", "{\"mods\":[]}");
+    let locks = Arc::new(Locks::new(&mem, false));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&mem) as Arc<dyn Disk>);
+    let mut l = Loader::new(cfg);
+    l.scan();
+    let _ = l.reshade_packs(&[]);
+    l.start(&main, &mut services);
+    let mut s = Scripts::default();
+    for _ in 0..2 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    // (memory.read granted, its write refused; memory.write switched on and off behind it, the writer's reads held
+    // until all three are asked)
+    locks.refuse_at.store(1, std::sync::atomic::Ordering::Relaxed);
+    locks.read_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    let edit = |l: &mut Loader, services: &mut Services, s: &mut Scripts, name: &str, on: bool| {
+        l.tab().edit(Edit::Permission { id: "a/peek".into(), name: name.into(), on });
+        l.frame(&main, services, s);
+    };
+    edit(&mut l, &mut services, &mut s, "memory.read", true);
+    edit(&mut l, &mut services, &mut s, "memory.write", true);
+    edit(&mut l, &mut services, &mut s, "memory.write", false);
+    locks.read_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !l.trust_queued.is_empty() && std::time::Instant::now() < until {
+        l.frame(&main, &mut services, &mut s);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(l.trust_queued.is_empty(), "answered");
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert!(locks.writes.load(std::sync::atomic::Ordering::Relaxed) >= 3, "every change written");
+    assert_eq!(
+        trust_entry(&mem, "a/peek", dir).1.as_deref(),
+        Some("[\"memory.read\"]"),
+        "the failed grant made again: {:?}",
+        mem.text("/p/trust.json")
+    );
+}
+
+/// Changes of the grants that are never kept end: two on their way, every write refused and the builder answering no
+/// (a confined game: the builder refusing a widening, by design), give at most one change more each, never a chain of
+/// them for the rest of the run.
+#[test]
+fn changes_of_the_grants_never_kept_end() {
+    for sandboxed in [false, true] {
+        let mem = Arc::new(MemDisk::new());
+        profile(&mem, &[("a/peek", true)]);
+        let dir = "/p/mods/a/peek";
+        mem.put(
+            format!("{dir}/mod.toml"),
+            format!("{}optionalPermissions = [\"memory.read\", \"memory.write\"]\n", script_mod("a/peek", "")),
+        );
+        mem.put(format!("{dir}/main.js"), "");
+        mem.put("/p/trust.json", "{\"mods\":[]}");
+        let locks = Arc::new(Locks::new(&mem, false));
+        let mut cfg = config(&mem, &[]);
+        cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+        if sandboxed {
+            cfg.sandboxed = confined;
+        }
+        let main = MainThread::for_tests();
+        let mut services = Services::for_tests(Arc::clone(&mem) as Arc<dyn Disk>);
+        let mut l = Loader::new(cfg);
+        l.scan();
+        let _ = l.reshade_packs(&[]);
+        l.start(&main, &mut services);
+        let mut s = Scripts::default();
+        for _ in 0..2 {
+            l.frame(&main, &mut services, &mut s);
+        }
+        // (two grants on their way, the writer's reads held until both are asked; nothing kept)
+        locks.refuse_all.store(true, std::sync::atomic::Ordering::Relaxed);
+        locks.read_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+        for name in ["memory.read", "memory.write"] {
+            l.tab().edit(Edit::Permission { id: "a/peek".into(), name: name.into(), on: true });
+            l.frame(&main, &mut services, &mut s);
+        }
+        locks.read_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !l.trust_queued.is_empty() && std::time::Instant::now() < until {
+            l.frame(&main, &mut services, &mut s);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(l.trust_queued.is_empty(), "they end (confined: {sandboxed})");
+        // (each change reads the file once, a confined game's before its request to the builder: the changes made)
+        let made = locks.worker_reads.load(std::sync::atomic::Ordering::Relaxed);
+        let most = if sandboxed { 2 } else { 4 };
+        assert!(made <= most, "at most one change more each: {made} made (confined: {sandboxed})");
+        assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    }
+}
+
+/// The Mods tab says a change was not kept until the file holds what the mod was asked to have: a revocation and its
+/// follow-up both not kept, a later change of another permission made behind them (from the follow-up's list) does not
+/// clear the note while the revoked permission is still in the file.
+#[test]
+fn a_revocation_never_kept_is_said_after_a_later_change_is_kept() {
+    let mem = Arc::new(MemDisk::new());
+    profile(&mem, &[("a/peek", true)]);
+    let dir = "/p/mods/a/peek";
+    mem.put(
+        format!("{dir}/mod.toml"),
+        format!("{}optionalPermissions = [\"memory.read\", \"memory.write\"]\n", script_mod("a/peek", "")),
+    );
+    mem.put(format!("{dir}/main.js"), "");
+    mem.put(
+        "/p/trust.json",
+        format!(
+            "{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"{}\",\"granted\":[\"memory.read\",\"memory.write\"]}}]}}",
+            disk_from(&*mem, dir)
+        ),
+    );
+    let locks = Arc::new(Locks::new(&mem, false));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&mem) as Arc<dyn Disk>);
+    let mut l = Loader::new(cfg);
+    l.scan();
+    let _ = l.reshade_packs(&[]);
+    l.start(&main, &mut services);
+    let mut s = Scripts::default();
+    for _ in 0..2 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    let edit = |l: &mut Loader, services: &mut Services, s: &mut Scripts, name: &str, on: bool| {
+        l.tab().edit(Edit::Permission { id: "a/peek".into(), name: name.into(), on });
+        l.frame(&main, services, s);
+    };
+    // (memory.write taken back, then memory.read: the first's write refused, the second's kept; the first's follow-up
+    // refused too, and memory.read granted again while it is on its way)
+    locks.refuse_mask.store((1 << 1) | (1 << 3), std::sync::atomic::Ordering::Relaxed);
+    locks.read_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    edit(&mut l, &mut services, &mut s, "memory.write", false);
+    edit(&mut l, &mut services, &mut s, "memory.read", false);
+    locks.read_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    wait_until(|| locks.writes.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+    let held = locks.reads_held.load(std::sync::atomic::Ordering::Relaxed);
+    locks.read_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    frames_until(&mut l, &main, &mut services, || locks.reads_held.load(std::sync::atomic::Ordering::Relaxed) > held);
+    edit(&mut l, &mut services, &mut s, "memory.read", true);
+    locks.read_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !l.trust_queued.is_empty() && std::time::Instant::now() < until {
+        l.frame(&main, &mut services, &mut s);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(l.trust_queued.is_empty(), "answered");
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    let kept_write = trust_entry(&mem, "a/peek", dir).1.is_some_and(|g| g.contains("memory.write"));
+    assert!(
+        !kept_write || l.trust_failed.iter().any(|f| f.0 == "a/peek"),
+        "memory.write still in the file, and the tab says nothing: {:?}",
+        mem.text("/p/trust.json")
+    );
+}
+
+/// The Mods tab's note of a change not kept goes once a later change makes it, though another program (an Accept)
+/// added a grant of its own to the entry between that change's asking and its write: only the permissions whose
+/// change was not kept are compared with the file.
+#[test]
+fn a_change_made_again_clears_the_note_though_another_grant_was_added_meanwhile() {
+    let mem = Arc::new(MemDisk::new());
+    profile(&mem, &[("a/peek", true)]);
+    let dir = "/p/mods/a/peek";
+    mem.put(
+        format!("{dir}/mod.toml"),
+        format!("{}optionalPermissions = [\"memory.read\", \"memory.write\"]\n", script_mod("a/peek", "")),
+    );
+    mem.put(format!("{dir}/main.js"), "");
+    let from = disk_from(&*mem, dir);
+    let trust =
+        |granted: &str| format!("{{\"mods\":[{{\"id\":\"a/peek\",\"from\":\"{from}\",\"granted\":{granted}}}]}}");
+    mem.put("/p/trust.json", trust("[\"memory.read\",\"memory.write\"]"));
+    let locks = Arc::new(Locks::new(&mem, false));
+    let mut cfg = config(&mem, &[]);
+    cfg.disk = Arc::clone(&locks) as Arc<dyn Disk>;
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&mem) as Arc<dyn Disk>);
+    let mut l = Loader::new(cfg);
+    l.scan();
+    let _ = l.reshade_packs(&[]);
+    l.start(&main, &mut services);
+    let mut s = Scripts::default();
+    for _ in 0..2 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    let answered = |l: &mut Loader, services: &mut Services, s: &mut Scripts| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !l.trust_queued.is_empty() && std::time::Instant::now() < until {
+            l.frame(&main, services, s);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(l.trust_queued.is_empty(), "answered");
+    };
+    let said = |l: &Loader| l.trust_failed.iter().any(|f| f.0 == "a/peek");
+    // (memory.write taken back, its write refused: said)
+    locks.refuse_at.store(1, std::sync::atomic::Ordering::Relaxed);
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.write".into(), on: false });
+    l.frame(&main, &mut services, &mut s);
+    answered(&mut l, &mut services, &mut s);
+    assert!(said(&l), "not kept, and said");
+    // (memory.read taken back too, compared with the file: memory.write's change made with it; the Accept's exefs
+    // added to the entry between its asking and its write)
+    locks.read_hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    l.tab().edit(Edit::Permission { id: "a/peek".into(), name: "memory.read".into(), on: false });
+    l.frame(&main, &mut services, &mut s);
+    wait_until(|| locks.reads_held.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    mem.put("/p/trust.json", trust("[\"memory.read\",\"memory.write\",\"exefs\"]"));
+    locks.read_hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    answered(&mut l, &mut services, &mut s);
+    assert_eq!(l.trust_close(std::time::Duration::from_secs(5)), 0);
+    assert_eq!(trust_entry(&mem, "a/peek", dir).1.as_deref(), Some("[\"exefs\"]"), "{:?}", mem.text("/p/trust.json"));
+    assert!(!said(&l), "made: no longer said");
+}
+
 /// The builder's `profile_changed`, and the frames it takes effect in.
 fn changed_now(l: &mut Loader, main: &MainThread, services: &mut Services, s: &mut Scripts) {
     l.tab().edit(Edit::ProfileChanged);
@@ -3487,7 +5960,7 @@ fn an_added_mod_waits_for_its_permissions_as_one_at_the_start_does() {
     profile(&disk, &[]);
     disk.put("/p/mods/readme.txt", "x");
     let (main, mut services, mut l, mut s) = running_looks(&disk);
-    disk.put("/p/mods/a/store/mod.toml", script_mod("a/store", "\"storage\""));
+    disk.put("/p/mods/a/store/mod.toml", script_mod("a/store", "\"input.write\""));
     disk.put("/p/mods/a/store/main.js", "");
     profile(&disk, &[("a/store", true)]);
     changed_now(&mut l, &main, &mut services, &mut s);
@@ -3873,7 +6346,7 @@ fn a_switched_copied_mod_is_sent_to_the_builder() {
     let main = MainThread::for_tests();
     let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
     let mut l = Loader::new(config(&disk, &[]));
-    type Sent = Vec<Vec<(String, bool, Option<String>)>>;
+    type Sent = Vec<Vec<super::SinkEntry>>;
     let sent: Arc<std::sync::Mutex<Sent>> = Arc::default();
     let s = Arc::clone(&sent);
     l.set_list_sink(Box::new(move |m| {
@@ -3883,7 +6356,10 @@ fn a_switched_copied_mod_is_sent_to_the_builder() {
     l.start(&main, &mut services);
     l.tab().edit(Edit::Switch { id: "local/grass".into(), on: true });
     l.frame(&main, &mut services, &mut Scripts::default());
-    assert_eq!(sent.lock().unwrap().last().cloned(), Some(vec![("local/grass".to_owned(), true, None)]));
+    assert_eq!(
+        sent.lock().unwrap().last().cloned(),
+        Some(vec![("local/grass".to_owned(), true, None, crate::perms::GrantExtras::default())])
+    );
 }
 
 /// The game writing the list itself writes a mod it found off, and was not told to switch, as only written down.
@@ -3966,6 +6442,9 @@ impl super::LayersHost for Threaded {
         }
         &self.inner.rom
     }
+    fn stage_rom(&self) -> Arc<dyn content::merge::Rom> {
+        self.inner.stage_rom()
+    }
     fn sizes(&self) -> Option<&dyn content::restbl::SizeHost> {
         None
     }
@@ -4003,7 +6482,7 @@ fn a_rebuild_runs_off_the_games_thread_and_takes_what_came_meanwhile() {
     profile(&disk, &[("local/grass", false), ("local/rock", false)]);
     let (main, mut services, mut l, mut s) = running_layers(&disk, &LAYERS);
     let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    let rom = DiskRom { disk: Arc::clone(&disk), game: std::collections::BTreeMap::new() };
+    let rom = DiskRom { disk: Arc::clone(&disk), ..Default::default() };
     l.set_layers_host(Box::new(Threaded { inner: TestLayers { layers: &LAYERS, rom }, gate: Arc::clone(&gate) }));
 
     switch(&mut l, &main, &mut services, &mut s, "local/grass", true);
@@ -4041,7 +6520,7 @@ fn a_rebuild_off_the_thread_with_no_room_leaves_the_mod_waiting() {
     profile(&disk, &[("local/grass", false)]);
     let (main, mut services, mut l, mut s) = running_layers(&disk, &LAYERS);
     let gate = Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
-    let rom = DiskRom { disk: Arc::clone(&disk), game: std::collections::BTreeMap::new() };
+    let rom = DiskRom { disk: Arc::clone(&disk), ..Default::default() };
     l.set_layers_host(Box::new(Threaded { inner: TestLayers { layers: &LAYERS, rom }, gate }));
     l.start_sizes = Some(None);
     switch(&mut l, &main, &mut services, &mut s, "local/grass", true);
@@ -4053,4 +6532,156 @@ fn a_rebuild_off_the_thread_with_no_room_leaves_the_mod_waiting() {
     assert!(served(&LAYERS, &disk, "UI/x.bin").is_none());
     assert!(note(&l, "local/grass").contains("larger than what the running game made room for"));
     assert_ne!(l.changed(), 0, "the restart that applies it is offered");
+}
+
+#[test]
+fn an_emulator_mods_asset_patch_is_not_served_as_a_file() {
+    // (a bare `romfs/` folder, the emulators' layout: its `.lspatch` is an asset patch, as in a manifest mod)
+    let disk = MemDisk::new();
+    disk.put("/p/mods/grass/romfs/Data/x.bin.LSPATCH", "patch");
+    disk.put("/p/mods/grass/romfs/Data/y.bin", "y");
+    // (romfslite/ under romfs/, as on the emulators; romfs_ext/'s files are no RomFS files)
+    disk.put("/p/mods/grass/romfslite/Data/y.bin", "lite");
+    disk.put("/p/mods/grass/romfslite/Data/z.bin", "z");
+    disk.put("/p/mods/grass/romfs_ext/Data/w.bin.ips", "PATCHEOF");
+    disk.put("/p/mods/grass/romfs_ext/Data/v.bin.stub", "");
+    disk.put("/p/mods/grass/romfslite/Data/x.bin.lspatch", "lite patch");
+    let sources = [LayerSource {
+        id: "local/grass".into(),
+        switched: false,
+        content: None,
+        base: Some(PathBuf::from("/p/mods/grass")),
+        language: None,
+    }];
+    let layers = content::layers::Layers::new();
+    let mut b = layers.builder();
+    let (files, n, _, _) = build_layers(&disk, Path::new("/p/modcache"), &sources, None, &mut b, None);
+    assert_eq!((files, n), (5, 1));
+    assert!(b.find(&content::layers::key("Data/x.bin.lspatch")).is_none(), "never served as a file");
+    assert!(b.find(&content::layers::key("Data/x.bin")).is_none(), "no game files read: not applied");
+    let y = b.find(&content::layers::key("Data/y.bin")).unwrap();
+    assert!(y.copies().len() == 1 && y.top().unwrap().host.ends_with("romfs/Data/y.bin"), "romfs/ over romfslite/");
+    assert!(b.find(&content::layers::key("Data/z.bin")).is_some());
+    assert!(
+        b.find(&content::layers::key("Data/w.bin.ips")).is_none()
+            && b.find(&content::layers::key("Data/w.bin")).is_none()
+    );
+}
+
+#[test]
+fn a_package_of_the_new_romfs_folders_alone_is_unpacked_for_its_files() {
+    for n in ["romfs/a.bin", "romfslite/a.bin", "romfs_ext/a.bin.ips", "romfs_ext/a.bin.stub", "patches/a.json"] {
+        assert!(package_file_served(n), "{n}");
+    }
+    for n in ["mod.toml", "src/main.ts", "romfsx/a.bin", "romfs_extra/a"] {
+        assert!(!package_file_served(n), "{n}");
+    }
+}
+
+#[test]
+fn a_layers_romfs_patch_takes_the_place_of_its_romfslite_one() {
+    let disk = MemDisk::new();
+    disk.put("/m/romfslite/Data/x.bin.lspatch", "lite");
+    disk.put("/m/romfs/Data/X.bin.LSPATCH", "romfs");
+    let layers = content::layers::Layers::new();
+    let mut b = layers.builder();
+    let mut parts = content::merge::Parts::default();
+    add_tree(&disk, &mut b, Path::new("/m/romfslite"), "", 1, 0, &mut parts);
+    add_tree(&disk, &mut b, Path::new("/m/romfs"), "", 1, 0, &mut parts);
+    assert_eq!(parts.assets.len(), 1);
+    assert!(parts.assets[0].host.ends_with("romfs/Data/X.bin.LSPATCH"));
+}
+
+/// F1 (#3774): a package whose only files are the emulators' other RomFS folders is unpacked and served.
+#[test]
+fn a_package_of_romfslite_alone_is_served() {
+    let d = scratch("package-romfslite");
+    std::fs::create_dir_all(d.join("mods")).unwrap();
+    let manifest = "id = \"a/lite\"\nname = \"a/lite\"\nversion = \"1.0.0\"\napi = \"0.3\"\n";
+    let zip = code_mods::testkit::zip_stored(&[
+        ("mod.toml", manifest.as_bytes()),
+        ("romfslite/UI/a.bin", b"lite"),
+        ("romfs_ext/UI/gone.bin.stub", b""),
+    ]);
+    std::fs::write(d.join("mods/lite.lsmod"), zip).unwrap();
+    std::fs::write(d.join("profile.json"), br#"{"v":1,"mods":[{"id":"a/lite","on":true}]}"#).unwrap();
+    let mut l = Loader::new(LoaderConfig {
+        disk: Arc::new(crate::disk::OsDisk),
+        packages: Arc::new(crate::loader::ArchivePackages),
+        game_dir: d.clone(),
+        profile: Some(d.clone()),
+        cache_dir: d.join("modcache"),
+        ..config(&Arc::new(MemDisk::new()), &[])
+    });
+    l.scan();
+    let layers = content::layers::Layers::new();
+    assert_eq!(l.publish_layers(&layers, None, None), 1, "its romfslite/ file");
+    let a = layers.live().find(&content::layers::key("UI/a.bin")).and_then(|e| e.served().map(Path::to_owned));
+    assert!(a.is_some_and(|p| p.ends_with("romfslite/UI/a.bin")));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// #4048: a mod's page in the Mods tab has its own settings' label, help and choices in the menu's language, each looked
+/// up in its `strings/` (a mod not started: read from its folder; one running: as its `t` reads them), else as written;
+/// the game's own rows (Sound volume) as they are, worded by the Mods tab.
+#[test]
+fn a_pages_settings_are_in_the_menus_language_from_the_mods_strings() {
+    use host_sys::settings_link::{LsRendererStatus, fake_set};
+    let _one = crate::services::settings_host::FAKE_RENDERER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    host_sys::fake::reset();
+    let mut st = LsRendererStatus::default();
+    st.menu_lang[..2].copy_from_slice(b"fr");
+    fake_set(None, Some(st));
+    let disk = Arc::new(MemDisk::new());
+    let settings = "\n[[settings]]\nid = \"speed\"\ntype = \"choice\"\nlabel = \"Speed\"\nhelp = \"How fast it goes.\"\n\
+                    options = [\"Slow\", \"Fast\"]\n\n[[settings]]\nid = \"plain\"\ntype = \"toggle\"\nlabel = \"Plain\"\n";
+    let fr = r#"{"Speed": "Vitesse", "How fast it goes.": "Sa vitesse.", "Fast": "Rapide", "Sound volume": "Non"}"#;
+    for (id, perms) in [("a/on", "\"ui.settings\""), ("a/off", "\"audio\"")] {
+        disk.put(format!("/p/mods/{id}/mod.toml"), format!("{}{settings}", script_mod(id, perms)));
+        disk.put(format!("/p/mods/{id}/main.js"), "");
+        disk.put(format!("/p/mods/{id}/strings/fr.json"), fr);
+    }
+    disk.put("/p/profile.json", r#"{"v":1,"mods":[{"id":"a/on","on":true},{"id":"a/off","on":false}]}"#);
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.start(&main, &mut services);
+    let mut s = Scripts::default();
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[l.row("a/on").unwrap()].state, State::Running);
+    assert_eq!(l.rows()[l.row("a/off").unwrap()].state, State::Off);
+    let _ = l.tab().snapshot(true);
+    l.frame(&main, &mut services, &mut s);
+    let snap = l.tab().snapshot(false);
+    for (id, labels) in [("a/on", &["Vitesse", "Plain"][..]), ("a/off", &["Vitesse", "Plain", "Sound volume"][..])] {
+        let page = snap.rows.iter().find(|r| r.id == id).and_then(|r| r.page.as_ref()).expect("its page");
+        let shown: Vec<&str> = page.settings.iter().map(|r| r.spec.label.as_str()).collect();
+        assert_eq!(shown, labels, "{id}: its labels in French, the game's row as it is");
+        assert_eq!(page.settings[0].spec.help.as_deref(), Some("Sa vitesse."), "{id}");
+        assert_eq!(page.settings[1].spec.help, None, "{id}");
+        let crate::manifest::SettingType::Choice { options } = &page.settings[0].spec.kind else { panic!("{id}") };
+        assert_eq!(options, &["Slow", "Rapide"], "{id}: a choice its strings lack as written");
+        // (#4105 F11: no debug page mounted, so neither its line nor its key's row; a/on's key kept for play)
+        assert!(!page.debug_page, "{id}: no debug page mounted");
+        assert!(page.debug_key_shown().is_none(), "{id}: no Open debug page key row");
+        let row = crate::services::mods_host::row_json(snap.rows.iter().find(|r| r.id == id).expect("its row"));
+        assert!(row["page"]["debugKey"].is_null(), "{id}: {row}");
+        assert_eq!(row["page"]["settingCount"], page.settings.len(), "{id}");
+    }
+    let on = snap.rows.iter().find(|r| r.id == "a/on").and_then(|r| r.page.as_ref()).expect("its page");
+    assert!(on.debug_key.is_some(), "a/on asks for ui.settings: its key kept, for a page it mounts later");
+
+    // (#4105 F10: a mod that is off updated on disk, its strings changed: the page reads them again)
+    disk.put("/p/mods/a/off/strings/fr.json", r#"{"Speed": "Allure", "How fast it goes.": "Son allure."}"#);
+    let _ = l.tab().snapshot(true);
+    l.frame(&main, &mut services, &mut s);
+    let snap = l.tab().snapshot(false);
+    let page = snap.rows.iter().find(|r| r.id == "a/off").and_then(|r| r.page.as_ref()).expect("its page");
+    assert_eq!(page.settings[0].spec.label, "Allure", "its new strings");
+    assert_eq!(page.settings[0].spec.help.as_deref(), Some("Son allure."));
+    let crate::manifest::SettingType::Choice { options } = &page.settings[0].spec.kind else { panic!("a choice") };
+    assert_eq!(options, &["Slow", "Fast"], "a word its new strings lack: as written");
+    fake_set(None, None);
 }

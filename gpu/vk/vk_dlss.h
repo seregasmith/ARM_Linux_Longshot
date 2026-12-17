@@ -78,6 +78,8 @@ void dlss_instance_extensions(std::vector<const char*>& want, const std::vector<
 void dlss_device_extensions(std::vector<const char*>& want, const std::vector<VkExtensionProperties>& all);
 /// DLSS as the temporal upscaler's engine (DLSS and DLAA on the Upscaler row); nullptr in a build without it
 const TemporalEngine* dlss_engine();
+/// Whether the current NGX feature uses Quality mode, for the DLSS model row.
+bool dlss_feature_quality();
 
 // NVIDIA DLSS Frame Generation through NGX (vk_dlss.cpp): the renderer's frame generation (vk_framegen.cpp) shows and paces
 // the frames DLSS-G makes from the temporal chain's depth, motion and camera. Asked for with RX_VK_DLSS_FG=1 for a run.
@@ -114,8 +116,8 @@ bool dlss_fg_forced();
 /// DLSS-G is never asked, so this is what says NGX could make the frames after a restart
 bool dlss_fg_runtime_found();
 /// (longshot) NGX asked once a run whether DLSS-G runs here (its runtime, the GPU and the driver), before any present needs
-/// it, so the Frame generation by row knows its choices: at the start-up screen on a thread of its own (settings/settings.cpp
-/// probe_upscalers_soon), and when the menu opens on the present thread (renderer_tick, present_image_mu held). The answer is
+/// it, so the Frame generation by row knows its choices: at the start-up on a thread of its own (vk_startup.cpp
+/// probe_upscalers_soon, whether the game or the launcher shows the bar), and when the menu opens on the present thread (renderer_tick, present_image_mu held). The answer is
 /// logged
 void dlss_fg_probe();
 /// (longshot) Whether the set dlss_fg_frames did not make is the game's frame alone (vk_framegen.cpp framegen_record): DLSS FG

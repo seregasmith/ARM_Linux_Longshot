@@ -83,6 +83,8 @@ struct JsonOut {
     buf: String,
     limit: usize,
     why: String,
+    /// `-0` written with its sign (JSON's own readers take it; `JSON.stringify` drops it).
+    signed_zero: bool,
 }
 
 impl JsonOut {
@@ -208,6 +210,9 @@ fn json_value(m: &ModState, v: &Val, j: &mut JsonOut, plain: &Val, path: &str, d
             };
             refuse!("{path} is {what}: a value's numbers are finite");
         }
+        if j.signed_zero && d == 0.0 && d.is_sign_negative() {
+            return Ok(j.put("-0.0"));
+        }
         // (JavaScript's own String(n), as JSON.stringify writes it: -0 is "0")
         let t = cx.to_string_lossy(v)?;
         return Ok(j.put(&t));
@@ -302,17 +307,30 @@ fn json_value(m: &ModState, v: &Val, j: &mut JsonOut, plain: &Val, path: &str, d
 /// model's 256 KiB) and 64 deep, refusing what JSON cannot hold as it is: `Ok(Ok(text))`; `Ok(Err(why))` refused (why
 /// names it by `what`, "the value"); `Err` the script's exception is pending (a getter threw).
 pub(crate) fn json_of(m: &ModState, v: &Val, what: &str, limit: usize) -> JsResult<Result<String, String>> {
+    json_written(m, v, what, limit, false)
+}
+
+/// [`json_of`], `-0` keeping its sign with `signed_zero`.
+fn json_written(
+    m: &ModState,
+    v: &Val,
+    what: &str,
+    limit: usize,
+    signed_zero: bool,
+) -> JsResult<Result<String, String>> {
     let cx = &m.cx;
     // (the realm's Object.prototype, which a mod cannot replace: the prelude froze it)
     let probe = cx.new_object()?;
     let plain = cx.prototype(&probe)?;
-    let mut j = JsonOut { buf: String::new(), limit: if limit == 0 { VALUE_BYTES } else { limit }, why: String::new() };
+    let limit = if limit == 0 { VALUE_BYTES } else { limit };
+    let mut j = JsonOut { buf: String::new(), limit, why: String::new(), signed_zero };
     if json_value(m, v, &mut j, &plain, what, 0)? { Ok(Ok(j.buf)) } else { Ok(Err(j.why)) }
 }
 
-/// A structured argument: its JSON, checked.
-pub(crate) fn to_json(m: &ModState, v: &Val) -> JsResult<Arg> {
-    Ok(match json_of(m, v, "the value", 0)? {
+/// A structured argument: its JSON, checked; `-0` keeping its sign with `signed_zero` (the arguments of a call into
+/// the game, whose functions tell `-0` from `0`).
+pub(crate) fn to_json(m: &ModState, v: &Val, signed_zero: bool) -> JsResult<Arg> {
+    Ok(match json_written(m, v, "the value", 0, signed_zero)? {
         Ok(text) => match Json::parse(&text) {
             Ok(j) => Arg::Ok(Value::Json(j)),
             Err(e) => Arg::Refused(e.message),
@@ -327,7 +345,7 @@ fn is_fields(cx: &Context, v: &Val) -> bool {
 
 /// A record argument (an options record: `player.set`'s changes) as its fields by name, each converted as an argument
 /// is; a field holding `undefined` left out (as TypeScript's optional fields are); a field that is itself such an object
-/// a record too, at most 4 deep. Anything that is not such an object goes as any argument does, and the thunk refuses
+/// a record too, at most 4 deep; a field that is an array a list ([`items_of`]). Anything that is not such an object goes as any argument does, and the thunk refuses
 /// it. Refused here: more than 16 fields, or records deeper than that.
 pub(crate) fn to_fields(m: &ModState, v: &Val) -> JsResult<Arg> {
     fields_at(m, v, 0)
@@ -362,6 +380,31 @@ pub(crate) fn to_record_list(m: &ModState, v: &Val) -> JsResult<Arg> {
 /// The most items a list-of-records argument holds.
 const RECORD_LIST: usize = 256;
 
+/// The most items a list inside a record holds (a filter's `flags`: `flags.getMany` takes as many names).
+const FIELD_LIST: usize = 4096;
+
+/// An array that is a record's field (`list<string>`: `flagsChanged`'s filter's `flags`): each item converted as an
+/// argument is, at most `FIELD_LIST` of them, no holes. The thunk checks the items' type.
+fn items_of(m: &ModState, v: &Val) -> JsResult<Arg> {
+    let cx = &m.cx;
+    let n = usize::try_from(cx.length(v)?).unwrap_or(usize::MAX);
+    if n > FIELD_LIST {
+        return Ok(Arg::Refused(format!("is a list of more than {FIELD_LIST} items")));
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = cx.atom_index(u32::try_from(i).unwrap_or(u32::MAX))?;
+        if !cx.has_atom(v, &a)? {
+            return Ok(Arg::Refused(format!("has a hole at {i}")));
+        }
+        match to_value(m, &cx.get_atom(v, &a)?)? {
+            Arg::Ok(val) => out.push(val),
+            Arg::Refused(why) => return Ok(Arg::Refused(format!("[{i}] {why}"))),
+        }
+    }
+    Ok(Arg::Ok(Value::List(out)))
+}
+
 fn fields_at(m: &ModState, v: &Val, depth: usize) -> JsResult<Arg> {
     let cx = &m.cx;
     if !is_fields(cx, v) {
@@ -382,6 +425,13 @@ fn fields_at(m: &ModState, v: &Val, depth: usize) -> JsResult<Arg> {
         let Ok(name) = k.name else {
             return Ok(Arg::Refused("has a field whose name has a lone surrogate".into()));
         };
+        if cx.is_array(&e) && !cx.is_proxy(&e) {
+            match items_of(m, &e)? {
+                Arg::Ok(val) => out.push((name, val)),
+                Arg::Refused(why) => return Ok(Arg::Refused(format!("{name} {why}"))),
+            }
+            continue;
+        }
         match fields_at(m, &e, depth + 1)? {
             Arg::Ok(val) => out.push((name, val)),
             Arg::Refused(why) => return Ok(Arg::Refused(why)),

@@ -21,10 +21,16 @@ Version **v131072** (build `e0f3ccfa`), as a `.nup` or `.nx` file, or as a folde
 folders. Other versions aren't supported; the launcher checks your files before it builds. Keep them where they are afterwards: the game reads from
 them.
 
+For `.nx`, use an NXFormat 0.2 or 0.3 archive containing the `exefs` and `romfs` folders, such as one made with
+NXConvert's `pack-nup`. An archive containing only NCA files won't work. If you already have a supported `.nup`,
+you can select it directly.
+
 ## If your PC is close
 
 - **4 GB of video memory** should also work, with the in-game *Minimum (4GB)* quality preset.
 - **No mesh shaders** (before NVIDIA's RTX 20 series or AMD's RX 6000 series): the game still runs, more slowly.
+- **Resizable BAR off** (a BIOS setting many motherboards ship with off): with a separate graphics card, the game can
+  run much slower. [Turn it on](https://longshot.magicbean.dev/help/resizable-bar/) if your PC supports it.
 - **No AVX2** (some older or budget CPUs): releases won't build. In the launcher, choose the **Main** channel instead:
   it compiles for your CPU, and takes longer.
 - **12 GB of memory:** use a lower quality preset, close other programs, and keep swap (the page file) on. Swap avoids

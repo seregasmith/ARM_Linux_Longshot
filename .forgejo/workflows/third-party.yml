@@ -10,14 +10,12 @@ on:
     - cron: '17 3 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: read
 
 
 jobs:
   upstream:
     name: The same as upstream
-    runs-on: ubuntu-latest
+    runs-on: ci
     timeout-minutes: 20
     steps:
       - name: Check out the commit

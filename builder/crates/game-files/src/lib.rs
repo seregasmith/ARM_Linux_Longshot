@@ -1,6 +1,6 @@
 //! The player's game files, as the builder reads them (the read stage of `longshot-builder`).
 //!
-//! - [`nup`]: the .nup package (a decrypted Switch 2 dump): listed, verified, its exefs unpacked, and its romfs indexed
+//! - [`nup`]: a .nup or .nx package (a decrypted Switch 2 dump): listed, verified, its exefs unpacked, and its romfs indexed
 //!   for the game to read in place ([`romfs`]): the 26 GB are not copied;
 //! - [`nso`]: the code modules, loaded (LZ4 and ZBIC segments, RELR relocations) or unpacked in place;
 //! - [`zstd`]: zstd and ZBIC frames, decoded whole;
@@ -10,7 +10,7 @@
 //! - [`title`]: the game's own name and icon;
 //! - [`disk`]: free space, and whether a folder is on a hard drive.
 //!
-//! Every failure a player can act on is a [`build_core::Error::Player`] with a stable code.
+//! Every failure a player can act on is a [`build_base::Error::Player`] with a stable code.
 
 pub mod checks;
 pub mod code_mods;

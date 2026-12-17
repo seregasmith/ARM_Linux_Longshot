@@ -5,14 +5,13 @@
 // (longshot/i18n: strings/<lang>.json, keyed by the English, `{name}` a part filled in); the loader's are as it says them.
 
 import { t } from "longshot/i18n";
-import type { ModsHostMod, ModsHostTab } from "longshot/mods-host";
+import type { ModsHostMod, ModsHostSetting, ModsHostTab } from "longshot/mods-host";
 
 /** A page of the tab. */
 export type Page =
   | { readonly kind: "list" }
   | { readonly kind: "mod"; readonly id: string }
   | { readonly kind: "permissions"; readonly id: string }
-  | { readonly kind: "keybinds" }
   | { readonly kind: "commands" }
   | { readonly kind: "command"; readonly index: number }
   | { readonly kind: "hud" };
@@ -47,6 +46,12 @@ export function statusText(r: ModsHostMod): string {
     case "notLoaded": case "cannot": return t("On, not loaded");
     default: return t("On");
   }
+}
+
+/** The notice's words, as play begins, for `n` of the player's mods that did not load or start. */
+export function failedLine(n: number): string {
+  return n === 1 ? t("1 mod did not load. See why in the Mods tab.")
+    : t("{n} mods did not load. See why in the Mods tab.", { n });
 }
 
 /** The most bytes of UTF-8 an input's `help` takes (the UI refuses more: `longshot/ui`'s create faults). */
@@ -84,6 +89,27 @@ function cutTo(s: string, max: number): string {
 export function join(...parts: string[]): string {
   const [first = "", ...rest] = parts.map((p) => p.trim());
   return fitHelp(first, rest);
+}
+
+/** A setting row's help box: its help, its option's line and why it is locked (the empty ones left out), each after a
+ *  blank line, in {@link HELP_BYTES}; too long, the later ones are kept first: why it is locked whole, the option's line
+ *  cut to the room that leaves, then the help (a part with less room than a few words left out). */
+export function settingHelp(help: string, hint: string, locked: string): string {
+  const given = [help, hint, locked].map((p) => p.trim()).filter((p) => p !== "");
+  const all = given.join("\n\n");
+  if (all.length * 3 <= HELP_BYTES || utf8Bytes(all) <= HELP_BYTES)
+    return all;
+  const out: string[] = [];
+  let room = HELP_BYTES;
+  for (let i = given.length - 1; i >= 0; i--) {
+    const space = room - (out.length === 0 ? 0 : 2);
+    if (space < 32)
+      break;
+    const part = cutTo(given[i]!, space);
+    out.unshift(part);
+    room = space - utf8Bytes(part);
+  }
+  return out.join("\n\n");
 }
 
 /** A help box's text: `first` and `after` (said on its line, kept whole: a mod's author), then the `kept` parts (the
@@ -242,3 +268,24 @@ export function nameOf(tab: ModsHostTab, id: string): string {
 export function rowIdOf(tab: ModsHostTab, id: string): string {
   return tab.mods.find((m) => m.page?.id === id)?.id ?? id;
 }
+
+
+/** A word of a row of the game's own (its id or action starting "$": Sound volume, Open debug page), which the game
+ *  gives in English, in the menu's language from the tab's strings; a mod's own row's as it comes (the game gives those
+ *  in the menu's language, from the mod's strings). */
+export function hostWord(id: string, text: string): string {
+  return id.startsWith("$") && text ? t(text) : text;
+}
+
+/** A setting of a mod's page with its words as the page shows them ({@link hostWord}). */
+export function hostWords(s: ModsHostSetting): ModsHostSetting {
+  return s.id.startsWith("$")
+    ? { ...s, label: hostWord(s.id, s.label), help: s.help === null ? null : hostWord(s.id, s.help) } : s;
+}
+
+/** What a focus key names of a setting (`@setting:<id>`, or its controller box's `<id>:pad`): the rest whole, for the
+ *  game to find (modsHost.settings: the whole id first, as an id may hold colons, then without `:pad`); null for none. */
+export function settingOfFocus(focus: string | undefined): string | null {
+  return focus?.startsWith("@setting:") ? focus.slice("@setting:".length) : null;
+}
+

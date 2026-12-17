@@ -61,7 +61,7 @@ runtime is `game-sites`, since the builder has a crate `sites` already: the tabl
 | `game-core` | `game/crates/game-core` | The game itself, typed: named addresses and field offsets, `#[repr(C)]` mirrors of the game's structs, `game_call` bindings, and the game services the API reads through (flags, actors, items, camera, pad, player, state, texts, pause, spawn, attach, rays, rewards, watch). Also the core fixes. No raw offset outside `game_core::layout`. | no |
 | `game-sites` | `game/crates/game-sites` | The hook-site runtime: each site's flag and slot (exported to the lifted code), handler chains, data-rule values and tables, outcome sites, retiring and reclaiming, the frame phases and the `MainThread` token. | yes: exports read by the lifted code |
 | `api` | `game/crates/api` | The mod API: the `Mod` trait, the value model, the bindings generated from the schema, every service, permissions, the undo journal, storage, settings, events, claims, the mod registry and loader, hot reload's watch. Without its `runtime` feature (default on), the manifest's reader alone, for `longshot-game`'s build. | no |
-| `content` | `game/crates/content` | What mods add to the game's files: the RomFS layers over the host's index and the resource size table fitted to them, the text layer (MSBT and the named tags), content packs, archives, patches, behaviour-tree edits, the BNTX textures and their BC7 blocks (bc7enc's port). | no |
+| `content` | `game/crates/content` | What mods add to the game's files: the RomFS layers over the host's index and the resource size table fitted to them, the text layer (MSBT and the named tags), content packs, archives, patches, behaviour-tree edits, the BNTX textures and their BC7 blocks (bc7enc's port). Without its `runtime` feature (default on), the formats alone, no `host-sys`, for `longshot-game`'s build script. | no |
 | `script` | `game/crates/script` | Script mods: the `Engine` trait, QuickJS-ng behind our own small FFI (`third_party/quickjs-ng`, compiled by the crate's `build.rs`), budgets and faults, the TypeScript compiler (oxc), source maps, workers. | yes: the QuickJS FFI |
 | `schema` | `game/crates/schema` | The API's schema (`game/modapi/schema/*.toml`) read and checked, and every output made from it: the Rust bindings (used by `api`'s `build.rs`), `longshot.d.ts`, `reference.md`, `permissions.md`, `schema.json`, the guide's generated blocks. | no |
 | `ts-transform` | `game/crates/ts-transform` | The game's TypeScript compile (oxc): `script::ts`'s, re-exported, and the `api` build script's, which compiles the script system mods' TypeScript ahead into the program (`api::system::precompiled`). | no |
@@ -87,6 +87,7 @@ schema: a build dependency of api, the library of schema-gen
 ts-transform  <-  script, and api's build script
 mods-stamp  <-  api, and the builder's game-files
 mods-stamp, launcher-profile  <-  profile-mods  <-  api, longshot-game, and the builder's build-driver
+launcher-profile  <-  api (the profile's edit lock, for the game's changes of its trust file)
 ```
 
 The loader in `api` starts script mods through a trait of its own (`api::script::ScriptHost`), which `script`
@@ -312,7 +313,7 @@ pub struct SettingDecl {
 ```
 
 - **Keys never change.** A system mod's setting keeps today's key exactly, so `longshot_options.ini` reads the same and
-  `tests/test_menu_ini_keys.py`'s FROZEN stays as it is. Settings with `Store::Options` are kept in the options file
+  `game/crates/api/tests/settings_keys.rs`'s FROZEN stays as it is. Settings with `Store::Options` are kept in the options file
   through the host, as today.
 - **The `HOS_OPT_*` ids go away** on the game side: code reads a typed setting by key (`cx.settings().get::<bool>("sprint")`).
   `legacy_id` is kept only so an input movie that recorded an option change by number still replays.
@@ -398,7 +399,7 @@ The CRT and colour-vision system mods (`game/mods/crt`, `game/mods/colour-vision
 (`effects/*.glsl`; their `.glsl.spv` compiled when Longshot is built, the `gen-shaders` crate, into `gen/shaders/mods`,
 and installed beside them under the system mods' trust hash). They stay Rust mods only because
 their settings are Insert-menu rows with options-file lines (`crt_filter`, `crt_lines`, `colour_vision`, frozen in
-`tests/test_menu_ini_keys.py`), which a script mod's settings have not. The renderer has no CRT or colour-vision pass,
+`game/crates/api/tests/settings_keys.rs`), which a script mod's settings have not. The renderer has no CRT or colour-vision pass,
 and no fixed pass kind of a system mod's.
 
 **What stays the engine's**, and why:
@@ -464,7 +465,7 @@ reconciler sends its trees again. Ids are 1 to 2^31 - 1, the mod's.
 | `["insert", parent, id, before]` | `id` made a child of `parent` before `before` (0: last) |
 | `["remove", id]` | the node and what is under it gone (unmounted first) |
 | `["reset"]` | every node and style of the mod's gone |
-| `["mount", id, surface, opts]` | a root on `"hud"` (`{region, hideWithGame, id, title, anchor, margin}`), `"window"` (its root a `Window`; `{focus}`), `"settings"`, `"debug"`, `"world"` (its root a `World`) or `"slot"` (`{mod, name}`, made `{hash}` by the main thread before the batch is checked) |
+| `["mount", id, surface, opts]` | a root on `"hud"` (`{region, hideWithGame, id, title, anchor, margin}`), `"window"` (its root a `Window`; `{focus}`), `"settings"`, `"debug"`, `"world"` (its root a `World`), `"slot"` (`{mod, name}`, made `{hash}` by the main thread before the batch is checked) or `"map"` (`{map}`: `"pause"`, the default, `"minimap"` or `"both"`; `ui.hud`) |
 | `["unmount", id]` | off its surface |
 | `["lifetime", id, seconds]` | a mounted root goes after them on the UI thread's clock, playing its exit (`mount(..., { for })`); its mod hears `expire` and unmounts it |
 | `["draw", id, commands]` | a Canvas's commands, whole (today's channel's, colours may be tokens) |
@@ -479,7 +480,7 @@ primitives are Rust's; the kit (`Button`, `Toggle`, `Row`, `Card` ...) is TypeSc
 | `Image` | `src` (a PNG of the mod's folder), `fit` (`"contain"`, `"cover"`, `"fill"`, `"none"`) | none |
 | `Icon` | `name` (a built-in icon) | none |
 | `Pressable` | `disabled`, `selected`, `help`, `focusKey`, `autoFocus`, `onPress`, `onFocus`, `onBlur` | any |
-| `List` | `count`, `itemSize` (virtual px along it), `first` (the index of its first child), `selected`, `onPress`, `onChange`, `onRange` | the items from `first` |
+| `List` | `count`, `itemSize` (virtual px along it), `first` (the index of its first child), `selected`, `onPress`, `onChange`, `onRange`, `clickSelectsFirst` (a click presses only when it went down on the selected row and that row is still selected as it is let go: on another row it only selects it, on the blank it does nothing) | the items from `first` |
 | `Slider` | `value`, `min`, `max`, `step`, `commitOnRelease`, the input props, `onChange` | none |
 | `Choice` | `options` (texts), `value` (an index), the input props, `onChange` | none |
 | `Keybind` | `value` (a key's name), `pad`, the input props, `onChange` | none |
@@ -491,6 +492,8 @@ primitives are Rust's; the kit (`Button`, `Toggle`, `Row`, `Card` ...) is TypeSc
 | `Tabs` | `titles` (texts), `selected`, `onChange` | its panels, one shown |
 | `World` | `at` (`{x, y, z}` or `{actor: {id, generation}}`), `offset`, `maxDistance`, `fade`, `occlude`, `metres` | any |
 | `Compare` | `value` (0 to 1: the divider), the input props, `onChange` | two: before, after, over each other |
+| `MapAnchor` | `mapPage` with `mapXz` (`[x, z]`), or `mapPos` (`{x, y, z}`, `mapPage` optional); or `mapLayer` and `mapMarker`; `mapFloor`, `mapOffset` (`[x, y]`) | any |
+| `MapSide` | `side` (`"right"`, `"left"`), `gap` | any |
 | `Slot` | `name` (other mods fill it), or `of` (a ModPage: that mod's settings root fills it) | none: its fillers', laid out in its width, as tall as they are |
 
 A `Slider` shows its value at its end (`options`, its own text a step, or the number and its `unit`); a `Window` takes
@@ -501,7 +504,10 @@ its `src` is `item:` and the name). **World roots** are placed by the main threa
 point, the actor followed with `actors.read`, `Msg::World`) and painted centred above it; the frame gives each root's
 batches a group (`MkwUiRoot`) the renderer places: a World root at its point on the renderer's picture, scaled about
 it for `metres`, faded by its distance and by the depth test at its point (`vk_world_depth.h`), or drawn in the scene
-into the world layer's atlas (`occlude: "depth"`). **Slots**: a filler root is laid out in its slot's width and painted
+into the world layer's atlas (`occlude: "depth"`). **Map roots** are laid out over the whole screen and shown while
+their map is up; the main thread places the maps and each root's `MapAnchor`s each frame (`api::services::ui_map`, from
+`game_core::map::placement`; `Msg::Map`, sent when anything moved) and the UI thread paints each anchor moved onto its
+spot (no layout), cut to the map, faded with it (`game_ui::map`). **Slots**: a filler root is laid out in its slot's width and painted
 where its owner painted the slot (cut to what of it shows); its controls join the owner's window's focus. **The hosted
 page**: the renderer asks each present for a mod's settings or debug root laid into a rect (`MkwUiInput.host_*`; the
 Insert menu's body is `system/menu`'s), draws its group where it asked, and while it shows gives it the menu's input

@@ -14,15 +14,19 @@
 
 mod anim;
 mod apitypes;
+pub mod archive;
 pub mod args;
 pub mod bridge;
 mod cmd;
+pub mod compat;
 mod components;
 pub mod cx;
 mod declarations;
+pub mod download;
 pub mod emulators;
 pub mod error;
 pub mod files;
+pub mod gamebanana;
 mod gamedata;
 mod handle;
 pub mod hash;
@@ -32,6 +36,8 @@ pub mod media;
 mod moddir;
 pub mod modhook;
 mod mods_state;
+pub mod packs;
+mod progress_ops;
 pub use mods_state::{LoadingMod, loading_mods, trust_from};
 mod native;
 pub mod net;
@@ -47,6 +53,7 @@ pub mod service;
 pub mod sources;
 pub mod testing_game;
 pub mod tier;
+pub mod unpack;
 mod zip;
 
 use std::ffi::OsString;
@@ -86,17 +93,24 @@ pub const USAGE: &str = "usage: Longshot.exe [--profile DIR] [--output text|json
                                         compare)
     anim <file.gltf> [--out FILE] [--fps 30] [--loop] [--name NAME]
                                         a glTF's animations as an animation file the game reads
+    asset <extract|diff|edit|status|to-patch> [path...] [--mod DIR] [--force]
+                                        changed game files as asset patches (romfs/<path>.lspatch), edited in
+                                        extracted-assets/ (your game's files: never shipped)
     skeleton --model <ModelProjectName>.<FmdbName> [--out FILE.skeleton.gltf]
                                         a model's skeleton from your own game, to animate against (never ship it)
+    shapes --model <ModelProjectName>.<FmdbName>
+                                        a model's shapes and materials from your own game: the parts a mod can
+                                        hide (keep the list on this PC)
     sites port [folder] --to IMAGE [--from IMAGE] [--write] [--json]
                                         a mod's own sites (sites.toml) found in another game build, --write
                                         adding each one's builds entry (IMAGE: what a lift made of it)
-    publish [folder] [--git] [--url URL] [--repo DIR --key FILE [--name NAME]]
-                                        the release: check, pack (or pin the commit), the repo entry; with --repo
-                                        added to a static repo's longshot-repo.json and signed
-    publish --new-key FILE              an Ed25519 key pair for your repo (the public key printed)
     data [--out FILE] [--json] [--lists a,b] [--language L]
                                         the game data reference, from your own game (never share it)
+    re index [--work DIR | --image DIR] the code index of your own game, on this PC (never share it)
+    re fn F | dis F | callers F [--depth N] | callees F [--depth N] | xrefs ADDR | strings TEXT [--regex]
+       | const VALUE | vtable ADDR | vslot F
+                                        reverse engineering over it, for an unsafe mod's hooks and calls
+                                        (mod re help: each one)
 
   The running game (its control bridge; --socket ADDR, default HOS_CONTROL, else mod run's own):
     where | doctor                      the builder's paths, the bridge, the running game; doctor: as checks
@@ -126,20 +140,41 @@ pub const USAGE: &str = "usage: Longshot.exe [--profile DIR] [--output text|json
     order <id> --up|--down|--to N       a mod moved in the profile's load order (system mods stay first)
     enable <id> | disable <id>          a mod of the profile switched on or off (profile.json, in place)
     pin <id> <version> | unpin <id>     keep a mod at a version (updates leave it), or let it move again
+    beta <id> on|off                    get a mod's betas (installs and updates take the newest release that
+                                        loads here, beta or not), or only its stable releases (the default)
     install <id> [--version V] [--source URL] [--sha256 HASH] [--plan]
                                         with the dependencies it needs; --plan: only list what it would fetch
     update [id] [--refresh]             one mod, or every mod with an update
     remove <id | mods/folder> [--all-profiles] [--keep-files]
                                         (a mod of your own: its files in mods/ deleted, unless --keep-files)
-    add <file.lsmod | folder> [--plan] [--replace]
+    add <file.lsmod | file.zip | file.rar | file.7z | folder> [--plan] [--replace [ID]]
                                         a mod of your own, copied into the profile's mods/ (--plan: only say
-                                        what it adds; --replace: over a mod of the same id, its grants dropped)
-    import <folder | file.zip> [--name NAME]
+                                        what it adds; --replace ID: over the profile's mod ID, its grants dropped;
+                                        a bare --replace: over any)
+    import <folder | file.zip | file.rar | file.7z> [--name NAME] [--plan] [--replace [ID]]...
                                         emulator mods (romfs, exefs, or atmosphere/exefs_patches/<name>;
-                                        four folders deep) converted into the profile's mods/
-                                        (--name: the one mod's name)
+                                        four folders deep) converted into the profile's mods/, over the
+                                        profile's mods of their ids (--name: the one mod's name; --plan: only
+                                        say what it adds; --replace ID: over that mod alone, its grants dropped)
     emulators                           the emulators here and their mods for this game (mod import one)
+    gamebanana on | off | status        GameBanana's mods offered here (off until turned on, for this PC)
+    gamebanana search [words] [--sort default|most_downloaded|most_liked|popular|newest|updated] [--page N]
+                                        the game's mods on GameBanana (no words: its browse list)
+    gamebanana details <mod>            a GameBanana mod's page: its texts, pictures and files
+    gamebanana install <mod> <file> [--mod ID] [--plan] [--replace [ID]]... [--sha256 ID=HASH]...
+                                        a file of it downloaded, the mods in it added to the profile's mods/
+                                        with where they came from (--mod: only that one of a file of several;
+                                        --sha256: the plan's hashes, refused when the file changed since)
+    gamebanana updates                  the profile's GameBanana mods with newer files there
+    gamebanana adopt <id> <mod> <file>  the profile's mod <id> recorded as from that file of that GameBanana mod,
+                                        once the file is found to hold it with the same files
     gc [--dry-run]                      the store's versions no profile uses, removed
+    save-progress <slot> [language]     a save slot's Progress lines and what each is in that save (the lines in
+                                        full with --output json); refused while the game plays the profile
+    save-progress-mark <slot> <line> <revision>
+                                        a Progress line marked done in the slot's save, the save copied first;
+                                        refused while the game plays the profile, or when the save is no longer
+                                        the one save-progress read (its revision)
 
   folder: the mod's folder, with mod.toml (default: here).";
 
@@ -181,15 +216,19 @@ fn dispatch(command: &str, rest: &[OsString], cx: &BuilderCx<'_>, out: &mut Out)
         "doctor" => cmd::doctor::run_doctor(rest, cx, out),
         "allow" => cmd::allow::run(rest, cx, out),
         "vendor" => cmd::vendor::run(rest, cx, out),
+        "modpack" | "fits" | "version-info" => packs::run(command, rest, cx, out),
         "pack" => cmd::pack::run(rest, cx, out),
         "shaders" => cmd::shaders::run(rest, cx, out),
         "anim" => cmd::anim::run(rest, cx, out),
         "skeleton" => cmd::skeleton::run(rest, cx, out),
+        "shapes" => cmd::shapes::run(rest, cx, out),
         "sites" => cmd::sites::run(rest, cx, out),
-        "publish" => cmd::publish::run(rest, cx, out),
         "data" => cmd::data::run(rest, cx, out),
+        "re" => cmd::re::run(rest, cx, out),
+        "asset" => cmd::asset::run(rest, cx, out),
         "serve" => cmd::serve::run(rest, cx, out),
         "source" => cmd::source::run(rest, cx, out),
+        "gamebanana" => cmd::gamebanana::run(rest, cx, out),
         "show" => cmd::show::run(rest, cx, out),
         "install" => cmd::install::run(Op::Install, rest, cx, out),
         "update" => cmd::install::run(Op::Update, rest, cx, out),
@@ -213,6 +252,7 @@ fn dispatch(command: &str, rest: &[OsString], cx: &BuilderCx<'_>, out: &mut Out)
         "order" => cmd::install::run(Op::Order, rest, cx, out),
         "disable" => cmd::install::run(Op::Disable, rest, cx, out),
         "unpin" => cmd::install::run(Op::Unpin, rest, cx, out),
+        "beta" => cmd::install::run(Op::Beta, rest, cx, out),
         "add" => cmd::install::run(Op::Add, rest, cx, out),
         "import" => cmd::install::run(Op::Import, rest, cx, out),
         "emulators" => {
@@ -233,6 +273,8 @@ fn dispatch(command: &str, rest: &[OsString], cx: &BuilderCx<'_>, out: &mut Out)
             Ok(())
         }
         "gc" => cmd::install::run(Op::Gc, rest, cx, out),
+        "save-progress" => cmd::install::run(Op::SaveProgress, rest, cx, out),
+        "save-progress-mark" => cmd::install::run(Op::SaveProgressMark, rest, cx, out),
         other => match cmd::live::named(other) {
             Some(c) => cmd::live::run(c, rest, cx, out),
             None => Err(Error::Usage(format!("no command {other} (mod help lists them)"))),

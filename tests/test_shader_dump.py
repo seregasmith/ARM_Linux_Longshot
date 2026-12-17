@@ -160,6 +160,13 @@ class ShaderDumpTest(unittest.TestCase):
         with self.assertRaisesRegex(shader_dump.DumpError, "seed changed"):
             self.export()
 
+    def test_recovers_export_from_current_turnip_log(self):
+        self.legacy_install()
+        log = self.game / "logs/longshot_log.txt"
+        log.write_text(log.read_text().replace("facts 1:2,", "facts 1:2 (arch unknown),"), encoding="utf-8")
+        manifest = shader_dump.inspect_dump(self.export())
+        self.assertEqual(manifest["driver"]["pipeline_cache_uuid"], "09" * 16)
+
     def test_legacy_install_requires_a_completed_launch_from_the_prepared_driver(self):
         self.legacy_install()
         log = self.game / "logs" / "longshot_log.txt"

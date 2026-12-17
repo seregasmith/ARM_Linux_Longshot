@@ -129,8 +129,10 @@ screen-space lighting (its light shafts, its bloom) is worked out per tile, so i
 
 - A rig attached to a bone (Link's head for a first-person view): there is no known bone-matrix layout and no site
   after the skeleton update.
-- Hiding Link's head for first person: only the whole model's shown byte is known. A small `near` (about 0.2 m) is the
-  stand-in that keeps the inside of the head out of view.
+- Hiding Link's head for first person while keeping its shadow: `actors.setMaterialVisible` hides his hair and face
+  materials through the game's own switch, which is the model's, not a view's, so very likely its shadow too
+  ([hiding a part of a model](actors.md#hiding-a-part-of-a-model)). A small `near` (about 0.2 m) keeps the inside of the
+  head out of view.
 
 ## Pause and the HUD
 
@@ -182,3 +184,25 @@ go (`CONVERSATION_HIDDEN_VTABLES`: the lock-on, the counters, the timer, the ite
 enemy's name, the cutscene's skip prompt), and the log's screen itself while it is closed or closing
 (`MESSAGE_LOG_FLAGS`' `MESSAGE_LOG_SHOWN` bit clear, or `MESSAGE_LOG_STATE` closing): it draws the text box's button
 guide ("Hide", "Conversation Log") then.
+
+### The lock-on cursor
+
+`setHudVisibility("lockOn", false)` (`longshot/ui`, `ui.hud`) hides the lock-on cursor alone, the rest of the HUD as
+it is. The camera service publishes the newest request of every mod's (`game_core::hud::lock_on::hide`, on the main
+thread); a mod's stop gives its request back. The cursor has two parts, each hidden where the game draws it:
+
+- **The four arrows** round the target are effects of the attention system's own (the system `player.attention` names),
+  drawn in the 3D scene, so `hideGameHud()`'s layer never had them. Its update works out each frame whether its cursor
+  is hidden, a flag in a register, and gives the cursor's effects alpha 0 while it is set and their fade otherwise. The
+  site `hud.lockOnHidden` is an inline `or_u32` rule ([hooks](hooks.md#inline-data-rules)) just after that flag is
+  final: while the value `hud.lockOnHidden` (`hos_hud_lock_on_hidden`, host/game_host.c) is 1, the flag is set, so the
+  game hides its own effects as it does when it hides the cursor itself, on whatever thread the update runs, with no
+  call. Nothing else reads the flag: the lock-on, its camera, Navi and the cursor's positions (what
+  `QueryAttentionSystemLockOnCursorInfo` answers) are the game's. The effects are kept and their fade goes on, so a
+  release shows the cursor where the game has it at once.
+- **The 2D screen**, UIAttentionLockOnScreen, is undrawn as `hideGameHud()`'s screens are: the widescreen mod's update
+  wrap collapses its projection for the update while `lock_on::hidden()` (`LOCK_ON_VTABLE`), the mod on or off.
+
+`has("ui.hud.lockOn")` and the element need both sites placed, `hud.lockOnHidden` and the update wrap `hud.screenUpdate`
+(`lock_on::available()`): a build without either refuses the element (`NotAvailableError`) rather than hide one part
+alone.

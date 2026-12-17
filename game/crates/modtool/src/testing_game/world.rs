@@ -19,6 +19,8 @@ use game_core::layout::{actors as la, flags as lf, player as lp, state as ls};
 use game_core::locations::{Location, fake as locations};
 use serde_json::{Value as J, json};
 
+mod native_hud;
+
 /// The first address the fake game maps (above the guest's null page).
 const BASE: u64 = 0x10_0000_0000;
 /// Flags of one kind a fake game holds.
@@ -116,6 +118,9 @@ thread_local! {
     /// The game's Bool setter's calls (`flags.setBool`, which queues the value for the game's next update): each flag's
     /// hash and value, made at the end of the frame.
     static BOOL_SETS: std::cell::RefCell<Vec<(u32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The game's Int adder's calls (`flags.addInt`, `(GameDataMgr, delta, hash)`: a counter's write, queued as the
+    /// Bool setter's): each flag's hash and the difference added, made at the end of the frame in their order.
+    static INT_ADDS: std::cell::RefCell<Vec<(u32, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// One of GameDataMgr's containers, as the fake game made it.
@@ -173,6 +178,11 @@ pub struct World {
     pub rules_published: u32,
     /// Link's life component.
     link_life: u64,
+    /// His most life as the frame began, which the game's copy into `PlayerStatus.MaxLife` takes (see
+    /// `link_life_update`).
+    hearts_seen: Option<i32>,
+    /// Link's player object (his components +0x358).
+    link_player: u64,
     /// Link's skeleton, and whether his last update was skipped.
     link_skeleton: u64,
     link_held: bool,
@@ -180,10 +190,20 @@ pub struct World {
     link_controller: u64,
     /// The actor links' ids handed out.
     link_ids: u32,
+    /// The attention system (`player.attention`'s object): its lock-on link names what Link is locked on to.
+    attention: u64,
+    /// Navi's part (`player.attention`'s): her attention link names what she attends to.
+    navi: u64,
+    /// The hit record a fake block is handed in, made once and used again (the guard site reads it at once).
+    guard_hit: u64,
     /// The actors' ids handed out (the engine's, in their handles).
     actor_ids: u32,
     /// The ModelBind component's class (`attach.modelBindVtable`).
     model_bind_class: u64,
+    /// The class of the models' units: its material setter at +0x1c8 (`actors.setMaterialVisible`).
+    unit_class: u64,
+    /// The next unit's block in [`MATERIALS_BASE`]'s region (a page each, a page apart, as [`World::alloc`] leaves).
+    unit_next: u64,
     /// What the spawner made (`game.spawned`): each its actor's key of the test's, its file, and why it ended
     /// (`None`: live).
     pub spawns: Vec<(String, String, Option<&'static str>)>,
@@ -259,6 +279,10 @@ pub struct ActorSpec {
     pub lift: Option<game_core::actors::Lift>,
     /// The velocity it was last thrown with.
     pub thrown_velocity: Option<[f32; 3]>,
+    /// The game's own number for it: another number puts another actor in its memory, as when the game makes one where
+    /// one was deleted (its fields as they were; the list keeps its entry and handle, and reads the new serial at the
+    /// next poll); 0 one whose number cannot be read.
+    pub serial: Option<u32>,
 }
 
 /// Link's id among the engine's actors.
@@ -279,9 +303,124 @@ thread_local! {
     static ANIM_POOL: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// The pouch's counts by item name (this thread's fake game).
     static POUCH: std::cell::RefCell<HashMap<String, i32>> = std::cell::RefCell::new(HashMap::new());
+    /// The pickup window: its screen (0 none), the item a request asked for, and the windows shown (item, frame).
+    static PICKUP: std::cell::RefCell<PickUp> = std::cell::RefCell::new(PickUp::default());
+    /// Rupees added since the last frame, put into the wallet at the next (the pouch's add has no world at hand).
+    static WALLET_ADDS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    /// The items whose add is never reached (`game.setNoRoom`): the action finishes having added none.
+    static NO_ROOM: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    /// What the pouch's add reads the game's pouch contents from: the test's PouchActorInfo, as content.read reads it
+    /// (`game.contentData`, the mods' content items with it), the session's reader ([`World::set_pouch_rows`]).
+    static POUCH_ROWS: std::cell::RefCell<Option<std::sync::Arc<dyn api::services::host::ContentReader>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The most Link holds of an item (`game.setMost`): an add past it is taken and adds what fits, and the pouch's
+    /// most (items.pouchMax) answers it.
+    static MOST: std::cell::RefCell<HashMap<String, i32>> = std::cell::RefCell::new(HashMap::new());
 }
 
-fn held(name: &str) -> i32 {
+/// Whether the pouch's add takes the item, as the game's: none of an item whose add is never reached
+/// (`game.setNoRoom`), nor of a name its PouchActorInfo has no row of, when the test gave the table
+/// (`game.contentData`; without it every name is pouch content, as the fake game's pouch always took). Either way the
+/// game's action finishes, its add never reached.
+fn pouch_takes(name: &str) -> bool {
+    if NO_ROOM.with_borrow(|r| r.contains(name)) {
+        return false;
+    }
+    let reader = POUCH_ROWS.with_borrow(Clone::clone);
+    reader.and_then(|r| r.has_row("PouchActorInfo", name)) != Some(false)
+}
+
+/// A rupee's worth, for the fake wallet (a test's choice of values: green 1, blue 5, red 20, any other 50).
+fn rupee_worth(name: &str) -> i64 {
+    match name {
+        "Obj_Rupee_Green" => 1,
+        "Obj_Rupee_Blue" => 5,
+        "Obj_Rupee_Red" => 20,
+        _ => 50,
+    }
+}
+
+/// The fake pickup window, run as the game's: a request waits [`PICKUP_WAIT`] frames, is then shown (its timers set to
+/// [`PICKUP_SHOWN`], then run down a frame at a time to [`PICKUP_END`]), and one the window takes while the timers are
+/// above 0 is dropped. Left in a map change while it shows
+/// an item or a request waits, it stops, its fields as they were, until the next request runs it again.
+#[derive(Default)]
+struct PickUp {
+    screen: u64,
+    asked: String,
+    shown: Vec<(String, u64)>,
+    stopped: bool,
+}
+
+/// A map change, for the fake pickup window: one that shows an item or has a request waiting stops.
+fn pick_up_window_map_change() {
+    use game_core::layout::items as li;
+    let screen = PICKUP.with_borrow(|p| p.screen);
+    if screen == 0 {
+        return;
+    }
+    let f32_at = |f: game_core::mem::Field<f32>| {
+        f32::from_le_bytes(host_sys::fake::read(screen + f.offset(), 4).try_into().unwrap_or_default())
+    };
+    let busy =
+        host_sys::fake::read(screen + li::PICKUP_PENDING.offset(), 1)[0] != 0 || f32_at(li::PICKUP_SHOWING[0]) > 0.0;
+    PICKUP.with_borrow_mut(|p| p.stopped |= busy);
+}
+
+/// Frames the fake window waits before it shows a request. A test's own value, as are the two below: only their order
+/// matters (a request's wait longer than what is left of the timers, the timers running past 0 to an end below it).
+pub(crate) const PICKUP_WAIT: f32 = 12.0;
+/// The fake window's show timers when it shows an item.
+pub(crate) const PICKUP_SHOWN: f32 = 10.0;
+/// Where the fake window's show timers stop running down.
+const PICKUP_END: f32 = -40.0;
+
+/// One frame of the fake pickup window, over its screen's fields (`game_core::layout::items`' `PICKUP_*`).
+fn pick_up_window_frame(frame: u64) {
+    use game_core::layout::items as li;
+    let (screen, stopped) = PICKUP.with_borrow(|p| (p.screen, p.stopped));
+    if screen == 0 || stopped {
+        return;
+    }
+    let f32_at = |f: game_core::mem::Field<f32>| {
+        f32::from_le_bytes(host_sys::fake::read(screen + f.offset(), 4).try_into().unwrap_or_default())
+    };
+    let set = |f: game_core::mem::Field<f32>, v: f32| host_sys::fake::write(screen + f.offset(), &v.to_le_bytes());
+    let showing = f32_at(li::PICKUP_SHOWING[0]);
+    if showing > PICKUP_END {
+        for f in li::PICKUP_SHOWING {
+            set(f, (showing - 1.0).max(PICKUP_END));
+        }
+    }
+    if host_sys::fake::read(screen + li::PICKUP_PENDING.offset(), 1)[0] == 0 {
+        return;
+    }
+    let delay = f32_at(li::PICKUP_DELAY);
+    if delay > 0.0 {
+        set(li::PICKUP_DELAY, delay - 1.0);
+        return;
+    }
+    host_sys::fake::write(screen + li::PICKUP_PENDING.offset(), &[0]);
+    // (taken while it shows one: dropped, as the game's window does)
+    if showing > 0.0 {
+        return;
+    }
+    for f in li::PICKUP_SHOWING {
+        set(f, PICKUP_SHOWN);
+    }
+    PICKUP.with_borrow_mut(|p| {
+        let item = core::mem::take(&mut p.asked);
+        p.shown.push((item, frame));
+    });
+}
+
+/// The pickup windows the fake game showed: the item and the frame, oldest first.
+pub(crate) fn pick_up_windows() -> Vec<(String, u64)> {
+    PICKUP.with_borrow(|p| p.shown.clone())
+}
+
+pub(super) fn held(name: &str) -> i32 {
     POUCH.with_borrow(|p| p.get(name).copied().unwrap_or(0))
 }
 
@@ -304,11 +443,47 @@ fn mem_text(at: u64) -> String {
     String::from_utf8_lossy(&b[..n]).into_owned()
 }
 
+/// The two gift sites inside the fake action, before the pouch's add. Use the rest of the cell's page for
+/// the action's node, its count and the frame's own name buffer.
+#[cfg(test)]
+fn gift_action(cell: u64, text: u64, delta: i32) -> (u64, i32) {
+    use game_core::{layout::rewards as layout, rewards};
+    use game_sites::rules::{TableId, with_published};
+    use host_sys::fake;
+
+    let Some(id) = TableId::by_name("rewards.gift") else { return (text, delta) };
+    with_published::<rewards::GiftTable, _>(id, |table| {
+        let Some(table) = table else { return (text, delta) };
+        let (node, count, frame) = (cell + 0x100, cell + 0x200, cell + 0x400);
+        let buffer = frame - layout::ITEM_CAP as u64;
+        fake::write_u64(node + layout::NODE_COUNT.offset(), count | 1);
+        fake::write_u32(count, delta as u32);
+        fake::write_u64(frame - layout::GIFT_NAME_BELOW, buffer);
+        fake::write_u32(frame - layout::GIFT_CAP_BELOW, layout::ITEM_CAP as u32);
+        fake::write(buffer, &fake::read(text, layout::ITEM_CAP));
+        rewards::gift(table, frame, node);
+        let n = rewards::gift_count_with(&mut game_core::call::OwnThread, frame, delta as u32);
+        (buffer, n as i32)
+    })
+}
+
 /// The pouch's add (`delta` > 0, its sites hit: x1 the cell holding the name's pointer, w3 the count, w4 the game's
-/// reason) or remove (down to none).
+/// reason) or remove (down to none). An add past the most Link holds of the item (`game.setMost`) adds what fits, and
+/// is reported added all the same, as the game's add of ammunition past its bag.
 fn pouch_add(cell: u64, text: u64, name: &str, delta: i32, reason: game_core::items::Reason) {
     let n = held(name);
-    POUCH.with_borrow_mut(|p| p.insert(name.to_owned(), (n + delta).clamp(0, game_core::layout::items::COUNT_MAX)));
+    // (a rupee goes to the wallet, as the game's: its pouch count stays 0, while the add is reported)
+    if name.starts_with("Obj_Rupee_") {
+        WALLET_ADDS.set(WALLET_ADDS.get() + i64::from(delta.max(0)) * rupee_worth(name));
+    } else {
+        let mut to = (n + delta).clamp(0, game_core::layout::items::COUNT_MAX);
+        if delta > 0
+            && let Some(most) = MOST.with_borrow(|m| m.get(name).copied())
+        {
+            to = to.min(most.max(n));
+        }
+        POUCH.with_borrow_mut(|p| p.insert(name.to_owned(), to));
+    }
     if delta <= 0 {
         return;
     }
@@ -331,12 +506,16 @@ fn pouch_add(cell: u64, text: u64, name: &str, delta: i32, reason: game_core::it
 /// in a global, which must never read as recent in a new world.
 static CLOCK: AtomicI64 = AtomicI64::new(1_000_000_000_000);
 
+/// The materials of every made-up actor's model, in its order (`actors.materials`).
+pub const MATERIALS: [&str; 3] = ["Mt_Body", "Mt_Hair", "Mt_Face"];
+
 impl World {
     /// A new world on this thread's stand-in host (emptied first): the title screen, the game's flags made.
     pub fn new() -> Self {
         host_sys::fake::reset();
         locations::reset();
         BOOL_SETS.with_borrow_mut(Vec::clear);
+        INT_ADDS.with_borrow_mut(Vec::clear);
         SPAWN_ASKS.with_borrow_mut(Vec::clear);
         SPAWN_DELETES.with_borrow_mut(Vec::clear);
         SPAWN_REFUSE.with_borrow_mut(Vec::clear);
@@ -345,6 +524,8 @@ impl World {
         // (game-core keeps Link's tokens and pieces of heart in globals: none counted yet in a new world)
         game_core::player::progress(None, None);
         game_core::texts::fake_reset();
+        // (and Link's lock-on block, his thread's: none held or made in a new world)
+        game_core::player::fake_reset_lock_on_block();
         let start = CLOCK.fetch_add(86_400_000_000_000, Ordering::Relaxed);
         host_sys::fake::set_now(start);
         // (each read of the clock moves it on a microsecond: a script that never returns reaches its deadline, as the
@@ -370,12 +551,18 @@ impl World {
             bool64_used: 0,
             cell: 0,
             link_life: 0,
+            link_player: 0,
             link_skeleton: 0,
             link_controller: 0,
             link_held: false,
             link_ids: 0,
+            attention: 0,
+            navi: 0,
+            guard_hit: 0,
             actor_ids: 1000,
             model_bind_class: 0,
+            unit_class: 0,
+            unit_next: 0,
             link_sp: 0,
             pause_entries: 0,
             texts_waiting: Vec::new(),
@@ -385,6 +572,7 @@ impl World {
             spawns: Vec::new(),
             play_ns: 0,
             life_table: 0,
+            hearts_seen: None,
             rules_published: 0,
             pickups: Vec::new(),
             saves: HashMap::new(),
@@ -394,8 +582,12 @@ impl World {
         // (every hook site of the game's build placed, so a feature is here when the fake game has what it reads)
         host_sys::fake::set_build("fake", game_core::layout::queries::BUILD);
         game_core::action_prompt::lack_for_tests(false);
+        game_core::hud::lock_on::lack_for_tests(false);
+        game_core::hud::lock_on::hide(false);
         w.make_flags();
         w.make_link();
+        w.make_attention();
+        w.make_navi();
         w.make_clock();
         w.make_events();
         w.make_items();
@@ -506,6 +698,8 @@ impl World {
         self.function(Location::actors_cctChangeRotation);
         self.function(Location::actors_cctSetVelocity);
         self.function(Location::actors_bodySetVelocity);
+        // (the play by name: an actor's sound event, a write the fake game records as made)
+        self.function(Location::actors_soundPlay);
         // (the placements' drop reader, after which the rewards' sites write a reward's item)
         self.function(Location::rewards_dropRead);
         // (the behaviour trees' queries the mods may answer: their sites read the answers' tables)
@@ -521,6 +715,17 @@ impl World {
             host_sys::call::CallResult::default()
         });
         locations::set(Location::flags_setBool, set_bool);
+        // (the game's Int adder, `(GameDataMgr, delta, hash)`, through which every counter is written: queued as the
+        //  Bool setter's, the delta's low 32 bits as the game takes them)
+        let add_int = self.alloc(8);
+        host_sys::fake::add_function(add_int, |a| {
+            if let Ok(hash) = u32::try_from(a[2]) {
+                #[allow(clippy::cast_possible_truncation, reason = "the adder takes the delta's low 32 bits")]
+                INT_ADDS.with_borrow_mut(|q| q.push((hash, a[1] as u32 as i32)));
+            }
+            host_sys::call::CallResult::default()
+        });
+        locations::set(Location::flags_addInt, add_int);
         let link = self.alloc(0x1000);
         let components = self.alloc(0x400);
         let movement = self.alloc(0x100);
@@ -550,7 +755,14 @@ impl World {
         host_sys::fake::write_u64(lc + la::LIFE_CURRENT.offset(), life);
         host_sys::fake::write_u64(lc + la::LIFE_MAX.offset(), max);
         host_sys::fake::write_u64(lc + game_core::layout::rules::LIFE_ACTOR.offset(), link);
+        // (his internal damage calculator's actor, him: where his air peak is told his; the peak his y, as he stands)
+        host_sys::fake::write_u64(lc + lp::AIR_PEAK_ACTOR.offset(), link);
         self.link_life = lc;
+        // (his player object, its actor him: where the game keeps the point his fall is measured from)
+        let player = self.alloc(lp::FALL_START_Y2.offset() + 8);
+        host_sys::fake::write_u64(player + lp::PLAYER_ACTOR.offset(), link);
+        host_sys::fake::write_u64(components + lp::COMPONENTS_PLAYER.offset(), player);
+        self.link_player = player;
         self.link_skeleton = self.make_skeleton(components);
         let components = read_u64(link + lp::COMPONENTS.offset());
         host_sys::fake::write_u64(components + la::LIFE_COMPONENT.offset(), lc);
@@ -590,19 +802,208 @@ impl World {
         }
     }
 
-    /// What the next hit is dealt with, as the game's external damage records it: its kinds of damage, a bit each
-    /// (game_core::rules::DAMAGE_TYPES; 0 none).
     /// A blocked hit handed to the life component of the actor that blocked, as the game's guard function takes it: a hit
-    /// with its guard type and flags, through the core's site (`actors.guard`).
-    pub fn guard(&mut self, component: u64, guard_type: u32, nayrus_love: bool) {
+    /// with its guard type and flags and its link to what dealt it (`source`, the key of what hit, `None` none: an
+    /// empty link), that actor's creator link naming `owner` (who threw or wielded it; `None` none: the source owns
+    /// itself), through the core's site (`actors.guard`). The links name the actors' own handles and ids, and the hit
+    /// record is one kept for these calls (the site reads it before this returns).
+    pub fn guard(
+        &mut self,
+        component: u64,
+        guard_type: u32,
+        nayrus_love: bool,
+        source: Option<&str>,
+        owner: Option<&str>,
+    ) {
         use game_core::layout::guard as gl;
-        let hit = self.alloc(0x100);
+        use game_core::layout::rules as lr;
+        if self.guard_hit == 0 {
+            self.guard_hit = self.alloc(0x100);
+        }
+        let hit = self.guard_hit;
         host_sys::fake::write_u32(hit + gl::HIT_GUARD_TYPE.offset(), guard_type);
         host_sys::fake::write_u32(hit + gl::HIT_GUARDED.offset(), 2);
         host_sys::fake::write(hit + gl::HIT_GUARD_FLAGS.offset(), &[if nayrus_love { gl::NAYRUS_LOVE } else { 0 }]);
+        let src = source.and_then(|k| self.actor_address(k));
+        let own = owner.and_then(|k| self.actor_address(k));
+        Self::link_to_own(hit + gl::HIT_SOURCE_AT, src);
+        if let Some(s) = src {
+            Self::link_to_own(s + lr::ACTOR_CREATOR_AT, own.filter(|o| *o != s));
+        }
         game_core::guard::site(component + gl::RECORD_IN_LIFE, hit);
     }
 
+    /// The attention system, held by the variable `player.attention` names: locked on to nothing. And Link's attention
+    /// component (his components' `COMPONENTS_ATTENTION`, of the class `player.attentionClass` names, him its actor)
+    /// with the game's clear of its candidates (`player.attentionClear`), in a region of their own so that no other
+    /// fake address moves: what `player.blockLockOn` holds invalid ([`World::lock_on_frame`]).
+    fn make_attention(&mut self) {
+        let system = self.alloc(lp::ATTENTION_LOCK_ON + 0x20);
+        Self::link_to_own(system + lp::ATTENTION_LOCK_ON, None);
+        self.attention = system;
+        self.global(Location::player_attention, system);
+        host_sys::fake::map(LOCK_ON_BASE, 0x4000);
+        let (class, clear, component) = (LOCK_ON_BASE, LOCK_ON_BASE + 0x10, LOCK_ON_BASE + 0x1000);
+        locations::set(Location::player_attentionClass, class);
+        host_sys::fake::add_function(clear, |a| {
+            host_sys::fake::write_u32(a[0] + lp::ATTENTION_CANDIDATES.offset(), 0);
+            host_sys::call::CallResult::default()
+        });
+        locations::set(Location::player_attentionClear, clear);
+        // (the attention system's update, named so that the build has player.lockOnPick: `World::lock_on` is its pick)
+        let update = LOCK_ON_BASE + 0x20;
+        host_sys::fake::add_function(update, |_| host_sys::call::CallResult::default());
+        locations::set(Location::player_attentionUpdate, update);
+        host_sys::fake::write_u64(component, class);
+        host_sys::fake::write_u64(component + lp::ATTENTION_ACTOR.offset(), self.link);
+        let components = read_u64(self.link + lp::COMPONENTS.offset());
+        host_sys::fake::write_u64(components + lp::COMPONENTS_ATTENTION.offset(), component);
+    }
+
+    /// Whether Link's lock-on is invalid now, as the game reads it (`game.lockOnBlocked`): his attention component's
+    /// timer above the game's threshold, which `player.blockLockOn` holds there.
+    pub fn lock_on_blocked(&self) -> bool {
+        let component = read_u64(read_u64(self.link + lp::COMPONENTS.offset()) + lp::COMPONENTS_ATTENTION.offset());
+        lp::ATTENTION_INVALID.read(component).is_some_and(|t| t > LOCK_ON_INVALID_ABOVE)
+    }
+
+    /// The game's attention system at a frame's start, `dt` seconds after the last: while Link's lock-on is invalid,
+    /// his component is no active receiver, so a lock-on that stood ends (the target button locks on to nothing) and
+    /// Navi attends to nothing (a run's: `player.attention()` read null throughout a block); and the timer counted down
+    /// by the frame, as the game counts it, so a block not set again in his next updates runs out.
+    fn lock_on_frame(&mut self, dt: f64) {
+        if self.lock_on_blocked() {
+            Self::link_to_own(self.attention + lp::ATTENTION_LOCK_ON, None);
+            Self::link_to_own(self.navi + lp::NAVI_ATTENTION, None);
+            host_sys::fake::write_u32(self.navi + lp::NAVI_KIND.offset(), 0);
+        }
+        let component = read_u64(read_u64(self.link + lp::COMPONENTS.offset()) + lp::COMPONENTS_ATTENTION.offset());
+        if let Some(t) = lp::ATTENTION_INVALID.read(component).filter(|&t| t > 0.0) {
+            let _ = lp::ATTENTION_INVALID.write(component, (f64::from(t) - dt).max(0.0) as f32);
+        }
+    }
+
+    /// Navi, found as the game finds her: the variable `player.naviOwner` names holds an object whose parts table
+    /// holds her part, of the class `player.naviClass` names, at her index: attending to nothing.
+    fn make_navi(&mut self) {
+        let count = lp::NAVI_PART + 1;
+        let array = self.alloc(8 * count);
+        let class = self.method(Location::player_naviClass);
+        let vtable = self.alloc(8);
+        host_sys::fake::write_u64(vtable, class);
+        let part = self.alloc(lp::NAVI_MODE.offset() + 0x10);
+        host_sys::fake::write_u64(part, vtable);
+        Self::link_to_own(part + lp::NAVI_ATTENTION, None);
+        host_sys::fake::write_u32(part + lp::NAVI_MODE.offset(), lp::NAVI_MODE_ATTEND);
+        host_sys::fake::write_u64(array + 8 * lp::NAVI_PART, part);
+        let parts = self.alloc(lp::NAVI_PARTS.offset() + 8);
+        host_sys::fake::write_u32(parts + lp::NAVI_PARTS_COUNT.offset(), count as u32);
+        host_sys::fake::write_u64(parts + lp::NAVI_PARTS.offset(), array);
+        let owner = self.alloc(lp::NAVI_OWNER_PARTS.offset() + 8);
+        host_sys::fake::write_u64(owner + lp::NAVI_OWNER_PARTS.offset(), parts);
+        self.navi = part;
+        self.global(Location::player_naviOwner, owner);
+    }
+
+    /// What Navi attends to (`game.setAttention`): the actor of `key` ("Player" too) with the game's `kind`, or none.
+    /// False when there is no actor of that key.
+    pub fn set_attention(&mut self, key: Option<&str>, kind: u32) -> bool {
+        let actor = match key {
+            Some(k) => match self.actor_address(k) {
+                Some(a) => Some(a),
+                None => return false,
+            },
+            None => None,
+        };
+        Self::link_to_own(self.navi + lp::NAVI_ATTENTION, actor);
+        host_sys::fake::write_u32(self.navi + lp::NAVI_KIND.offset(), if actor.is_some() { kind } else { 0 });
+        true
+    }
+
+    /// What Link is locked on to (`game.setTarget`): the actor of `key` ("Player" too), or none. False when there is
+    /// no actor of that key.
+    pub fn set_target(&mut self, key: Option<&str>) -> bool {
+        let actor = match key {
+            Some(k) => match self.actor_address(k) {
+                Some(a) => Some(a),
+                None => return false,
+            },
+            None => None,
+        };
+        Self::link_to_own(self.attention + lp::ATTENTION_LOCK_ON, actor);
+        true
+    }
+
+    /// The game locking Link on at a press of the target button, its candidates the actors of `keys` in its own order
+    /// (`game.lockOn`): his attention component's list holds them, and the lock-on takes the first, through the site
+    /// player.lockOnPick's rule as the game's update reaches it (the mods' preferred target, when one is a candidate).
+    /// While a block stands, the list is empty and nothing is locked on to. While Link is absent or the game is paused,
+    /// the attention system does not run: nothing is picked and the lock-on is left as it is. The key locked on to,
+    /// `None` none; `Err` a key with no actor.
+    pub fn lock_on(&mut self, keys: &[String]) -> Result<Option<String>, String> {
+        use game_sites::rules::{TableId, with_published};
+        let mut actors = Vec::new();
+        for k in keys.iter().take(lp::CANDIDATES_MAX.unsigned_abs() as usize) {
+            actors.push(self.actor_address(k).ok_or_else(|| format!("lockOn: no actor {k:?} (setActor first)"))?);
+        }
+        if !self.link_here || self.mode == Mode::Paused {
+            return Ok(None);
+        }
+        let component = LOCK_ON_BASE + 0x1000;
+        let (nodes, records) = (LOCK_ON_BASE + 0x2000, LOCK_ON_BASE + 0x3000);
+        let blocked = self.lock_on_blocked();
+        let n = if blocked { 0 } else { actors.len() };
+        for (i, &a) in actors.iter().enumerate().take(n) {
+            let (node, record) = (nodes + 0x200 + 8 * i as u64, records + 0x10 * i as u64);
+            host_sys::fake::write_u64(nodes + 8 * i as u64, node);
+            host_sys::fake::write_u64(node + lp::NODE_RECORD.offset(), record);
+            host_sys::fake::write_u64(record + lp::CANDIDATE_ACTOR.offset(), a);
+        }
+        host_sys::fake::write_u64(component + lp::ATTENTION_NODES.offset(), nodes);
+        host_sys::fake::write_u32(component + lp::ATTENTION_CANDIDATES.offset(), n as u32);
+        let picked = if n == 0 {
+            None
+        } else {
+            let first = read_u64(nodes);
+            let node = TableId::by_name("player.lockOnPick")
+                .and_then(|id| {
+                    with_published::<game_core::player::PickTable, _>(id, |t| {
+                        t.map(|t| game_core::player::site_pick(t, component, first))
+                    })
+                })
+                .unwrap_or(first);
+            let record = read_u64(node + lp::NODE_RECORD.offset());
+            Some(read_u64(record + lp::CANDIDATE_ACTOR.offset()))
+        };
+        Self::link_to_own(self.attention + lp::ATTENTION_LOCK_ON, picked);
+        Ok(picked.and_then(|p| keys.iter().find(|k| self.actor_address(k) == Some(p)).cloned()))
+    }
+
+    /// An actor's address in the fake game's memory, by its key ("Player" is Link, while he is here), `None` for no
+    /// such actor.
+    pub fn actor_address(&self, key: &str) -> Option<u64> {
+        if key == "Player" {
+            return self.link_here.then_some(self.link);
+        }
+        self.actor(key).map(|a| a.address)
+    }
+
+    /// An actor link at `at` naming the actor at `actor` (`None`: empty) by the actor's own handle and id, as the game's
+    /// links do: no handle is made.
+    fn link_to_own(at: u64, actor: Option<u64>) {
+        use game_core::layout::attach as lt;
+        use game_core::layout::rules as lr;
+        let named = actor.and_then(|a| Some((lt::ACTOR_HANDLE.read(a)?, lt::ACTOR_ID.read(a)?)));
+        let Some((handle, id)) = named else {
+            host_sys::fake::write_u32(at + lr::LINK_ID.offset(), u32::MAX);
+            return;
+        };
+        host_sys::fake::write_u64(at + lr::LINK_HANDLE.offset(), handle);
+        host_sys::fake::write_u32(at + lr::LINK_ID.offset(), id);
+    }
+
+    /// What the next hit is dealt with, as the game's external damage records it: its kinds of damage, a bit each
+    /// (game_core::rules::DAMAGE_TYPES; 0 none).
     pub fn hit_with(&mut self, component: u64, damage_types: u32) {
         use game_core::layout::rules as lr;
         host_sys::fake::write_u32(component + lr::EXTERNAL_DAMAGE_TYPES.offset(), damage_types);
@@ -649,9 +1050,11 @@ impl World {
     /// after, `None` when he has none.
     pub fn damage_link(&mut self, hit: i32, from_player: bool) -> Option<(i32, i32)> {
         let old = i32::try_from(self.number(Self::LIFE)?).ok()?;
-        let max = self.number(Self::MAX_LIFE).and_then(|m| i32::try_from(m).ok());
+        // (his hearts from his component, where they are: the flag is a frame late after a write of them)
+        let held = self.link_life_param(Self::MAX_LIFE).and_then(Self::param).filter(|&m| m >= 1);
+        let max = held.or_else(|| self.number(Self::MAX_LIFE).and_then(|m| i32::try_from(m).ok()));
         let lc = self.link_life;
-        // (the component's parameters as his flags have them)
+        // (the component's parameters as his flags have them, his hearts as his component has them)
         host_sys::fake::write(read_u64(lc + la::LIFE_CURRENT.offset()) + 8, &old.to_le_bytes());
         host_sys::fake::write(read_u64(lc + la::LIFE_MAX.offset()) + 8, &max.unwrap_or(old).to_le_bytes());
         self.link_attacks(lc, from_player);
@@ -707,15 +1110,23 @@ impl World {
     /// game-core's game-call boundary: its counts by name, not the game's pouch in memory.)
     fn make_items(&mut self) {
         POUCH.with_borrow_mut(HashMap::clear);
-        for loc in [Location::items_pouch, Location::items_pouchState] {
-            let inner = self.alloc(8);
+        NO_ROOM.with_borrow_mut(std::collections::HashSet::clear);
+        MOST.with_borrow_mut(HashMap::clear);
+        // (a test that ended before its rupees reached the wallet leaves none for the next world)
+        WALLET_ADDS.set(0);
+        let pouch = self.alloc(0x4000);
+        let state = self.alloc(0x1000);
+        for (loc, inner) in [(Location::items_pouch, pouch), (Location::items_pouchState, state)] {
             host_sys::fake::write_u64(inner, inner);
             self.global(loc, inner);
         }
-        for loc in [Location::items_actorDb, Location::items_actorInfo, Location::items_pouchManager] {
+        for loc in [Location::items_actorDb, Location::items_actorInfo] {
             let thing = self.alloc(8);
             self.global(loc, thing);
         }
+        let manager = self.alloc(0x4000);
+        self.global(Location::items_pouchManager, manager);
+        self.make_native_hud(pouch, state, manager);
         let script = self.alloc(8);
         host_sys::fake::write(script, b"Script\0");
         locations::set(Location::items_reasonScript, script);
@@ -727,18 +1138,77 @@ impl World {
             host_sys::call::CallResult { x0: u64::from(held(&name) as u32), ..Default::default() }
         });
         locations::set(Location::items_pouchCount, count);
+        // (the most of an item: `game.setMost`'s, else a count no add reaches. In the count's page: a page of its own
+        // would move every later fake address)
+        let most = count + 8;
+        host_sys::fake::add_function(most, |a| {
+            let name = mem_text(read_u64(a[1]));
+            let most = MOST.with_borrow(|m| m.get(&name).copied()).unwrap_or(game_core::layout::items::COUNT_MAX);
+            host_sys::call::CallResult { x0: u64::from(most as u32), ..Default::default() }
+        });
+        locations::set(Location::items_pouchMax, most);
         let change = self.alloc(8);
         host_sys::fake::add_function(change, move |a| {
             use game_core::layout::items as li;
             let event = a[0];
-            let name = mem_text(event + li::EVENT_NAME);
+            let text = event + li::EVENT_NAME;
             let delta = read_u64(event + li::EVENT_DELTA.offset()) as u32 as i32;
-            pouch_add(cell, event + li::EVENT_NAME, &name, delta, game_core::items::Reason::Script);
+            #[cfg(test)]
+            let (text, delta) = gift_action(cell, text, delta);
+            let name = mem_text(text);
+            // (an add the pouch has no room for, or of no pouch content, finishes having added nothing, as the game's)
+            if delta <= 0 || pouch_takes(&name) {
+                pouch_add(cell, text, &name, delta, game_core::items::Reason::Script);
+            }
             let s = event + li::EVENT_STATUS.offset();
             host_sys::fake::write_u32(s, (li::STATUS_DONE as u32) << li::EVENT_STATUS_SHIFT);
             host_sys::call::CallResult::default()
         });
         locations::set(Location::items_addOrRemove, change);
+        // The UI's screen manager, the pickup window and the pause footer's guide methods.
+        // (in a region of their own, as the animations' are: allocated with the world's, they moved every later fake
+        // address, and the expressions and statues examples' animation and pose tests failed on main from #3615)
+        PICKUP.with_borrow_mut(|p| *p = PickUp::default());
+        host_sys::fake::map(UI_BASE, 0x2000);
+        let (screen, manager, holder, global, look, window, guides, guide) = (
+            UI_BASE,
+            UI_BASE + 0x1000,
+            UI_BASE + 0x1010,
+            UI_BASE + 0x1020,
+            UI_BASE + 0x1030,
+            UI_BASE + 0x1040,
+            UI_BASE + 0x1050,
+            UI_BASE + 0x1060,
+        );
+        // The footer checks that both native guide calls exist. The fake screen never draws them.
+        locations::set(Location::saves_pauseGuides, guides);
+        locations::set(Location::saves_pauseGuide, guide);
+        host_sys::fake::write_u64(holder, manager);
+        host_sys::fake::write_u64(global, holder);
+        locations::set(Location::saves_screenMgrRef, global);
+        host_sys::fake::add_function(look, move |a| {
+            use game_core::layout::items as li;
+            let found = a[0] == manager && a[1] == li::PICKUP_SCREEN_KEY;
+            host_sys::call::CallResult { x0: if found { screen } else { 0 }, ..Default::default() }
+        });
+        locations::set(Location::items_uiScreen, look);
+        host_sys::fake::add_function(window, move |a| {
+            use game_core::layout::items as li;
+            let event = a[0];
+            // (the name through the event's pointers, as the game's action reads it)
+            let name = mem_text(read_u64(read_u64(event + 0x20)));
+            PICKUP.with_borrow_mut(|p| {
+                p.asked = name;
+                p.stopped = false;
+            });
+            host_sys::fake::write(screen + li::PICKUP_PENDING.offset(), &[1]);
+            host_sys::fake::write(screen + li::PICKUP_DELAY.offset(), &PICKUP_WAIT.to_le_bytes());
+            let s = event + li::EVENT_STATUS.offset();
+            host_sys::fake::write_u32(s, (li::STATUS_DONE as u32) << li::EVENT_STATUS_SHIFT);
+            host_sys::call::CallResult::default()
+        });
+        locations::set(Location::items_pickUpWindow, window);
+        PICKUP.with_borrow_mut(|p| p.screen = screen);
         self.cell = cell;
         let stack = self.alloc(0x10000);
         host_sys::fake::set_own_sp(Some(stack + 0x10000 - 0x100));
@@ -749,6 +1219,75 @@ impl World {
         self.make_pause();
         self.make_attach();
         self.make_anim();
+        // (the internal damage registrar: a hit written for an actor, Link's own defeat (`player.kill`) too, which the
+        // fake game takes from the life at the actor's update; in a region of its own, as the animation controllers and
+        // the pickup window are: the animation tests read the other fake addresses, and one more allocation among them
+        // moves those)
+        host_sys::fake::map(DAMAGE_BASE, 0x1000);
+        host_sys::fake::add_function(DAMAGE_BASE, |_| host_sys::call::CallResult::default());
+        locations::set(Location::actors_registerDamage, DAMAGE_BASE);
+    }
+
+    /// The models' units' material setter (`actors.setMaterialVisible`): a class whose slot +0x1c8 holds it, in
+    /// [`MATERIALS_BASE`]'s region. The fake game's site sets the bit itself, as the setter does ([`MATERIALS`]).
+    fn make_materials(&mut self) {
+        use game_core::layout::materials as lm;
+        if self.unit_class != 0 {
+            return;
+        }
+        host_sys::fake::map(MATERIALS_BASE, 0x1000);
+        let setter = MATERIALS_BASE;
+        host_sys::fake::add_function(setter, |_| host_sys::call::CallResult::default());
+        locations::set(Location::actors_materialSetVisible, setter);
+        self.unit_class = MATERIALS_BASE + 0x100;
+        host_sys::fake::write_u64(self.unit_class + lm::VTABLE_MATERIAL_SET.offset(), setter);
+        self.unit_next = MATERIALS_BASE + 0x2000;
+    }
+
+    /// The model's one unit, with the materials of [`MATERIALS`], all shown (the model at `model`).
+    fn make_unit(&mut self, model: u64) {
+        use game_core::layout::materials as lm;
+        self.make_materials();
+        let block = self.unit_next;
+        host_sys::fake::map(block, 0x1000);
+        self.unit_next += 0x2000;
+        let (entries, entry, unit, bits) = (block, block + 0x20, block + 0x40, block + 0x180);
+        let (owner, holder, res, records, names) =
+            (block + 0x1a0, block + 0x220, block + 0x2a0, block + 0x400, block + 0xc00);
+        host_sys::fake::write_u32(model + lm::MODEL_UNIT_COUNT.offset(), 1);
+        host_sys::fake::write_u64(model + lm::MODEL_UNITS.offset(), entries);
+        host_sys::fake::write_u64(entries, entry);
+        host_sys::fake::write_u64(entry + lm::ENTRY_UNIT.offset(), unit);
+        host_sys::fake::write_u64(unit + lm::UNIT_VTABLE.offset(), self.unit_class);
+        host_sys::fake::write_u64(unit + lm::UNIT_MATERIAL_BITS.offset(), bits);
+        host_sys::fake::write_u32(bits, u32::MAX);
+        host_sys::fake::write_u64(unit + lm::UNIT_OWNER.offset(), owner);
+        host_sys::fake::write_u64(owner + lm::OWNER_RESOURCE.offset(), holder);
+        host_sys::fake::write_u64(holder + lm::RESOURCE_MODEL.offset(), res);
+        host_sys::fake::write(res, b"FMDL");
+        host_sys::fake::write_u64(res + lm::FMDL_MATERIALS.offset(), records);
+        host_sys::fake::write(res + lm::FMDL_MATERIAL_COUNT.offset(), &(MATERIALS.len() as u16).to_le_bytes());
+        for (i, name) in MATERIALS.iter().enumerate() {
+            let (record, text) = (records + lm::MATERIAL_SIZE * i as u64, names + 0x40 * i as u64);
+            host_sys::fake::write(record, b"FMAT");
+            host_sys::fake::write_u64(record + lm::MATERIAL_NAME.offset(), text);
+            host_sys::fake::write(text, &(name.len() as u16).to_le_bytes());
+            host_sys::fake::write(text + 2, name.as_bytes());
+        }
+    }
+
+    /// The site `actors.material` at the actor's update: the materials published for it hidden or shown, each bit set
+    /// as the game's setter sets it.
+    fn materials_update(actor: u64) {
+        use game_core::layout::materials as lm;
+        game_core::materials::fake_site(actor, &mut |unit, index, shown| {
+            let bits = read_u64(unit + lm::UNIT_MATERIAL_BITS.offset());
+            let at = bits + 4 * u64::from(index / 32);
+            let word = u32::from_le_bytes(host_sys::fake::read(at, 4).try_into().unwrap_or_default());
+            let bit = 1u32 << (index % 32);
+            host_sys::fake::write_u32(at, if shown { word | bit } else { word & !bit });
+            true
+        });
     }
 
     /// The game's model bind (`actors.attach`): the ModelBind class, the link setter, the bind's set and clear, as
@@ -1105,6 +1644,10 @@ impl World {
             host_sys::fake::write(a.address + la::ROT.offset(), &rot);
             host_sys::fake::write_u32(a.address + ls2::ACTOR_STATE.offset(), ls2::STATE_IN_MAP);
             host_sys::fake::write_u32(a.address + ls2::ACTOR_ID.offset(), self.serial);
+            // (its handle names it by the same id, as the game's handles do: a link to it is checked against both)
+            if let Some(handle) = game_core::layout::attach::ACTOR_HANDLE.read(a.address) {
+                host_sys::fake::write_u32(handle + game_core::layout::attach::HANDLE_ID.offset(), self.serial);
+            }
             host_sys::fake::write_u64(ask.request + 0x20, a.address);
             host_sys::fake::write_u32(ask.request + ls2::REQUEST_STATE.offset(), ls2::REQUEST_MADE);
             self.spawns.push((key, ask.name.clone(), None));
@@ -1189,6 +1732,26 @@ impl World {
         POUCH.with_borrow_mut(|p| p.insert(name.to_owned(), count));
     }
 
+    /// Whether the pouch's add of an item is never reached (`game.setNoRoom`): the action finishes having added none of
+    /// it, as the game's for a name its add does not take. Ammunition with no room is `game.setMost`.
+    pub fn set_no_room(name: &str, none: bool) {
+        NO_ROOM.with_borrow_mut(|r| if none { r.insert(name.to_owned()) } else { r.remove(name) });
+    }
+
+    /// What the pouch's add reads the game's pouch contents from (this thread's fake game): the session's reader.
+    pub fn set_pouch_rows(reader: Option<std::sync::Arc<dyn api::services::host::ContentReader>>) {
+        POUCH_ROWS.with_borrow_mut(|r| *r = reader);
+    }
+
+    /// The most Link holds of an item (`game.setMost`; `None`: no most), as the game's bag holds its ammunition: the
+    /// pouch's add past it is taken and adds what fits.
+    pub fn set_most(name: &str, most: Option<i32>) {
+        MOST.with_borrow_mut(|m| match most {
+            Some(n) => m.insert(name.to_owned(), n),
+            None => m.remove(name),
+        });
+    }
+
     fn container(&mut self, kind: FlagKind) -> Option<&mut Container> {
         self.containers.iter_mut().find(|c| c.kind == kind)
     }
@@ -1253,6 +1816,10 @@ impl World {
                 buf[..n].copy_from_slice(&t.as_bytes()[..n]);
                 host_sys::fake::write(text, &buf);
             }
+        }
+        // (Link's life and most life: his life component's too, which the game copies into these flags each frame)
+        if let (FlagValue::Int(n), Some(at)) = (value, self.link_life_param(hash)) {
+            host_sys::fake::write(at + la::LIFE_PARAM_VALUE.offset(), &n.to_le_bytes());
         }
         true
     }
@@ -1366,11 +1933,14 @@ impl World {
 
     pub fn set_map(&mut self, map: &str) {
         self.set_flag_hash(ls::FLAG_CURRENT_BANC, &FlagValue::Text(map.to_owned()));
+        pick_up_window_map_change();
     }
 
     /// Link's age: the child (`true`) or the adult.
     pub fn set_child(&mut self, child: bool) {
         self.set_flag_hash(ls::FLAG_CHILDHOOD, &FlagValue::Bool(child));
+        let state = read_u64(Location::items_pouchState.addr());
+        host_sys::fake::write(state + game_core::layout::items::SHORTCUT_AGE.offset(), &[u8::from(child)]);
     }
 
     /// The time of day, 0 up to 24.
@@ -1383,6 +1953,10 @@ impl World {
     /// What the game does from now on: the load flag, the event, the map left on the title screen; a pause stops
     /// Link's update (it reads paused at once: his last update a second ago).
     pub fn set_mode(&mut self, mode: Mode) {
+        // (a load begins: the pickup window left busy stops there, as at a map change)
+        if mode == Mode::Loading && self.mode != Mode::Loading {
+            pick_up_window_map_change();
+        }
         self.mode = mode;
         self.set_flag_hash(ls::FLAG_LOADING_BANC, &FlagValue::Bool(mode == Mode::Loading));
         host_sys::fake::write_u64(self.events + ls::EVENTMGR_EVENT.offset(), u64::from(mode == Mode::Movie));
@@ -1431,6 +2005,21 @@ impl World {
     pub fn set_position(&mut self, p: [f32; 3]) {
         self.position = p;
         self.write_position();
+        // (he stands there: his air peak is his y, as the game keeps it while he stands)
+        self.set_air_peak(p[1]);
+    }
+
+    /// The highest y Link reached since he last stood on the ground, as his life component keeps it and his player
+    /// object's fall start, from which the game makes it.
+    pub fn set_air_peak(&mut self, y: f32) {
+        if self.link_life != 0 {
+            host_sys::fake::write(self.link_life + lp::AIR_PEAK_Y.offset(), &y.to_le_bytes());
+        }
+        if self.link_player != 0 {
+            for f in [lp::FALL_START_Y, lp::FALL_START_Y2] {
+                host_sys::fake::write(self.link_player + f.offset(), &y.to_le_bytes());
+            }
+        }
     }
 
     fn write_position(&self) {
@@ -1485,6 +2074,9 @@ impl World {
             self.actors.push((key.to_owned(), a));
         }
         let Some(a) = self.actor(key).cloned() else { return };
+        if let Some(serial) = spec.serial {
+            host_sys::fake::write_u32(a.address + la::SERIAL.offset(), serial);
+        }
         if let Some(name) = &spec.file {
             let at = host_sys::fake::read(a.address + la::FILE.offset(), 8);
             let p = u64::from_le_bytes([at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]]);
@@ -1652,6 +2244,7 @@ impl World {
         host_sys::fake::write_u64(components + lpose::COMPONENTS_MODEL.offset(), part);
         host_sys::fake::write_u64(part + lpose::MODEL_OBJECT.offset(), model);
         host_sys::fake::write_u64(model + lpose::MODEL_WORLD.offset(), world);
+        self.make_unit(model);
         host_sys::fake::write_u64(skeleton + lpose::SKELETON_RESOURCE.offset(), resource);
         host_sys::fake::write_u64(skeleton + lpose::SKELETON_LOCAL.offset(), local);
         host_sys::fake::write_u64(skeleton + lpose::SKELETON_WORLD.offset(), world);
@@ -1792,7 +2385,60 @@ impl World {
             }
             rec.insert("visible".into(), (e.shown != 0).into());
         }
+        if has(K::SOUND) {
+            // (the key's text the write carries, the table's own: read as the game's reads are, never past its end;
+            // the write is made only while it is still the live table's event, as the site checks: `sound_live`)
+            if let Some(text) = game_core::sounds::read_key(e.sound) {
+                rec.insert("sound".into(), text.into());
+            }
+        }
         self.actor_writes.push(serde_json::Value::Object(rec));
+    }
+
+    /// The parameter of Link's life component that holds the flag `hash` (his life, his most life), `None` for any
+    /// other flag or before he is made.
+    fn link_life_param(&self, hash: u32) -> Option<u64> {
+        let at = match hash {
+            Self::LIFE => la::LIFE_CURRENT,
+            Self::MAX_LIFE => la::LIFE_MAX,
+            _ => return None,
+        };
+        (self.link_life != 0).then(|| read_u64(self.link_life + at.offset())).filter(|&p| p != 0)
+    }
+
+    /// Link's update as far as his life goes: the life and damage writes published for him made in his life component
+    /// (a life held to 1 to his most, as the site makes it; a hit taken from his life, down to 0), then the component
+    /// copied into his flags, as the game copies it each frame (a flag written alone goes back to it). His heart
+    /// containers are copied as they were when the frame began, so a write of them in the mods' phase reaches the flag
+    /// a frame late, as in the game (#3656's run, 2026-12-14: one frame after a write `PlayerStatus.MaxLife` read the
+    /// old value and his life component the new one).
+    fn link_life_update(&mut self) {
+        use game_core::actors::WriteKinds as K;
+        let (Some(life), Some(max)) = (self.link_life_param(Self::LIFE), self.link_life_param(Self::MAX_LIFE)) else {
+            return;
+        };
+        for (kind, is_life) in [(K::LIFE, true), (K::DAMAGE, false)] {
+            game_core::actors::fake_writes(self.link, Some(kind), &mut |e| {
+                let now = Self::param(life).unwrap_or(0);
+                let v = if is_life {
+                    e.value.clamp(1, Self::param(max).unwrap_or(0).max(1))
+                } else {
+                    now.saturating_sub(e.damage).max(0)
+                };
+                host_sys::fake::write(life + la::LIFE_PARAM_VALUE.offset(), &v.to_le_bytes());
+                true
+            });
+        }
+        let Some(most) = Self::param(max).filter(|&m| m >= 1) else { return };
+        let now = Self::param(life).unwrap_or(0);
+        self.set_number(Self::LIFE, now.into());
+        self.set_number(Self::MAX_LIFE, most.into());
+        // (the flag alone: his component keeps the new value, which the next frame's copy takes)
+        if let Some(seen) = self.hearts_seen.filter(|&m| m >= 1 && m != most)
+            && let Some((entry, _)) = self.entry(FlagKind::Int, Self::MAX_LIFE)
+        {
+            host_sys::fake::write(entry + FlagKind::Int.container().value, &seen.to_le_bytes());
+        }
     }
 
     fn param(p: u64) -> Option<i32> {
@@ -1847,11 +2493,25 @@ impl World {
         for (hash, v) in BOOL_SETS.with_borrow_mut(std::mem::take) {
             self.set_flag_hash(hash, &FlagValue::Bool(v));
         }
+        for (hash, d) in INT_ADDS.with_borrow_mut(std::mem::take) {
+            if let Some(FlagValue::Int(now)) = self.flag_hash(hash) {
+                self.set_flag_hash(hash, &FlagValue::Int(now.wrapping_add(d)));
+            }
+        }
         if matches!(self.mode, Mode::Play | Mode::Movie) {
             // (each actor's update makes the writes published for it: the site actors.write, played here)
             if self.link_here {
+                // (his writes: an air peak reset (always a write of its own) made as the site makes it, his y into his
+                //  life component and his fall start; his life and hits into his life component, which is then copied
+                //  into his flags; the fake game takes no other write of his, which ages out, as one his update never
+                //  took)
+                let link = self.link;
+                let reset = game_core::actors::WriteKinds::AIR_PEAK;
+                game_core::actors::fake_writes(link, Some(reset), &mut |_| game_core::player::reset_air_peak_of(link));
+                self.link_life_update();
                 use game_core::layout::pose as lpose;
                 host_sys::fake::write_u32(self.link + lpose::FRAME_FLAGS.offset(), 0);
+                Self::materials_update(self.link);
                 self.link_held = game_core::pose::fake_hold(self.link);
                 if !self.link_held {
                     game_core::pose::fake_pose(self.link_skeleton);
@@ -1861,7 +2521,11 @@ impl World {
             let actors: Vec<(String, Actor)> = self.actors.iter().filter(|(_, a)| a.here).cloned().collect();
             for (key, a) in actors {
                 let mut made = Vec::new();
-                game_core::actors::fake_writes(a.address, &mut |e| {
+                game_core::actors::fake_writes(a.address, None, &mut |e| {
+                    // (a sound whose event is no longer the live table's at its index is dropped, as at the site)
+                    if !Self::sound_live(a.address, e) {
+                        return false;
+                    }
                     made.push(*e);
                     true
                 });
@@ -1870,6 +2534,8 @@ impl World {
                 }
                 // (then the site actors.bind, at the entry of its frame: the binds and clears asked for it)
                 game_core::attach::fake_binds(a.address, self.link_sp);
+                // (and the site actors.material: the materials hidden or shown for it)
+                Self::materials_update(a.address);
                 // (its frame flags rebuilt, the site actors.hold right after: a held actor skips the rest of its
                 // update, its skeleton too; else the site actors.pose as its skeleton makes its matrices)
                 use game_core::layout::pose as lpose;
@@ -1898,12 +2564,29 @@ impl World {
         host_sys::fake::advance(ns as i64);
         if self.link_here && self.mode != Mode::Paused {
             game_core::player::seen(self.link);
+            // (his update makes a block of his lock-on the mods hold, then the attention system's frame reads it)
+            let components = read_u64(self.link + lp::COMPONENTS.offset());
+            game_core::player::lock_on_link_update(&mut game_core::call::OwnThread, self.link, components);
+            self.lock_on_frame(dt);
         }
+        self.hearts_seen = self.link_life_param(Self::MAX_LIFE).and_then(Self::param);
         self.texts_open();
         // (a pickup made between frames is the game's update's: seen at this frame's poll once the items are watched;
         // before then, added after the mods' phase, as the watch starts at the first poll)
         if game_core::items::watching() {
             self.pick_up();
+        }
+        // (the rupees the pouch's add sent to the wallet since the last frame, up to the wallet's size when it has one)
+        let adds = WALLET_ADDS.replace(0);
+        if adds > 0 {
+            let now = self.number(Self::RUPEES).unwrap_or(0);
+            let max = self.number(Self::MAX_RUPEES).unwrap_or(i64::MAX);
+            self.set_number(Self::RUPEES, now.saturating_add(adds).min(max));
+        }
+        // (the window runs while the game plays: in a load or an event (a map's arrival) it holds still, as the
+        // game's does)
+        if self.mode == Mode::Play {
+            pick_up_window_frame(self.frame);
         }
         // (each actor's update, while the game plays: what the site `actors.update` records; Link is a GameActor too,
         // updated each frame he plays)
@@ -1930,6 +2613,19 @@ const BASE_STATES: [&str; 3] = ["Idle", "Walk", "Roll"];
 
 /// Where the animation controllers and their texts live: a region of their own, so that no other fake address moves.
 const ANIM_BASE: u64 = 0x20_0000_0000;
+/// The UI's screens, manager and methods (make_items), kept separate from the world's actor allocations.
+const UI_BASE: u64 = 0x30_0000_0000;
+/// Where the models' units, their class and its material setter live (make_materials): a region of their own too, so
+/// the actors' addresses, and the order the actors' list first sees them in, are the same with them as without.
+const MATERIALS_BASE: u64 = 0x40_0000_0000;
+/// Where the damage registrar's fake function lives (`make_items`): a region of its own too.
+const DAMAGE_BASE: u64 = 0x60_0000_0000;
+/// Where Link's attention component, its class, the game's clear of its candidates and the candidates themselves
+/// (`make_attention`, `World::lock_on`) live: a region of its own too.
+const LOCK_ON_BASE: u64 = 0x70_0000_0000;
+/// The lock-on invalid timer above which the game leaves Link's attention component out of its active receivers (its
+/// threshold, about 1e-7).
+const LOCK_ON_INVALID_ABOVE: f32 = 1.2e-7;
 
 thread_local! {
     static ANIM_MEM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -2132,6 +2828,35 @@ impl World {
         }
     }
 
+    /// Whether a write is no sound, or one whose event is still the actor's live table's at its index: the site's check
+    /// before the game's play by name.
+    fn sound_live(actor: u64, e: &game_core::actors::WriteEntry) -> bool {
+        use game_core::actors::WriteKinds as K;
+        e.what & K::SOUND.bits() == 0
+            || game_core::sounds::live(actor, game_core::sounds::Key { text: e.sound, index: e.sound_index }).is_some()
+    }
+
+    /// `game.setSounds(key, keys)`: the actor's sound user, whose live table has these sound events, in this order
+    /// (`actors.sounds` reads them, `actors.playSound` plays one: recorded in `actorWrites` as its `sound`).
+    pub fn set_sounds(&mut self, key: &str, keys: &[String]) -> Result<(), String> {
+        let Some(components) = self.actor(key).map(|a| a.components) else {
+            return Err(format!("setSounds: no actor {key:?} (setActor first)"));
+        };
+        // (checked before the table is mapped: a refused call maps nothing)
+        if !game_core::sounds::fake_keys_ok(keys) {
+            return Err(format!(
+                "setSounds: a key is 1 to {} bytes of printable ASCII with no space, and there are at most {}",
+                game_core::sounds::KEY_MAX,
+                game_core::sounds::KEYS_MAX
+            ));
+        }
+        let at = self.alloc(game_core::sounds::fake_size(keys));
+        if !game_core::sounds::fake_user(components, at, keys) {
+            return Err("setSounds: the table could not be laid out".into());
+        }
+        Ok(())
+    }
+
     /// `game.setFaces(key, names)`: the actor's graph gets these states too (the face animations among them).
     pub fn set_faces(&mut self, key: &str, names: &[String]) -> bool {
         let Some((_, w)) = self.controller_of(key) else { return false };
@@ -2193,5 +2918,98 @@ impl World {
                 PHASE.with_borrow_mut(|p| *p.entry((controller, i as u32)).or_insert(0.0) += r);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sound_tests {
+    use super::{ActorSpec, Mode, World};
+    use game_core::actors::{ActorWrite, ActorsSink, WRITE_FRAMES, WRITES_MAX, WriteCounts, WriteTarget};
+    use game_sites::MainThread;
+
+    struct Quiet;
+    impl ActorsSink for Quiet {}
+
+    /// A fake game whose actors' list is watched: on drop (a check failed too) the watch is turned off, which empties
+    /// the process's list, so no later game sees this one's actor.
+    struct Game {
+        w: World,
+        main: MainThread,
+    }
+
+    impl Drop for Game {
+        fn drop(&mut self) {
+            game_core::actors::watch(&self.main, false);
+        }
+    }
+
+    impl Game {
+        /// Writes made and dropped since the start, once the queue has reaped what the last update finished.
+        fn counts(&self) -> WriteCounts {
+            game_core::actors::writes(&self.main, &[]);
+            game_core::actors::writes_counts(&self.main)
+        }
+    }
+
+    /// The fake game in play with one listed actor whose table has the key `Old`, and a sound of it queued (published
+    /// for the actor's next update) through the actors' write queue, as `playSound` queues it.
+    fn queued() -> Game {
+        let main = MainThread::for_tests();
+        // (an earlier game's writes still waiting aged out first: the queue is the process's)
+        for _ in 0..=WRITE_FRAMES {
+            game_core::actors::writes(&main, &[]);
+        }
+        assert_eq!(game_core::actors::writes_room(&main), WRITES_MAX, "an empty queue");
+        let mut g = Game { w: World::new(), main };
+        g.w.set_mode(Mode::Play);
+        g.w.set_actor("stale", &ActorSpec { file: Some("Npc_Stale".into()), ..ActorSpec::default() });
+        g.w.set_sounds("stale", &["Old".to_owned()]).expect("a table");
+        let a = g.w.actor("stale").expect("placed").address;
+        game_core::actors::watch(&g.main, true);
+        for frame in 0..3 {
+            g.w.frame(1.0 / 60.0);
+            game_core::actors::poll(&g.main, &mut Quiet, frame);
+        }
+        let h = game_core::actors::by_address(&g.main, a, 0).expect("listed").handle;
+        let k = game_core::sounds::key(a, "Old").expect("its key");
+        let sound = ActorWrite { sound: Some(k), ..ActorWrite::new(WriteTarget::Listed(h)) };
+        assert_eq!(game_core::actors::writes(&g.main, &[sound]), 1, "queued");
+        assert!(g.w.actor_writes.is_empty(), "not made before the actor's update");
+        g
+    }
+
+    /// The sounds the fake game recorded made for the actor `stale`.
+    fn made(w: &World) -> Vec<String> {
+        let of = |r: &serde_json::Value| (r["key"] == "stale").then(|| r["sound"].as_str().unwrap_or("").to_owned());
+        w.actor_writes.iter().filter_map(of).collect()
+    }
+
+    /// Through the fake game's update (the site `actors.write` as it plays it): a sound queued for one table is made
+    /// at the actor's update; queued for one and updated after `setSounds` laid out another, it is dropped and nothing
+    /// is recorded, as the site drops it. A refused `setSounds` maps nothing.
+    #[test]
+    fn a_sound_of_a_table_since_replaced_is_dropped_and_a_refused_table_maps_nothing() {
+        // (the actors' list and queue are the process's: one game at a time)
+        let _one = super::super::ONE_GAME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = queued();
+        let before = g.counts();
+        g.w.after_phase();
+        let after = g.counts();
+        assert_eq!(made(&g.w), ["Old"], "made at the update, the table unchanged");
+        assert_eq!((after.made - before.made, after.dropped - before.dropped), (1, 0), "its ticket made");
+        drop(g);
+
+        let mut g = queued();
+        g.w.set_sounds("stale", &["Old".to_owned()]).expect("another table");
+        let before = g.counts();
+        g.w.after_phase();
+        let after = g.counts();
+        assert_eq!(made(&g.w), Vec::<String>::new(), "the same key, another table's event: nothing recorded");
+        assert_eq!((after.made - before.made, after.dropped - before.dropped), (0, 1), "its ticket dropped");
+
+        let next = g.w.next;
+        assert!(g.w.set_sounds("stale", &["with space".to_owned()]).is_err());
+        assert!(g.w.set_sounds("stale", &vec!["A".to_owned(); game_core::sounds::KEYS_MAX as usize + 1]).is_err());
+        assert_eq!(g.w.next, next, "nothing mapped for a refused table");
     }
 }

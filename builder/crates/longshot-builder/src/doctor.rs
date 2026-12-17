@@ -1,4 +1,4 @@
-//! `longshot-builder doctor [--profile <dir>] [--output text|json|user]`: what on this PC could stop Longshot building
+//! `longshot-builder doctor [--profile <dir>] [--output text|json]`: what on this PC could stop Longshot building
 //! or running, each check with a plain fix (docs/dev/reference/build.md, "Doctor"). It reads; it changes no setting
 //! (the folders' check writes one empty file in each and removes it).
 //!
@@ -400,7 +400,7 @@ pub enum GameCopy {
 /// The check `game_copy`.
 pub fn copy_check(c: &GameCopy) -> DoctorCheck {
     let set_up = "Set the game up from your launcher (RecompLauncher's Easy Setup), or start Longshot once with --game \
-                  <your .nup file or dump folder>.";
+                  <your .nup, .nx or dump folder>.";
     match c {
         GameCopy::NotSet(None) => check("game_copy", "warn", "The profile names no game files yet.", set_up),
         GameCopy::NotSet(Some(why)) => check("game_copy", "fail", why.clone(), set_up),
@@ -647,8 +647,8 @@ pub fn checks(p: &Places, exe: &Path, unpack: bool) -> Vec<DoctorCheck> {
         all.push(long_paths_check(enabled, &p.cache));
         all.push(defender_check(&defender(build_core::machine_registry), &p.cache));
     }
-    let held = build_core::lock::ProfileLock::held(&p.profile);
-    all.push(running_check(held, build_core::lock::ProfileLock::holder(&p.profile), &p.profile));
+    let held = build_base::lock::ProfileLock::held(&p.profile);
+    all.push(running_check(held, build_base::lock::ProfileLock::holder(&p.profile), &p.profile));
     all
 }
 

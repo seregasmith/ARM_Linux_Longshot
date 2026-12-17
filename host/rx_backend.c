@@ -21,6 +21,10 @@
 #include "hos_wide_size.h"
 #include "../gpu/vk/dlss_math.h"
 #include "control.h"
+#if defined(__APPLE__)
+#include "posix/darwin_vulkan.h"
+#include "posix/darwin_mem.h"
+#endif
 #include "../gpu/vk/compat/longshot_env.h"   /* (env_value_off: the switches' one rule) */
 #include "../game/game.h"   /* (the game's hooks this file calls) */
 
@@ -220,13 +224,17 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
         vector = !(e && env_value_off(e));   /* (the switches' one rule: =0, false, off, no or empty turn it off) */
         if (__atomic_compare_exchange_n(&vector_on, &unread, vector, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             hos_log("mem: the write marks' walk: %s", vector ? "256 marks a test, else 64, in " MARKS_LOADS " (HOS_COLLECT_VECTOR=0: word loads)"
-                                                             : "word loads (HOS_COLLECT_VECTOR=0)");
+                                                             : "word loads (HOS_COLLECT_VECTOR=0); where the summary walk is on "
+                                                               "(HOS_COLLECT_SUMMARY), its check of a taken group's rest in " MARKS_LOADS);
     }
 #endif
     size_t n = 0, cap = 4096;
-    uint32_t *out = malloc(cap * sizeof *out);
+    /* (the host's fatal allocation path, not a -1: a walk that gave up would lose the marks it had taken, which the
+       renderer never sees again) */
+    uint32_t *out = hos_xmalloc(cap * sizeof *out, "the written pages' list");
     for (int r = 0; r < nranges; r++) {
         const uint64_t lo = ranges[r][0], hi = ranges[r][1] < hos_guest_size() ? ranges[r][1] : hos_guest_size();
+        if (lo >= hi) continue;   /* (an empty range consumes no mark) */
         uint64_t p1 = (hi + 4095) >> 12;
         if (p1 > A64_DIRTY_PAGES) p1 = A64_DIRTY_PAGES;
 #if HOS_MARKS_VECTOR
@@ -274,7 +282,7 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
                 }
             }
             if (__atomic_load_n(&A64_DIRTY[p], __ATOMIC_RELAXED) && __atomic_exchange_n(&A64_DIRTY[p], 0, __ATOMIC_ACQUIRE)) {
-                if (n == cap) out = realloc(out, (cap *= 2) * sizeof *out);
+                if (n == cap) out = hos_xrealloc(out, (cap *= 2) * sizeof *out, "the written pages' list");
                 out[n++] = (uint32_t)p;
             }
             p++;
@@ -289,15 +297,147 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
     *pages = out;
     return (int64_t)n;
 }
+/* The summary walk (HOS_COLLECT_SUMMARY, on unless =0): the marks of a group of 256 pages are read only where the
+   group's summary byte is set (rt/a64.h A64_DIRTY_SUM). Every writer sets a page's mark, then its group's byte, with
+   release stores; the lifted code sets its first page's group's alone, so a group's byte answers for its window, its 256
+   pages and the next group's first page. The walk takes the byte of each group whose window meets the ranges (an acquire
+   exchange to 0, before any of its marks is read), so every mark set before the byte it took is seen, and a byte set after
+   it stays for the next walk; it walks the parts of the ranges in those windows with collect_in (in address order, the
+   pages as collect_in finds them); then for each byte it took it reads the whole window again and sets the byte back if a
+   mark is left in it (a page outside the ranges, or one marked again since it was taken), so that mark is not lost to the
+   next walk. A group the ranges share is taken once and walked for each range. What it finds: every page whose mark was
+   set before the walk, as collect_in would; a mark set while it walks may be left to the next walk where collect_in would
+   have taken it (a page not yet passed whose group was passed). Ranges out of order, or overlapping, take collect_in's
+   own walk. The byte's clearing before the read is why walks must not overlap: one walk at a time here (the renderer's
+   capture_scan and memory_collect_written already take one lock, collect_mu; this one holds the host to it whoever calls).
+   What a walk promises: a store is published to the walks once its writer has set its group's byte, and a walk finds
+   every store published before it starts. A page's mark seen alone (host_page_written) before its byte is set is a store
+   not yet published, as a store whose mark is not yet set is for collect_in: the first walk after its byte finds it. The
+   renderer's one reader of marks alone, late_read_same (gpu/vk/vk_memory.cpp), takes a set mark as a reason to wait as
+   before, and waits on no walk to report it.
+   The bytes read: one per 256 marks, about 1/256 of collect_in's, where few groups are written; on a Steam Deck the
+   marks of the GPU's ~2 GB did not stay in the 4 MB cache between walks.
+   The order is the marks' own: many writers store 1 to a group's byte as they do to a page's mark, and the take reads
+   one of those stores, as a page's exchange reads one writer's mark. What orders a writer's marks before the take that
+   read another writer's later store to the byte is the CPU's model (x86-64's TSO; on arm64 a release store is ordered
+   after the writer's own stores, and coherence orders the two stores to the byte), the same that orders a page's data
+   before the exchange of a mark two writers stored, not C11's release sequence, which a plain store from another thread
+   ends (a writer's read-modify-write of the byte would carry it, at the cost of a locked instruction in every lifted
+   store). marks_any reads the marks in the vector walk's loads, as collect_in does; it only decides whether to set the
+   byte back, and a mark it misses was stored after the read, so with its byte after it, which then stays set */
+static int collect_summary_wanted(void) {
+    static int summary_on = -1;
+    int summary = __atomic_load_n(&summary_on, __ATOMIC_RELAXED);
+    if (summary < 0) {
+        const char *e = getenv("HOS_COLLECT_SUMMARY");
+        int unread = -1;
+        summary = !(e && env_value_off(e));   /* (the switches' one rule: =0, false, off, no or empty turn it off) */
+        if (__atomic_compare_exchange_n(&summary_on, &unread, summary, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            /* (where this run's A/B names the switch with the other side's value, a walk may take that side: the line
+               says so, not this walk's choice; an HOS_AB the parser refused runs no A/B, and says so itself) */
+            int ab_value = 0;
+            const int in_ab = hos_ab_names("HOS_COLLECT_SUMMARY", &ab_value) && !!ab_value != summary;
+            hos_log("mem: the write marks' summary: %s%s",
+                    summary ? "a group of 256 marks read where its byte is set (HOS_COLLECT_SUMMARY=0: every mark)"
+                            : "off, every mark of the ranges read (HOS_COLLECT_SUMMARY=0)",
+                    in_ab ? "; that is its normal value: HOS_AB alternates it between walks" : "");
+        }
+    }
+    /* (exact either way, so HOS_AB may flip it between walks: host/hos_ab.c) */
+    return hos_ab_value("HOS_COLLECT_SUMMARY", summary);
+}
+/* (any mark of pages [p, p1) set? At most a window's 257. In the vector walk's loads where it is built (asm reads, which
+   race nothing in the C model: see the vector walk's comment), whether or not HOS_COLLECT_VECTOR has the walk use them;
+   elsewhere one relaxed atomic load a mark, as writers store them atomically) */
+static int marks_any(uint64_t p, uint64_t p1) {
+#if HOS_MARKS_VECTOR
+    for (; p < p1; p += 64)
+        if (marks_from(p, p1)) return 1;
+#else
+    for (; p < p1; p++)
+        if (__atomic_load_n(&A64_DIRTY[p], __ATOMIC_RELAXED)) return 1;
+#endif
+    return 0;
+}
+static int64_t collect_sum(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
+    static char busy;
+    while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) {
+    }
+    /* (under busy: the parts to walk and the groups taken, kept between walks) */
+    static uint64_t (*part)[2];
+    static uint64_t *taken;
+    static size_t part_cap, taken_cap;
+    size_t nparts = 0, ntaken = 0;
+    const uint64_t g = (uint64_t)1 << A64_DIRTY_SUM_SHIFT;
+    uint64_t last = 0, prev_hi = 0;   /* (the group last taken, once one is: taken[ntaken - 1]; the last range's end) */
+    int64_t n;
+    for (int r = 0; r < nranges; r++) {
+        if (ranges[r][0] < prev_hi || ranges[r][1] < ranges[r][0]) {   /* (out of order or overlapping: the whole walk) */
+            for (size_t i = 0; i < ntaken; i++) __atomic_store_n(&A64_DIRTY[A64_DIRTY_PAGES + taken[i]], 1, __ATOMIC_RELEASE);
+            n = collect_in(ranges, nranges, pages);
+            __atomic_clear(&busy, __ATOMIC_RELEASE);
+            return n;
+        }
+        prev_hi = ranges[r][1];
+        const uint64_t hi = ranges[r][1] < hos_guest_size() ? ranges[r][1] : hos_guest_size();
+        uint64_t p0 = ranges[r][0] >> 12, p1 = (hi + 4095) >> 12;
+        if (p1 > A64_DIRTY_PAGES) p1 = A64_DIRTY_PAGES;
+        uint64_t next = p0;   /* (the first page of the range not yet given a part) */
+        for (uint64_t c = p0 ? (p0 - 1) >> A64_DIRTY_SUM_SHIFT : 0; p0 < p1 && c << A64_DIRTY_SUM_SHIFT < p1; c++) {
+            /* (a group before the last one taken was decided for the range before, which shares a page with this one: in
+               order, the ranges meet such a group's window only at that page, which the range before walked if it was taken) */
+            if (ntaken && c < last) continue;
+            if (!ntaken || c != last) {
+                uint8_t *s = &A64_DIRTY[A64_DIRTY_PAGES + c];
+                if (!__atomic_load_n(s, __ATOMIC_RELAXED) || !__atomic_fetch_and(s, 0, __ATOMIC_ACQUIRE)) continue;
+                if (ntaken == taken_cap)
+                    taken = hos_xrealloc(taken, (taken_cap = taken_cap ? 2 * taken_cap : 1024) * sizeof *taken, "mem: the marks' summary");
+                taken[ntaken++] = last = c;
+            }
+            const uint64_t w0 = c << A64_DIRTY_SUM_SHIFT, w1 = w0 + g + 1 < A64_DIRTY_PAGES ? w0 + g + 1 : A64_DIRTY_PAGES;
+            const uint64_t a = w0 > next ? w0 : next, b = w1 < p1 ? w1 : p1;
+            if (a >= b) continue;
+            next = b;
+            if (nparts && part[nparts - 1][1] == a << 12) {   /* (the window after the last part's: one part) */
+                part[nparts - 1][1] = b << 12;
+                continue;
+            }
+            if (nparts == part_cap)
+                part = hos_xrealloc(part, (part_cap = part_cap ? 2 * part_cap : 1024) * sizeof *part, "mem: the marks' summary");
+            part[nparts][0] = a << 12, part[nparts][1] = b << 12;
+            nparts++;
+        }
+    }
+    n = collect_in((const uint64_t (*)[2])part, (int)nparts, pages);
+    /* (a mark left in a window it took: the byte back, after the read that saw it) */
+    for (size_t i = 0; i < ntaken; i++) {
+        const uint64_t w0 = taken[i] << A64_DIRTY_SUM_SHIFT, w1 = w0 + g + 1 < A64_DIRTY_PAGES ? w0 + g + 1 : A64_DIRTY_PAGES;
+        if (marks_any(w0, w1)) __atomic_store_n(&A64_DIRTY[A64_DIRTY_PAGES + taken[i]], 1, __ATOMIC_RELEASE);
+    }
+    __atomic_clear(&busy, __ATOMIC_RELEASE);
+    return n;
+}
 static int64_t host_collect(uint32_t **pages) {
     static uint64_t (*ranges)[2];
     if (!ranges) ranges = malloc(sizeof *ranges * 4096);
-    return collect_in(ranges, hos_gpu_guest_ranges(ranges, 4096), pages);
+    if (!ranges) { *pages = NULL; return -1; }
+#if defined(__APPLE__)
+    hos_posix_guest_watch_mark();
+#endif
+    const int n = hos_gpu_guest_ranges(ranges, 4096);
+    return collect_summary_wanted() ? collect_sum(ranges, n, pages) : collect_in(ranges, n, pages);
 }
 /* (only within the given guest ranges: the submit-time capture of the mirrored pools, a small part of the 20 ms the
    whole collection takes) */
-static int64_t host_collect_in(const uint64_t (*ranges)[2], int n, uint32_t **pages) { return collect_in(ranges, n, pages); }
-/* (version 97) one page's mark, read and left as it is (the collection reads and clears them: collect_in) */
+static int64_t host_collect_in(const uint64_t (*ranges)[2], int n, uint32_t **pages) {
+#if defined(__APPLE__)
+    hos_posix_guest_watch_mark();
+#endif
+    return collect_summary_wanted() ? collect_sum(ranges, n, pages) : collect_in(ranges, n, pages);
+}
+/* (version 97) one page's mark, read and left as it is (the collection reads and clears them: collect_in, collect_sum; a
+   mark set here may be a store whose group's byte is not set yet, which the first walk after it finds: see the summary
+   walk's comment) */
 static int host_page_written(uint64_t page) {
     if (page >= A64_DIRTY_PAGES || page >= (hos_guest_size() + 4095) >> 12) return -1;
     return __atomic_load_n(&A64_DIRTY[page], __ATOMIC_ACQUIRE) ? 1 : 0;
@@ -339,9 +479,11 @@ static int host_screen_size(int *width, int *height) {
     return hos_sdl_desktop_size(width, height);
 #endif
 }
-/* (MkwVkHost.output_picture) the picture the run started with: the Handheld profile's 1536 x 864; else the widescreen
-   picture hos_main.c made, or the Output resolution's size (the game's own, none chosen, 2048 x 1152) widened here where
-   it made none: not run yet (--prepare-shaders), or the picture is 16:9 and this leaves it so. */
+/* (MkwVkHost.output_picture) the picture the run started with: the Handheld profile's 1536 x 864; the game's own
+   2048 x 1152, which keeps its 16:9 for a screen (hos_main.c); else the widescreen picture hos_main.c made where an output
+   is chosen or for a headset (hos_wide_reported), or the Output resolution's size widened here where it made none: not
+   run yet (--prepare-shaders), or the picture is 16:9 and this leaves it so. The shape is the start's: HOS_ASPECT's
+   where it is set, else the screen's where the Aspect ratio follows it (hos_wide_start_shape). */
 static void host_output_picture(uint32_t *width, uint32_t *height) {
     extern volatile uint64_t hos_wide_out;
     int hos_output_chosen(void);   /* nn_applet.c */
@@ -350,16 +492,27 @@ static void host_output_picture(uint32_t *width, uint32_t *height) {
         *width = 1536, *height = 864;
         return;
     }
-    const int chosen = hos_output_chosen();
-    if (chosen && wide) {
+    const int chosen = hos_output_chosen(), headset = HOS_SETTING_START(headset, 0) != 0;
+    if (hos_wide_reported(chosen, headset, (unsigned)wide, (unsigned)(wide >> 32))) {
         *width = (uint32_t)wide, *height = (uint32_t)(wide >> 32);
         return;
     }
-    const uint32_t ow = chosen ? hos_output_size(0) : 2048, oh = chosen ? hos_output_size(1) : 1152;
     int sw = 0, sh = 0;
     if (!host_screen_size(&sw, &sh)) sw = sh = 0;
+    unsigned ws = 0, hs = 0;
+    uint32_t an = 0, ad = 0;
+    const int aspect_set = hos_wide_aspect_env(&an, &ad);
+    const int follows =
+        hos_wide_start_shape_of(aspect_set, an, ad, HOS_SETTING_START(ultrawide, 1) != 0, sw, sh, &ws, &hs);
+    /* (none chosen: the game's own 2048 x 1152, 16:9; a headset's at an eye's shape from the 2560 x 1440 hos_output_size is
+       then, the picture hos_main.c makes: hos_wide_eye) */
+    if (!chosen && !hos_wide_eye(headset, ws, hs)) {
+        *width = 2048, *height = 1152;
+        return;
+    }
+    const uint32_t ow = hos_output_size(0), oh = hos_output_size(1);
     unsigned w = 0, h = 0;
-    hos_wide_shown(ow, oh, HOS_SETTING_START(ultrawide, 1) != 0, sw, sh, hos_wide_max_px(), &w, &h);
+    hos_wide_shown(ow, oh, follows, headset, ws, hs, hos_wide_max_env(), &w, &h);
     *width = w, *height = h;
 }
 static void host_wide_sides(MkwVkWideSides *out) {   /* (MkwVkHost.wide_sides: the widescreen system mod's) */
@@ -429,6 +582,7 @@ void hos_display_paste(void);   /* display.c, posix/display_sdl.c: the clipboard
 void hos_display_text_area(void);   /* (version 66, the same files: the input method's windows placed again, hos_text_area) */
 void hos_display_clipboard(void);   /* (version 66: the clipboard written, hos_clipboard_take) */
 void hos_display_cursor(uint32_t shape);   /* (version 88, the same files: the cursor's shape, MKW_UI_CURSOR_*) */
+void hos_display_ui_hits(const float *rects, uint32_t n, uint32_t width, uint32_t height, uint32_t waiting);   /* (version 100, the same files: where a click is the UI's) */
 /* (version 94, the same files: the pop-out system windows, MkwVkHost.popouts_able, popouts, popout_show) */
 int hos_display_popouts_able(void);
 int hos_display_popouts(const struct MkwUiPopoutAsk *want, uint32_t nwant, MkwVkPopout *got, uint32_t max);
@@ -568,6 +722,8 @@ char *hos_clipboard_take(void) {
 }
 
 int nvn_output_preview_request(uint32_t width, uint32_t height);
+int nvn_program_bound(uint64_t serial);   /* (host/nvn_native.c) */
+int nvn_gpu_snapshot(uint64_t gpu, void *dst, uint64_t n);   /* (host/nvn_native.c) */
 #ifdef _WIN32
 static uintptr_t host_vulkan_loader_proc(void) {
     HMODULE loader = LoadLibraryExA("vulkan-1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -673,6 +829,17 @@ static const MkwVkHost vk_host = {
     .game_fog_palette_next = game_fog_palette_next,   /* (version 95: fog palette load notifications, game/game.h) */
     .output_picture = host_output_picture,   /* (version 96, longshot) */
     .page_written = host_page_written,   /* (version 97, longshot: one page's write mark, for a read of a page under repair) */
+    .ui_hits = hos_display_ui_hits,   /* (version 100, longshot: a click over a UI window is the UI's, the same files) */
+    .nvn_program_bound = nvn_program_bound,   /* (version 103, longshot: a released program's code kept while a recording binds it) */
+    .nvn_gpu_snapshot = nvn_gpu_snapshot,   /* (version 103, longshot: and read by a copy that holds the mapping, commits nothing) */
+#if defined(__APPLE__)
+    /* (macOS: the Vulkan library and extensions SDL loaded, the import pins, and the Metal cache's check; vk_api.h) */
+    .vulkan_library = hos_darwin_vulkan_library,
+    .vulkan_extensions = hos_darwin_vulkan_extensions,
+    .guest_import_pin = hos_posix_guest_import_pin,
+    .guest_import_unpin = hos_posix_guest_import_unpin,
+    .guest_backing_generation = hos_posix_guest_backing_generation,
+#endif
 };
 
 static const MkwVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */
@@ -680,6 +847,8 @@ static HMODULE vk_module;   /* (the last back end loaded: rx_close_asked) */
 /* (longshot) its mkwvk_texture_decode (hos_texture_decode), set once the module is loaded: before its start, which can take
    minutes (the shaders prepared) */
 static void *texture_decoder;
+/* (longshot) its headset's controllers (gpu/vk/vk_headset_controls.cpp, looked up by name as the decoder is): host/headset_pad.c */
+static void *headset_pad_fn, *headset_rumble_fn;
 /* The renderer from just before its start: the start-up screen is drawn inside start, while vk is NULL.
    The game's thread also creates and finalizes pools during start. On Turnip those notifications let the renderer
    place the pools in GPU memory (gpu/vk/vk_memory.cpp). */
@@ -771,6 +940,8 @@ static const MkwVkRenderer *load_vulkan(const char *dll) {
     vk_module = m;
     hos_start_mark("renderer");   /* (its library loaded) */
     (void)InterlockedExchangePointer((PVOID *)&texture_decoder, (void *)GetProcAddress(m, "mkwvk_texture_decode"));   /* (longshot) */
+    (void)InterlockedExchangePointer((PVOID *)&headset_pad_fn, (void *)GetProcAddress(m, "mkwvk_headset_pad"));
+    (void)InterlockedExchangePointer((PVOID *)&headset_rumble_fn, (void *)GetProcAddress(m, "mkwvk_headset_rumble"));
     mkwvk_init_fn init = (mkwvk_init_fn)(void *)GetProcAddress(m, "mkwvk_init");
     if (!init) {
         hos_log("rx: %s has no mkwvk_init: nothing is drawn", path);
@@ -854,6 +1025,17 @@ int hos_texture_decode(uint32_t format, uint32_t width, uint32_t height, uint32_
     if (!d) return InterlockedOr(&started, 0) ? -3 : -2;
     return ((mkwvk_texture_decode_fn)d)(format, width, height, block_height_log2, data, size, rgba);
 }
+/* (longshot) the headset's controllers now (vk_api.h mkwvk_headset_pad_fn): 1 filled, 0 none (no renderer yet, an older one, or
+   no headset session running). Any thread */
+int hos_headset_read(MkwVkHeadsetPad *out) {
+    void *const f = InterlockedCompareExchangePointer((PVOID *)&headset_pad_fn, NULL, NULL);
+    return f ? ((mkwvk_headset_pad_fn)f)(out) : 0;
+}
+/* (longshot) each hand's vibration, 0 to 1 (vk_api.h mkwvk_headset_rumble_fn). Any thread */
+void hos_headset_vibrate(float left, float right) {
+    void *const f = InterlockedCompareExchangePointer((PVOID *)&headset_rumble_fn, NULL, NULL);
+    if (f) ((mkwvk_headset_rumble_fn)f)(left, right);
+}
 void rx_resize(int width, int height) { vk ? vk->resize(width, height) : wgr_resize(width, height); }
 const char *rx_describe(void) { return vk ? vk->describe() : wgr_describe(); }
 void rx_stats(int64_t *draws, int64_t *skipped, int64_t *pipelines) {
@@ -891,25 +1073,25 @@ static void control_picture_note(const nvn_tex *t, const int crop[4]) {
     __atomic_store_n(&control_picture, value, __ATOMIC_RELAXED);
 }
 
-/* (version 71, #2434) the game's settings as a typed snapshot; what only the renderer knows. A renderer before 71 has none
-   of the three (vk->version, and the members read as null past its table) */
+/* (#2434) the game's settings as a typed snapshot; what only the renderer knows. The renderer is of this host's version
+   (mkwvk_init refuses another), so no member here checks a version: MKWVK_API_VERSION is a hash, never ordered */
 int rx_settings_apply(const LsSettings *now, const LsSettings *at_start) {
-    return vk && vk->version >= 71 && vk->settings_apply ? vk->settings_apply(now, at_start) : 0;
+    return vk && vk->settings_apply ? vk->settings_apply(now, at_start) : 0;
 }
 int rx_capabilities(LsCapabilities *out) {
-    return vk && vk->version >= 71 && vk->capabilities ? vk->capabilities(out) : 0;
+    return vk && vk->capabilities ? vk->capabilities(out) : 0;
 }
 int rx_renderer_status(LsRendererStatus *out) {
-    return vk && vk->version >= 71 && vk->renderer_status ? vk->renderer_status(out) : 0;
+    return vk && vk->renderer_status ? vk->renderer_status(out) : 0;
 }
 int rx_renderer_action(const LsRendererAction *action) {
-    return vk && vk->version >= 74 && vk->renderer_action ? vk->renderer_action(action) : 0;
+    return vk && vk->renderer_action ? vk->renderer_action(action) : 0;
 }
 int rx_renderer_effects(const char *mod_id, LsEffectStatus *out, int cap) {
-    return vk && vk->version >= 74 && vk->renderer_effects ? vk->renderer_effects(mod_id, out, cap) : 0;
+    return vk && vk->renderer_effects ? vk->renderer_effects(mod_id, out, cap) : 0;
 }
 int rx_output_preview(int op, uint32_t width, uint32_t height) {
-    return vk && vk->version >= 76 && vk->output_preview ? vk->output_preview(op, width, height) : 0;
+    return vk && vk->output_preview ? vk->output_preview(op, width, height) : 0;
 }
 int rx_pipeline_list(LsPipelineList *out) {
     return vk && vk->pipeline_list ? vk->pipeline_list(out) : 0;
@@ -919,16 +1101,16 @@ void rx_clipboard_put(const char *utf8, size_t len) {
 }
 int rx_startup_view(LsStartupView *out) {
     const MkwVkRenderer *const r = (const MkwVkRenderer *)InterlockedCompareExchangePointer(&startup_renderer, NULL, NULL);
-    return r && r->version >= 78 && r->startup_view ? r->startup_view(out) : 0;
+    return r && r->startup_view ? r->startup_view(out) : 0;
 }
 int rx_frame_stats(LsFrameStats *out, int detail) {
-    return vk && vk->version >= 79 && vk->frame_stats ? vk->frame_stats(out, detail) : 0;
+    return vk && vk->frame_stats ? vk->frame_stats(out, detail) : 0;
 }
 int rx_display_refresh_mhz(void) {
-    return vk && vk->version >= 98 && vk->display_refresh_mhz ? vk->display_refresh_mhz() : 0;
+    return vk && vk->display_refresh_mhz ? vk->display_refresh_mhz() : 0;
 }
 int rx_frame_samples(LsStatsColumn *out, int cap, int64_t since_ns) {
-    return vk && vk->version >= 87 && vk->frame_samples ? vk->frame_samples(out, cap, since_ns) : 0;
+    return vk && vk->frame_samples ? vk->frame_samples(out, cap, since_ns) : 0;
 }
 
 /* The renderer's status as the host's reads take it per use (the menu holding input, HDR, dynamic resolution,
@@ -1160,6 +1342,10 @@ int rx_control_frame_info(int64_t *presents, int64_t *draws, int *width, int *he
 int rx_control_shot(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok), void *ctx) {
     return vk && vk->shot ? vk->shot(path, after, done, ctx) : 0;
 }
+int rx_control_shot_pair(const char *path, int64_t after,
+                         int (*done)(void*, int64_t, int, const char*), void *ctx) {
+    return vk && vk->shot_pair ? vk->shot_pair(path, after, done, ctx) : 0;
+}
 /* The mods' screenshots (gfx.screenshot): each asked for is a ticket, its state in a ring of MOD_SHOTS words, the ticket
    times 4 plus its state (0 waiting, 1 written, 2 not written), which the renderer's writing thread sets when it is done.
    A ticket whose word holds another ticket is a lost one: more than MOD_SHOTS asked for since. */
@@ -1174,7 +1360,7 @@ static void mod_shot_done(void *ctx, int64_t present, int ok) {
                                 __ATOMIC_ACQUIRE);
 }
 int64_t hos_mod_screenshot(const char *path) {
-    if (!path || !*path || !vk || vk->version < 86 || !vk->shot_full) return 0;
+    if (!path || !*path || !vk || !vk->shot_full) return 0;
     const int64_t ticket = __atomic_add_fetch(&mod_shot_next, 1, __ATOMIC_ACQ_REL);
     __atomic_store_n(&mod_shots[ticket % MOD_SHOTS], ticket * 4, __ATOMIC_RELEASE);
     if (!vk->shot_full(path, mod_shot_done, (void *)(intptr_t)ticket)) {
@@ -1229,7 +1415,7 @@ int rx_control_game_setting_set(const char *key, int value, HosControlSetting *o
     return 0;
 }
 int rx_control_turf_stats(MkwVkTurfStats *out) {
-    return vk && vk->version >= 81 && vk->turf_stats && vk->turf_stats(out);
+    return vk && vk->turf_stats && vk->turf_stats(out);
 }
 void rx_nvn_event_signal(uint64_t gpu, uint32_t value) {
     if (vk && vk->nvn_event_signal) vk->nvn_event_signal(gpu, value);

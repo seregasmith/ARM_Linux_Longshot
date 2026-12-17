@@ -4,8 +4,9 @@
 //! loads it), a library's declarations (`mod.d.ts`), the npm packages it vendored (`vendor/`), and the mod's other
 //! files (its data, assets, README, LICENSE). What stays out: tests (`test/`, `tests/`, and `*.test.ts` files under
 //! `src/`), declaration files under `src/`, `node_modules`, dot files and dot folders (`.git` among them), the npm and
-//! TypeScript project files, the author's tools' files, packages already made, and compiled screen effects
-//! (`*.glsl.spv`: the game compiles a mod's `.glsl` itself, docs/modding/gfx.md).
+//! TypeScript project files, the author's tools' files, `extracted-assets/` (`mod asset`'s copies of the game's files to
+//! edit: the player's game data), packages already made, and compiled screen effects (`*.glsl.spv`: the game compiles
+//! a mod's `.glsl` itself, docs/modding/gfx.md).
 
 use std::path::{Path, PathBuf};
 
@@ -34,13 +35,15 @@ const LEFT_OUT: &[&str] = &[
     "longshot-components.d.ts",
     "longshot-components.json",
     "longshot-ainb-schema.txt",
+    // (`mod asset extract`'s copies of the game's files to edit: the player's own game data, never shipped)
+    "extracted-assets",
     // (`mod init`'s instructions for a coding agent)
     "AGENTS.md",
     "CLAUDE.md",
 ];
 
-/// The most files a mod may ship, and the deepest folder: what a walk stops at.
-pub const FILES_MAX: usize = 50_000;
+/// The most files a mod may ship: what a walk stops at (the store's, [`mod_store::FILES_MAX`]).
+pub const FILES_MAX: usize = mod_store::FILES_MAX;
 /// The deepest folder a walk goes into.
 pub const DEPTH_MAX: usize = 32;
 
@@ -155,6 +158,8 @@ mod tests {
             "effects/tone.glsl.spv",
             "types/longshot.d.ts",
             "AGENTS.md",
+            "extracted-assets/UI/x.bntx",
+            "extracted-assets/.original/UI/x.bntx",
         ] {
             assert!(!ships(no), "{no}");
         }

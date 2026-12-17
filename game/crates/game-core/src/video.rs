@@ -30,18 +30,14 @@
 //! [`real_time`]. The environment switches (gpu/vk/switches.def) are read once, as the C did: [`Switches`].
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use game_sites::SiteCx;
 use game_sites::rules::{self, ValueId};
 use guest::GuestCtx;
 
 use crate::layout::video as layout;
-
-/// A lock that a panic elsewhere did not leave unusable (the game build aborts on a panic; tests go on).
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use crate::lock;
 
 // ---- the environment switches ----
 
@@ -78,8 +74,8 @@ impl Switches {
         // (HOS_FPS_MOVIE, HOS_FRAME_CARRY and HOS_REALTIME_WINDOW were the C's A/Bs of settled steps: gone, their
         // defaults kept)
         Self {
-            fps_step: switch_on("HOS_FPS_STEP", d.fps_step),
-            fps_log: switch_on("HOS_FPS_LOG", d.fps_log),
+            fps_step: host_sys::paths::switch_on_or("HOS_FPS_STEP", d.fps_step),
+            fps_log: host_sys::paths::switch_on_or("HOS_FPS_LOG", d.fps_log),
             fps_target: host_sys::paths::switch("HOS_FPS_TARGET").map_or(0, |v| atoi(&v)),
             ..d
         }
@@ -90,18 +86,6 @@ impl Switches {
 fn switches() -> &'static Switches {
     static S: OnceLock<Switches> = OnceLock::new();
     S.get_or_init(Switches::read)
-}
-
-/// Whether a switch's value says off (`env_value_off`): empty, `0`, `false`, `off` or `no`, any case, the spaces
-/// around it not counted.
-fn value_off(v: &str) -> bool {
-    let t = v.trim_start_matches([' ', '\t']).trim_end_matches([' ', '\t', '\r', '\n']);
-    t.is_empty() || ["0", "false", "off", "no"].iter().any(|w| t.eq_ignore_ascii_case(w))
-}
-
-/// A switch read as `env_on_or`: `default` when it is unset, else on unless its value says off.
-fn switch_on(name: &str, default: bool) -> bool {
-    host_sys::paths::switch(name).map_or(default, |v| !value_off(&v))
 }
 
 /// C's `atoi`, which the C read these numbers with: spaces skipped, a sign, the decimal digits that follow; 0 when
@@ -1320,6 +1304,79 @@ pub fn set_fast_forward_percent(pct: i32) {
     FAST_FORWARD_PERCENT.store(pct, Ordering::Relaxed);
 }
 
+/// The frame's timed step and the Fast-forward multiplier it was made with, one word each published: the step's seconds
+/// as `f32` bits (low half, 0 when the step is the game's own) and the multiplier's (high half). Published together
+/// ([`publish_step`]), so a present that keeps the step (a gap over 250 ms leaves the last one in place) keeps the
+/// multiplier it was made with, whatever the trigger does meanwhile. The last two published are kept (the newest
+/// first), so a reader holding the game's own step can take the pair it was made from ([`timed_steps`], #3716 F3: the
+/// game reads its step on its thread while the presents publish on theirs).
+static STEP: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+
+/// The multiplier a frame's timed step (`seconds_bits`, 0 when the step is the game's own) was made with, at the host's
+/// `cap` and Fast-forward's `pct`: 1 with no timed step, while Fast-forward is not held, and at the 60 cap, where the
+/// sound job runs on every frame as it does without Fast-forward (a step just under 4 would otherwise hold a frame).
+#[must_use]
+pub fn step_multiplier_of(seconds_bits: u32, cap: u32, pct: i32) -> f32 {
+    if seconds_bits == 0 || cap == CAP_CONSOLE || pct <= 100 { 1.0 } else { pct.clamp(150, 400) as f32 / 100.0 }
+}
+
+/// The frame's seconds and the multiplier they were made with, set together.
+pub(crate) fn publish_step(seconds_bits: u32, cap: u32, pct: i32) {
+    let multiplier = step_multiplier_of(seconds_bits, cap, pct).to_bits();
+    let mut seconds_bits = seconds_bits;
+    {
+        let mut steps = lock(&STEP);
+        // (#3716 F3: a step of the same seconds as the one before, at another multiplier, could not tell a reader
+        // which of the two the game's step was made from. It is made a little longer, past the match's tolerance:
+        // the one frame's game time 0.25% more at most, and the match exact)
+        let (before, before_multiplier) = step_pair(steps[0]);
+        if seconds_bits != 0
+            && before_multiplier.to_bits() != multiplier
+            && step_made_from(before, f32::from_bits(seconds_bits) * 60.0)
+        {
+            seconds_bits = untied(seconds_bits);
+        }
+        steps[1] = steps[0];
+        steps[0] = u64::from(seconds_bits) | u64::from(multiplier) << 32;
+    }
+    set_frame_seconds_bits(seconds_bits);
+}
+
+/// Whether the game's `step` (60ths) was made from a published step's seconds (`seconds_bits`, 0: none), to the
+/// match's tolerance: the float rounding of the game's own multiply, a thousandth of the step or of one 60th.
+#[must_use]
+pub fn step_made_from(seconds_bits: u32, step: f32) -> bool {
+    seconds_bits != 0 && (f32::from_bits(seconds_bits) * 60.0 - step).abs() <= STEP_TOLERANCE * step.abs().max(1.0)
+}
+
+const STEP_TOLERANCE: f32 = 1e-3;
+
+/// `seconds_bits` made longer by two and a half of [`step_made_from`]'s tolerances: no step made from it matches
+/// the one it would have tied with, nor the reverse.
+fn untied(seconds_bits: u32) -> u32 {
+    let step = f32::from_bits(seconds_bits) * 60.0;
+    ((step + 2.5 * STEP_TOLERANCE * step.abs().max(1.0)) / 60.0).to_bits()
+}
+
+fn step_pair(w: u64) -> (u32, f32) {
+    let multiplier = (w >> 32) as u32;
+    (w as u32, if multiplier == 0 { 1.0 } else { f32::from_bits(multiplier) })
+}
+
+/// The last two published steps, the newest first, each as [`timed_step`] gives it.
+#[must_use]
+pub fn timed_steps() -> [(u32, f32); 2] {
+    let steps = *lock(&STEP);
+    [step_pair(steps[0]), step_pair(steps[1])]
+}
+
+/// The frame's timed step as one snapshot: its seconds' bits (0: the game's own step, not timed) and the game time it
+/// gets for each 60th of real time, the multiplier it was made with ([`step_multiplier_of`]), 1 normally.
+#[must_use]
+pub fn timed_step() -> (u32, f32) {
+    timed_steps()[0]
+}
+
 static REALTIME: Mutex<Realtime> = Mutex::new(Realtime::new());
 
 /// The game presented a frame (`realtime_step`'s game part, from `hos_vi_native_presented`), at `now_ns` on the host
@@ -1330,8 +1387,8 @@ static REALTIME: Mutex<Realtime> = Mutex::new(Realtime::new());
 pub fn presented(now_ns: i64, cap: u32) {
     set_frame_cap(cap);
     let now = host_sys::settings_link::now();
-    REAL_TIME.store(now.as_ref().is_none_or(|s| s.game_speed != 0), Ordering::Relaxed);
-    set_camera_speed(now.as_ref().map_or(100, |s| s.camera_speed));
+    REAL_TIME.store(now.is_none_or(|s| s.game_speed != 0), Ordering::Relaxed);
+    set_camera_speed(now.map_or(100, |s| s.camera_speed));
     let Some(module) = graphics_module() else { return };
     let present = Present {
         now_ns,
@@ -1343,7 +1400,7 @@ pub fn presented(now_ns: i64, cap: u32) {
     };
     let stepped = lock(&REALTIME).step(&present, switches());
     if let Some(bits) = stepped.seconds {
-        set_frame_seconds_bits(bits);
+        publish_step(bits, cap, present.fast_forward_pct);
     }
     for line in &stepped.lines {
         host_sys::log::info(line);
@@ -1372,13 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_says_off_as_the_c_reads_it() {
-        for v in ["", " ", "0", "FALSE", " off\r\n", "No"] {
-            assert!(value_off(v), "{v:?}");
-        }
-        for v in ["1", "on", "yes", "00", "offf"] {
-            assert!(!value_off(v), "{v:?}");
-        }
+    fn atoi_reads_as_the_c() {
         assert_eq!(atoi(" 42x"), 42);
         assert_eq!(atoi("-7"), -7);
         assert_eq!(atoi("x"), 0, "no digits: 0, as atoi");
@@ -1678,5 +1729,16 @@ mod tests {
         let s = r.step(&p, &sw);
         let secs = f32::from_bits(s.seconds.expect("timed step active"));
         assert!((secs - (2.0 / 60.0)).abs() < 0.002, "expected ~2/60s at 200%, got {secs}");
+    }
+
+    #[test]
+    fn the_sound_multiplier_is_the_steps_own() {
+        let step = (1.0f32 / 60.0).to_bits();
+        assert_eq!(step_multiplier_of(step, 240, 400), 4.0, "a held 4x above 60");
+        assert_eq!(step_multiplier_of(step, 0, 250), 2.5, "uncapped");
+        assert_eq!(step_multiplier_of(step, 240, 100), 1.0, "not held");
+        assert_eq!(step_multiplier_of(step, CAP_CONSOLE, 400), 1.0, "the 60 cap: every frame, as without it");
+        assert_eq!(step_multiplier_of(0, 240, 400), 1.0, "no timed step");
+        assert_eq!(step_multiplier_of(step, 240, 900), 4.0, "at most 4");
     }
 }

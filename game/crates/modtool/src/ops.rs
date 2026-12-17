@@ -60,6 +60,9 @@ pub enum Op {
     Pin(PinArgs),
     /// A mod's pin taken off: updates move it again (not from the game).
     Unpin(IdArgs),
+    /// The player's choice to get a mod's betas or not: an install and an update then take the newest release that
+    /// loads here, beta or not (not from the game).
+    Beta(BetaArgs),
     /// A mod moved in the profile's load order (not from the game: its Mods tab moves them).
     Order(OrderArgs),
     /// A mod of the profile switched on (not from the game: its Mods tab has its own switch).
@@ -79,6 +82,49 @@ pub enum Op {
     Import(PathArgs),
     /// The store's versions no profile pins, removed (not from the game).
     StoreGc(GcArgs),
+    /// A save slot's progress: every line of the Progress catalogue, its texts and its state (not from the game).
+    SaveProgress(SaveProgressArgs),
+    /// A line of the Progress catalogue marked done in a save slot, the game closed (not from the game).
+    SaveProgressMark(SaveProgressMarkArgs),
+    /// Whether GameBanana is on for this PC, turned on or off first when `on` is given (not from the game).
+    Gamebanana(GamebananaSwitch),
+    /// A page of the game's mods on GameBanana: its browse list, or a search (not from the game).
+    GamebananaSearch(GamebananaSearch),
+    /// One mod's page on GameBanana: its texts, pictures and files (not from the game).
+    GamebananaDetails(GamebananaMod),
+    /// A file of a mod on GameBanana downloaded, and the mods in it installed into the profile's own `mods/`, each
+    /// with where it came from (not from the game).
+    GamebananaInstall(GamebananaInstall),
+    /// The profile's mods from GameBanana whose mod has newer files there, or no longer offers theirs (not from the
+    /// game).
+    GamebananaUpdates(GamebananaUpdates),
+    /// A mod the profile has recorded as from a file of a mod on GameBanana, once that file is found to hold it, its
+    /// files the same (not from the game).
+    GamebananaAdopt(GamebananaAdopt),
+}
+
+/// `save_progress`' arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveProgressArgs {
+    /// The save slot, 0 to 99 (`slot_NN`).
+    pub slot: u8,
+    /// The texts' language (`fr`, `pt-BR`); English when left out, and where that language has none.
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+/// `save_progress_mark`'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveProgressMarkArgs {
+    /// The save slot, 0 to 99.
+    pub slot: u8,
+    /// The line, by its id (`heart.gerudo_valley.cliff_chest`).
+    pub line: String,
+    /// `save_progress`' `revision` of the save the player saw: a mark on another (another uid's slot made the newest
+    /// since, or the save written meanwhile) is refused.
+    pub revision: String,
 }
 
 /// The ops the builder's channel hands this crate (`build_driver::modhook::serve`; what `hello` lists beside the
@@ -101,6 +147,8 @@ pub const HOOK_OPS: &[&str] = &[
     "add_file",
     "import",
     "store_gc",
+    "save_progress",
+    "save_progress_mark",
 ];
 
 /// `set_mods`' arguments.
@@ -239,9 +287,9 @@ pub struct PathArgs {
     /// Only say what it would add (id, version, whether it replaces a mod of the profile, code, permissions).
     #[serde(default)]
     pub plan: bool,
-    /// Replace a mod of the same id the profile has (refused without it).
-    #[serde(default)]
-    pub replace: bool,
+    /// Which of the profile's mods it may replace ([`Replace`]): none given, `add` replaces none and `import` any.
+    #[serde(default, skip_serializing_if = "Replace::is_unset")]
+    pub replace: Replace,
     /// `import`: the name the mod is shown by (its id is made from it), for a path that holds one mod.
     #[serde(default)]
     pub name: Option<String>,
@@ -254,6 +302,143 @@ pub struct GcArgs {
     /// Only say what it would remove and free.
     #[serde(default)]
     pub dry_run: bool,
+}
+
+/// `gamebanana`'s arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GamebananaSwitch {
+    /// Turned on (`true`) or off (`false`) first; none: only said.
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+/// `gamebanana_search`'s arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GamebananaSearch {
+    /// Words to search for (empty: the browse list).
+    #[serde(default)]
+    pub text: String,
+    /// The order.
+    #[serde(default)]
+    pub sort: crate::gamebanana::Sort,
+    /// The page, from 1 (0: 1).
+    #[serde(default)]
+    pub page: u32,
+}
+
+/// One mod on GameBanana: `gamebanana_details`' arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GamebananaMod {
+    /// Its id on GameBanana.
+    #[serde(rename = "mod")]
+    pub mod_id: u64,
+}
+
+/// `gamebanana_install`'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GamebananaInstall {
+    /// The mod's id on GameBanana.
+    #[serde(rename = "mod")]
+    pub mod_id: u64,
+    /// The file's id on GameBanana (one the mod offers, not archived).
+    pub file: u64,
+    /// Only this mod of the file (by its Longshot id), when it holds several.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Only say what it holds and what each would do (nothing installed).
+    #[serde(default)]
+    pub plan: bool,
+    /// Which of the profile's mods it may replace ([`Replace`]; none given: none): one it would replace and may not
+    /// refuses the whole file (each named in the error), nothing written.
+    #[serde(default, skip_serializing_if = "Replace::is_unset")]
+    pub replace: Replace,
+    /// The content hash each of its mods must have, by id (a plan's `sha256`s): one with another, or a mod not named
+    /// here when any is, refuses the whole file (`content_changed`: the file changed on GameBanana since the plan),
+    /// nothing written. Empty: no check.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sha256: std::collections::BTreeMap<String, String>,
+}
+
+/// Which of the profile's mods an add, an import or a GameBanana install may replace (each of the same id as a mod it
+/// adds): in JSON no `replace` at all, `true` (any), `false` (none) or a list of ids (those, and no other: what new
+/// clients send). On the command line, `--replace ID` (repeated) is the list and a bare `--replace` (last, or before
+/// another option) is any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Replace {
+    /// Not said: the op's own default (`add` and a GameBanana install replace none, `import` any, as before lists).
+    #[default]
+    Unset,
+    /// Any mod of the profile it meets (`true`, a bare `--replace`).
+    Any,
+    /// Only the mods of these ids (`false`: none).
+    Only(Vec<String>),
+}
+
+impl Replace {
+    /// Not given.
+    #[must_use]
+    pub fn is_unset(&self) -> bool {
+        matches!(self, Self::Unset)
+    }
+
+    /// Whether the profile's mod `id` may be replaced; `unset`: what not saying means for the op.
+    #[must_use]
+    pub fn allows(&self, id: &str, unset: bool) -> bool {
+        match self {
+            Self::Unset => unset,
+            Self::Any => true,
+            Self::Only(ids) => ids.iter().any(|i| i == id),
+        }
+    }
+}
+
+impl Serialize for Replace {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Unset => s.serialize_none(),
+            Self::Any => s.serialize_bool(true),
+            Self::Only(ids) => ids.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Replace {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Ids(Vec<String>),
+        }
+        Ok(match Option::<Raw>::deserialize(d)? {
+            None => Self::Unset,
+            Some(Raw::Flag(true)) => Self::Any,
+            Some(Raw::Flag(false)) => Self::Only(Vec::new()),
+            Some(Raw::Ids(ids)) => Self::Only(ids),
+        })
+    }
+}
+
+/// `gamebanana_updates`' arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GamebananaUpdates {}
+
+/// `gamebanana_adopt`'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GamebananaAdopt {
+    /// The profile's mod (a mod of its own `mods/`).
+    pub id: String,
+    /// The mod's id on GameBanana.
+    #[serde(rename = "mod")]
+    pub mod_id: u64,
+    /// The file's id on GameBanana (archived or not).
+    pub file: u64,
 }
 
 /// A release picked from a configured source: what `install` and `update` take.
@@ -320,6 +505,16 @@ pub struct OrderArgs {
     /// To this place, from 1 (past the end: last).
     #[serde(default)]
     pub to: Option<usize>,
+}
+
+/// `beta`'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BetaArgs {
+    /// The mod's id (installed or not).
+    pub id: String,
+    /// Its betas wanted.
+    pub on: bool,
 }
 
 /// A mod named by its id.

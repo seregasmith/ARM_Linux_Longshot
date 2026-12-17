@@ -86,18 +86,6 @@ pub enum RestblError {
     BadLength,
 }
 
-impl RestblError {
-    /// A stable code for the kind of error, which never changes meaning.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            RestblError::NotATable => "restbl.not_a_table",
-            RestblError::BadNameLength(_) => "restbl.bad_name_length",
-            RestblError::BadLength => "restbl.bad_length",
-        }
-    }
-}
-
 /// A resource size table, decoded (`Restbl`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restbl {
@@ -547,8 +535,8 @@ fn raise_pack(
 /// What the fit reads and writes of the host: the game's RomFS, the mods' files, the cache. [`HostSizes`] is the
 /// game's; tests give their own.
 pub trait SizeHost {
-    /// The game's table's RomFS path (`System/Resource/ResourceSizeTable.*.rsizetable.zs`, the first of the folder's
-    /// listing whose name matches in any case), `None` when the RomFS has none.
+    /// The game's table's RomFS path (`System/Resource/ResourceSizeTable.*.rsizetable.zs`, prefer the supported
+    /// update when a converted archive also lists the base table, as in host/prompts.c), `None` when the RomFS has none.
     fn game_table(&self) -> Option<String>;
     /// A `.zs` file of the game's RomFS decoded whole, at most [`READ_MAX`] bytes.
     fn game_zs(&self, rel: &str) -> Option<Vec<u8>>;
@@ -576,12 +564,14 @@ pub struct HostSizes;
 impl SizeHost for HostSizes {
     fn game_table(&self) -> Option<String> {
         let entries = host_sys::romfs::list("System/Resource")?;
+        const SUPPORTED: &str = "ResourceSizeTable.Product.111.Nin_Ounce_NVN2.rsizetable.zs";
         entries
             .into_iter()
-            .find(|e| {
+            .filter(|e| {
                 let n = e.name.to_ascii_lowercase();
                 !e.is_dir && n.starts_with("resourcesizetable.") && n.ends_with(".rsizetable.zs")
             })
+            .min_by_key(|e| !e.name.eq_ignore_ascii_case(SUPPORTED))
             .map(|e| format!("System/Resource/{}", e.name))
     }
     fn game_zs(&self, rel: &str) -> Option<Vec<u8>> {
@@ -646,17 +636,6 @@ pub enum FitError {
     /// The game's table could not be read or is not one.
     #[error("cannot read the resource size table {0}")]
     GameTableUnread(String),
-}
-
-impl FitError {
-    /// A stable code for the kind of error, which never changes meaning.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            FitError::NoGameTable => "restbl.no_game_table",
-            FitError::GameTableUnread(_) => "restbl.game_table_unread",
-        }
-    }
 }
 
 /// The game's size table fitted to the files the layers serve (`fit_sizes`): `Ok(None)` when they serve no file and

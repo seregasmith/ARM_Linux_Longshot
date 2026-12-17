@@ -6,7 +6,7 @@
 //!                                  Windows: %LOCALAPPDATA%\Longshot\cache\longshot-builder
 //!                                  Populated legacy caches are preserved.
 //!   work/<game folder's id>/       a game folder's work folder (--work names another)
-//!     longshot-builder.lock          one build at a time (build_core::lock)
+//!     longshot-builder.lock          one build at a time (build_base::lock)
 //!     exefs/                       the game's code modules as read (made again by every build)
 //!     image/                       image.bin, image.json: the read stage's
 //!     gen/                         the lift's (docs/dev/reference/builder.md, "The gen/ folder")
@@ -20,6 +20,7 @@
 //!   sources/<hash>/                a release's carried tree, unpacked (crate::sources), its tools linked in
 //!   tools/<name>-<hash>/           each carried tool once, for every release that carries it
 //!   runtimes/                      the upscalers' vendor files, by their SHA-256 (crate::runtimes)
+//!   re/<build>-<n>/                `mod re index`'s code indexes of the player's game (re-index crate), and `current`
 //!   mods/                          the mod store (game/crates/mod-store): sources' mods, fetched again when cleared
 //!     blobs/<h[..2]>/<sha256>        each file once, by its SHA-256 (the blobstore crate)
 //!     versions/<id>/<version>.json   one record per installed version: its files' paths and blobs, source, hash
@@ -81,7 +82,7 @@ pub(crate) fn cache_root_for<S: Into<std::ffi::OsString>>(windows: bool, get: im
 /// `\\server\share\...` for `\\?\UNC\server\share\...`; and paths requiring verbatim semantics as given. clang finds no header beside a source
 /// nor in an include folder spelt `\\?\...`, so a cache given so (a launcher's chosen folder, canonicalized) failed every
 /// compile of the sources unpacked in it.
-fn plain(p: PathBuf) -> PathBuf {
+pub(crate) fn plain(p: PathBuf) -> PathBuf {
     let Some(s) = p.to_str() else { return p };
     let Some(rest) = s.strip_prefix(r"\\?\") else { return p };
     let candidate = if let Some(unc) = rest.strip_prefix(r"UNC\") {
@@ -185,7 +186,7 @@ fn work_of(cache: &Path, out: &Path, windows: bool) -> PathBuf {
     if windows {
         text = text.to_lowercase(); // (one folder, however its case is typed)
     }
-    let id = build_core::key::fingerprint(text.trim_end_matches('/').as_bytes());
+    let id = build_base::key::fingerprint(text.trim_end_matches('/').as_bytes());
     let mut name: String = abs
         .file_name()
         .map(|n| n.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(24).collect())
@@ -208,22 +209,22 @@ pub const GAME_NOTE: &str = "game_folder.txt";
 pub fn remove_work(works: &Path, dir: &Path) -> bool {
     let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
     if name.starts_with(GONE) {
-        return build_core::fsx::remove_tree(dir).is_ok();
+        return build_base::fsx::remove_tree(dir).is_ok();
     }
     // (moved aside while it is held, so a build starting in it meanwhile is refused by the lock (try_lock:
     // `work_folder_busy`, never a wait), or, once it is moved, finds no folder and makes it again, never one being
     // removed under it; then removed at leisure. Windows refuses
     // to move a folder with the lock's file open in it: there it is emptied while held, and moved aside once let
     // go, which fails, so nothing is removed, if a build took it in the moment between)
-    let Ok(lock) = build_core::lock::WorkLock::take(dir) else { return false };
+    let Ok(lock) = build_base::lock::WorkLock::take(dir) else { return false };
     let aside = works.join(format!("{GONE}{name}-{}", std::process::id()));
     let moved = std::fs::rename(dir, &aside).is_ok();
     let emptied = moved
         || std::fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().filter(|e| e.file_name() != build_core::lock::FILE).all(|e| {
+            entries.flatten().filter(|e| e.file_name() != build_base::lock::FILE).all(|e| {
                 let p = e.path();
                 if p.is_dir() && !p.is_symlink() {
-                    build_core::fsx::remove_tree(&p).is_ok()
+                    build_base::fsx::remove_tree(&p).is_ok()
                 } else {
                     std::fs::remove_file(&p).is_ok()
                 }
@@ -231,7 +232,7 @@ pub fn remove_work(works: &Path, dir: &Path) -> bool {
         });
     drop(lock);
     let aside_now = moved || (emptied && std::fs::rename(dir, &aside).is_ok());
-    aside_now && build_core::fsx::remove_tree(&aside).is_ok()
+    aside_now && build_base::fsx::remove_tree(&aside).is_ok()
 }
 
 /// The start of a work folder's name while it is removed ([`remove_work`]).
@@ -251,7 +252,7 @@ pub fn sweep_old_builders(cache: &Path, get: impl Fn(&str) -> Option<std::ffi::O
         places.push(parent.join("longshot-builder-windows"));
     }
     let size = |p: &Path| {
-        build_core::fsx::files_under(p)
+        build_base::fsx::files_under(p)
             .map(|fs| fs.iter().filter_map(|f| std::fs::symlink_metadata(p.join(f)).ok()).map(|m| m.len()).sum())
             .unwrap_or(0)
     };
@@ -260,7 +261,7 @@ pub fn sweep_old_builders(cache: &Path, get: impl Fn(&str) -> Option<std::ffi::O
         .filter(|p| p.is_dir() && !p.is_symlink())
         .filter_map(|p| {
             let n = size(&p);
-            build_core::fsx::remove_tree(&p).ok().map(|()| (p, n))
+            build_base::fsx::remove_tree(&p).ok().map(|()| (p, n))
         })
         .collect()
 }
@@ -341,6 +342,14 @@ pub fn is_tree(dir: &Path) -> bool {
     ["host", "game", "gpu/vk", "third_party", "assets"].iter().all(|d| dir.join(d).is_dir())
 }
 
+/// The first folder above the program `exe` (through its links: fs::canonicalize) that is the builder's tree, spelt
+/// plain on Windows: canonicalize gives `\\?\X:\...`, and clang finds no header beside a source of a tree spelt so.
+fn tree_above(exe: &Path) -> Option<PathBuf> {
+    let exe = std::fs::canonicalize(exe).ok()?;
+    let found = exe.ancestors().skip(1).find(|d| is_tree(d))?.to_path_buf();
+    Some(if cfg!(windows) { plain(found) } else { found })
+}
+
 /// The builder's tree: `given`, else `LONGSHOT_ROOT`, else the sources the program carries, unpacked into the cache
 /// (a release's: crate::sources), else the first folder at or above the program's own that is one (a checkout's
 /// program is under `target/<profile>/`).
@@ -363,9 +372,8 @@ pub fn tree_root(given: Option<&Path>, get: impl Fn(&str) -> Option<String>) -> 
     if !crate::sources::embedded().is_empty() {
         return Ok(crate::sources::unpack_embedded(&cache_root(crate::env_os))?.dir);
     }
-    let exe = std::env::current_exe().ok().and_then(|e| std::fs::canonicalize(e).ok());
-    if let Some(found) = exe.as_deref().and_then(|e| e.ancestors().skip(1).find(|d| is_tree(d))) {
-        return Ok(found.to_path_buf());
+    if let Some(found) = std::env::current_exe().ok().and_then(|e| tree_above(&e)) {
+        return Ok(found);
     }
     Err(Error::player(
         "tools_incomplete",
@@ -417,7 +425,7 @@ mod tests {
         let w = works.join("game-1");
         std::fs::create_dir_all(w.join("gen")).unwrap();
         std::fs::write(w.join("gen/lift.key"), b"k").unwrap();
-        let held = build_core::lock::WorkLock::take(&w).unwrap();
+        let held = build_base::lock::WorkLock::take(&w).unwrap();
         assert!(!remove_work(&works, &w), "a build holds it");
         assert!(w.join("gen/lift.key").is_file());
         drop(held);
@@ -512,6 +520,52 @@ mod tests {
                 })
             );
         }
+    }
+
+    fn tree_fixture(dir: &Path) -> PathBuf {
+        for d in ["host", "game", "gpu/vk", "third_party", "assets", "target/release"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let exe = dir.join("target/release/longshot-builder.exe");
+        std::fs::write(&exe, b"").unwrap();
+        exe
+    }
+
+    #[test]
+    fn the_tree_above_the_program_is_taken_in_its_plain_spelling() {
+        // (the checkout and CARGO_TARGET_DIR can be too deep for a plain Windows path)
+        #[cfg(windows)]
+        let dir = std::env::temp_dir().join(format!("ls-tree-{}", std::process::id()));
+        #[cfg(not(windows))]
+        let dir = crate::scratch("tree-above");
+        let exe = tree_fixture(&dir);
+        let found = tree_above(&exe).expect("the tree above the program");
+        let canonical = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(std::fs::canonicalize(&found).unwrap(), canonical);
+        #[cfg(windows)]
+        {
+            // (a custom temporary directory can also be too deep)
+            let tail = canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+            let plain_len = match tail.strip_prefix(r"UNC\") {
+                Some(unc) => 2 + unc.encode_utf16().count(),
+                None => tail.encode_utf16().count(),
+            };
+            assert_eq!(found.to_string_lossy().starts_with(r"\\?\"), plain_len >= 260, "{}", found.display());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_long_tree_above_the_program_keeps_its_verbatim_spelling() {
+        let dir = crate::scratch("long-tree-above");
+        let tree = dir.join("a".repeat(130)).join("b".repeat(130));
+        let exe = tree_fixture(&tree);
+        let found = tree_above(&exe).expect("the long tree above the program");
+        let canonical = std::fs::canonicalize(&tree).unwrap();
+        assert!(found.to_string_lossy().starts_with(r"\\?\"), "{}", found.display());
+        assert_eq!(found.as_os_str(), canonical.as_os_str());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

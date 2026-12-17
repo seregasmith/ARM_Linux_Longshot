@@ -25,7 +25,10 @@ python -I scripts/re.py --builder <longshot-builder> index --image <work>/image 
 folder](build.md#where-dev-data-lives), `python -I scripts/dev.py paths`). `index` runs `longshot-builder dev facts`
 (discovery as the lift runs it: about 40 s in a debug build, then a minute to load) and writes
 `~/.cache/longshot-dev/re/<build id>/index.sqlite` (about 300 MB for the game), which the other commands use from then
-on (`--db` names another). Index again only for another game build: the facts are the game's code, not Longshot's.
+on (`--db` names another). Index again when the image changes: another game build, other ExeFS mods, or a Longshot that
+implements more of the SDK itself (the image's hooks). The index records the image's SHA-256, which the
+[function map](../../../scripts/function_map/README.md) checks: it refuses one made before the index did, or from
+`--facts`.
 
 | Command | What it prints |
 |---|---|
@@ -45,9 +48,16 @@ on (`--db` names another). Index again only for another game build: the facts ar
 F is `f_80123450`, `0x80123450`, `80123450` or an export's name; addresses and slots are hex, with or without `0x`;
 `const` takes decimal or `0x` hex. Every command takes `--json`: one JSON document, for scripts and agents.
 
+**For mod authors**, the builder has the same index and the queries `fn`, `dis`, `callers`, `callees`, `xrefs`,
+`strings`, `const`, `vtable` and `vslot`, with the same meanings: `Longshot.exe mod re` ([tools](../../modding/tools.md#re)),
+on the `re-index` crate, with no Python and no checkout. `mod re index` makes it from the image of the profile's game
+(its work folder in the builder's cache) into the builder's cache, `<cache>/re/<build>-<generation>`: the facts' files themselves
+and an `index.json` (no SQLite), which the queries read as they need them. `re.py` stays the developers' tool, with the
+trace, the write-watch, `float`, `vcalls`, `path` and `ir`.
+
 Under it are two builder commands, usable on their own: `longshot-builder dev facts --image <dir> --out <dir>` writes the
 facts as tab-separated files (`functions`, `calls`, `refs`, `consts`, `strings`, `pointers`, `symbols`, `stores`: each
-file's columns are in `builder/crates/longshot-builder/src/dev/facts.rs`), and `longshot-builder dev disasm --image
+file's columns are in `builder/crates/re-index/src/facts.rs`), and `longshot-builder dev disasm --image
 <dir> <from>-<to> | <from>:<count> ...` prints a range's instructions, each branch with its target (`dis` runs it).
 
 The facts are what the lift itself found: its functions (the units' `f_<entry>`), its calls followed past PLT stubs,
@@ -141,7 +151,7 @@ guest stack; a release store `stlr` through SP is seen), exclusive and atomic st
 
 ### A worked example (synthetic)
 
-`tests/test_re.py` builds the index over a made-up program and runs each query on it; the example follows it. The
+`tests/py/test_re.py` builds the index over a made-up program and runs each query on it; the example follows it. The
 program: `nnMain` calls `a` (0x80002000) and `b` (0x80003000); `a` makes "Hello"'s address and tail-calls `c`
 (0x80004000); `b` calls through vtable slot 0x18; `c` is slot 8 of the table at 0x90000000, loads the float 1.0,
 compares with 0x123 and writes a structure's fields.
@@ -169,9 +179,10 @@ call another site already finds.
 
 | What | Where |
 |---|---|
-| The facts | `builder/crates/longshot-builder/src/dev/facts.rs` (`dev facts`, `dev disasm`; tests over a synthetic image) |
-| The index and the commands | `scripts/re.py`; `tests/test_re.py` |
+| The facts | `builder/crates/re-index/src/facts.rs` (`dev facts`, `dev disasm`: `longshot-builder/src/dev/facts.rs`; tests over a synthetic image) |
+| The index and the commands | `scripts/re.py`; `tests/py/test_re.py` |
+| `mod re`'s index and queries | `builder/crates/re-index/src/index.rs` (tests over the synthetic image); the command, `game/crates/modtool/src/cmd/re.rs` |
 | The trace's window | `host/guest_profile.c` (`hos_re_trace`) |
-| The write-watch | `builder/crates/llvm` (`Options::watch_stores`), `host/re_watch.c` (`hos_re_watch`, `hos_watch_hit`); `tests/test_re_dev.py`, `tests/re_dev_test.c` |
+| The write-watch | `builder/crates/llvm` (`Options::watch_stores`), `host/re_watch.c` (`hos_re_watch`, `hos_watch_hit`); `host/tests/profile/re_dev.c`, `tests/re_dev_test.c` |
 | The bridge's `trace` and `watch` | `host/control.c`; `tests/control_test.c` |
 | The build | `python -I scripts/dev.py rt --re` (`--guest-profile generate`, `LONGSHOT_WATCH_STORES=1`, its own work folder) |

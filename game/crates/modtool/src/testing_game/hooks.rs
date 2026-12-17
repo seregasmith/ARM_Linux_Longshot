@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use api::ModId;
 use api::services::Services;
+use game_core::menus::pause_pages::{self, testing as pause_menu};
 use game_sites::MainThread;
 use serde_json::{Value as J, json};
 
@@ -263,6 +264,20 @@ fn item_reason(name: &str) -> Option<game_core::items::Reason> {
     })
 }
 
+fn pause_tab(tab: pause_menu::Page) -> J {
+    match tab {
+        pause_menu::Page::Stock(name) => J::from(name),
+        pause_menu::Page::Mod { owner, id, label } => json!({ "owner": owner, "id": id, "label": label }),
+    }
+}
+
+/// What the fake build has changed (another version, or a site it lacks now): the features asked again.
+fn build_changed(services: Option<&Services>) {
+    if let Some(s) = services {
+        s.features_changed();
+    }
+}
+
 /// One call of the fake game's.
 fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op: &str, a: &J) -> Result<J, String> {
     if let Some(r) = super::beside::call(g, op, a) {
@@ -349,11 +364,15 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             let longshot = a["longshot"].as_str().map_or_else(host_sys::info::version, str::to_owned);
             let build = a["gameBuild"].as_str().map_or_else(host_sys::info::build_id, str::to_owned);
             host_sys::fake::set_build(&longshot, &build);
+            build_changed(services);
             Ok(J::Null)
         }
         "toTitle" => {
             g.world.set_mode(Mode::Title);
             g.world.set_link(false);
+            // (no lock-on and nothing for Navi to attend to on the title: back in play, both are set again)
+            g.world.set_target(None);
+            g.world.set_attention(None, 0);
             Ok(J::Null)
         }
         "setState" => {
@@ -390,6 +409,10 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                     f32_of(p.get("z"), was[2]),
                 ]);
             }
+            // (the top of a jump he is in: after his position, which puts it at his y as he stands)
+            if let Some(y) = a.get("airPeakY").and_then(J::as_f64) {
+                g.world.set_air_peak(y as f32);
+            }
             for (key, flag) in [
                 ("life", World::LIFE),
                 ("maxLife", World::MAX_LIFE),
@@ -400,6 +423,9 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                     g.world.set_number(flag, n as i64);
                 }
             }
+            // (his update seen again after his fields: what it samples (his air peak) is theirs at the first read,
+            //  before a frame passes; the call above put him there first, so a position given in part keeps the rest)
+            g.world.set_link(true);
             // (his tokens and pieces of heart, as the game counts them every 2 s: counted at once here; a count not
             //  given is kept, and null is not counted)
             if a.get("skulltulas").is_some() || a.get("heartPieces").is_some() {
@@ -510,7 +536,8 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             let key = str_of(&a["id"], "setSetting(id, value): the id")?.to_owned();
             let value = a["value"].to_string();
             let m = g.systems.iter_mut().find(|m| m.name == name).ok_or("systemMod: no such system mod")?;
-            match (started && !m.off, services) {
+            // (after fresh(), before the next frame: the new game's, set at its start, as the player's before it starts)
+            match (started && !g.restart_wanted && !m.off, services) {
                 (true, Some(s)) => {
                     let man = Arc::clone(&m.manifest);
                     let ok = s.settings.borrow_mut().player_set(
@@ -522,17 +549,26 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                         true,
                     );
                     if !ok {
-                        return Err(format!("setSetting(\"{key}\", {value}): not one of the setting's values"));
+                        return Err(format!(
+                            "setSetting(\"{key}\", {value}): not one of the setting's values, or its row is locked"
+                        ));
                     }
                 }
-                _ => m.settings_waiting.push((key, value)),
+                _ => {
+                    // (after fresh(): refused at once, as in play, though set at the new game's start)
+                    if started && !api::settings::Settings::player_value_ok(&m.manifest, &key, &value) {
+                        return Err(format!("setSetting(\"{key}\", {value}): not one of the setting's values"));
+                    }
+                    m.settings_waiting.push((key, value))
+                }
             }
             Ok(J::Null)
         }
         "setSetting" => {
             let id = str_of(&a["id"], "setSetting(id, value): the id")?;
             let value = a["value"].to_string();
-            match (started, services) {
+            // (after fresh(), before the next frame: the new game's, set at its start, as the player's before it starts)
+            match (started && !g.restart_wanted, services) {
                 (true, Some(s)) => {
                     let m = s.manifest(&g.id).ok_or("setSetting: the mod has no manifest")?;
                     let ok = s.settings.borrow_mut().player_set(
@@ -544,10 +580,19 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                         true,
                     );
                     if !ok {
-                        return Err(format!("setSetting(\"{id}\", {value}): not one of the setting's values"));
+                        return Err(format!(
+                            "setSetting(\"{id}\", {value}): not one of the setting's values, or its row is locked"
+                        ));
                     }
                 }
-                _ => g.settings_waiting.push((id.to_owned(), value)),
+                _ => {
+                    // (after fresh(): refused at once, as in play, though set at the new game's start)
+                    let man = services.and_then(|s| s.manifest(&g.id));
+                    if started && man.is_some_and(|m| !api::settings::Settings::player_value_ok(&m, id, &value)) {
+                        return Err(format!("setSetting(\"{id}\", {value}): not one of the setting's values"));
+                    }
+                    g.settings_waiting.push((id.to_owned(), value))
+                }
             }
             Ok(J::Null)
         }
@@ -633,6 +678,16 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                 None => None,
                 Some(name) => Some(lift_of(name).ok_or_else(|| format!("setActor: \"{name}\" is no lift state"))?),
             };
+            // (given, a whole number from 0 to 4294967295; null is refused too, as JSON writes NaN and the infinities
+            // as null: only a serial left out is none)
+            let serial = match s.get("serial") {
+                None => None,
+                Some(n) => Some(
+                    n.as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or("setActor: serial, a whole number from 0 to 4294967295")?,
+                ),
+            };
             let spec = ActorSpec {
                 visible,
                 movable,
@@ -647,8 +702,47 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                 velocity: vec3("velocity"),
                 lift,
                 thrown_velocity: vec3("thrownVelocity"),
+                serial,
             };
             g.world.set_actor(key, &spec);
+            Ok(J::Null)
+        }
+        "setTarget" => {
+            // (what Link is locked on to: an actor's key, or null for nothing)
+            let key = a.as_str();
+            if !a.is_null() && key.is_none() {
+                return Err("setTarget(key): an actor's key, or null".into());
+            }
+            if !g.world.set_target(key) {
+                return Err(format!("setTarget: no actor {:?} (setActor first)", key.unwrap_or_default()));
+            }
+            Ok(J::Null)
+        }
+        "lockOn" => {
+            // (the game locking Link on: its candidates' keys, its own first first; the key locked on to)
+            let Some(list) = a.as_array() else { return Err("lockOn(keys): a list of actors' keys".into()) };
+            let mut keys = Vec::with_capacity(list.len());
+            for k in list {
+                keys.push(k.as_str().ok_or("lockOn(keys): a list of actors' keys")?.to_owned());
+            }
+            Ok(g.world.lock_on(&keys)?.map_or(J::Null, J::String))
+        }
+        "setAttention" => {
+            // (what Navi attends to: an actor's key, or null for nothing, and the game's kind for it)
+            let key = a.get("key").and_then(J::as_str);
+            if a.get("key").is_none_or(|k| !k.is_null() && !k.is_string()) {
+                return Err("setAttention(key, kind?): an actor's key, or null".into());
+            }
+            let kind = match a.get("kind") {
+                None | Some(J::Null) => 1,
+                Some(k) => match k.as_u64().and_then(|k| u32::try_from(k).ok()) {
+                    Some(k) => k,
+                    None => return Err("setAttention(key, kind?): the kind, a whole number from 0".into()),
+                },
+            };
+            if !g.world.set_attention(key, kind) {
+                return Err(format!("setAttention: no actor {:?} (setActor first)", key.unwrap_or_default()));
+            }
             Ok(J::Null)
         }
         "actorWrites" => Ok(J::Array(g.world.actor_writes.clone())),
@@ -753,7 +847,24 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             Ok(J::Null)
         }
         "paused" => Ok(json!(game_core::pause::held())),
+        // (what the game reads each frame for the running mods: their cost to its frame while they only wait)
+        "watched" => Ok(json!({
+            "flags": game_core::watch::flags_count(main.ok_or("watched: off the main thread")?),
+            "items": game_core::items::watching(),
+        })),
         "hudHidden" => Ok(json!(!g.world.hud_shown())),
+        // (the markers the game's own reader takes, before the world layer's count and distance; one refused: not there)
+        "markers" => {
+            let s = services.ok_or("markers: no game")?;
+            let map = s.game_state_now().map;
+            Ok(J::Array(
+                s.markers(map.as_deref())
+                    .into_iter()
+                    .map(|m| json!({ "x": m.at[0], "y": m.at[1], "z": m.at[2], "map": m.map, "label": m.label }))
+                    .collect(),
+            ))
+        }
+        "lockOnHidden" => Ok(json!(game_core::hud::lock_on::hidden())),
         "actionPrompt" => Ok(game_core::action_prompt::shown()
             .map_or(J::Null, |(button, command)| json!({ "button": button, "command": command }))),
         // (the Insert menu: the renderer's declarations and the Mods tab a test gives, testing_game::menu)
@@ -780,6 +891,11 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
         //  the least of several samples' most) and compares that with its ceiling times cpuScale, read once after the
         //  samples. cpuScale is cpu_ref's: the reference work's least thread CPU time now over QUIET_NS, at least 1, so
         //  it only ever loosens a ceiling, by as much as this PC is slower now than the dev PC was quiet)
+        //  (refused where the tests run beside others, tests.rs's shards: there a CPU time says nothing of the mod)
+        "cpuScale" if super::cpu_ref::refused() => Err(
+            "game.cpuScale: this test times its CPU beside other tests: name it in tests.rs's TIMED, which runs alone"
+                .into(),
+        ),
         "cpuScale" => Ok(json!(super::cpu_ref::scale())),
         // (an unoptimised build's script engine: its times are not the mod's cost, a ceiling set for the release's
         //  engine means nothing there)
@@ -809,27 +925,98 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             Ok(J::Null)
         }
         "menuSetLang" => super::menu::set_lang(a),
+        "menuSetGameLang" => {
+            let code = str_of(a, "setGameLang(code): the code")?;
+            // (one game language: content.read's own and longshot/i18n's)
+            g.reader.set(&json!({ "language": code }));
+            host_sys::fake::set_game_language(code, code);
+            Ok(J::Null)
+        }
+        "menuPauseButtons" => Ok(J::from(game_core::pause_buttons::labels())),
+        "menuPausePages" => Ok(J::Array(pause_menu::pages().into_iter().map(pause_tab).collect())),
+        "menuActivePage" => Ok(pause_menu::active().map_or(J::Null, pause_tab)),
+        "menuOpenPause" | "menuSelectPage" => {
+            let (owner, id) = if let Some(stock) = a.as_str() {
+                (None, stock)
+            } else {
+                let owner = match a.get("owner") {
+                    Some(value) => str_of(value, "pause page owner")?,
+                    None => g.id.as_str(),
+                };
+                (Some(owner), str_of(&a["id"], "pause page id")?)
+            };
+            let open = op == "menuOpenPause";
+            pause_menu::select(open, owner, id)?;
+            if open {
+                g.world.set_game_paused(true);
+            }
+            Ok(J::Null)
+        }
+        "menuClosePause" => {
+            pause_menu::close();
+            g.world.set_game_paused(false);
+            Ok(J::Null)
+        }
+        "menuPauseFooter" => {
+            if pause_pages::active_page().is_none() {
+                return Ok(J::Array(Vec::new()));
+            }
+            let Some(page) = pause_pages::hosted_page() else { return Ok(J::Array(Vec::new())) };
+            Ok(J::Array(
+                page.footer
+                    .iter()
+                    .filter(|a| a.visible)
+                    .map(|action| {
+                        let button = action.button.map(|b| super::input::BUTTONS[usize::from(b)]);
+                        json!({ "label": action.label, "button": button, "enabled": action.enabled })
+                    })
+                    .collect(),
+            ))
+        }
+        "menuPressFooter" => {
+            let index =
+                a.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or("pressFooter expects a nonnegative index")?;
+            if let Some((visit, key)) = pause_menu::footer_target(index) {
+                g.ui.click_pause_footer(visit, key);
+            }
+            Ok(J::Null)
+        }
+        "menuPressFooterButton" => {
+            let button = match a.as_str() {
+                Some(key @ ("a" | "x" | "y" | "zl" | "zr")) => key,
+                _ => return Err("pressFooterButton expects a pause footer shortcut".into()),
+            };
+            if let Some(index) = super::input::BUTTONS.iter().position(|&b| b == button) {
+                pause_menu::press_footer_button(index);
+                // Resolve each read before another helper can change focus or the binding.
+                g.ui.tick(&game_ui::input::Input::default());
+            }
+            Ok(J::Null)
+        }
         "menuPreview" => super::menu::preview(a),
         "menuCaps" => super::menu::caps(a),
         "frameStats" => super::menu::stats(a),
         "frameStatsAsked" => Ok(super::menu::stats_asked()),
         "modsTabPut" => super::menu::put(a),
         "modsTabEdits" => Ok(super::menu::edits()),
-        "allowPause" => {
-            if a.as_bool() == Some(false) {
-                World::lack(game_core::locations::Location::pause_request);
-                World::lack(game_core::locations::Location::pause_release);
+        "allowPause" | "allowHideHud" | "allowActionPrompt" => {
+            use game_core::locations::Location;
+            let lacking = a.as_bool() == Some(false);
+            match op {
+                "allowPause" if lacking => {
+                    World::lack(Location::pause_request);
+                    World::lack(Location::pause_release);
+                }
+                "allowHideHud" if lacking => World::lack(Location::pause_layerSetVisible),
+                "allowActionPrompt" => game_core::action_prompt::lack_for_tests(lacking),
+                _ => {}
             }
+            build_changed(services);
             Ok(J::Null)
         }
-        "allowHideHud" => {
-            if a.as_bool() == Some(false) {
-                World::lack(game_core::locations::Location::pause_layerSetVisible);
-            }
-            Ok(J::Null)
-        }
-        "allowActionPrompt" => {
-            game_core::action_prompt::lack_for_tests(a.as_bool() == Some(false));
+        "allowHideLockOn" => {
+            game_core::hud::lock_on::lack_for_tests(a.as_bool() == Some(false));
+            build_changed(services);
             Ok(J::Null)
         }
         "audio" => {
@@ -879,6 +1066,18 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             let key = str_of(a, "animation(key): the actor's key")?;
             g.world.animation(key).ok_or_else(|| format!("animation: no actor {key:?} (setActor first)"))
         }
+        "setSounds" => {
+            let key = str_of(&a["key"], "setSounds(key, keys): the actor's key")?;
+            let keys: Vec<String> = a
+                .get("keys")
+                .and_then(|n| n.as_array())
+                .ok_or("setSounds(key, keys): keys is a list of strings")?
+                .iter()
+                .map(|n| n.as_str().map(str::to_owned).ok_or("setSounds(key, keys): keys is a list of strings"))
+                .collect::<Result<_, _>>()?;
+            g.world.set_sounds(key, &keys)?;
+            Ok(J::Null)
+        }
         "setFaces" => {
             let key = str_of(&a["key"], "setFaces(key, names): the actor's key")?;
             let names: Vec<String> = a
@@ -920,6 +1119,38 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             g.world.answers(name).map(J::Object).ok_or_else(|| format!("answers(\"{name}\"): no such query"))
         }
         "rulesPublished" => Ok(json!(g.world.rules_published)),
+        // (Link's speed rate as his update takes it: the Cheats mod's Movement speed times a mod's player.setSpeedRate)
+        "speedRate" => Ok(json!(game_core::debug::speed_rate())),
+        // (Link's gait as the speed sites would class it, from now: player.state().gait, and the rate for it)
+        "setGait" => {
+            use game_core::debug::Gait;
+            let gait = match a.as_str() {
+                None if a.is_null() => None,
+                Some("walk") => Some(Gait::Walk),
+                Some("run") => Some(Gait::Run),
+                Some("sprint") => Some(Gait::Sprint),
+                _ => return Err("setGait(gait): \"walk\", \"run\", \"sprint\" or null".into()),
+            };
+            game_core::debug::set_gait_for_test(gait);
+            Ok(J::Null)
+        }
+        // (what Link wears in a slot: its PlayerStatus flag, and for the accessory and the boots whether it is on)
+        "setEquipment" => {
+            const SLOTS: [&str; 5] = ["weapon", "shield", "tunic", "accessory", "boots"];
+            let usage = "setEquipment(slot, item, { worn }): slot one of weapon, shield, tunic, accessory, boots; item \
+                         an actor's name or null";
+            let slot = a["slot"].as_str().and_then(|s| SLOTS.iter().position(|n| *n == s)).ok_or(usage)?;
+            let item = match &a["item"] {
+                J::Null => "",
+                J::String(s) if s.len() < 64 => s.as_str(),
+                _ => return Err(usage.into()),
+            };
+            let worn = a["worn"].as_bool().unwrap_or(true);
+            g.world.set_equipment(slot, item, worn);
+            Ok(J::Null)
+        }
+        // (Link's lock-on held invalid now, as the game reads it: a mod's player.blockLockOn)
+        "lockOnBlocked" => Ok(json!(g.world.lock_on_blocked())),
         "writes" => {
             // (the game's trace of the mod's flag writes, oldest first: what became of each)
             let Some(s) = services else { return Ok(json!([])) };
@@ -944,6 +1175,10 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
         "content" => Ok(g.content.clone().unwrap_or(J::Null)),
         "sitesReach" => g.sites.reach(str_of(&a["name"], "sites.reach(name): the site")?, &a["args"]),
         "sitesValue" => Ok(json!(g.sites.value(str_of(&a["name"], "sites.value(name): the site")?))),
+        "sitesAnswer" => {
+            g.sites.answer(str_of(&a["name"], "sites.answer(name): the function")?, &a["results"]).map(|()| J::Null)
+        }
+        "sitesCalls" => g.sites.calls(str_of(&a["name"], "sites.calls(name): the function")?),
         "sitesNotBuilt" => {
             let name = str_of(&a["name"], "sites.notBuilt(name): the site")?;
             let why = a["why"].as_str().unwrap_or("not found in this game's code");
@@ -978,6 +1213,9 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                 return Err("contentData(data): an object".into());
             }
             g.reader.set(a);
+            if let Some(code) = a.get("language").and_then(J::as_str) {
+                host_sys::fake::set_game_language(code, code);
+            }
             Ok(J::Null)
         }
         "romfsActors" => {
@@ -1080,6 +1318,17 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             g.restart();
             Ok(J::Null)
         }
+        "mapOpen" => g.map.open(a),
+        "mapMinimap" => g.map.minimap(a),
+        "mapPage" => g.map.page(a),
+        "mapPlaces" => g.map.places(a),
+        "mapMarkers" => Ok(g.map.markers()),
+        "mapOverrides" => Ok(g.map.overrides()),
+        "mapCursor" => Ok(g.map.cursor_state()),
+        "mapMoveCursor" => g.map.move_cursor(a),
+        "mapChoose" => g.map.choose(),
+        "naviLines" => Ok(g.map.set_navi(a)),
+        "naviSaid" => Ok(g.map.said()),
         "gfxShapes" => Ok(services.map_or(J::Array(Vec::new()), |s| s.world_shapes_of(&ModId::new(g.id.as_str())))),
         "gfxItems" => Ok(g.drawn.items()),
         "gfxEffects" => {
@@ -1129,6 +1378,12 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             }
             Ok(J::Null)
         }
+        "pickUpWindows" => {
+            let list = super::world::pick_up_windows()
+                .into_iter()
+                .map(|(item, frame)| json!({ "item": item, "frame": frame }));
+            Ok(J::Array(list.collect()))
+        }
         "grants" => {
             let grants = services.map(|s| s.grants_of(g.id.as_str())).unwrap_or_default();
             let state = |c| match c {
@@ -1151,6 +1406,31 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             if !g.world.check_place(n, a["resets"].as_bool().unwrap_or(false)) {
                 return Err("checkPlace: the fake game holds 256 checked places".into());
             }
+            Ok(J::Null)
+        }
+        "setNoRoom" => {
+            let item = str_of(&a["item"], "setNoRoom(item): the item's name")?;
+            if !game_core::items::name_ok(item) {
+                return Err(format!("setNoRoom(item): \"{item}\" is no item name (1 to 63 of A-Z, a-z, 0-9, _)"));
+            }
+            World::set_no_room(item, a["none"].as_bool().unwrap_or(true));
+            Ok(J::Null)
+        }
+        "setMost" => {
+            let item = str_of(&a["item"], "setMost(item, most): the item's name")?;
+            if !game_core::items::name_ok(item) {
+                return Err(format!("setMost(item): \"{item}\" is no item name (1 to 63 of A-Z, a-z, 0-9, _)"));
+            }
+            let most = match &a["most"] {
+                J::Null => None,
+                n => Some(
+                    n.as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .filter(|n| (0..=999).contains(n))
+                        .ok_or("setMost(item, most): most is a whole number of 0 to 999, or null")?,
+                ),
+            };
+            World::set_most(item, most);
             Ok(J::Null)
         }
         "takeItem" | "setHeld" => {
@@ -1194,7 +1474,19 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                 if target == "Player" { Some(g.world.link_life()) } else { g.world.life_component_of(target) }
                     .filter(|c| *c != 0)
                     .ok_or_else(|| format!("guard: no actor {target:?} with a life (setActor first)"))?;
-            g.world.guard(component, value, nayrus_love);
+            // (who dealt it: the hit's link to what hit, and that actor's creator, as `damage` names them)
+            // (the owner is the source's: who shot or wielded it, so it needs the source)
+            let source = a.get("source").and_then(J::as_str);
+            let owner = a.get("owner").and_then(J::as_str);
+            if owner.is_some() && source.is_none() {
+                return Err("guard: an owner is the source's (who shot or wielded it): name the source too".into());
+            }
+            for key in [source, owner].into_iter().flatten() {
+                if g.world.actor_address(key).is_none() {
+                    return Err(format!("guard: no actor {key:?} (setActor first)"));
+                }
+            }
+            g.world.guard(component, value, nayrus_love, source, owner);
             Ok(J::Null)
         }
         "damage" => {

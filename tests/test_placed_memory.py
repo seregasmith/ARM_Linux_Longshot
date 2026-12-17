@@ -15,8 +15,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import between, block   # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent / "py"))   # (tests/py/support.py: python -I leaves this folder off the path)
+from support import between, block   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 RUN_ALL_SKIP = {"windows": "mmap, memfd and /proc/self/pagemap: Linux only, as the placements are"}
@@ -105,7 +105,7 @@ def check_source():
     if "return placed_later_let_go(lo, hi);" not in unback or \
             "if (!placed_later.let_go(lo, hi)) return;" not in body(src, "void placed_later_let_go(uint64_t lo, uint64_t hi) {"):
         raise SystemExit("placed_unback no longer forgets a pool let go while in ordinary memory")
-    tex = body(need("gpu/vk/vk_texture.cpp"), "bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {")
+    tex = body(need("gpu/vk/vk_texture.cpp"), "bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty, uint64_t* moved) {")
     if not 0 <= tex.find("if (memory_placed_later(tex.gpu, total)) return false;") < tex.find("gpu_buffer(tex.gpu, total)"):
         raise SystemExit("upload_unswizzle_gpu would bind, and so place, a pool left in ordinary memory for one texture")
     if "if (placed_gone_any.load(std::memory_order_acquire)) placed_retire_gone();" not in body(src, "Pool* pool_of(uint64_t guest, uint64_t size) {"):

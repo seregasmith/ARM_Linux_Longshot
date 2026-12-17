@@ -118,7 +118,7 @@ kept in the build record; [the game folder](builder.md#the-game-folder)). `save_
 
 The builder makes the profile's folders before it starts the game (`build_driver::play::prepare_profile`: the profile
 itself, `mods/`, `saves/save`, `saves/save-work`) and tries each for writing. One it can't use is the builder's to say:
-the `profile_unwritable` error (an event with `--output json`, a message box with `--output user`, exit status 121) names
+the `profile_unwritable` error (an event with `--output json`, a message box in the builder's windows, exit status 121) names
 the folder and why, and the game is not started. A saves folder the game still can't use is a plain fatal error of the
 game's, never a fall back to another profile's saves.
 
@@ -135,7 +135,10 @@ in the list wins a file two mods have. Each entry is one of two kinds (`api::loa
 | `{ "id", "path": "mods/<name>", "on" }` | A **manual mod**: the folder or package `<folder>/mods/<name>` the player put there. A manual mod new to the list is written with its `"path"`, after the named ones |
 | `{ "id", "version", "hash", "on" }` | A **source mod**: a version the builder installed in its mod store (the builder cache's `mods/`), read in place through the store's record when the builder names its store (`LONGSHOT_MOD_STORE`). Without it there are no source mods: the log says so in one line and they are left out, their entries kept |
 
-An entry without `"on"` is on. Keys the game does not know (`"granted"` is the loader's own) and entries of mods that
+An entry without `"on"` is on. Keys the game does not know (`"granted"`, `"unasked"` and `"takenBack"` are the
+loader's own: the permissions the player granted, apart from them those given without asking, which an older
+Longshot does not read as a yes, and those the player took back, [the permission
+prompt](../../modding/scripting.md#the-permission-prompt)) and entries of mods that
 are not there are kept as written, in their places. A `"mods"` that is not an array of objects with one string `"id"`
 and at most one `true`/`false` `"on"` is not read: the game reads no switch from it (mods in the emulators' layout on,
 manifest mods off), says so in its log, and leaves the file as it is (it never puts the file aside). The confined game cannot make a file in the folder, so its Mods tab writes
@@ -170,7 +173,7 @@ neither read nor written; its `trust.json` is read for the unsafe tier and never
 The profile needs no rule of its own ([the sandbox](sandbox.md)): `mods/` is read, `saves/`'s `save/`, `save-work/` and
 `modstore/` are written (the folder listed), `settings/` is written (its file replaced whole, never left cut short), `profile.json` is written in place, and `trust.json`
 is read (the builder takes a grant back in it). The settings file is written by the builder for a confined game (`settings_write`). Each `LONGSHOT_DEV_MODS` folder is read (on Windows, up to 4). Nothing
-else of the folder is granted, on Linux and on Windows (`tests/test_sandbox_profile.py`). Without a profile there is no
+else of the folder is granted, on Linux and on Windows (`host/tests/sandbox/folders_text.cpp`). Without a profile there is no
 list, trust file or mods folder to grant. The builder cache's `mods/` (the source mods' store) has no switch naming it
 yet, so the sandbox grants it nothing. The sandbox grants the settings file the builder chose (and tells the game in
 `hello`, `host/options_path.c`) and the save folder the host chooses from `LONGSHOT_PROFILE` (`host/nn_fs.c`), which the
@@ -213,7 +216,7 @@ memory_budget = 3
 ```
 
 - **By mod id.** Each setting under the mod that declares it, by its id (its key never changes:
-  `tests/test_menu_ini_keys.py`). A script mod's under its id too; the lines no mod declares (the controls' `pad_` and
+  `game/crates/api/tests/settings_keys.rs`). A script mod's under its id too; the lines no mod declares (the controls' `pad_` and
   `key_` lines, the renderer's own: the devices' ids, Auto (this PC)'s record) under `[lines]`.
 - **Only what differs.** A setting at its default has no line, nor one at the value the Quality preset chosen sets it
   to: a default changed in a later Longshot reaches every player who never chose it.

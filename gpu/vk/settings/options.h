@@ -29,13 +29,14 @@ struct Options {
     int hdr = 0;          // (longshot) HDR10 out (vk_framegen.cpp framegen_hdr): 0 off, 1 the SDR picture expanded, 2 the game's own (native) HDR; when the display has it (the swapchain made again at once)
     int resolution = 0;   // the 3D's (Render resolution): 0 Auto (the game's dynamic resolution), else a share of the output,
                           // 1..6 = 100%, 75%, 67%, 50%, 58%, 33% (upscaler_rows.h; the hook sites dynres.*, render.fixedScale*)
-    int drs_min_scale = 2; // (longshot) Dynamic resolution minimum floor: 0 33%, 1 42%, 2 50% (default) (drs.h)
+    int drs_min_scale = 2; // (longshot) Dynamic resolution minimum floor: 0 33%, 1 42%, 2 50% (default), 3 58%, 4 67%, 5 75% (drs.h)
+    int drs_target_fps = 0;    // (longshot) Dynamic resolution target in FPS: 0 Auto (cap / V-Sync), else drs.h target_fps_for_option
     int upscale = 0;      // to the window (Window scaling filter, saved as upscaling): 0 off (the plain copy), 1 Catmull-Rom, 2 Lanczos
     int reflex = 0;       // NVIDIA Reflex: 0 off, 1 on, 2 on + boost (vk_reflex.cpp; NVIDIA GPUs with VK_NV_low_latency2)
     int dlss = 0;         // the Upscaler (its name from before FSR: options files and the tests' stand-ins keep it): 0 the game's
                           // own network, 1 NVIDIA DLSS, 2 NVIDIA DLAA (a build with NVIDIA's SDK only), 3 AMD FSR 3.1 (vk_fsr3.cpp),
                           // 4 AMD FSR 4, 5 its native AA (a build with FSR 4 only). upscaler_rows.h; vk_temporal.cpp. Saved as dlss
-    int dlss_model = 0;   // DLSS's network, by its preset: 0 K (transformer; E, the CNN, under 7 GB of video memory), 1 M, 2 L
+    int dlss_model = 0;   // DLSS's network, by its preset: 0 K (transformer, or CNN E by heap and mode), 1 M, 2 L
                           // (second-generation transformer), 3 NVIDIA's default (upscaler_rows.h model_preset; vk_dlss.cpp).
                           // RX_VK_DLSS_PRESET over it
     int fsr4_model = 0;   // (longshot) AMD FSR 4's network: 0 Auto (AMD's own pick for this GPU), 1 Lite (the faster INT8
@@ -115,6 +116,11 @@ bool render_resolution_auto();   // (the selected Auto row, before host DRS; any
 int resolution_scale();       // (the fixed path's scale in 1/10000: the Resolution row's, as a twelfth of the output)
 bool effective_resolution_auto();   // (runtime resolution Auto after host DRS)
 int effective_resolution_scale();   // (runtime scale in 1/10000 after host DRS, RX_VK_DRS=0 restores resolution_scale())
+/// (vk_drs.cpp) The largest render size the upscaler is given now at an output of ow x oh (full: DLAA and the other native
+/// AA modes): a fixed Render resolution step's size (HOS_RES_SCALE over it, as the host's fixed path takes it), the top of the
+/// host's dynamic resolution under Auto, the full size at full scale; 0x0 for the game's own dynamic size (Auto with
+/// RX_VK_DRS=0), which names no largest size ahead
+void upscale_input_largest(uint32_t ow, uint32_t oh, bool full, uint32_t& w, uint32_t& h);
 /// (from the host: HOS_OPT_RESHADE_SPLIT and _BACKGROUND_PAUSED)
 void renderer_option_set(int id, int value);
 /// (version 71, #2434) The game's settings as it holds them: each row set as the snapshot says (one that takes a restart from
@@ -143,6 +149,8 @@ void record_overlays(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h
 /// (headless shots, RX_VK_SHOT_MENU) What record_overlays draws over the window, the same way, over another image:
 /// TRANSFER_DST_OPTIMAL before and after, R8G8B8A8_UNORM with colour-attachment use, view a view of it
 void record_overlays_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, int colour_vision = 0);
+bool test_hud_enabled();
+bool record_test_capture(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h);
 /// (longshot) The start-up screen while the shaders are prepared (vk_main.cpp, vk_progress.h), drawn by record_overlays under the
 /// counter and the menu. Null takes it away.
 struct StartupView;
@@ -158,7 +166,8 @@ int fill_frame_samples(LsStatsColumn* out, int cap, int64_t since_ns);
 /// The start-up screen's fade to black as it ends: 0 none, 1 black (vk_main.cpp prepare_with_screen)
 void startup_fade_to(float f);
 /// (longshot) The Upscaler row's one-time questions (NGX's start among them) asked on a thread of their own, once a run, as the
-/// start-up screen asks them: for a run with no window, whose start-up screen never shows (vk_temporal.cpp temporal_prewarm)
+/// start-up screen asks them: by the start-up's worker, whether the game or the launcher shows the bar (vk_main.cpp
+/// prepare_with_screen), and for a run with no window, whose start-up screen never shows (vk_temporal.cpp temporal_prewarm)
 void upscalers_probe_start();
 
 } // namespace mkwvk

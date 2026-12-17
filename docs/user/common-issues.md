@@ -80,7 +80,12 @@ A false alarm on unsigned programs: Longshot isn't code-signed yet.
 3. **AMD cards** have known crashes. To try the other drawing path, add the line `RX_VK_MESH_SHADERS=compute` to your
    profile's [`longshot_env.txt`](advanced.md#switches-longshot_envtxt) (usually a little slower; delete the line to
    undo it).
-4. **Read the end of the log.** **Settings → Troubleshooting → Open logs** in the launcher shows the game's last run;
+4. **Frame generation at 3x or more** can be more than a card takes. When the game crashes or is stopped before you
+   are in the world, with Frame generation **Fixed** at 3x or more, Longshot turns it off for the next start by itself
+   and says so; turn it on again in the menu at a lower multiplier. It leaves Auto and 2x alone, and does nothing when
+   you quit or when the PC ran out of memory. To turn it off by hand, open `settings/settings.toml` in your profile's folder, delete the
+   `frame_generation` and `frame_generation_multiplier` lines under `["system/graphics"]` and save it.
+5. **Read the end of the log.** **Settings → Troubleshooting → Open logs** in the launcher shows the game's last run;
    its last lines usually say what failed.
 
 [Search crash reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=crash) · [Search black-screen reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=black+screen)
@@ -185,7 +190,7 @@ If the row can't be changed, the start sets it for the run (a `LONGSHOT_SET` lin
 
 ### Windows: HDR is on, but the game stays SDR
 
-The **HDR** row on the **Graphics** tab's **HDR** page in the menu (<kbd>F1</kbd>) says why under its help ("The picture stays
+The **HDR** row on the menu's **Display** tab (<kbd>F1</kbd>) says why under its help ("The picture stays
 SDR: ..."), and `longshot_log.txt` has the same in its `vk: HDR:` line.
 
 1. **"HDR is off for this display":** turn on **Use HDR** for the display the game is on, in Windows' **Settings >
@@ -212,12 +217,13 @@ needs it, a short stutter, and it is smooth the next time you pass. You can help
 
 ### Windows, NVIDIA: it stutters on every start, in places you have seen
 
-The driver's shader cache is too small to keep them all (Longshot's take about 2 GB; the driver's default often holds
-only 1 GB, and it throws shaders out as it fills). In the launcher, **Settings → Game** shows the driver's limit under
-**NVIDIA shader cache**: press **Raise to 10 GB** (Windows may ask for an administrator). To do it yourself: open
-the **NVIDIA Control Panel**, then **Manage 3D settings**, and set **Shader Cache Size** to **Unlimited** (or 10 GB). The
-log's `vk: driver shader cache: NVIDIA's holds at most` line says what the game found. On Linux the game raises the
-driver's limit itself.
+The driver's shader cache is too small to keep them all (Longshot's take about 2 GB, and a driver with a small cache
+throws shaders out as it fills). Recent drivers' **Driver Default** holds 16 GB, so leave it unless the problem is there.
+When the launcher finds a small cache, **Settings → Game** shows its limit under **NVIDIA shader cache**: press
+**Raise to 16 GB** (Windows may ask for an administrator). To do it yourself: open the **NVIDIA Control Panel**, then
+**Manage 3D settings**, and set **Shader Cache Size** to **Unlimited** (or 100 GB). The setting is for every game, so do
+not pick a size under your driver's default. The log's `vk: driver shader cache: NVIDIA's holds at most` line says what
+the game found. On Linux the game raises the driver's limit itself.
 
 [Search stutter reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=stutter)
 
@@ -227,12 +233,19 @@ driver's limit itself.
    memory: Minimum (4GB), Low (6GB), Balanced (8GB) and so on. If the log says
    `vk: over the driver's video-memory allowance`, choose a lower one: its smaller render resolution needs less video
    memory.
-2. **Walk through the same spot twice.** Note whether the slowdown clears the second time, or lasts until you restart.
-3. **Compare fairly.** Turn off **Frame generation**, so the FPS counts the game's own frames, and keep the resolution,
+2. **On a PC with a separate graphics card, turn on Resizable BAR** if the log says `resizable BAR 0` (in its
+   `vk: policy: facts` line): without it, the FPS can be much lower. A PC without a separate graphics card always
+   says `0` and doesn't need it. [Resizable BAR](https://longshot.magicbean.dev/help/resizable-bar/) shows how to turn
+   it on in the BIOS.
+3. **Walk through the same spot twice.** Note whether the slowdown clears the second time, or lasts until you restart.
+4. **Compare fairly.** Turn off **Frame generation**, so the FPS counts the game's own frames, and keep the resolution,
    upscaler and frame rate cap the same between runs.
-4. **Keep the log from the slow run** (and from the earlier version, after an update), and say where the FPS dropped.
+5. **Keep the log from the slow run** (and from the earlier version, after an update), and say where the FPS dropped.
    Every 600 frames it writes a `vk: status:` line with the video memory in use against what the driver allows.
-5. **To find out why,** follow [Report slow performance](performance-report.md): the game measures itself while it is
+6. **Run the benchmark** (**Graphics → Benchmark → Run benchmark**, [the benchmark](graphics-and-controls.md#the-benchmark)):
+   the same places measured the same way every time, so you can compare settings, drivers and versions, and send its
+   results (its **Copy** button) with a report.
+7. **To find out why,** follow [Report slow performance](performance-report.md): the game measures itself while it is
    slow.
 
 [Search performance reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=performance)
@@ -257,21 +270,22 @@ and every model is still drawn ([#579](https://git.magicbean.dev/MagicBeanDev/Lo
 
 ### The menu won't open
 
-Press <kbd>F1</kbd>: it always works. <kbd>Insert</kbd> and <kbd>Esc</kbd> do too, unless **Controls → Menu shortcut**
-was changed. On a controller, press Select and Start together, or Home (the default **Controls → Controller menu
-button**). To open it with a DualShock 4's or DualSense's touchpad click, set that row to Touchpad and turn off
-**Touchpad opens Map and Pause**.
+Press <kbd>F1</kbd>: it always works. <kbd>Insert</kbd> and <kbd>Esc</kbd> do too, unless **Open menu** or **Esc opens
+the menu** on **Controls → Bindings** was changed. On a controller, press Select and Start together (that always works),
+or Home (the default **Open menu** button). To open it with a DualShock 4's or DualSense's touchpad click, bind **Open
+menu** to the touchpad and turn off **Touchpad opens Map and Pause**.
 
 [Search menu reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=menu)
 
 ### A and B are swapped, or a button does the wrong thing
 
-1. **Check the layout.** In the menu, open **Controls → Controls** and check **Layout preset**. Auto follows the first
-   controller. Nintendo puts A on the right. Xbox / PC and Swap Face put it on the bottom.
-2. **Rebind a button** on that page: choose its row and the Gamepad or Keyboard column, press <kbd>Enter</kbd>, then the
-   new button. <kbd>Esc</kbd> cancels, <kbd>Delete</kbd> clears it, and **Reset to defaults** puts them all back.
-3. **Wrong icons?** **Button prompts** on the same page picks the icons the game shows. It doesn't change what a button
-   does.
+1. **Check the layout.** In the menu, open **Controls → Bindings** and check **Layout preset**. Auto
+   follows the first controller. `Nintendo` puts A on the right. Xbox / PC and Swap Face put it on the bottom.
+2. **Rebind a button** on that page's **Keyboard** or **Controller** page. For a key, choose its box, press
+   <kbd>Enter</kbd>, then the new key (<kbd>Esc</kbd> cancels). For a controller, choose the new input from the list.
+   <kbd>Delete</kbd> puts that control's defaults back, and **Reset to defaults** puts them all back.
+3. **Wrong icons?** **Button prompts** on the **Bindings** page picks the icons the game shows. It doesn't
+   change what a button does.
 
 The [controls](graphics-and-controls.md#controls) cover the keyboard, the mouse and rumble.
 
@@ -282,9 +296,12 @@ The [controls](graphics-and-controls.md#controls) cover the keyboard, the mouse 
 Controller software can turn a pad's buttons into keys. Steam Input's **Desktop Layout** does this for a game started
 outside Steam (as a Steam Deck in Desktop Mode does): the pad's A becomes <kbd>Enter</kbd>, B and Menu become
 <kbd>Esc</kbd> and View becomes <kbd>Tab</kbd>, and the game sees them as keys beside the pad. The game's pause (Plus)
-is <kbd>Tab</kbd> and the pad's Start. If you bound Plus to <kbd>Enter</kbd> yourself, choose **Controls → Controls →
-Plus** and clear its <kbd>Enter</kbd> binding, or turn Steam's non-game controller layout off: **Steam → Settings →
-Controller → Desktop Layout → Edit → Disable Steam Input**.
+is <kbd>Tab</kbd> and the pad's Start. If you bound Plus to <kbd>Enter</kbd> yourself, go to **Controls → Bindings →
+Plus** and choose the key field that shows <kbd>Enter</kbd> (on its row, or on the page **…** at the end of the row
+opens); while it waits for a key, press <kbd>Delete</kbd>. That clears that key alone (**Clear** clears every key and
+button of Plus, and <kbd>Delete</kbd> on a field that isn't waiting offers to put all of them back to the defaults). Or
+turn Steam's non-game controller layout off:
+**Steam → Settings → Controller → Desktop Layout → Edit → Disable Steam Input**.
 
 [Search pause menu reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=pause+menu)
 

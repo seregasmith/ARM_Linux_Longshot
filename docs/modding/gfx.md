@@ -97,10 +97,17 @@ built (the `gen-shaders` crate), and the system mods' trust hash covers them ([s
 - Effects of one point run in the mods' load order, then the order they were made in; `beforeUpscale` ones first.
 - They run only where the game draws its 3D scene through the gameplay upscale: not over menus, movies or loading
   screens (`info().state` is `waiting` there).
-- **`beforeUpscale` is not reached everywhere**: where the scene is kept in a format the renderer cannot write back (the
-  Render resolution row's 67%, 58%, 50% and 33% networks read it as RGB9E5 bits), and on a GPU whose upscale network
-  does not translate (the renderer's own stand-in then draws it). `info()` says `unsupported` with the reason, and the
-  effect runs when the path changes. `afterUpscale` has no such limit.
+- **`beforeUpscale` at every Render resolution.** With the game's own tone map the game keeps the scene as RGB9E5 bits
+  in its image, and its upscale reads them so (seen in runs with the game's own upscaler at Auto, 100%, 75%, 67% and 50%,
+  DLSS and FSR 3.1 at 67%, and Off at 75%): the renderer reads those bits for your shader and packs them again after it,
+  so you see the same linear colour, and an effect that returns what it samples leaves the picture as it was. Your
+  shader's picture there is in full floats (RGBA32F). Where the renderer cannot keep them so, or cannot write that input
+  back (a GPU that lacks the formats), it does not draw on that input, since half floats would lose its darkest values:
+  `info()` says `unsupported` with the reason.
+- **Where `beforeUpscale` is not reached at all**: on a GPU whose upscale network does not translate (the renderer's
+  own stand-in then draws the upscale), and with Native HDR's PsychoV35 scene and the game's own upscaler. The effect
+  is never offered the picture there, so `info()` says `waiting`, with no reason, as on a menu; it runs when the path
+  changes. `afterUpscale` has no such limit.
 
 ## The scene's depth
 
@@ -252,7 +259,7 @@ keep the decode to light and the encode back.
 
 ## Screenshots
 
-`gfx.screenshot({ name? })` (permission `gfx.capture`, low) saves the next frame shown as a PNG at the picture's own
+`gfx.screenshot({ name? })` (permission `gfx.capture`, medium: the files have no quota) saves the next frame shown as a PNG at the picture's own
 size: the game's output after the output effects (the player's ReShade preset and every mod's effects included),
 without Longshot's overlays (the Insert menu, the mods' UI, the FPS counter). It goes to the player's
 `screenshots/<mod>/` folder beside the mods' storage (the id's two parts as two folders: `some/photo/`), as `<name>.png`; a name is 1
@@ -285,8 +292,8 @@ Limits: 8 effects a mod at once (`LimitError`), 64 of all mods, 256 KB of SPIR-V
 
 **The compile is not your script's time.** A shader's first compile (tens of ms: 50 to 75 on a fast PC) happens inside
 `gfx.effect()` (and `gfx.outputEffect()`, `gfx.programs.afterDraw()`), which returns the effect ready to draw from the
-next frame, or throws its `ArgumentError`, as always. That compile counts in none of your budgets (5 ms a callback,
-8 ms a frame), as a TypeScript compile counts in none: the call is not interrupted, and it is never a
+next frame, or throws its `ArgumentError`, as always. That compile counts in none of your budgets (50 ms a callback,
+50 ms a frame), as a TypeScript compile counts in none: the call is not interrupted, and it is never a
 fault. What your script does around it still counts. The game's frame waits for it all the same, once, so make your
 effects at your start or behind a setting, not in the middle of play; a compiled shader is cached, and making the
 effect again later costs next to nothing.
@@ -312,7 +319,7 @@ the template (as a browser checks WebGL's shaders), and GPU time, which the rend
 renderer's log and dumps give a program (`"1a7482c0ec9991ea"`). The renderer knows a program by that key alone, and
 nothing of what it draws; knowing which key is the grass, a shadow map or a tone map is the mod's. Each kind of hook is
 its own permission, lives until it is released (`ProgramHook.release()`) or the mod stops, and applies from the next
-frame. A mod has at most 64 hooks.
+frame. A mod has at most 256 hooks.
 
 | Call | Permission | What it does |
 |---|---|---|
@@ -320,7 +327,7 @@ frame. A mod has at most 64 hooks.
 | `afterDraw(program, { shader, params? })` | `gfx.afterdraw` (medium), and `gfx.shader` | an effect (as `gfx.effect`'s, the same template) run on the program's first colour target after each of its draws; an `Effect`, at `afterDraw` |
 | `blendHistory(program, { weight, radius?, channels? })` | `gfx.afterdraw` (medium) | the program's first colour target, when RGBA8, blended with its own last result after each of its draws: `weight` of the last (above 0, at most 0.95), bounded by the pixel's (2r+1)² neighbourhood with `radius` (1 to 4), in `channels` (some of `"rgba"`; the others kept as drawn) |
 | `overridePipeline({ program \| target, depthBias, replace? })` | `gfx.pipeline` (low) | a depth bias on a program's draws, or on every draw into targets of a shape (`{ colors, depth, square, minSide, maxSide }`), added to the game's or in its place |
-| `scaleConstant(program, { buffer, word, factor, reciprocal? })` | `gfx.constants` (low) | one float word of the program's uniform buffer `c<buffer>` (3 to 18) multiplied by `factor` (divided with `reciprocal`) where it is positive, in the copy the GPU reads; `ProgramHook.setFactor` changes it |
+| `scaleConstant(program, { buffer, word, factor, reciprocal? })` | `gfx.constants` (medium: the GPU's work it scales is not capped) | one float word of the program's uniform buffer `c<buffer>` (3 to 18) multiplied by `factor` (divided with `reciprocal`) where it is positive, in the copy the GPU reads; `ProgramHook.setFactor` changes it |
 | `patchCurve({ find, weights, curve })` | `gfx.curve` (low) | a curve of the mod's in place of a tone map fit, in every fragment program of the fit's shape whose code holds each of `find` (matched by content, not by key; below) |
 
 ```ts
@@ -368,11 +375,11 @@ to the renderer by `longshot-game::post` (`game_post_passes`, `game_post_report`
 `longshot-game::spirv`; the renderer takes the shader passes with `gpu/vk/fx_list.h`, checks them again with the template
 `gpu/vk/fx_spirv.h` and draws them in `gpu/vk/vk_effects.cpp`; the renderer's rules are
 [architecture: screen effects](../dev/reference/architecture.md#screen-effects). Checked by
-`api::services::gfx`'s tests and `tests/test_gfx_effects.py`. `RX_VK_FX=0` draws no mod's effect, for an A/B.
+`api::services::gfx`'s tests and `gpu/vk/tests/fx/`. `RX_VK_FX=0` draws no mod's effect, for an A/B.
 
 The program hooks: `api::services::gfx_programs` (their checks), published by `longshot-game::programs`
 (`game_program_hooks`, `game_programs_seen`; the history blend MkwVkHost version 73), taken by `gpu/vk/program_hooks.h` (game-free; `tests/program_hooks_test.cpp`
-through `tests/test_program_hooks.py`) and applied by `gpu/vk/vk_program_hooks.cpp` and `vk_draw.cpp`; the renderer's
+through `gpu/vk/tests/program/hooks.cpp`) and applied by `gpu/vk/vk_program_hooks.cpp` and `vk_draw.cpp`; the renderer's
 rules are [architecture: program hooks](../dev/reference/architecture.md#program-hooks).
 
 ### What a game run must confirm
@@ -387,8 +394,9 @@ a 75% and a 50% Render resolution), with [sepia-photo](examples/sepia-photo) and
    interpolation, made frames carry the effect and the HUD stays still.
 3. **The cost on each upscaler**: `info().gpuMs` and the frame time with and without the effect, at 1080p and 4K output,
    and that the copies add well under a millisecond; with no effect, a frame time inside the 2% band against `main`.
-4. **`beforeUpscale` where it is refused** (50%) says `unsupported` and draws nothing wrong; with the RGBA16F scene (Native HDR with PsychoV35),
-   both points on the RGBA16F picture.
+4. **`beforeUpscale` on the RGB9E5 scene** (the game's own tone map, every share): drawn, with no `not drawn` line in
+   the log, and an effect that returns its input changes nothing in the picture; with the RGBA16F scene (Native HDR with
+   PsychoV35), both points on the RGBA16F picture.
 5. **The scene's depth**: an effect with `inputs: ["depth"]` that shows `linearDepth` as grey bands every 10 m. The bands
    sit on the scene's surfaces (walls, the ground) on every upscaler, a band 10 m from Link where an object 10 m away is
    (move the camera), the sky white, no doubled edge; the log has no `is not drawn now` line for it in play, and has one

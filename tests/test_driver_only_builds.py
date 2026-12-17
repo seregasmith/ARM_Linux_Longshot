@@ -137,9 +137,11 @@ def check_source(draw):
         problems.append("precompile_warm's graphics builds do not go through DriverOnlyBuilds")
     if "own.compute(&ci, &made)" not in warm:
         problems.append("precompile_warm's compute builds do not go through DriverOnlyBuilds")
-    prep = block(draw, "const auto warm_compute = [&](Program& p) {", "\n    };\n")
+    prep = block(draw, "const auto warm_variant = [](Program& p) {", "\n    };\n")
     if "guarded_compute_held(own.cache(), &ci, &pl)" not in prep or "DriverOnlyBuilds own;" not in prep:
         problems.append("the preparation's compute pipelines are still built into pcache whatever the rule says")
+    if "warm_variant(p)" not in block(draw, "const auto warm_compute = [&](Program& p) {", "\n    };\n"):
+        problems.append("the preparation does not call warm_variant")
     off = block(draw, "bool pcache_load_off() {", "\n}\n")
     if "pcache_driver_builds = !choice.load && pcache_load::builds_into_driver(choice.why);" not in off:
         problems.append("pcache_load_off does not set pcache_driver_builds from the rule")

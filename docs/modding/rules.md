@@ -26,7 +26,8 @@ settings.
 | `rules.damageDealt` | every other actor's: an enemy, a boss, a character with health | the same place, for that actor |
 
 Each has one function, `add(rule)`, which returns a `Rule`. A `Rule` is a handle: `remove()` takes it out (it returns
-false when it was already removed), and so does the end of a `using` block. A mod has at most 64 rules at once.
+false when it was already removed), and so does the end of a `using` block. Both sides and `rules.actorLife` share one pool: a mod has at most 512
+of these rules at once, the mods together 1,024.
 
 ## A rule
 
@@ -148,10 +149,10 @@ rewards.add({ where: { location: "KokiriForest/00a1b2c3d4e5f607" }, give: { item
 
 | | |
 |---|---|
-| What changes | the placement's drop: the item actor the game makes for it (its model, and what reaches the pouch), as if the map had named that item. One of it: the count is the item's own (a bundle item gives several; `give.count` is for an event's give, below) |
-| When | where the game sets up the drop, as the placement's actor is created: a reward reaches the game at the frame's serial point, and applies to the drops set up after that. A chest already there keeps its item until its map is loaded again, so a mod adds its rewards at its start, before Link enters the map |
+| What changes | the item actor the game makes for the placement, as if the map had named that item: a game chest's item (an `Obj_TBox_` actor: its model in the chest, the get animation and text, and what reaches the pouch; a mod's own copy of a chest is not one, its `Drop__DropActor` is the mod's to set), a pot's or an enemy's drop (its model, and what reaches the pouch). One of it: the count is the item's own (a bundle item gives several; `give.count` is for an event's give, below) |
+| When | as the placement's actor is created and makes its item or sets up its drop (a chest makes its item as its map is loaded): a reward reaches the game at the frame's serial point, and applies to the items made after that. A chest already there keeps its item until its map is loaded again, so a mod adds its rewards at its start, before Link enters the map |
 | Who | one mod at a time: the first reward takes the claim `items.rewards` (another mod's call is refused with ClaimError naming the holder), the last one removed gives it back, and the claim goes with the mod. A manifest that lists `items.rewards` in its `claims` is kept from loading beside another that does |
-| Limits | `state.write`; at most 4,096 rewards a mod; a later reward for the same place wins; a place the save does not keep by id (a drop nothing remembers) is never matched |
+| Limits | `state.write`; at most 4,096 rewards a mod, the mods together 4,096; a later reward for the same place wins; a drop whose place the save does not keep by id (a drop nothing remembers) is never matched |
 
 **What an event gives** (an NPC's gift, a minigame's prize, a song taught, a shop's or a business scrub's sale) is a
 reward too, by the item the game would give instead of a place:
@@ -162,17 +163,80 @@ rewards.add({ where: { gives: "Item_Bottle_Empty", giver: "00a1b2c3d4e5f607" }, 
 ```
 
 It applies where the event's action gives the item, each time it does: the new item reaches the pouch (its category
-follows), while the event's text and the item it shows stay the game's. `give.count` (1 to 999) is how many an event's
-give gives, in place of the event's own count (**Preview**: not confirmed by a run yet):
+follows), and the event's item-get message and caption are the new item's own (its `_GetMessage` and `_GetCaption`
+texts; a mod's content item writes them, [content](content.md#items)), while the model the event holds up stays the
+game's. Each text the new item has not is the game's, but for a second caption: some events show one in place of the
+caption, as their whole text (a bottle content caught again), and when the new item has none, its item-get message shows
+there, else the game's second caption. `give.text: "keep"` keeps the game's message and caption:
 
 ```ts
-rewards.add({ where: { gives: "Item_Bomb", map: "KokiriForest" }, give: { item: "Item_Bomb", count: 5 } });
+rewards.add({ where: { gives: "Item_WeirdEgg" }, give: { item: "Item_Boomerang", text: "keep" } });
 ```
+
+The texts follow the gift the event's starter matches (a chest, a shopkeeper, an NPC: the giver an event's give
+matches in every event run so far), as the give does. `give.count` (1 to 999) is how many an event's give gives, in
+place of the event's own count (**Preview**: not confirmed by a run yet):
+
+```ts
+rewards.add({ where: { gives: "Item_Bomb", map: "KokiriForest_Child" }, give: { item: "Item_Bomb", count: 5 } });
+```
+
+A chest's reward that has no item model of its own (a song) is still given (the song learned), with its own get
+text, while the chest shows a green rupee's model.
+
+A placement's item must be an actor of the game (its actor table) or an item or actor a mod's content declared, by
+its game name (`Obj_M37444242_Rupee7`), or a dungeon's item by Longshot's name (below): a chest given one the game
+cannot make has nothing in it and stays shut, so `add` refuses any other with an ArgumentError.
+
+A dungeon's small key, map, compass or Boss Key goes in any chest by Longshot's name of it, which says the dungeon,
+and counts for that dungeon wherever the chest is:
+
+```ts
+rewards.add({ where: { location: "<a chest in Kokiri Forest>" }, give: { item: "Item_Dungeon_SmallKey_ForestTemple" } });
+```
+
+No actor has that name, so the chest makes the game's own item of the kind (`Item_Dungeon_SmallKey`): it shows the
+key and its text. When it gives it, the Forest Temple's count goes up, and no other dungeon's, inside a dungeon or
+out. `items.granted` reports both: the game's item through the pouch (`Item_Dungeon_SmallKey`, reason `event`, which
+counts for no dungeon) and the named one (reason `event`). The game's own item alone (`Item_Dungeon_SmallKey` as a
+reward) counts for the dungeon the player is in when it is given, and outside one for none. A dungeon's item by
+Longshot's name is a chest's reward: a pot's or an enemy's drop keeps its own item. A chest's reward of one wins over
+any gift naming the chest.
+
+An event reward (`where.gives`) can also become a named dungeon item. Automated Windows runs covered shop
+and scrub sales, an NPC gift, and scripted grants of keys, a map, a compass and a Boss Key. A separate step
+in the event can still give another reward. For example, replacing the rooftop gift in Kakariko left its
+separate Heart Piece step intact.
+
+This example replaces the Kokiri shop's shield with a Forest Temple key.
+
+```ts
+// (the Kokiri shop's Deku Shield: a sale gives it as Weapon_Shield_Deku)
+rewards.add({ where: { gives: "Weapon_Shield_Deku", map: "KokiriForest_Child" }, give: { item: "Item_Dungeon_SmallKey_ForestTemple" } });
+```
+
+The event gives the game's own item of the kind (`Item_Dungeon_SmallKey`) in place of its own, and the named
+dungeon's: its `count` of small keys, else one (a map, compass or Boss Key is one, whatever the `count`). In place of the game's own item of the kind
+(`gives: "Item_Dungeon_SmallKey"`), no `count` gives the event's own count; in place of any other item, one, never
+the event's count (ten bombs give one key, not ten), and the event gives one of the game's item. The named dungeon gets the keys.
+Suppressing the current dungeon's credit depends on the next dungeon update following the gift without another
+reward action intervening. An intervening action on another thread can clear that protection in a simulated
+sequence. This has not been observed in play. An event that takes the item keeps its original behavior.
+
+`where.gives` is the item as the event names it, which is not always the
+name a chest or `items.grant` uses: a shop sells its Deku Shield as `Weapon_Shield_Deku` (an `items.granted` listener
+shows the name, `reason: "bought"`).
+
+A name of a dungeon the game has no flags of (a typo, as `Item_Dungeon_SmallKey_ForestTempl`) is an ArgumentError;
+added before the game has loaded its data, the chest keeps its own item instead, and an event gives its own. A chest
+gives what it was made with when its map loaded: a reward removed, replaced or added while the chest is there changes
+it the next time the map loads.
 
 A placement always gives one of its item, so a `count` on a placement's reward is an ArgumentError: give a bundle item
 (one the game counts as several) for more. `map` narrows it to one map, `giver` to one
-giver's placement id (an NPC whose own tree gives, as a shopkeeper; an event flow's gifts are given by the game's system
-actor and match no giver). A giver's reward wins over a map's, a map's over one for any map. Cows' milk (poured into
+giver's placement id: an NPC whose own tree gives (a shopkeeper), else the actor that started the event that gives (a
+game chest's item-get event: but a chest's reward is its `location`'s, which changes the item it shows too). An event
+whose starter has no placement matches no giver. A giver's reward wins over a map's, a map's over one for any map. Cows' milk (poured into
 a bottle, not given) is `rules.bottles`' ([below](#bottles)); a shop's price is `rules.prices`' ([below](#prices)).
 
 Each `add` returns a `Rule`, removed as the damage rules are. In the fake game, `game.dropFor(location, item)` is what
@@ -225,8 +289,8 @@ rupees.add({ scale: 3, where: { reason: "pickedUp" } });     // rupees picked up
 | `rules.rupees` | the rupees a gain adds to the wallet; `where.reason` (an `ItemReason`, as `items.granted` names it) keeps it to gains of that reason. Spending is never changed | 0 to 10 |
 
 The scales of every running mod's matching rules multiply together, and the amount is rounded to the nearest whole one
-(a half up), at least 0. Each `add` returns a `Rule`, removed as the others are; a mod has at most 64 of these rules at
-once, and they need `state.write`. All three are **Preview**: read from the game's code, not confirmed by a run yet
+(a half up), at least 0. Each `add` returns a `Rule`, removed as the others are; heals, falls and rupees share one pool:
+a mod has at most 256 of these rules at once, the mods together 256, and they need `state.write`. All three are **Preview**: read from the game's code, not confirmed by a run yet
 (whether a heart's heal and a jar's are the same place, whether the wallet's size still holds a scaled gain). In the
 fake game, `game.scaleFor(kind, value, { reason })` is what the rules make of an amount (`kind` `"heals"`, `"falls"` or
 `"rupees"`). Where the game works each out: [docs/dev/reference/actors.md](../dev/reference/actors.md#heals-and-falls)
@@ -245,7 +309,7 @@ bottles.add({ where: { gives: "Item_Bottle_Milk" }, give: { item: "Item_Bottle_R
 
 Both are contents by their names. The game's own pouch turns each name into its number when the rules reach it (at a
 frame's serial point, once a save is loaded): a name it does not know leaves the rule out, and the log says so. A later
-rule for the same content wins, across mods too; at most 64 a mod; `state.write`. **Preview**: read from the game's code,
+rule for the same content wins, across mods too; at most 256 a mod, the mods together 256; `state.write`. **Preview**: read from the game's code,
 not confirmed by a run yet. In the fake game, `game.bottleFor(content)` is what a bottle the game would fill with
 `content` is filled with now. Where the game fills one: [docs/dev/reference/items.md](../dev/reference/items.md#what-a-bottle-is-filled-with).
 
@@ -264,7 +328,7 @@ skips.add({ event: "Opening_Introduction" });
 |---|---|
 | What changes | while the latest event a sequence asked for is one a mod skips, none of its timelines start and the event's script is told it was skipped: it takes its own branch for a skip (what the player's skip would set, where it would leave Link) |
 | When | from the frame after `add` (the skips reach the game at the frame's serial point); an event is armed by its request, and the arm goes at the next request of another name or once no event plays |
-| Who | any mod with `state.write`; several mods' skips add up; at most 64 a mod |
+| Who | any mod with `state.write`; several mods' skips add up; at most 256 a mod, the mods together 256 |
 | Not safe for | an event with no branch for a skip: the game may wait for a timeline that never starts. Skip only events a run has shown to end cleanly, and log the names: the game's log says each time an event a mod skips is asked for |
 
 In the fake game, `game.requestEvent(name)` answers `"skipped"` or `"played"` by the skips of the last frame's table,
@@ -303,7 +367,43 @@ A rule needs the tier of what it reaches: `hooks.observe` to capture a site's ar
 string, or a site of your own. `Longshot.exe mod check` checks each rule against its site and your snapshot. The format
 in full: [hooks.md](../dev/reference/hooks.md#rules).
 
+A site of your own (a `[[site]]` of your `sites.toml`, [unsafe.md](unsafe.md#your-own-hook-sites-sitestoml-and-longshothooks))
+is named as `sites.toml` names it, and its arguments as its `args` do:
+
+```toml
+format = 1
+
+[[rule]]
+site = "linkModel"                     # your sites.toml's [[site]] name = "linkModel", args = ["w1:u32:model"]
+when = { arg = "model", eq = 3 }
+set  = "model"
+by   = 7
+```
+
+The rule runs in the game's code on whatever thread reaches the site, at once: on a worker site, where a listener hears
+the hit only at the next frame, a rule changes the value before the game reads it. It runs after your site's listeners
+(they hear the game's values), and has the last word on the site's arguments. A worker site's rules change registers and
+fields, never the site's answer; `answer` is for a serial site whose form reads one (`branch`, `allow`, or one that can
+return), and is the site's only when none of its listeners answered. A rule at a site the build left out ("Waits for a
+build", "Not available for your game version") stops your mod's start with why, as does one at a data rule or a
+`[[function]]`. A name your `sites.toml` has is your site's, as for `hooks.listen`, even when one of the game's sites
+has it too.
+
 ## Not yet
 
 - The time of day's speed, Link's speed and the magic a use costs: their places are not found yet.
 - Rules for other things come as their places are found, each as a value the game applies.
+
+## Limits
+
+Each pool is shared by the kinds in its row: the rules of one mod, and of every mod together. Past either, `add` is a
+LimitError.
+
+| Pool | Kinds | A mod | The mods together |
+|---|---|---|---|
+| Life | `damageTaken`, `damageDealt`, `actorLife` | 512 | 1,024 |
+| Scales | `heals`, `falls`, `rupees` | 256 | 256 |
+| Skips | `skips` | 256 | 256 |
+| Bottles | `bottles` | 256 | 256 |
+| Rewards | `rewards` | 4,096 | 4,096 |
+| Prices | `prices` | 4,096 | 4,096 |

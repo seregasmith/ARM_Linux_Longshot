@@ -9,10 +9,27 @@ use std::sync::OnceLock;
 
 // ---- input (host/nn_hid.c) ----
 
-/// Whether the Debug tab's flight shortcut may act now (Link in play).
+/// Whether the Debug tab's flight shortcut may act now: Link in play, no event and none of the game's menus up
+/// (`game_core::debug::flight_shortcut_ready`).
 #[unsafe(no_mangle)]
 pub extern "C" fn game_flight_shortcut_ready() -> c_int {
     c_int::from(game_core::debug::flight_shortcut_ready())
+}
+
+/// Whether a screen of the game's menus is up, 1 or 0: its pause menu or a panel's page updated within 200 ms
+/// ([`game_core::menus::up_now`]). There the flight cheat takes no buttons (`host/nn_hid.c` `flight_takes_input`) and
+/// the free camera neither L, R nor the sticks (`npad_states`): the menu's Back (B with the game's Swap Jump Controls
+/// on), page turns and stick are its own. Any thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn game_menu_screen_up() -> c_int {
+    c_int::from(game_core::menus::up_now())
+}
+
+/// The game's Jump button in the controller word (host/nn_hid.c's flight cheat): X, or B with the game's own Swap Jump
+/// Controls on (`game_core::controls`). Any thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn game_jump_button() -> u64 {
+    game_core::controls::button(game_core::controls::Role::Jump)
 }
 
 /// The ocarina's note wait as the game's sites left it, for the note controls (`host/nn_hid.c`): 0 none, 1 for the
@@ -43,12 +60,40 @@ pub extern "C" fn game_ocarina_notes(held: u64, mic: c_int) {
     game_core::ocarina::notes(held, mic != 0);
 }
 
-/// The buttons the game reads, each controller read (`host/nn_hid.c` `npad_states`): the presses that close the panel of
-/// Key Items, Threads of Time and the Map drop a page turn the mouse's wheel has waiting
-/// ([`game_core::menus::buttons`]). The input thread.
+/// Check a keyboard chord before the host translates Space to its ordinary controller binding.
 #[unsafe(no_mangle)]
-pub extern "C" fn game_menu_input(buttons: u64) {
+pub extern "C" fn game_pause_page_interactive() -> c_int {
+    c_int::from(game_core::menus::pause_pages::active_visit().is_some())
+}
+
+/// The native buttons and whether the pause body owns the left stick for this read.
+#[repr(C)]
+pub struct GameMenuInput {
+    buttons: u64,
+    consume_left: c_int,
+}
+
+/// On the input thread, cancel pending wheel turns when a panel closes and route pause controls to
+/// the active page. A playback cancellation can precede this pad, follow it, or both.
+/// The stick direction uses the corresponding D-pad bit without changing the native button word.
+#[unsafe(no_mangle)]
+pub extern "C" fn game_menu_input(
+    buttons: u64,
+    playback: c_int,
+    pause_cancel: c_int,
+    left: u64,
+    reorder: c_int,
+) -> GameMenuInput {
     game_core::menus::buttons(buttons);
+    let (buttons, consumed) = game_core::menus::pause_pages::filter_buttons(
+        buttons,
+        playback != 0,
+        pause_cancel,
+        left,
+        reorder != 0,
+        crate::menu_input::has_ui_ticks(),
+    );
+    GameMenuInput { buttons, consume_left: c_int::from(consumed) }
 }
 
 // ---- the frame (host/nn_vi.c, host/hos_thread.c) ----
@@ -75,12 +120,19 @@ pub extern "C" fn game_movie_seen_ns() -> i64 {
 }
 
 /// Whether a menu of the game's is up, 1 or 0: the title screen or the file select ([`game_core::menus::title_up`]),
-/// the pause menu or the game over screen ([`game_core::pause::MENU_TYPES`]). The host runs and presents them at the
-/// display's refresh (`host/nn_vi.c`'s `fps_refresh`). Any thread.
+/// the pause menu or the game over screen ([`game_core::pause::MENU_TYPES`]). The host runs and presents the pause menu
+/// and game over at the cap, 60 at least, the display's refresh at most (`host/nn_vi.c`'s `fps_refresh`). Any thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn game_menu_up() -> i32 {
     let paused = game_core::pause::types().is_some_and(|held| held & game_core::pause::MENU_TYPES != 0);
     i32::from(paused || game_core::menus::title_up())
+}
+
+/// Whether the title screen or the file select is up, 1 or 0 ([`game_core::menus::title_up`]): a movie plays behind it,
+/// so the host presents it at 60 a second under any cap (`host/nn_vi.c`'s `fps_refresh`). Any thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn game_title_up() -> i32 {
+    i32::from(game_core::menus::title_up())
 }
 
 /// Whether a loading screen is up, 1 or 0: a map loads ([`game_core::session::loading`]) and the title screen is not up,
@@ -106,6 +158,8 @@ pub extern "C" fn game_set_fast_forward(percent: i32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn game_presented(now_ns: i64, cap: u32) {
     game_core::video::presented(now_ns, cap);
+    // (HOS_TEST_ALLOC_REFUSE's Rust allocation at the 600th present: one atomic add when the switch is off)
+    host_sys::alloc::refuse_test();
 }
 
 // ---- the input movie (host/input_movie.c) ----
@@ -202,6 +256,28 @@ pub extern "C" fn game_movie_setting(legacy_id: c_int, value: c_int) -> c_int {
 mod tests {
     use super::*;
     use game_core::debug;
+
+    /// host/nn_hid.c's flight cheat takes off, lands and climbs on what this answers: the game's Jump, X, or B with
+    /// its Swap Jump Controls on.
+    #[test]
+    fn the_flight_s_jump_is_the_game_s_with_its_swap_jump_controls() {
+        use game_core::controls::{B, X};
+        use host_sys::fake;
+        let game = |swapped: Option<bool>| {
+            fake::reset();
+            game_core::locations::fake::reset();
+            if let Some(on) = swapped {
+                let swap = game_core::flags::hash(b"OptionData.IsChangeJumpButton");
+                game_core::flags::fake_bools(0x8010_0000, &[(swap, on)]);
+            }
+        };
+        game(Some(false));
+        assert_eq!(game_jump_button(), X, "the swap off");
+        game(Some(true));
+        assert_eq!(game_jump_button(), B, "the swap on");
+        game(None);
+        assert_eq!(game_jump_button(), X, "no game data: the game's own layout");
+    }
 
     fn value(legacy_id: c_int) -> Option<c_int> {
         let mut v = 0;

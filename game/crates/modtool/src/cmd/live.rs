@@ -289,6 +289,9 @@ fn log_line(l: &Value) -> String {
     format!("{:<5} {}", l["level"].as_str().unwrap_or(""), plain(l["text"].as_str().unwrap_or("")))
 }
 
+/// The lines `mod log --follow` asks for each time: the most the control bridge exposes per mod (200).
+const FOLLOWED: u64 = 200;
+
 /// The lines of `now` not in `before`: past the longest end of `before` that `now` starts with (the game keeps the
 /// last lines alone, with no numbers).
 fn new_lines<'a>(before: &[Value], now: &'a [Value]) -> &'a [Value] {
@@ -303,19 +306,24 @@ fn log(args: &[OsString], cx: &BuilderCx<'_>, out: &mut Out) -> Result<()> {
     let lines = number(&a, "log", "--lines", 50, 0)?;
     let every = Duration::from_millis(number(&a, "log", "--every", 500, 10)?);
     let mut b = connect(&a, cx)?;
-    let r = b.request("mod_logs", json!({ "mod": id, "lines": lines }), SHORT)?;
+    let follow = a.has("--follow");
+    // (followed, the first ask is as long as each one after, so that what is new is told by its overlap with it; its
+    // last --lines alone printed)
+    let ask = if follow { lines.max(FOLLOWED) } else { lines };
+    let r = b.request("mod_logs", json!({ "mod": id, "lines": ask }), SHORT)?;
     let mut seen: Vec<Value> = r["lines"].as_array().cloned().unwrap_or_default();
-    for l in &seen {
+    let shown = usize::try_from(lines).unwrap_or(usize::MAX);
+    for l in &seen[seen.len().saturating_sub(shown)..] {
         out.line(log_line(l));
     }
-    if !a.has("--follow") {
+    if !follow {
         out.result(r);
         return Ok(());
     }
     // (the game sends no mod log events: its last lines are asked for again, and what is new printed)
     loop {
         std::thread::sleep(every);
-        let r = match b.request("mod_logs", json!({ "mod": id, "lines": 200 }), SHORT) {
+        let r = match b.request("mod_logs", json!({ "mod": id, "lines": ask }), SHORT) {
             Ok(r) => r,
             Err(Error::Op(e)) if e.code == "closed" => {
                 out.line("(the game closed)");
@@ -435,6 +443,23 @@ fn staged_at(path: &str, name: &str) -> bool {
         && parts[parts.len() - 2] == "temp"
 }
 
+/// Verify the companion belongs to this request and to the same game-owned staging directory.
+fn staged_scene_at(path: &str, primary: &str, stage: &str) -> bool {
+    let Some(nonce) = stage.strip_prefix("shot-").and_then(|s| s.strip_suffix(".png")) else {
+        return false;
+    };
+    let Some(leaf) = Path::new(path).file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(counter) = leaf.strip_prefix(&format!("ls-scene-{nonce}-")).and_then(|s| s.strip_suffix(".png")) else {
+        return false;
+    };
+    counter.len() == 32
+        && counter.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && staged_at(path, leaf)
+        && Path::new(path).parent() == Path::new(primary).parent()
+}
+
 /// The staged shot moved to `to`: read through no link (the game can write its folder, so it could put one there:
 /// `O_NOFOLLOW`, and the open file's own metadata), a plain file of at most [`SHOT_MAX`] bytes, written whole at `to`
 /// (a new `.part`, then a rename); the staged file removed either way. scripts/longshot_bridge.py `take_shot` is the
@@ -476,6 +501,51 @@ fn take_shot(staged: &Path, to: &Path) -> Result<()> {
     taken
 }
 
+/// Take a verified pair privately, then publish the annotated destination once. If the name was occupied,
+/// the earlier pair remains intact and this request's private files are removed.
+fn take_pair(staged: &Path, scene: &Path, to: &Path) -> Result<PathBuf> {
+    let mut private = None;
+    let result = (|| {
+        let parent = to.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+        let folder = parent.join(format!("scene-{}", stage_name()));
+        std::fs::create_dir(&folder).map_err(|e| Error::io(&folder, e))?;
+        let folder = private.insert(folder);
+        let clean = folder.join("scene.png");
+        let marked = folder.join("annotated.png");
+        take_shot(scene, &clean)?;
+        take_shot(staged, &marked)?;
+        std::fs::hard_link(&marked, to).map_err(|e| Error::io(to, e))?;
+        let _ = std::fs::remove_file(&marked);
+        Ok(clean)
+    })();
+    if result.is_err() {
+        for path in [staged, scene] {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(folder) = private {
+            for file in ["scene.png", "scene.png.part", "annotated.png", "annotated.png.part"] {
+                let _ = std::fs::remove_file(folder.join(file));
+            }
+            let _ = std::fs::remove_dir(&folder);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn a_missing_companion_removes_the_staged_primary() {
+    let s = crate::testing::Scratch::new("live-pair-missing");
+    let marked = s.write("temp/annotated.png", "marked");
+    let clean = s.path().join("temp/missing.png");
+    let to = s.write("shots/requested.png", "previous");
+    assert!(take_pair(&marked, &clean, &to).is_err());
+    assert_eq!(std::fs::read(&to).expect("previous primary survives"), b"previous");
+    assert!(!marked.exists());
+    assert_eq!(std::fs::read_dir(to.parent().unwrap()).unwrap().count(), 1);
+}
+
 /// A shot: the game writes it under a name of this client's in its user folder's `temp/` (a confined game writes
 /// nothing where the socket is, nor a path the client names) and the client moves it to `PATH`, else to `shots/` beside
 /// the socket; on Windows (a pipe, no folder) a shot with no `PATH` goes where the game puts it.
@@ -512,7 +582,15 @@ fn shot(args: &[OsString], cx: &BuilderCx<'_>, out: &mut Out) -> Result<()> {
                 .join("shots")
                 .join(format!("shot_f{:06}_{ms}.png", r["present"].as_u64().unwrap_or(0)))
         });
-        take_shot(Path::new(&staged), &to)?;
+        if let Some(scene) = r["scene_path"].as_str() {
+            if !staged_scene_at(scene, &staged, s) {
+                return Err(bridge::failure("shot_refused", "the staged companion does not belong to this request"));
+            }
+            let clean = take_pair(Path::new(&staged), Path::new(scene), &to)?;
+            r["scene_path"] = json!(clean);
+        } else {
+            take_shot(Path::new(&staged), &to)?;
+        }
         r["game_path"] = json!(staged);
         r["path"] = json!(to.display().to_string());
     }
@@ -1330,6 +1408,32 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_pair_is_bound_to_its_request_and_cannot_replace_an_earlier_pair() {
+        let s = Scratch::new("live-pair");
+        let stage = "shot-cccccccccccccccccccccccccccccccc.png";
+        let stem = "ls-scene-cccccccccccccccccccccccccccccccc-";
+        let clean_name = format!("{stem}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        let marked = s.write(&format!("temp/{stage}"), "marked");
+        let clean = s.write(&format!("temp/{clean_name}"), "clean");
+        assert!(super::staged_scene_at(&clean.to_string_lossy(), &marked.to_string_lossy(), stage));
+        assert!(!super::staged_scene_at(
+            &clean.to_string_lossy(),
+            &s.path().join("other").join(stage).to_string_lossy(),
+            stage
+        ));
+        let to = s.path().join("shots/requested.png");
+        let companion = super::take_pair(&marked, &clean, &to).expect("the pair is taken");
+        assert_eq!(std::fs::read(&to).expect("marked"), b"marked");
+        assert_eq!(std::fs::read(&companion).expect("clean"), b"clean");
+        let marked = s.write(&format!("temp/{stage}"), "new marked");
+        let clean = s.write(&format!("temp/{clean_name}"), "new clean");
+        assert!(super::take_pair(&marked, &clean, &to).is_err());
+        assert_eq!(std::fs::read(&to).expect("marked survives"), b"marked");
+        assert_eq!(std::fs::read(&companion).expect("clean survives"), b"clean");
+        assert!(!marked.exists() && !clean.exists());
+    }
+
+    #[test]
     fn options_saves_slots_and_memory() {
         let s = Scratch::new("live-opts");
         let fake = game(s.path());
@@ -1480,6 +1584,33 @@ mod tests {
         assert_eq!(new_lines(&before, &[l("a"), l("b"), l("c")]), [] as [Value; 0]);
         assert_eq!(new_lines(&[], &[l("x")]), [l("x")]);
         assert_eq!(new_lines(&before, &[l("x"), l("y")]), [l("x"), l("y")]);
+    }
+
+    /// Followed, a mod with more lines than `--lines` shows its last ones once: the first ask is as long as the ones
+    /// after (else the longer window after it has no end in common with it, and all of it is printed again as new).
+    #[test]
+    fn follow_does_not_print_again_what_was_shown() {
+        let s = Scratch::new("live-follow");
+        let asks = std::sync::atomic::AtomicUsize::new(0);
+        let fake = FakeBridge::serve(
+            s.path(),
+            Box::new(move |req| {
+                // (120 lines kept, the same each time; the third ask finds the game closed)
+                if asks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                    return None;
+                }
+                let n = usize::try_from(req["lines"].as_u64().unwrap_or(0)).unwrap_or(0).min(120);
+                let lines: Vec<Value> =
+                    (120 - n + 1..=120).map(|i| json!({"level": "info", "text": format!("L{i}")})).collect();
+                Some(vec![ok(req, json!({"mod": "me/hud", "lines": lines}))])
+            }),
+        );
+        let b = FakeBuilder::new("live-follow");
+        let (r, text) = run(&b, &fake, &["log", "me/hud", "--follow", "--lines", "3", "--every", "10"]);
+        assert!(r.is_ok(), "{text}");
+        let shown: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("info  ")).collect();
+        assert_eq!(shown, ["L118", "L119", "L120"], "{text}");
+        assert!(text.contains("(the game closed)"), "{text}");
     }
 }
 

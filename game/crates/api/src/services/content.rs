@@ -13,6 +13,11 @@
 //! ([`Services::content_scripts`]), and the stage's declarations are features (`has()`) from then on. A saved flag is
 //! declared only by a mod that holds `save.flags` (`allow_saved`).
 //!
+//! **Sync reads.** The content module's `read.placementsSync`, `rowSync`, `mapParamSync` and `mapPagesSync` check
+//! their names as the entry's reads do and read at the call, through the [`StageReader`] the stage gives the running module
+//! ([`Services::content_reads`]): in the game, the loader's ordered view (the game's files with the changes of the mods
+//! above the module, `crate::loader::view`); in a mod's tests, the fake game's data.
+//!
 //! **Reads.** A call checks its names and queues the read; the reader thread ("lsmod-read", made at the first call)
 //! reads through the host's [`ContentReader`] and settles the Promise, which the script sees at a later frame. At most
 //! [`READ_QUEUE`] reads wait, every mod's together. A read whose answer the reader makes in parts (a map's placements)
@@ -20,6 +25,7 @@
 //! (woken by each settle that took answers), and stops a read whose promise was let go.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -30,7 +36,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::value::Json;
 
 use super::Services;
-use super::host::{ContentReader, PART_WAIT_BYTES, PartSink, PartStop, ReadJob};
+use super::host::{ContentReader, PART_WAIT_BYTES, PartSink, PartStop, ReadJob, StageReader};
 
 /// Reads waiting, every mod's together.
 pub const READ_QUEUE: usize = 64;
@@ -44,9 +50,36 @@ type ReadRequest = (ReadJob, Promise, fn(Promise, Json));
 #[derive(Default)]
 pub(crate) struct ContentService {
     running: Option<(ModId, content::plan::Content)>,
+    /// What the running module's sync reads read with.
+    stage_reader: Option<Rc<dyn StageReader>>,
     added: BTreeMap<ModId, content::plan::Content>,
     reader: Option<Sender<ReadRequest>>,
     waiting: Arc<Mutex<usize>>,
+    /// Longshot's version and the game's build for `read.version`, when the host's are not this thread's to read (the
+    /// fake game's workers: its host is a thread's); `None`, the host's.
+    build: Option<(String, String)>,
+    /// The game names of the mods' own items and actors by their ids, kept with `added` and shared with the mod's
+    /// workers' services ([`Services::content_names`]), so `":Rupee7"` names the same in a worker.
+    names: ContentNames,
+}
+
+/// The game names of the mods' own items and actors: by mod, by id. Shared between a mod's services and its workers'.
+pub type ContentNames = Arc<std::sync::RwLock<BTreeMap<ModId, BTreeMap<String, String>>>>;
+
+/// What a mod's services share with its workers' for `content.read` ([`Services::worker_share`]): the mods' items'
+/// names by id, and the count of reads waiting (one queue's bound, and what the fake game's frame waits for).
+#[derive(Clone)]
+pub struct WorkerShare {
+    names: ContentNames,
+    waiting: Arc<Mutex<usize>>,
+}
+
+/// A mod's items' and actors' ids and game names, from its declarations.
+fn names_of(c: &content::plan::Content) -> BTreeMap<String, String> {
+    c.entries()
+        .filter(|e| matches!(e.kind, content::plan::Kind::Item | content::plan::Kind::Actor))
+        .map(|e| (e.id.to_owned(), e.name.to_owned()))
+        .collect()
 }
 
 /// What the reader thread waits on while it sends parts: the promises let go, and a settle's wake.
@@ -144,12 +177,36 @@ fn word_ok(s: &str, max: usize, underscore: bool) -> bool {
 }
 
 impl Services {
+    /// (the fake game, modtool's) Waits until the reader's thread has answered every read (at most `limit`), so that
+    /// what it answered is settled at this frame, as the workers' turns are: a test's frames go by faster than the
+    /// game's, and a read asked at one frame would otherwise come a number of frames later that the PC's load decides.
+    /// `false` when a read still waits then (as `workers_settle`).
+    pub fn content_reads_settle(&self, limit: Duration) -> bool {
+        let waiting = Arc::clone(&self.content.borrow().waiting);
+        let t0 = std::time::Instant::now();
+        loop {
+            if *waiting.lock().unwrap_or_else(PoisonError::into_inner) == 0 {
+                return true;
+            }
+            if t0.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The content stage of a mod begins: its module's declarations are kept until [`Services::content_end`].
     /// `allow_saved`: the mod holds `save.flags` (saved flags may be declared).
     pub fn content_begin(&self, id: &ModId, default_language: &str, allow_saved: bool) {
         let mut c = content::plan::Content::new(id.as_str(), default_language);
         c.allow_saved(allow_saved);
         self.content.borrow_mut().running = Some((id.clone(), c));
+    }
+
+    /// What the running content module's sync reads (`read.*Sync`) read with, until its stage ends; `None`: they are
+    /// not available (NotAvailableError). Set after [`Services::content_begin`].
+    pub fn content_reads(&self, reader: Option<Rc<dyn StageReader>>) {
+        self.content.borrow_mut().stage_reader = reader;
     }
 
     /// Whether a content stage has begun this session (one runs now, or one ended): the stage's declarations are
@@ -164,7 +221,9 @@ impl Services {
     /// the session's names too).
     pub fn content_end(&self) -> Option<content::plan::Content> {
         let mut s = self.content.borrow_mut();
+        s.stage_reader = None;
         let (id, c) = s.running.take()?;
+        s.names.write().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), names_of(&c));
         s.added.insert(id, c.clone());
         Some(c)
     }
@@ -172,7 +231,17 @@ impl Services {
     /// A mod's declarations kept for the session's names (one whose plan came from the cache, its module not run; and
     /// at the first acquire phase, every stage's for the runtime's services).
     pub fn content_added(&self, id: &ModId, c: content::plan::Content) {
-        self.content.borrow_mut().added.insert(id.clone(), c);
+        let mut s = self.content.borrow_mut();
+        s.names.write().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), names_of(&c));
+        s.added.insert(id.clone(), c);
+    }
+
+    /// What a worker's services share with these ([`Services::for_worker`]): the mods' items' and actors' game names
+    /// by id (`":id"` names the same in a worker), and the reads waiting (counted together).
+    #[must_use]
+    pub fn worker_share(&self) -> WorkerShare {
+        let c = self.content.borrow();
+        WorkerShare { names: Arc::clone(&c.names), waiting: Arc::clone(&c.waiting) }
     }
 
     /// The game's hashes of the running mods' content flags bound to `to` (`content.flag`'s `bind`, such as
@@ -189,12 +258,16 @@ impl Services {
 
     /// The running stage ends with nothing kept: its module failed.
     pub fn content_abort(&self) {
-        self.content.borrow_mut().running = None;
+        let mut s = self.content.borrow_mut();
+        s.running = None;
+        s.stage_reader = None;
     }
 
     /// A mod's declarations let go: its outputs could not be made, so nothing of its content is in the game.
     pub fn content_forget(&self, id: &ModId) {
-        self.content.borrow_mut().added.remove(id);
+        let mut s = self.content.borrow_mut();
+        s.names.write().unwrap_or_else(PoisonError::into_inner).remove(id);
+        s.added.remove(id);
     }
 
     /// The `[type, component]` pairs of a mod's content declarations (content.actor's `scripts`): each new actor's
@@ -222,10 +295,27 @@ impl Services {
         }
         let owner = if owner.is_empty() { caller.clone() } else { ModId::new(owner) };
         let s = self.content.borrow();
-        let c = s.added.get(&owner)?;
-        c.entries()
-            .find(|e| matches!(e.kind, content::plan::Kind::Item | content::plan::Kind::Actor) && e.id == id)
-            .map(|e| e.name.to_owned())
+        let names = s.names.read().unwrap_or_else(PoisonError::into_inner);
+        names.get(&owner)?.get(id).cloned()
+    }
+
+    /// Whether a mod's content declared an item (content.item) of this game name: its pouch content is in the game this
+    /// session.
+    #[must_use]
+    pub(crate) fn content_item(&self, name: &str) -> bool {
+        let s = self.content.borrow();
+        s.added.values().any(|c| c.entries().any(|e| e.kind == content::plan::Kind::Item && e.name == name))
+    }
+
+    /// Whether a mod's content declared an item or actor of this game name (`Obj_M37444242_Rupee7`): its content is in
+    /// the game this session.
+    #[must_use]
+    pub(crate) fn content_declares(&self, name: &str) -> bool {
+        let s = self.content.borrow();
+        s.added.values().any(|c| {
+            c.entries()
+                .any(|e| matches!(e.kind, content::plan::Kind::Item | content::plan::Kind::Actor) && e.name == name)
+        })
     }
 
     fn declare(&self, kind: &str, def: &str) -> ApiResult<String> {
@@ -237,7 +327,7 @@ impl Services {
     }
 
     fn read_enqueue(&self, job: ReadJob, promise: Promise, settle: fn(Promise, Json)) -> ApiResult<()> {
-        let Some(reader) = self.hosts().reader else {
+        let Some(reader) = self.hosts().reader.clone() else {
             return Err(ApiError::not_available("content.read (no reader of the game's data in this build)"));
         };
         let mut s = self.content.borrow_mut();
@@ -264,6 +354,7 @@ impl Services {
                 }
             });
             if made.is_err() {
+                give_back(&s.waiting); // (no thread to count it down)
                 return Err(ApiError::host("the reader thread could not be started"));
             }
             s.reader = Some(tx);
@@ -271,6 +362,7 @@ impl Services {
         if let Some(tx) = &s.reader
             && let Err(e) = tx.send((job, promise, settle))
         {
+            give_back(&s.waiting); // (the read never reached the thread)
             (e.0).1.reject(ApiError::host("the reader thread is gone"));
         }
         Ok(())
@@ -279,6 +371,85 @@ impl Services {
     fn named(&self, cx: &CallCx<'_>, s: &str) -> String {
         if s.contains(':') { self.content_resolve(cx.mod_id, s).unwrap_or_else(|| s.to_owned()) } else { s.to_owned() }
     }
+
+    /// A sync read of the content module's, read at the call by the stage's reader.
+    fn read_now(&self, job: &ReadJob) -> ApiResult<Json> {
+        // (the reader taken out of the borrow: it may take long, and nothing it does reaches the services)
+        let reader = self.content.borrow().stage_reader.clone();
+        let Some(reader) = reader else {
+            return Err(ApiError::not_available(
+                "content.read's sync reads (no reader of the game's data in this run)",
+            ));
+        };
+        // (kept as the reader's text, of any size: a map's placements reach 8 MiB as JSON, past what a value made from
+        // text holds, and the reader keeps each answer within its own limit; never a tree, whose keys are sorted, so
+        // the module's value is the async form's, key for key)
+        match reader.read(job) {
+            Ok(Some(text)) => Json::answer(&text)
+                .map_err(|e| ApiError::host(format!("content.read: the answer is no value: {}", e.message))),
+            Ok(None) => Ok(Json::null()),
+            Err((class, why)) => Err(ApiError::new(class, why)),
+        }
+    }
+}
+
+/// A read of a service's own (`longshot/progress`' placements), counted among the reads waiting until it is dropped:
+/// the fake game's frame waits for it as for a mod's ([`Services::content_reads_settle`]).
+pub(crate) struct ReadHold(Arc<Mutex<usize>>);
+
+impl Drop for ReadHold {
+    fn drop(&mut self) {
+        give_back(&self.0);
+    }
+}
+
+impl Services {
+    /// Made a worker's services (`longshot/worker`): `content.read` through `reader` (the game's, shared with its mod's),
+    /// the mods' own items named by id and its reads counted as `share` says (its mod's services' [`Services::worker_share`]), under the
+    /// permissions its mod held as it started the worker (`grants`, of those a worker's calls need). A
+    /// worker's reads count in a queue of its own, and settle into its runtime at its next turn.
+    pub fn for_worker(
+        &mut self,
+        id: &ModId,
+        reader: Option<Arc<dyn super::host::ContentReader>>,
+        share: WorkerShare,
+        grants: &[crate::bindings::Permission],
+    ) {
+        self.set_hosts(super::host::Hosts { reader, ..super::host::Hosts::default() });
+        let c = self.content.get_mut();
+        c.build = None;
+        c.names = share.names;
+        c.waiting = share.waiting;
+        self.perms.get_mut().started(id.as_str(), crate::perms::Grants::from_names(grants.iter().map(|p| p.name())));
+    }
+
+    /// Longshot's version and the game's build `read.version` names, in place of the host's: the fake game's workers,
+    /// whose host's are their threads' own.
+    pub fn set_read_build(&mut self, longshot: String, build: String) {
+        self.content.get_mut().build = Some((longshot, build));
+    }
+
+    /// A read counted from now until the hold is dropped.
+    pub(crate) fn content_read_hold(&self) -> ReadHold {
+        let waiting = Arc::clone(&self.content.borrow().waiting);
+        *waiting.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        ReadHold(waiting)
+    }
+}
+
+/// A read counted in `waiting` that will not reach the reader's thread: its count given back.
+fn give_back(waiting: &Mutex<usize>) {
+    let mut w = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+    *w = w.saturating_sub(1);
+}
+
+/// `content.read.version`'s token from what `read` answers from: the game's build, Longshot's version (its own data
+/// with it), the game's language (as its text archive names it) and the mods' layers' fingerprint: 16 hex digits.
+fn read_version(build: &str, longshot: &str, language: &str, layers: u64) -> String {
+    let lang = content::read::archive_code(language).unwrap_or(language);
+    let parts = [build.as_bytes(), longshot.as_bytes(), lang.as_bytes(), &layers.to_le_bytes()];
+    let h = parts.iter().fold(content::fnv::SEED, |h, part| content::fnv::mix(content::fnv::mix(h, part), &[0xff]));
+    format!("{h:016x}")
 }
 
 fn language(o: &ReadTextOptions) -> ApiResult<Option<String>> {
@@ -298,6 +469,48 @@ fn label_ok(what: &str, s: &str) -> ApiResult<()> {
         return Err(ApiError::argument(format!("{what} is 1 to {LABEL_MAX} bytes of text")));
     }
     Ok(())
+}
+
+impl Services {
+    /// `row`'s read, its names checked (an id of a mod's own actor resolved).
+    fn row_job(&self, cx: &CallCx<'_>, table: &str, key: &str) -> ApiResult<ReadJob> {
+        if !word_ok(table, 64, false) {
+            return Err(ApiError::argument("a table's name is 1 to 64 letters and digits, as ActorInfo"));
+        }
+        label_ok("a row's key", key)?;
+        Ok(ReadJob::Row { table: table.to_owned(), key: self.named(cx, key) })
+    }
+}
+
+/// `mapParam`'s read, its page checked.
+fn map_param_job(page: &str) -> ApiResult<ReadJob> {
+    if !word_ok(page, 63, true) {
+        return Err(ApiError::argument(
+            "a map page is a map's name, 1 to 63 letters, digits and _: KokiriForest_Child, InsideTheDekuTree",
+        ));
+    }
+    Ok(ReadJob::MapParam { page: page.to_owned() })
+}
+
+/// `placements`' read, its map and filter checked.
+fn placements_job(map: &str, options: &PlacementsOptions) -> ApiResult<ReadJob> {
+    if !word_ok(map, 63, true) {
+        return Err(ApiError::argument(
+            "a map's name is 1 to 63 letters, digits and _, as state().map names it: KokiriForest_Child",
+        ));
+    }
+    if options.param.as_deref().is_some_and(|p| !word_ok(p, 64, true)) {
+        return Err(ApiError::argument("a parameter's key is 1 to 64 letters, digits and _, as Drop__DropActor"));
+    }
+    if options.actor.as_deref().is_some_and(|a| !word_ok(a, 63, true)) {
+        return Err(ApiError::argument("an actor's name is 1 to 63 letters, digits and _, as Obj_TreasureBox"));
+    }
+    Ok(ReadJob::Placements {
+        map: map.to_owned(),
+        param: options.param.clone(),
+        actor: options.actor.clone(),
+        whole: false,
+    })
 }
 
 impl ContentApi for Services {
@@ -341,6 +554,9 @@ impl ContentApi for Services {
     fn sound(&self, _cx: &mut CallCx<'_>, def: &Json) -> ApiResult<String> {
         self.declare("sound", def.as_str())
     }
+    fn alias(&self, _cx: &mut CallCx<'_>, def: &Json) -> ApiResult<String> {
+        self.declare("alias", def.as_str())
+    }
     fn path(&self, _cx: &mut CallCx<'_>, def: &Json) -> ApiResult<String> {
         self.declare("path", def.as_str())
     }
@@ -356,13 +572,25 @@ impl ContentApi for Services {
 }
 
 impl ContentReadApi for Services {
+    fn version(&self, _cx: &mut CallCx<'_>) -> ApiResult<String> {
+        // (the language a read with none reads in is the reader's: a worker's reader is its mod's)
+        let language = self.hosts().reader.as_ref().map_or_else(host_sys::info::game_language, |r| r.language());
+        let (longshot, build) = self
+            .content
+            .borrow()
+            .build
+            .clone()
+            .unwrap_or_else(|| (host_sys::info::version(), host_sys::info::build_id()));
+        Ok(read_version(&build, &longshot, &language, content::layers::LAYERS.fingerprint()))
+    }
+
     fn row(&self, cx: &mut CallCx<'_>, table: &str, key: &str, promise: Promise) -> ApiResult<()> {
-        if !word_ok(table, 64, false) {
-            return Err(ApiError::argument("a table's name is 1 to 64 letters and digits, as ActorInfo"));
-        }
-        label_ok("a row's key", key)?;
-        let key = self.named(cx, key);
-        self.read_enqueue(ReadJob::Row { table: table.to_owned(), key }, promise, resolve::content_read_row)
+        let job = self.row_job(cx, table, key)?;
+        self.read_enqueue(job, promise, resolve::content_read_row)
+    }
+
+    fn row_sync(&self, cx: &mut CallCx<'_>, table: &str, key: &str) -> ApiResult<Json> {
+        self.read_now(&self.row_job(cx, table, key)?)
     }
 
     fn text(
@@ -406,6 +634,15 @@ impl ContentReadApi for Services {
         self.read_enqueue(job, promise, resolve::content_read_actor_name)
     }
 
+    fn item(&self, cx: &mut CallCx<'_>, actor: &str, options: &ReadTextOptions, promise: Promise) -> ApiResult<()> {
+        let actor = self.named(cx, actor);
+        if actor.is_empty() || actor.len() > 63 || actor.contains('\0') || actor.contains('/') {
+            return Err(ApiError::argument("an item's actor is 1 to 63 bytes, as Obj_HeartPiece"));
+        }
+        let job = ReadJob::Item { language: language(options)?, actor };
+        self.read_enqueue(job, promise, resolve::content_read_item)
+    }
+
     fn map_name(&self, _cx: &mut CallCx<'_>, map: &str, options: &ReadTextOptions, promise: Promise) -> ApiResult<()> {
         if !word_ok(map, 63, true) {
             return Err(ApiError::argument(
@@ -415,6 +652,31 @@ impl ContentReadApi for Services {
         let job =
             ReadJob::MapName { language: language(options)?, map: map.to_owned(), tags: options.tags == Some(true) };
         self.read_enqueue(job, promise, resolve::content_read_map_name)
+    }
+
+    fn map_frame(&self, _cx: &mut CallCx<'_>, map: &str, promise: Promise) -> ApiResult<()> {
+        if !word_ok(map, 63, true) {
+            return Err(ApiError::argument(
+                "a map's name is 1 to 63 letters, digits and _, as state().map names it: KokiriForest_Child",
+            ));
+        }
+        self.read_enqueue(ReadJob::MapFrame { map: map.to_owned() }, promise, resolve::content_read_map_frame)
+    }
+
+    fn map_param(&self, _cx: &mut CallCx<'_>, page: &str, promise: Promise) -> ApiResult<()> {
+        self.read_enqueue(map_param_job(page)?, promise, resolve::content_read_map_param)
+    }
+
+    fn map_param_sync(&self, _cx: &mut CallCx<'_>, page: &str) -> ApiResult<Json> {
+        self.read_now(&map_param_job(page)?)
+    }
+
+    fn map_pages(&self, _cx: &mut CallCx<'_>, promise: Promise) -> ApiResult<()> {
+        self.read_enqueue(ReadJob::MapPages, promise, resolve::content_read_map_pages)
+    }
+
+    fn map_pages_sync(&self, _cx: &mut CallCx<'_>) -> ApiResult<Json> {
+        self.read_now(&ReadJob::MapPages)
     }
 
     fn component(&self, cx: &mut CallCx<'_>, actor: &str, name: &str, promise: Promise) -> ApiResult<()> {
@@ -435,26 +697,117 @@ impl ContentReadApi for Services {
         options: &PlacementsOptions,
         promise: Promise,
     ) -> ApiResult<()> {
-        if !word_ok(map, 63, true) {
-            return Err(ApiError::argument(
-                "a map's name is 1 to 63 letters, digits and _, as state().map names it: KokiriForest_Child",
-            ));
-        }
-        if options.param.as_deref().is_some_and(|p| !word_ok(p, 64, true)) {
-            return Err(ApiError::argument("a parameter's key is 1 to 64 letters, digits and _, as Drop__DropActor"));
-        }
-        if options.actor.as_deref().is_some_and(|a| !word_ok(a, 63, true)) {
-            return Err(ApiError::argument("an actor's name is 1 to 63 letters, digits and _, as Obj_TreasureBox"));
-        }
-        let job =
-            ReadJob::Placements { map: map.to_owned(), param: options.param.clone(), actor: options.actor.clone() };
-        self.read_enqueue(job, promise, resolve::content_read_placements)
+        self.read_enqueue(placements_job(map, options)?, promise, resolve::content_read_placements)
+    }
+
+    fn placements_sync(&self, _cx: &mut CallCx<'_>, map: &str, options: &PlacementsOptions) -> ApiResult<Json> {
+        self.read_now(&placements_job(map, options)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_read_versions_token_stays_fnv_1a() {
+        assert_eq!(read_version("0100aaaa", "1.2.3", "zz", 7), "6a9fb9161b3a2ad1");
+    }
+    use std::sync::mpsc::Receiver;
+
+    use game_sites::MainThread;
+
+    use super::super::host::Hosts;
+    use crate::call::Settled;
+    use crate::disk::MemDisk;
+    use crate::value::Value;
+
+    #[test]
+    fn a_workers_services_name_the_mods_items_as_its_mods_do_and_count_its_reads_with_them() {
+        host_sys::fake::reset();
+        host_sys::fake::put_romfs(
+            "RSDB/ActorInfo.Product.100.rstbl.byml.zs",
+            &game_core::songs::fake::table(&["Obj_Rupee_Blue"]),
+        );
+        let main = Services::for_tests(Arc::new(MemDisk::new()));
+        let me = ModId::new("me/items");
+        // (the worker's services made before the mod's content is known, as a worker started early is)
+        let mut worker = Services::for_tests(Arc::new(MemDisk::new()));
+        worker.for_worker(&me, None, main.worker_share(), &[]);
+        let mut c = content::plan::Content::new("me/items", "en");
+        let rupee = c.declare("item", br#"{"id":"Rupee7","from":"Obj_Rupee_Blue"}"#).expect("an item");
+        main.content_added(&me, c);
+        assert_eq!(main.content_resolve(&me, ":Rupee7").as_deref(), Some(rupee.as_str()));
+        assert_eq!(worker.content_resolve(&me, ":Rupee7").as_deref(), Some(rupee.as_str()), "the same in a worker");
+        assert_eq!(worker.content_resolve(&me, ":Rupee8"), None);
+        main.content_forget(&me);
+        assert_eq!(worker.content_resolve(&me, ":Rupee7"), None, "let go with its mod's");
+        let hold = worker.content_read_hold();
+        assert!(!main.content_reads_settle(Duration::ZERO), "a worker's read waits in its mod's count");
+        drop(hold);
+        assert!(main.content_reads_settle(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_read_version_changes_with_what_read_answers_from() {
+        let v = read_version("0100abcd", "1.2.0 (source 1f)", "en-US", 7);
+        assert_eq!(v.len(), 16);
+        assert_eq!(v, read_version("0100abcd", "1.2.0 (source 1f)", "USen", 7), "a language as its archive names it");
+        for other in [
+            read_version("0100abce", "1.2.0 (source 1f)", "en-US", 7),
+            read_version("0100abcd", "1.2.1 (source 2a)", "en-US", 7),
+            read_version("0100abcd", "1.2.0 (source 1f)", "fr-FR", 7),
+            read_version("0100abcd", "1.2.0 (source 1f)", "en-US", 8),
+        ] {
+            assert_ne!(v, other);
+        }
+    }
+
+    /// A reader whose every answer waits until the test lets it go (one message on `go` a read).
+    struct HeldReader {
+        go: Mutex<Receiver<()>>,
+    }
+
+    impl ContentReader for HeldReader {
+        fn read(&self, _: &ReadJob) -> Result<Option<String>, (crate::error::ErrorClass, String)> {
+            let _ = self.go.lock().unwrap_or_else(PoisonError::into_inner).recv();
+            Ok(Some("\"held\"".into()))
+        }
+    }
+
+    fn answered(p: Promise, j: Json) {
+        p.resolve(Value::String(j.as_str().to_owned()));
+    }
+
+    /// The fake game's frame barrier (modtool's Session::frame): while the reader holds a read, the wait says so and
+    /// nothing is settled; once the reader answers, the wait ends and the answer is there to take at once, whatever the
+    /// PC's load. Without the wait the answer would come at a frame the reader's thread decides.
+    #[test]
+    fn a_frame_waits_for_a_held_read_and_takes_its_answer_at_once() {
+        let services = Services::for_tests(Arc::new(MemDisk::new()));
+        let (tx, rx) = channel();
+        services.set_hosts(Hosts { reader: Some(Arc::new(HeldReader { go: Mutex::new(rx) })), ..Hosts::default() });
+        let main = MainThread::for_tests();
+        let settlements = Arc::new(Settlements::default());
+        let job = ReadJob::Text { language: None, file: "ActorMsg/Enemy.msbt".into(), label: "x".into(), tags: false };
+        services.read_enqueue(job, settlements.promise(7), answered).unwrap();
+
+        assert!(!services.content_reads_settle(Duration::from_millis(50)), "the read is held: the wait says one waits");
+        assert!(settlements.take(&main).is_empty(), "nothing is answered while the reader holds it");
+
+        let go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            tx.send(()).unwrap();
+        });
+        assert!(services.content_reads_settle(Duration::from_secs(5)), "the reader answered within the wait");
+        let taken = settlements.take(&main);
+        assert!(
+            matches!(taken.as_slice(), [(7, Settled::Whole(Ok(Value::String(s))))] if s == "\"held\""),
+            "the answer is there when the wait ends: {taken:?}"
+        );
+        go.join().unwrap();
+        assert!(services.content_reads_settle(Duration::ZERO), "nothing waits after it");
+    }
 
     #[test]
     fn names_are_words() {

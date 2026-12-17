@@ -117,7 +117,11 @@ static void end() {}
 }
 static bool programs_load_at_create() { return true; }
 static bool pcache_drop_stale() { return false; }
-static bool notes_lost_by_driver() { return false; }
+static bool pcache_files_unused() { return false; }
+static bool precompile_marker_by_preparation() { return false; }
+static bool notes_lost_by_driver(bool) { return false; }
+static void programs_start_measure(bool) {}
+static void pipelines_drawn_open() {}
 static void precompile_warm(void (*)(size_t, size_t)) {
     warmed++;
     precompile_built_write(refs_.size(), 1);   // (a warm that got to its end, in a process that plays: warm_bounded.h leaves_marker)

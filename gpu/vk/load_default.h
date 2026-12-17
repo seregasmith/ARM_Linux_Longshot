@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // (longshot) When kept programs are loaded, where RX_VK_LOAD does not say: at their create calls (create) or all before the
-// title (start), and the safety net that takes an install back to start. Nothing of Vulkan here: tests/test_load_default.py.
+// title (start), and the safety net that takes an install back to start. Nothing of Vulkan here: gpu/vk/tests/pipeline/load_default.cpp.
 #pragma once
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+
+#include "ram_budget.h"
 
 namespace load_default {
 
@@ -21,12 +23,16 @@ struct Choice {
 /// net below. compressed: the compressed program cache is in use
 /// prepared: the shader preparation runs (RX_VK_PRECOMPILE). start loads the listed programs inside it, so without it start
 /// loads nothing before the title and every program is read at its first draw: the marker is left aside there
-inline Choice choose(const char* env, bool native_mesh, bool marker, bool compressed = false, bool prepared = true) {
+/// preparing: a --prepare-shaders run (LONGSHOT_PREPARE_ONLY), which removes the marker (state_list_prepare): left aside, so
+/// that it builds as without it and no start of its own is measured or braked
+inline Choice choose(const char* env, bool native_mesh, bool marker, bool compressed = false, bool prepared = true,
+                     bool preparing = false) {
     // (the compressed program cache, RX_VK_PROGRAM_CACHE_ZSTD: a record is only read whole, unpacked. The loads at a create call
     // read records by their parts' places and have not been run on it: start, whatever RX_VK_LOAD says)
     if (compressed) return {false, "the program cache is compressed (RX_VK_PROGRAM_CACHE_ZSTD), whose records are only read whole"};
     if (env && !std::strcmp(env, "create")) return {true, "RX_VK_LOAD=create"};
     if (env && !std::strcmp(env, "start")) return {false, "RX_VK_LOAD=start"};
+    if (marker && preparing) return {true, "longshot_load_start.txt is left aside: this run prepares the shaders, and removes it"};
     if (marker && prepared) return {false, "in an earlier session first uses waited too long for loads (longshot_load_start.txt)"};
     if (marker) return {true, "longshot_load_start.txt is left aside: without the shader preparation (RX_VK_PRECOMPILE=0) start "
                               "would load nothing before the title"};
@@ -45,9 +51,20 @@ inline Choice choose(const char* env, bool native_mesh, bool marker, bool compre
 ///   of waits, and also one session of 62.6 ms: it is taken back at its first session over kNowMs (the second of two there,
 ///   at 2,559 ms), not always at its first;
 /// - over kStrikeMs: the marker only if the session before this one was over it too (a strike file says so, taken away at
-///   each start: two sessions running, not two ever)
+///   each start: two sessions running, not two ever);
+/// - a wait that ends with a fresh sample below the RAM reserve (ram_short) counts toward neither the marker nor the strike.
+///   Low RAM is a heuristic for memory pressure and can also exclude a driver-bound wait that ends while RAM happens to
+///   be short. On a 32 GB PC (RTX 5080, Windows) a session played beside another game waited 17 to 30 times longer (median
+///   10.6 ms against 0.63 ms) and left the marker (2,034 ms). The next start used 16 GB of RAM at the first frame against
+///   4.2 GB. The log records the first excluded wait each session.
 constexpr double kLongMs = 20.0, kStrikeMs = 500.0, kNowMs = 2000.0;
 inline bool counts(double wait_ms) { return wait_ms > kLongMs; }
+/// The threshold in MB for the latest RAM sample when a wait ends. Windows reports available physical memory. Linux uses
+/// MemAvailable and cgroup headroom adjusted for reclaimable file cache. The same 1536 MB as linux_pressure.h's
+/// kDefaultAvailReserve, where Linux's reclaim begins to stall texture uploads; on that 32 GB PC the session above
+/// read 965 MB available (median) and a healthy session had at least 8.8 GB. Waits with missing or stale samples count.
+constexpr uint64_t kShortRamMb = 1536;
+inline bool ram_short(uint64_t avail_mb) { return avail_mb < kShortRamMb; }
 enum class Waits { kFine, kStrike, kStart };
 inline Waits waits_verdict(double long_waits_ms, bool struck_last_session) {
     if (long_waits_ms > kNowMs) return Waits::kStart;
@@ -88,20 +105,68 @@ inline Marker marker_kind(const std::string& path) {
     return n >= sizeof lacked - 1 && !std::memcmp(head, lacked, sizeof lacked - 1) ? Marker::kLacked : Marker::kWaits;
 }
 
-/// The RAM at or under which the lacked marker is not followed. Start keeps every listed program before the title: 19 GB of
-/// private memory at the title on a 16 GB PC (an RX 6600 on Windows, issues 869 and 933), and 25.8 GB on another (an Arc
-/// A750, 16 GB, Windows: its working set paged out to 3.3 GB, and the window stayed on "Starting the game" for minutes).
-/// What tripped the lacked marker there was a settings change (502 listed pipelines in no cache, and 544 in the session
-/// after it), and compiling those in play is far less than start costs that PC: there it takes the folder from playable to
-/// not, at every start, until the folder is prepared again. The waits' marker is followed on any RAM: it is for a PC
-/// where loads at create wait seconds (an RX 580 with 16 GB), and start is what makes that one playable.
-/// The same 20 GB line as pcache_load.h's kSmallRamMb
-constexpr uint32_t kStartRamMb = 20480;
-/// Whether the marker takes this start to start mode. ram_mb: the PC's RAM (0: not known, and the marker is followed as before)
-inline bool marker_counts(Marker m, uint32_t ram_mb) {
+/// What start cost this install (longshot_load_start_cost.txt, next to the marker; start_cost_read): kCostNone, never measured;
+/// kCostDied, a start the marker asked for began and did not reach the title (out of memory, a crash; a close before it puts
+/// back what was there, programs_start_closed); else the
+/// private memory its loads before the title took, in MB. Neither marker writer nor a preparation removes it
+constexpr uint32_t kCostNone = 0, kCostDied = UINT32_MAX;
+/// Whether the marker takes this start to start mode. Start keeps every listed program before the title: 11.7 GB more private
+/// memory at the title on an RTX 5080 (Windows), 19 GB of private memory on a 16 GB PC (an RX 6600 on Windows, issues 869
+/// and 933), 25.8 GB on another (an Arc A750, 16 GB, Windows: its working set paged out to 3.3 GB, and the window stayed on
+/// "Starting the game" for minutes), and a 16 GB laptop (RTX 3060, CachyOS) ran out of memory before the title, twice in two.
+/// So it is followed where this PC's RAM has room for what its own start took (ram_budget.h). Never measured: the lacked
+/// marker (often a settings change: compiling those in play is far less than start) is followed only where the RAM has room
+/// for kStartMb; the waits' marker (loads at create that wait seconds: an RX 580 with 16 GB, where start is what makes the
+/// game playable) is followed once, and that start measures itself. A start that died: judged as one never measured by the
+/// lacked marker's rule, so not again where the RAM has no room for kStartMb, and again where it has (that death was not
+/// memory's: a driver's crash, a power cut). windows: past the RAM a start spills into the page file there (the RX 6600's
+/// 19 GB played), where Linux's OOM killer ends the process (the laptop's): the waits' marker is followed on any RAM, as
+/// before the RAM's rule, and its start is not braked (programs_load_decide). ram_mb: the PC's RAM (0: not known, and the
+/// marker is followed as before)
+inline bool marker_counts(Marker m, uint32_t ram_mb, uint32_t cost_mb = kCostNone, bool windows = false) {
     if (m == Marker::kNone) return false;
-    if (m == Marker::kLacked && ram_mb && ram_mb <= kStartRamMb) return false;
-    return true;
+    if (m == Marker::kWaits && (windows || cost_mb == kCostNone)) return true;
+    return mkwvk::ram_budget::plan(ram_mb, 0, true, cost_mb == kCostDied ? kCostNone : cost_mb).start;
+}
+inline std::string start_cost_path(const std::string& marker_path) {
+    return marker_path.substr(0, marker_path.find_last_of("\\/") + 1) + "longshot_load_start_cost.txt";
+}
+/// The file's first number: kCostNone where there is no file or no number, kCostDied where it is 0
+inline uint32_t start_cost_read(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return kCostNone;
+    unsigned long mb = 0;
+    const int n = std::fscanf(f, "%lu", &mb);
+    std::fclose(f);
+    if (n != 1) return kCostNone;
+    return !mb ? kCostDied : mb >= kCostDied ? kCostDied - 1 : (uint32_t)mb;
+}
+/// mb 0: a start the marker asked for begins (written before it, so that one that dies is known); else what it took
+inline bool start_cost_write(const std::string& path, uint32_t mb) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = (mb ? std::fprintf(f, "%u MB of private memory: what loading every listed program before the title took at "
+                                          "this install's last start that did. Delete this file to have it measured again.\n", mb)
+                        : std::fprintf(f, "0: a start that loads every listed program before the title began and has not reached "
+                                          "the title, so the next ones load programs when the game makes them. Delete this file "
+                                          "to have it tried again.\n")) > 0;
+    return std::fclose(f) == 0 && ok;
+}
+
+// A temporary system/cgroup pressure stop says nothing about the cost of a completed preload.
+// Skip it once on the next automatic start, without changing the measured cost or the wait marker.
+inline std::string pressure_skip_path(const std::string& marker_path) { return marker_path + ".pressure"; }
+inline bool pressure_skip_write(const std::string& marker_path) {
+    FILE* f = std::fopen(pressure_skip_path(marker_path).c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fputs("Startup preload stopped due to temporary system RAM pressure; skip one automatic launch.\n", f) >= 0;
+    return std::fclose(f) == 0 && ok;
+}
+inline bool pressure_skip_take(const std::string& marker_path) {
+    return std::remove(pressure_skip_path(marker_path).c_str()) == 0;
+}
+inline bool start_cost_restore(const std::string& path, uint32_t cost) {
+    return cost == kCostNone ? std::remove(path.c_str()) == 0 : start_cost_write(path, cost == kCostDied ? 0 : cost);
 }
 
 inline bool marker_write(const std::string& path, double worst_ms, double total_ms) {

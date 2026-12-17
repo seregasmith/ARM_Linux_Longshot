@@ -113,10 +113,17 @@ pub const ROW_MIC_MISSING: u32 = 1 << 2;
 pub const ROW_OUTPUT_FORCED: u32 = 1 << 3;
 /// The window is the Output resolution's size: no Window scaling filter.
 pub const ROW_FILTER_UNNEEDED: u32 = 1 << 4;
-/// Under 7 GB of video memory: the DLSS model's K draws as CNN (E).
+/// The heap and active DLSS mode make the model row's K draw as CNN (E).
 pub const ROW_DLSS_SMALL_VRAM: u32 = 1 << 5;
 /// Steam Deck / handheld APU: handheld frame-rate divisor hints apply.
 pub const ROW_HANDHELD: u32 = 1 << 6;
+/// Frame generation holds NVIDIA Reflex at On over the row's Off.
+pub const ROW_REFLEX_FG: u32 = 1 << 7;
+/// MFG Unlocker (a community mod, NVIDIA GPU only) is loaded beside the game's program while DLSS FG can run on an RTX 20
+/// or 30: the Frame gen. multiplier's 2x and up are tagged experimental.
+pub const ROW_MFG_UNLOCKER_FROM_2X: u32 = 1 << 8;
+/// The same on an RTX 40, whose own DLSS FG makes 2x: its 3x and up are tagged experimental.
+pub const ROW_MFG_UNLOCKER_FROM_3X: u32 = 1 << 9;
 
 /// `LsCapabilities` (`game/settings_caps.h`): what this PC can run.
 #[repr(C)]
@@ -263,8 +270,8 @@ impl LsCapabilities {
         names(&self.mics, self.n_mics)
     }
 
-    /// The Aspect ratio's values, each `(shape, the monitor's own)`: a shape `"21:9"`, `""` the monitor's when its own
-    /// is not known.
+    /// The Aspect ratio's value past its Game's 16:9, `(shape, the monitor's own)`: the shape of the monitor the host
+    /// widened to, `"21:9"`, `""` where it is not known.
     #[must_use]
     pub fn aspects(&self) -> Vec<(String, bool)> {
         list(&self.aspects, self.n_aspects)
@@ -478,20 +485,12 @@ impl Default for LsRendererStatus {
 /// version 71, or a snapshot of another layout.
 pub fn apply(now: &'static LsSettings, at_start: &'static LsSettings) -> bool {
     #[cfg(not(feature = "fake"))]
-    {
-        if let Some(part) = GAME_PART.get() {
-            (part.applied)(now, at_start);
-        }
-        // SAFETY: both point at whole snapshots kept for the run (`'static`): the renderer keeps the pointers and reads
-        // their fields per use.
-        unsafe { crate::ffi::rx_settings_apply(now, at_start) == 1 }
+    if let Some(part) = GAME_PART.get() {
+        (part.applied)(now, at_start);
     }
-    #[cfg(feature = "fake")]
-    {
-        let _ = at_start;
-        *fake::lock(&fake::APPLIED) = Some(now.clone());
-        true
-    }
+    // SAFETY: both point at whole snapshots kept for the run (`'static`): the renderer keeps the pointers and reads
+    // their fields per use.
+    unsafe { crate::host::rx_settings_apply(now, at_start) == 1 }
 }
 
 /// What this PC can run; `None` with no renderer, or before the card is chosen.
@@ -522,7 +521,7 @@ pub fn capabilities() -> Option<LsCapabilities> {
 pub fn menu_open() -> bool {
     #[cfg(not(feature = "fake"))]
     {
-        status().is_some_and(|s| s.input_held != 0)
+        with_status(|s| s.is_some_and(|s| s.input_held != 0))
     }
     #[cfg(feature = "fake")]
     {
@@ -534,18 +533,11 @@ pub fn menu_open() -> bool {
 /// The game's settings as the host reads them now (the latest snapshot, `game_settings()`); `None` before the game's
 /// first. The fake game's: the last one [`apply`] handed over.
 #[must_use]
-pub fn now() -> Option<LsSettings> {
-    #[cfg(not(feature = "fake"))]
-    {
-        // SAFETY: a published snapshot is never freed in the run (settings_now.rs publish_host).
-        let p = unsafe { crate::ffi::game_settings() };
-        // SAFETY: non-null, a whole LsSettings.
-        (!p.is_null()).then(|| unsafe { (*p).clone() })
-    }
-    #[cfg(feature = "fake")]
-    {
-        fake::lock(&fake::APPLIED).clone()
-    }
+pub fn now() -> Option<&'static LsSettings> {
+    // SAFETY: null or a published snapshot, which is never freed nor written in the run (settings_now.rs publish_host
+    // fills it before its pointer's Release store, and game_settings loads that with Acquire): the reference reads
+    // the whole snapshot the load found, as a copy of it would.
+    unsafe { crate::host::game_settings().as_ref() }
 }
 
 /// What the renderer does now; `None` with no renderer.
@@ -553,27 +545,33 @@ pub fn now() -> Option<LsSettings> {
 pub fn status() -> Option<LsRendererStatus> {
     #[cfg(not(feature = "fake"))]
     {
-        // (made by the renderer once a present on each thread, not at each read: a frame's readers (the settings host's
-        // step, gfx.renderer(), the HDR mod) share one. What it says moves on at a present anyway: the HDR it presents,
-        // the menu's state as the next frame shows it)
-        thread_local! {
-            static KEPT: std::cell::RefCell<Option<(i64, i64, Option<LsRendererStatus>)>> = const { std::cell::RefCell::new(None) };
-        }
-        // (the game's presents move on with every frame it shows, minimised or not (host/nvn_native.c counts the
-        // game's present calls, not the window's); a status older than STATUS_KEPT_NS is asked again all the same, so
-        // a game that stops presenting (a hang, a long load) never reads one frozen)
-        const STATUS_KEPT_NS: i64 = 50_000_000;
-        let present = crate::time::present_count();
-        let now = crate::time::now_ns();
-        let kept = KEPT.with(|k| {
-            k.borrow()
-                .as_ref()
-                .filter(|(at, made, _)| *at == present && now - *made < STATUS_KEPT_NS)
-                .map(|(_, _, s)| s.clone())
-        });
-        if let Some(s) = kept {
-            return s;
-        }
+        with_status(|s| s.cloned())
+    }
+    #[cfg(feature = "fake")]
+    {
+        fake::lock(&fake::STATUS).clone()
+    }
+}
+
+/// [`status`] lent to `f`, not copied: this thread's own, which only this thread writes.
+#[cfg(not(feature = "fake"))]
+fn with_status<R>(f: impl FnOnce(Option<&LsRendererStatus>) -> R) -> R {
+    // (made by the renderer once a present on each thread, not at each read: a frame's readers (the settings host's
+    // step, gfx.renderer(), the HDR mod) share one. What it says moves on at a present anyway: the HDR it presents,
+    // the menu's state as the next frame shows it)
+    thread_local! {
+        static KEPT: std::cell::RefCell<Option<(i64, i64, Option<LsRendererStatus>)>> = const { std::cell::RefCell::new(None) };
+    }
+    // (the game's presents move on with every frame it shows, minimised or not (host/nvn_native.c counts the
+    // game's present calls, not the window's); a status older than STATUS_KEPT_NS is asked again all the same, so
+    // a game that stops presenting (a hang, a long load) never reads one frozen)
+    const STATUS_KEPT_NS: i64 = 50_000_000;
+    let present = crate::time::present_count();
+    let now = crate::time::now_ns();
+    let fresh =
+        KEPT.with(|k| k.borrow().as_ref().is_some_and(|(at, made, _)| *at == present && now - *made < STATUS_KEPT_NS));
+    if !fresh {
+        // (made with the cell let go: the game's part runs the game's code)
         let mut out = LsRendererStatus::default();
         // SAFETY: out is a whole LsRendererStatus the renderer fills.
         let ok = unsafe { crate::ffi::rx_renderer_status(&raw mut out) } == 1;
@@ -583,13 +581,9 @@ pub fn status() -> Option<LsRendererStatus> {
             }
             out
         });
-        KEPT.with(|k| *k.borrow_mut() = Some((present, now, s.clone())));
-        s
+        KEPT.with(|k| *k.borrow_mut() = Some((present, now, s)));
     }
-    #[cfg(feature = "fake")]
-    {
-        fake::lock(&fake::STATUS).clone()
-    }
+    KEPT.with(|k| f(k.borrow().as_ref().and_then(|(_, _, s)| s.as_ref())))
 }
 
 /// `LsStartupView` (`game/settings_caps.h`): the start-up screen as the renderer has it now.
@@ -699,30 +693,16 @@ impl Default for LsPipelineList {
 /// Save my pipeline list's facts, the list written out first; `None` with no renderer that gives them.
 #[must_use]
 pub fn pipeline_list() -> Option<LsPipelineList> {
-    #[cfg(not(feature = "fake"))]
-    {
-        let mut out = LsPipelineList::default();
-        // SAFETY: out is a whole LsPipelineList the renderer fills.
-        let ok = unsafe { crate::ffi::rx_pipeline_list(&raw mut out) } == 1;
-        (ok && out.layout == CAPS_LAYOUT).then_some(out)
-    }
-    #[cfg(feature = "fake")]
-    {
-        None
-    }
+    let mut out = LsPipelineList::default();
+    // SAFETY: out is a whole LsPipelineList the renderer fills.
+    let ok = unsafe { crate::host::rx_pipeline_list(&raw mut out) } == 1;
+    (ok && out.layout == CAPS_LAYOUT).then_some(out)
 }
 
 /// `text` put on the system's clipboard by the window's thread.
 pub fn clipboard_put(text: &str) {
-    #[cfg(not(feature = "fake"))]
-    {
-        // SAFETY: len bytes that live for the call; the host copies them.
-        unsafe { crate::ffi::rx_clipboard_put(text.as_ptr().cast(), text.len()) }
-    }
-    #[cfg(feature = "fake")]
-    {
-        let _ = text;
-    }
+    // SAFETY: len bytes that live for the call; the host copies them.
+    unsafe { crate::host::rx_clipboard_put(text.as_ptr().cast(), text.len()) }
 }
 
 /// `LS_STATS_*` (`game/settings_caps.h`): how much [`frame_stats`] measures, each level holding the ones before it.
@@ -774,7 +754,7 @@ pub struct LsFrameStats {
     pub vram_over: u32,
     pub shaders_built: i32,
     pub draws_left_out: i32,
-    pub reserved: u32,
+    pub framegen_with: u32,
     pub fps: f64,
     pub game_fps: f64,
     pub target_ms: f64,
@@ -810,7 +790,7 @@ impl Default for LsFrameStats {
             vram_over: 0,
             shaders_built: 0,
             draws_left_out: 0,
-            reserved: 0,
+            framegen_with: 0,
             fps: 0.0,
             game_fps: 0.0,
             target_ms: 0.0,
@@ -1177,18 +1157,18 @@ pub fn fake_capabilities_reset_asked() {
 #[cfg(feature = "fake")]
 #[must_use]
 pub fn fake_applied() -> Option<LsSettings> {
-    fake::lock(&fake::APPLIED).clone()
+    fake::lock(&fake::APPLIED).cloned()
 }
 
 #[cfg(feature = "fake")]
-mod fake {
+pub(crate) mod fake {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::{
         LsCapabilities, LsEffectStatus, LsFrameStats, LsRendererStatus, LsSettings, LsStartupView, LsStatsColumn,
     };
 
-    pub(super) static APPLIED: Mutex<Option<LsSettings>> = Mutex::new(None);
+    pub(crate) static APPLIED: Mutex<Option<&'static LsSettings>> = Mutex::new(None);
     pub(super) static CAPS: Mutex<Option<LsCapabilities>> = Mutex::new(None);
     thread_local! {
         pub(super) static CAPS_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1211,7 +1191,7 @@ mod fake {
         pub ops: Vec<super::Preview>,
     }
 
-    pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -1221,6 +1201,22 @@ mod tests {
     use super::*;
 
     const CAPS_H: &str = include_str!("../../../settings_caps.h");
+
+    #[test]
+    fn the_settings_layout_is_the_hash_of_the_headers_text() {
+        // (the C side computes LS_SETTINGS_LAYOUT from LS_SETTINGS_LAYOUT_TEXT: the same lines, the same FNV-1a)
+        let h = include_str!("../../../settings_abi.h");
+        let text: String = h
+            .lines()
+            .skip_while(|l| !l.starts_with("#define LS_SETTINGS_LAYOUT_TEXT"))
+            .skip(1)
+            .take_while(|l| !l.contains("(end)"))
+            .map(|l| l.trim().trim_end_matches(" \\").trim_matches('"').replace("\\n", "\n"))
+            .collect();
+        assert_eq!(text, crate::settings_abi::LAYOUT_TEXT);
+        let fnv = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |a, b| (a ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        assert_eq!(crate::settings_abi::LAYOUT, fnv);
+    }
 
     /// The struct's fields in `settings_caps.h`, in order, as `(type, name)`.
     fn c_fields(name: &str) -> Vec<(String, String)> {
@@ -1401,7 +1397,7 @@ mod tests {
                 "vram_over",
                 "shaders_built",
                 "draws_left_out",
-                "reserved",
+                "framegen_with",
                 "fps",
                 "game_fps",
                 "target_ms",
@@ -1443,6 +1439,9 @@ mod tests {
             ("LS_ROW_FILTER_UNNEEDED", ROW_FILTER_UNNEEDED),
             ("LS_ROW_DLSS_SMALL_VRAM", ROW_DLSS_SMALL_VRAM),
             ("LS_ROW_HANDHELD", ROW_HANDHELD),
+            ("LS_ROW_REFLEX_FG", ROW_REFLEX_FG),
+            ("LS_ROW_MFG_UNLOCKER_FROM_2X", ROW_MFG_UNLOCKER_FROM_2X),
+            ("LS_ROW_MFG_UNLOCKER_FROM_3X", ROW_MFG_UNLOCKER_FROM_3X),
         ] {
             assert!(CAPS_H.contains(&format!("{name} = 1u << {}", bit.trailing_zeros())), "{name}: the header's bit");
         }
@@ -1488,7 +1487,7 @@ mod tests {
                 "vram_over",
                 "shaders_built",
                 "draws_left_out",
-                "reserved",
+                "framegen_with",
                 "fps",
                 "game_fps",
                 "target_ms",

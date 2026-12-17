@@ -21,9 +21,8 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use api::disk::{Disk, DiskError, Entry, EntryKind, OsDisk};
+use api::disk::{Disk, DiskError, EditLock, Entry, EntryKind, OsDisk};
 use api::loader::{Loader, LoaderConfig};
-use api::manifest::Version;
 use api::settings::OptionsFile;
 
 use game_files::code_mods;
@@ -64,16 +63,21 @@ impl Places {
         let stamp = profile.as_deref().and_then(|p| code_mods::mods_stamp(p, Some(store.root())));
         let (game_dir, built) = match &cx.version_dir {
             Some(v) => {
-                let want = code_mods::game_folder(v, stamp.as_deref());
-                if want.is_dir() { (want, true) } else { (code_mods::game_folder(v, None), false) }
+                let folder = |stamp: Option<&str>| match &cx.builds_dir {
+                    Some(builds) => builds.join(stamp.unwrap_or(code_mods::DEFAULT_BUILD)),
+                    None => code_mods::game_folder(v, stamp),
+                };
+                let want = folder(stamp.as_deref());
+                if want.is_dir() { (want, true) } else { (folder(None), false) }
             }
             None => (cx.cache_dir.join("no-game-folder"), false),
         };
-        let (options, options_old) = match &profile {
+        let parent = profile.as_deref().map(|p| crate::packs::parent(p).unwrap_or(p));
+        let (options, options_old) = match parent {
             Some(p) => (profile_mods::Layout::new(p).settings(), profile_mods::Layout::new(p).settings_old()),
             None => (game_dir.join("settings.toml"), game_dir.join("longshot_options.ini")),
         };
-        let game_named = profile.as_deref().is_none_or(names_game);
+        let game_named = parent.is_none_or(names_game);
         Places {
             profile,
             version_dir: cx.version_dir.clone(),
@@ -182,10 +186,11 @@ pub fn loading_mods(cx: &BuilderCx<'_>, dev: Vec<PathBuf>, list: Option<Vec<u8>>
 }
 
 /// What the trust file's entry of the mod `id` must name in its `"from"` to count for the copy the game's loader finds
-/// in the profile (its folders, packages and pins, `list` as in [`loading_mods`]), loaded or not: the builder's own
-/// reading, which binds its changes of the file (`api::loader::trust::record`). `None`: the profile has no copy of it.
-pub fn trust_from(cx: &BuilderCx<'_>, list: Option<Vec<u8>>, id: &str) -> Option<String> {
-    let state = read_dev(cx, cx.profile_dir.clone(), &[], Vec::new(), list);
+/// in the profile (its folders, packages and pins, `profile.json` as the file is now: the launcher may have replaced the
+/// mod since the game started), loaded or not: the builder's own reading, which binds its changes of the file
+/// (`api::loader::trust::record_for`, under the profile's edit lock). `None`: the profile has no copy of it.
+pub fn trust_from(cx: &BuilderCx<'_>, id: &str) -> Option<String> {
+    let state = read_dev(cx, cx.profile_dir.clone(), &[], Vec::new(), None);
     state.loader.from_of(id).map(str::to_owned)
 }
 
@@ -228,7 +233,7 @@ fn read_dev(
         dev_mods: dev,
         cache_dir: places.game_dir.join("modcache"),
         // (not known: the highest, so no mod's need of a release refuses it)
-        longshot: Some(release.unwrap_or_else(|| Version::new(65_535, 65_535, 65_535))),
+        longshot: Some(release.unwrap_or(api::loader::resolve::UNRELEASED)),
         api: crate::handle::resolve::api_version(),
         game_build: None,
         features: Vec::new(),
@@ -323,9 +328,15 @@ impl Disk for Overlay {
     fn make_dirs(&self, _path: &Path) -> bool {
         false
     }
+    fn edit_lock(&self, _profile: &Path) -> Option<EditLock> {
+        Some(EditLock::none())
+    }
+    fn writes(&self) -> bool {
+        false
+    }
 }
 
-/// The system's files, a whole-file write made on the disk itself (`build_core::fsx::write_atomic`): the tools run on
+/// The system's files, a whole-file write made on the disk itself (`build_base::fsx::write_atomic`): the tools run on
 /// the stand-in host (`host-sys`'s `fake`), whose own whole-file write keeps the bytes in memory.
 pub(crate) struct FileDisk(pub(crate) Arc<dyn Disk>);
 
@@ -352,7 +363,7 @@ impl Disk for FileDisk {
         self.0.pin_source(path)
     }
     fn write_atomic(&self, path: &Path, data: &[u8]) -> bool {
-        build_core::fsx::write_atomic(path, data).is_ok()
+        build_base::fsx::write_atomic(path, data).is_ok()
     }
     fn write_in_place(&self, path: &Path, data: &[u8]) -> bool {
         self.0.write_in_place(path, data)
@@ -368,6 +379,12 @@ impl Disk for FileDisk {
     }
     fn make_dirs(&self, path: &Path) -> bool {
         self.0.make_dirs(path)
+    }
+    fn edit_lock(&self, profile: &Path) -> Option<EditLock> {
+        self.0.edit_lock(profile)
+    }
+    fn writes(&self) -> bool {
+        self.0.writes()
     }
 }
 
@@ -414,6 +431,12 @@ impl Disk for ReadOnly {
     fn make_dirs(&self, _path: &Path) -> bool {
         false
     }
+    fn edit_lock(&self, _profile: &Path) -> Option<EditLock> {
+        Some(EditLock::none())
+    }
+    fn writes(&self) -> bool {
+        false
+    }
 }
 
 /// The table of the lines no mod declares (longshot-game's `settings_file::LINES`).
@@ -427,6 +450,7 @@ const LINES: &str = "lines";
 #[derive(Debug)]
 pub(crate) struct TomlFile {
     path: PathBuf,
+    pub(crate) pack: Option<api::settings::pack::PackSettings>,
     tables: Mutex<toml::Table>,
     owners: Mutex<std::collections::BTreeMap<String, String>>,
     /// The built-in mods' settings kept in the file, by line: their mod and declaration, the game's form of each
@@ -477,6 +501,7 @@ impl TomlFile {
         };
         TomlFile {
             path: path.to_path_buf(),
+            pack: None,
             tables: Mutex::new(tables),
             owners: Mutex::default(),
             native: native_lines().clone(),
@@ -488,8 +513,17 @@ impl TomlFile {
     /// The file written again when a line changed, in place (a file the sandbox's rule names: a move over it would
     /// lose the rule). A file that is not TOML is left as it is: an error.
     pub(crate) fn save(&self) -> std::io::Result<bool> {
+        let mut pack_written = false;
+        if let Some(pack) = &self.pack {
+            pack_written = pack.flush(|path, text| {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                launcher_profile::write_in_place(path, text.as_bytes())
+            })?;
+        }
         if !*self.changed.lock().unwrap_or_else(PoisonError::into_inner) {
-            return Ok(false);
+            return Ok(pack_written);
         }
         if self.broken {
             return Err(std::io::Error::new(
@@ -567,9 +601,17 @@ fn decode_name(d: &api::settings::SettingDecl, v: &toml::Value) -> Option<String
 }
 
 impl OptionsFile for TomlFile {
+    fn pack(&self) -> Option<&api::settings::pack::PackSettings> {
+        self.pack.as_ref()
+    }
+
     fn line(&self, key: &str) -> Option<String> {
         let tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
-        let v = tables.values().filter_map(toml::Value::as_table).find_map(|t| t.get(key))?;
+        let v = tables
+            .iter()
+            .filter(|(id, _)| self.pack.is_none() || api::settings::pack::shared(id))
+            .filter_map(|(_, t)| t.as_table())
+            .find_map(|t| t.get(key))?;
         self.native.get(key).and_then(|(_, d)| decode_name(d, v)).or_else(|| unraw(v))
     }
 
@@ -579,8 +621,11 @@ impl OptionsFile for TomlFile {
 
     fn set_line(&self, key: &str, text: &str) {
         let mut tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
-        let held =
-            tables.iter().find(|(_, t)| t.as_table().is_some_and(|t| t.contains_key(key))).map(|(n, _)| n.clone());
+        let held = tables
+            .iter()
+            .filter(|(id, _)| self.pack.is_none() || api::settings::pack::shared(id))
+            .find(|(_, t)| t.as_table().is_some_and(|t| t.contains_key(key)))
+            .map(|(n, _)| n.clone());
         let table = held.unwrap_or_else(|| {
             self.owners
                 .lock()

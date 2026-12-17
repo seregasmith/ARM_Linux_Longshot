@@ -1,4 +1,5 @@
-// (longshot) Native matrix multiplies: the game's networks (the movie upscaler, the gameplay TAAU) are HMMA.16816.F16
+// (longshot) Native matrix multiplies: the game's networks (the movie upscaler, the 75% spatial gameplay network
+// preceded by SMAA, and the 100% gameplay pass) are HMMA.16816.F16
 // programs, which the shuffle expansion in lower_to_maxwell.h runs at a fraction of the speed. With
 // VK_KHR_cooperative_matrix offering 16x8x16 f16 on the subgroup, HMMA lowers to HMMA_nx2 and the SPIR-V back end
 // emits one OpCooperativeMatrixMulAddKHR, moving each lane's fragment registers in and out of its elements.
@@ -766,7 +767,7 @@ void software_multiplies(const char* why) {
 }
 /// (longshot, mma_layout.h global_table_loop) Intel's Mesa driver only for now (Mesa inlines DontInline; Windows not tried); env is
 /// the global_table_loop setting as RX_VK_GM_LOOP's text, 0 or 1 over the default. A table indexed by the loop's counter needs dynamic indexing of storage buffer arrays
-/// (tests/test_global_table_loop.py)
+/// (gpu/vk/tests/shader/global_table_loop.cpp)
 bool table_loop_wanted(VkDriverId driver, bool dynamic_indexing, const char* env) {
     return (env ? !env_value_off(env) : driver == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) && dynamic_indexing;
 }
@@ -815,7 +816,7 @@ void wmma16_init() {
          mma_wmma16_fused ? "fused" : "unfused", mma_wmma16_fast ? "fast K=16" : "exact K=8");
 }
 /// Turnip's placed buffers have device addresses. Use comparison mode on explicit request to check their coverage first.
-int table_loads_wanted(const char* env, bool host_import, bool device_addresses, bool placed_comparison) {
+int table_loads_wanted(const char* env, bool host_import, bool device_addresses, bool placed_comparison = false) {
     const int mode = env ? std::atoi(env) : 1;
     if (!device_addresses || (mode != 1 && mode != 2)) return 0;
     if (host_import) return mode;
@@ -823,7 +824,7 @@ int table_loads_wanted(const char* env, bool host_import, bool device_addresses,
 }
 /// (longshot, mma_layout.h mesh_fallback_shared_warp) the policy's default (device_policy.h mesh_shared_warp: Mesa's Intel
 /// driver, and AMD's Windows driver on GPUs whose compute stages run only wider than 32 lanes, GCN); env is RX_VK_MESH_SHARED_WARP, unset or empty the
-/// default, an off word off, anything else on (tests/test_mesh_fallback_shared_warp.py, tests/test_gcn_mesh_shared_warp.py)
+/// default, an off word off, anything else on (gpu/vk/tests/recompiler/mesh_fallback_shared_warp.cpp, gpu/vk/tests/device/gcn_mesh_shared_warp.cpp)
 bool shared_warp_wanted(bool by_policy, const char* env) {
     return env && *env ? !env_value_off(env) : by_policy;
 }
@@ -860,18 +861,33 @@ bool software_dot2_extension_wanted(VkDriverId driver, const VkPhysicalDevicePro
 void coopmat_init() {
     // (amd-fix) NaN guard on float colour outputs (mma_layout.h frag_nan_guard), on every card since v2.0.6 as NX2navi's patch 0027
     // has it: the neon plants were reported on NVIDIA cards too, and one NaN texel spreads through bloom and blur. RX_VK_NAN_GUARD=0:
-    // off, with vk_shader.cpp's GuardFragmentOutputs (one switch for both guards; it replaces RX_VK_NO_NAN_GUARD)
+    // off, with vk_shader.cpp's GuardFragmentOutputs (one switch for both guards; it replaces RX_VK_NO_NAN_GUARD). The same switch
+    // guards float storage-image writes and float atomic adds (emit_spirv_image.cpp GuardStoredColor): one NaN in the volumetric
+    // fog's light images stayed for good and blackened the scene
     {
         const char* e = std::getenv("RX_VK_NAN_GUARD");
         Shader::Backend::SPIRV::frag_nan_guard = !e || std::atoi(e) != 0;
     }
-    if (Shader::Backend::SPIRV::frag_nan_guard) logf("vk: colour outputs NaN-guarded");
+    if (Shader::Backend::SPIRV::frag_nan_guard) logf("vk: NaN-guarded: colour outputs, float storage-image writes, float atomic adds (RX_VK_NAN_GUARD=0: none)");
     // (device_policy.h position_invariant: every vendor but NVIDIA, unless position_invariant is on)
     Shader::Backend::SPIRV::position_invariant = dev.policy.position_invariant;
     if (Shader::Backend::SPIRV::position_invariant) logf("vk: positions invariant (not an NVIDIA card)");
     Shader::Backend::SPIRV::global_table_loop = table_loop_wanted(dev.driver_id, dev.features.shaderStorageBufferArrayDynamicIndexing,
                                                                   setting_choice(settings_start().global_table_loop).c_str());
     if (Shader::Backend::SPIRV::global_table_loop) logf("vk: storage buffer tables searched in loops (global_table_loop Off: written out)");
+    {   // (mma_layout.h table_split_vector_loads: Metal reads a vector through a pointer as aligned to its size)
+        const char* e = std::getenv("RX_VK_GP_SPLIT");
+        const bool by_default = dev.policy.gp_split_loads;
+        Shader::Backend::SPIRV::table_split_vector_loads = e && *e ? env_on("RX_VK_GP_SPLIT") : by_default;
+        if (Shader::Backend::SPIRV::table_split_vector_loads && Shader::Backend::SPIRV::graphics_table_loads)
+            logf("vk: 64- and 128-bit loads through the guest page table read as 32-bit words (RX_VK_GP_SPLIT=0: as vectors)");
+    }
+    {   // (mma_layout.h demote_guard: Metal lets a demoted fragment's colour writes through)
+        const char* e = std::getenv("RX_VK_DEMOTE_GUARD");
+        const bool by_default = dev.policy.demote_guard;
+        Shader::Backend::SPIRV::demote_guard = e && *e ? env_on("RX_VK_DEMOTE_GUARD") : by_default;
+        if (Shader::Backend::SPIRV::demote_guard) logf("vk: a demoted fragment writes 0 to its colours (RX_VK_DEMOTE_GUARD=0: as written)");
+    }
     Shader::Backend::SPIRV::mesh_fallback_pages = mesh_pages_wanted(dev.driver_id, setting_choice(settings_start().mesh_fallback_pages).c_str());
     if (Shader::Backend::SPIRV::mesh_fallback_pages)
         logf("vk: the mesh fallback's global loads read the guest page table (mesh_fallback_pages Off: they search the storage buffers)");
@@ -893,7 +909,15 @@ void coopmat_init() {
     // (dev.features.robustBufferAccess: on exactly when robustBufferAccess2 is, vk_main.cpp create_device)
     Shader::Backend::SPIRV::fetch_bounds_buffers = dev.policy.fetch_bounds && !dev.features.robustBufferAccess;
     Shader::Backend::SPIRV::nan_bits = dev.policy.nan_bits;
-    Shader::Backend::SPIRV::mesh_fallback_strict_fmul = dev.policy.mesh_fallback_strict_fmul;
+    // (the fallback's strict multiplies only where a fallback runs. The flag is in the program cache's stamp, and a changed stamp
+    // throws the whole cache away, every program's and not only the fallback's: so a device where no fallback runs keeps the
+    // cache it had on NVIDIA, LLPC and Intel's Windows driver. The one it changes there is an RDNA 2 card on AMD's older Windows
+    // compiler with no fallback running (Mesh shaders on Native, Navi 24, the integrated GPUs), whose stamp had the bit before
+    // this gate: its cache is made once again. The ray-traced scene capture's fallback stages on such a device keep the plain
+    // multiply: they draw nothing a colour pass tests EQUAL against)
+    Shader::Backend::SPIRV::mesh_fallback_strict_fmul = dev.policy.mesh_fallback_strict_fmul && (dev.mesh_fallback || dev.task_mesh_fallback);
+    if (Shader::Backend::SPIRV::mesh_fallback_strict_fmul)
+        logf("vk: the mesh fallback's NoContraction multiplies as fma(a, b, -0.0) (mesh_strict_fmul Off: OpFMul)");
     // (longshot) RX_VK_MMA_SOFTWARE=1: HMMA_nx2 in a shader function on subgroup shuffles, no cooperative matrices
     // (emit_spirv_warp.cpp, from Lichii): the lowering still gives HMMA_nx2 (dev.native_mma)
     if (const char* sw = std::getenv("RX_VK_MMA_SOFTWARE"); sw && std::atoi(sw)) {

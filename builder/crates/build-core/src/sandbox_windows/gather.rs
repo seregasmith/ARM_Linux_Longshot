@@ -61,13 +61,13 @@ fn make_dirs(p: &str) {
 /// A file the game writes in place made with `text` when it is not there, so its grant has a file to name.
 fn prepare_file(path: Option<&str>, text: &str) {
     if let Some(p) = path.filter(|p| !exists(p)) {
-        let _ = crate::fsx::write_atomic(Path::new(p), text.as_bytes());
+        let _ = build_base::fsx::write_atomic(Path::new(p), text.as_bytes());
     }
 }
 
 /// `<profile>\<name>` (host/longshot_profile.h `longshot_profile_path`, made whole): `None` without a profile.
 fn profile_part(env: &Env, name: &str, cwd: &Path) -> Option<String> {
-    let p = env.get("LONGSHOT_PROFILE")?;
+    let p = env.get("LONGSHOT_MODPACK").or_else(|| env.get("LONGSHOT_PROFILE"))?;
     let mut n = p.len();
     while n > 1 && matches!(p.as_bytes()[n - 1], b'\\' | b'/') {
         n -= 1;
@@ -105,39 +105,12 @@ fn program_files(program: &std::ffi::OsStr, dir: Option<&str>) -> Vec<String> {
     out
 }
 
-/// The game's arguments as host/sandbox_windows.c `found_of` read them: `--user`, `--romfs`, the image.
-#[derive(Default)]
-struct Args {
-    user: Option<String>,
-    romfs: Option<String>,
-    image: Option<String>,
-    /// `--mod-tests <folder>`: the test mode's folder.
-    mod_tests: Option<String>,
-}
-
-fn args_of(args: &[String]) -> Args {
-    let mut a = Args::default();
-    let mut it = args.iter();
-    while let Some(x) = it.next() {
-        match x.as_str() {
-            "--romfs" => a.romfs = it.next().cloned().or(a.romfs),
-            "--user" => a.user = it.next().cloned().or(a.user),
-            "--compile-shaders" => {
-                it.next();
-            }
-            "--mod-tests" => a.mod_tests = it.next().cloned().or(a.mod_tests),
-            _ if x.starts_with("--") => {}
-            _ if a.image.is_none() => a.image = Some(x.clone()),
-            _ => {}
-        }
-    }
-    a
-}
+type Args = build_base::game_args::GameArgs<String>;
 
 /// The profile's saves folder made and tried (host/save_dir.h `hos_save_dir_check_from`): `None` when there is no
 /// profile or it cannot be used (the game then refuses to start, and says why).
 fn saves_of(env: &Env) -> Option<String> {
-    let p = env.get("LONGSHOT_PROFILE")?;
+    let p = env.get("LONGSHOT_MODPACK").or_else(|| env.get("LONGSHOT_PROFILE"))?;
     let mut n = p.len();
     while n > 1 && matches!(p.as_bytes()[n - 1], b'\\' | b'/') {
         n -= 1;
@@ -215,6 +188,18 @@ fn nup_of(image: Option<&str>, game: &str, cwd: &Path) -> Option<String> {
         index = format!("{dir}\\data\\longshot_romfs.idx"); // (an organized folder's, #2708)
     }
     exists(&index).then(|| nup_named(Path::new(&index))).flatten().and_then(|n| whole(Some(&n), cwd))
+}
+
+/// The note beside the image (the game folder's when started with nothing) and the dump's romfs folder it names,
+/// when that is the dump the game folder was built from.
+fn noted_romfs(image: Option<&str>, game: &str) -> Option<(String, String)> {
+    let dir = match image {
+        Some(im) => Path::new(im).parent()?.to_path_buf(),
+        None => crate::game_layout::data(Path::new(game)),
+    };
+    let note = dir.join(crate::game_layout::ROMFS_NOTE);
+    let romfs = crate::game_layout::romfs_granted(Path::new(game), &note)?;
+    Some((note.to_str()?.to_owned(), romfs.to_str()?.to_owned()))
 }
 
 /// The settings' own folder: the file's parent when that is named `settings`, else none (no folder of its own:
@@ -308,7 +293,7 @@ fn prepare_layer(program_dir: &str, resolve: impl Fn(&str, bool) -> Result<Strin
     if std::fs::read(&file).is_ok_and(|had| had == text.as_bytes()) {
         return Some(file);
     }
-    crate::fsx::write_atomic(&file, text.as_bytes()).ok().map(|()| file)
+    build_base::fsx::write_atomic(&file, text.as_bytes()).ok().map(|()| file)
 }
 
 /// NVIDIA's models folder under `program_data`, when it is a folder of its own: any program may write beside it, so one
@@ -335,7 +320,7 @@ pub(crate) fn plan_for(cmd: &std::process::Command, settings: Option<&Path>) -> 
     let mut notes = Vec::new();
 
     // (the folders, as the game will find them: host/sandbox_windows.c found_of)
-    let a = args_of(&args);
+    let a = Args::read(&args);
     let beside = a.image.is_none()
         && (Path::new(&game).join("image.bin").exists() || Path::new(&game).join("data\\image.bin").exists());
     // (the user folder: the builder's choice, crate::user_folder, an older build's user\ moved in already by the
@@ -344,10 +329,11 @@ pub(crate) fn plan_for(cmd: &std::process::Command, settings: Option<&Path>) -> 
     let os_args: Vec<std::ffi::OsString> = cmd.get_args().map(std::ffi::OsStr::to_owned).collect();
     let user = crate::user_folder::user_of(Path::new(cmd.get_program()), &os_args, &cwd, &get, false, &mut notes)
         .and_then(|u| u.to_str().map(str::to_owned));
+    // (a dump read where it is, named beside the image, before any romfs folder: host/hos_main.c)
+    let noted = a.romfs.is_none().then(|| noted_romfs(image_arg(&a, &cwd).as_deref(), &game)).flatten();
     let romfs = match &a.romfs {
         Some(r) => whole(Some(r), &cwd),
-        None if beside => Some(format!("{game}\\romfs")),
-        None => None,
+        None => noted.as_ref().map(|n| n.1.clone()).or_else(|| beside.then(|| format!("{game}\\romfs"))),
     };
     let image = whole(a.image.as_deref(), &cwd);
 
@@ -355,6 +341,13 @@ pub(crate) fn plan_for(cmd: &std::process::Command, settings: Option<&Path>) -> 
     // profile.json, the items journal; and the profile's trust.json, which it reads)
     // (settings.toml made empty: the game reads an empty one as none, and an older Longshot's file beside it into it)
     prepare_file(settings.and_then(Path::to_str), "");
+    let modpack = whole(env.get("LONGSHOT_MODPACK"), &cwd);
+    let mut pack_release = None;
+    if let Some(dir) = &modpack {
+        make_dirs(&format!(r"{dir}\settings"));
+        make_dirs(&format!(r"{dir}\modstore"));
+        pack_release = profile_part(&env, "release", &cwd).filter(|d| is_dir(Some(d)));
+    }
     let mods_list = profile_part(&env, "profile.json", &cwd);
     let trust = profile_part(&env, "trust.json", &cwd);
     if let Some(u) = &user {
@@ -362,9 +355,15 @@ pub(crate) fn plan_for(cmd: &std::process::Command, settings: Option<&Path>) -> 
     }
     prepare_file(mods_list.as_deref(), "{\n  \"mods\": []\n}\n");
     prepare_file(trust.as_deref(), "{\n  \"mods\": []\n}\n");
-    prepare_file(plan::items_file(user.as_deref()).as_deref(), "");
-
     let save_dir = saves_of(&env);
+    // (the user folder's items journal, but for a profile's start of a game that keeps it with its saves: that one's
+    // own is in its saves\modstore\, which the game writes, plan::profile_items; an older game reads the user
+    // folder's in every run)
+    let items_per_save_tree =
+        crate::game_layout::has_feature(Path::new(&game), crate::game_layout::ITEMS_PER_SAVE_TREE);
+    if modpack.is_none() && !(items_per_save_tree && (save_dir.is_some() || env.get("LONGSHOT_PROFILE").is_some())) {
+        prepare_file(plan::items_file(user.as_deref()).as_deref(), "");
+    }
     if save_dir.as_deref().is_some_and(|s| share_root(s) > 0) {
         return Err(
             "the profile's saves folder is on a network share, which the AppContainer cannot reach (it has no \
@@ -376,12 +375,11 @@ pub(crate) fn plan_for(cmd: &std::process::Command, settings: Option<&Path>) -> 
     let settings_dir = settings.and_then(settings_folder_of).filter(|d| is_dir(Some(d)));
     let mods_dir = profile_part(&env, "mods", &cwd).filter(|d| is_dir(Some(d)));
     let dev_list = env.get("LONGSHOT_DEV_MODS"); // (the development mods' folders, read: four at most)
-    // (the test mode's folder, `--mod-tests` else HOS_MOD_TESTS, as the game reads it (mod_tests.rs start): the game
-    // names its mods in LONGSHOT_DEV_MODS only once started, past this plan, so the folder that holds them is read)
-    let tests = a.mod_tests.as_deref().filter(|t| !t.is_empty()).or_else(|| env.get("HOS_MOD_TESTS"));
+    // (the test mode's folder as the game takes it: the game names its mods in LONGSHOT_DEV_MODS only once started,
+    // past this plan, so the folder that holds them is read)
+    let tests = build_base::game_args::mod_tests_folder(a.mod_tests.as_deref(), env.get("HOS_MOD_TESTS"));
     // (first, so the four kept hold it)
     let dev_mods = tests
-        .filter(|t| *t != "0")
         .into_iter()
         .chain(dev_list.unwrap_or("").split(';'))
         .filter(|p| !p.is_empty())
@@ -435,14 +433,18 @@ pub(crate) fn plan_for(cmd: &std::process::Command, settings: Option<&Path>) -> 
         program_files,
         user_dir: user.clone(),
         save_dir,
+        items_per_save_tree,
         // (the settings folder read alone: its file is the builder's to write, the channel's settings_write)
         settings_dir,
+        modpack,
+        pack_release,
         mods_list: mods_list.filter(|p| exists(p)),
         mods_trust: trust.filter(|p| exists(p)),
         mods_dir,
         dev_mods,
         mod_store,
         romfs: romfs.filter(|r| is_dir(Some(r))),
+        romfs_note: noted.map(|n| n.0),
         image: image.filter(|i| exists(i)),
         nup: nup_of(image_arg(&a, &cwd).as_deref(), &game, &cwd),
         local_appdata: local.clone(),

@@ -67,16 +67,18 @@ inline bool fetch_bounds_buffers = false;
 // shader compiler (RX 5000 and RX 6000: gpu/vk/device_policy.h); nan_bits=Off or On
 inline bool nan_bits = false;
 // (longshot) In compute-fallback mesh stages, emit NoContraction f32 multiplies as OpFma(a, b, -0.0f) (EmitFPMul32):
-// AMD's older Windows proprietary shader compiler (RDNA 1 and 2: gpu/vk/device_policy.h) ignores NoContraction and
-// reassociates fma(t, v * rsq, add) into fma(rsq * t, v, add) in depth-only mesh fallback shaders where gl_Position
-// cannot be decorated Invariant, causing grass tips to fail the colour pass's EQUAL depth test and flash white.
-// OpFma(a, b, -0.0f) is IEEE-754 bit-exact with a * b and blocks the reassociation; mesh_strict_fmul=Off or On
+// AMD's older Windows proprietary shader compiler (RDNA 1 and 2) ignores NoContraction and reassociates a position's
+// multiply in depth-only mesh fallback shaders where gl_Position cannot be decorated Invariant, causing grass tips to fail
+// the colour pass's EQUAL depth test and flash white; NVIDIA's gives the same white tips, which the fma removes too.
+// OpFma(a, b, -0.0f) is IEEE-754 bit-exact with a * b and blocks the reassociation. On for every compiler but Mesa's
+// where a fallback runs (gpu/vk/device_policy.h mesh_strict_fmul_wanted, vk_coopmat.cpp); mesh_strict_fmul=Off or On
 inline bool mesh_fallback_strict_fmul = false;
 // (longshot) a storage buffer table's entries searched in a loop the driver is asked not to unroll (DefineGlobalMemoryFunctions),
 // not one test an entry written out sixteen times. Mesa inlines every function, DontInline or not: the game's foliage culling
 // (53caac5f) has 46 global accesses, each with its ~70 table entries written out, over 100k instructions that Intel's
 // compiler did not finish in minutes, and every compute pipeline queued behind it on Intel's one build thread waited:
-// mesh-drawn rocks and doors white, the forest grey. In a loop: 12 s. On for Intel's Mesa driver (vk_coopmat.cpp); RX_VK_GM_LOOP=0 or 1
+// mesh-drawn rocks and doors white, the forest grey. In a loop: 12 s. On for Intel's Mesa driver (vk_coopmat.cpp); RX_VK_GM_LOOP=0 or 1.
+// MoltenVK and KosmicKrisp take Profile::search_tables_in_loops instead, which loops the 8/16-bit stores' and float adds' tables too
 inline bool global_table_loop = false;
 // (longshot) The mesh fallback's task and mesh stages read global memory through the guest page table alone, the way the console's
 // GPU reads it, not by searching the program's storage buffers (DefineGlobalMemoryFunctions). The search is the cost there: on an
@@ -96,6 +98,16 @@ inline uint32_t task_mesh_cap = 0;
 // two disagree recorded in the miss log's buffer (vk_draw.cpp gp_table_check_log; not the fallback's task and mesh stages). On by
 // default where the table holds the pools (vk_coopmat.cpp); RX_VK_GP_TABLE=0, 1 or 2
 inline int graphics_table_loads = 0;
+// (longshot, macOS) A 64- or 128-bit load through the guest page table read as 32-bit words, one load each. The guest's address is
+// only 4-byte aligned (a vertex stage's 128-bit loads at ...c4), and MoltenVK's MSL reads a uvec4 through a `device uint4*`, which
+// Metal takes as 16-byte aligned: Kokiri's far trees read their lighting wrong and drew black. On by default on Apple
+// (vk_coopmat.cpp); RX_VK_GP_SPLIT=0 off, 1 on
+inline bool table_split_vector_loads = false;
+// (longshot) Metal: a fragment's colour writes made after it demoted itself reach the target (a console shader's discard
+// followed by a write of 1.0 drew the particles' quads as white blocks). On: a fragment that uses demote writes SampleMask 0
+// at its end once demoted (a Function bool set at the demote; the HelperInvocation built-in zeroed live pixels), which drops
+// every attachment write whatever the blend state or output type. RX_VK_DEMOTE_GUARD
+inline bool demote_guard = false;
 // (longshot) The mesh fallback's mesh workgroups keep their attribute region (the stage buffer's vertex and primitive lines, up to
 // 32 KB) in a slot of a pool in the records buffer instead of in workgroup memory (emit_spirv.h MESH_FALLBACK_POOL_*). Intel
 // gives workgroup memory in powers of two, so Hyrule Castle's colour mesh stages, 9 to 18 KB of it, took 16 or 32 KB each: few

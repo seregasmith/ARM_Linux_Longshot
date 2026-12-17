@@ -218,6 +218,7 @@ pub(super) struct Entry {
     /// The name with case folded.
     pub key: String,
     pub folder: bool,
+    bundled: bool,
     pub size: u64,
     pub packed: u64,
     /// The local header's offset, and the end of its data.
@@ -306,7 +307,19 @@ fn check_entry(
         return Err(problem(p));
     }
     let name = if folder { name[..name.len() - 1].to_owned() } else { name };
-    let entry = Entry { name, key, folder, size, packed, local, end: data + packed, data, method, crc };
+    let entry = Entry {
+        bundled: super::names::bundled(&name, lim),
+        name,
+        key,
+        folder,
+        size,
+        packed,
+        local,
+        end: data + packed,
+        data,
+        method,
+        crc,
+    };
     Ok((entry, next))
 }
 
@@ -321,7 +334,8 @@ pub(super) fn read_entries(src: &Source, length: u64, lim: &Limits) -> Result<Ve
     let (mut at, mut total) = (cd.cd_ofs, 0u64);
     for index in 0..cd.cd_count {
         let (e, next) = check_entry(src, length, index, at, &cd, lim)?;
-        total += e.size;
+        // (declared sizes that overflow together are more than any limit)
+        total = total.checked_add(e.size).ok_or(ArchiveError::TooMuchTotal)?;
         entries.push(e);
         if total > lim.max_total {
             return Err(ArchiveError::TooMuchTotal);
@@ -373,6 +387,7 @@ enum Stop {
 /// Where an entry's bytes go: counted, held to its size, its head looked at for an archive's magic, its CRC summed.
 struct Out<'w> {
     want: u64,
+    bundled: bool,
     got: u64,
     head: Vec<u8>,
     crc: Crc32,
@@ -385,7 +400,7 @@ impl Out<'_> {
         if n > self.want - self.got {
             return Err(Stop::Overrun);
         }
-        if self.head.len() < 262 {
+        if !self.bundled && self.head.len() < 262 {
             let take = (262 - self.head.len()).min(chunk.len());
             self.head.extend_from_slice(&chunk[..take]);
             if (self.head.len() == 262 || self.got + n == self.want) && archive_magic(&self.head) {
@@ -421,7 +436,8 @@ pub(super) fn extract(
         Stop::Overrun => fail("more bytes than the entry's size"),
         Stop::Io(err) => fail(&err.to_string()),
     };
-    let mut out = Out { want: e.size, got: 0, head: Vec::with_capacity(262), crc: Crc32::default(), write };
+    let mut out =
+        Out { bundled: e.bundled, want: e.size, got: 0, head: Vec::with_capacity(262), crc: Crc32::default(), write };
     let mut left = e.packed;
     let mut at = e.data;
     let mut input: Vec<u8> = Vec::new();

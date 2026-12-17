@@ -192,19 +192,24 @@ constexpr float kFactorMax = 1024.0f;
 struct Table {
     uint64_t generation = 0;
     std::vector<uint64_t> watched;   // (sorted, no repeats)
+    std::vector<uint64_t> skipped_draws;   // (sorted, no repeats)
     std::vector<Pipeline> pipelines;
     std::vector<Constant> constants;   // (sorted by program, then buffer, then word)
     std::vector<std::shared_ptr<const Curve>> curves;   // (shared: a program being translated keeps its own)
     uint64_t curves_hash = 0;   // (of every curve's: 0 none; a change drops the programs picked before it)
     std::vector<History> histories;
+    uint64_t world = 0;   // (the world's lighting composite, a WORLD hook's program; 0 none told. Not in empty(): no draw asks the table for it)
     bool pipelines_by_program = false;   // (a PIPELINE hook by program: one the draw's packed state does not hold)
     std::vector<const char*> refused;   // (a reason for each hook left out, for the log)
 
     bool empty() const {
-        return watched.empty() && pipelines.empty() && constants.empty() && curves.empty() && histories.empty();
+        return watched.empty() && skipped_draws.empty() && pipelines.empty() && constants.empty() && curves.empty() &&
+               histories.empty();
     }
 
     bool is_watched(uint64_t key) const { return std::binary_search(watched.begin(), watched.end(), key); }
+
+    bool skips_draws(uint64_t key) const { return std::binary_search(skipped_draws.begin(), skipped_draws.end(), key); }
 
     /// The draw's depth bias with the hooks that match it: those by program first, then those by shape, in the list's
     /// order. True when any matched
@@ -266,7 +271,7 @@ struct Table {
 };
 
 /// FNV-1a's start, its offset basis, in decimal: the renderer names no 16-digit program key in hex
-/// (tests/test_program_hooks.py)
+/// (gpu/vk/tests/program/hooks.cpp)
 inline constexpr uint64_t hash_start = 14695981039346656037ull;
 
 /// FNV-1a over n bytes, on from h
@@ -280,6 +285,7 @@ inline uint64_t hash_on(const void* p, size_t n, uint64_t h) {
 inline const char* refuse(const GameProgramHook& h) {
     switch (h.kind) {
     case GAME_HOOK_WATCH:
+    case GAME_HOOK_SKIP_DRAWS:
         return h.program ? nullptr : "it names no program";
     case GAME_HOOK_PIPELINE:
         if (!h.by_shape && !h.program) return "it names no program";
@@ -310,6 +316,8 @@ inline const char* refuse(const GameProgramHook& h) {
         if (h.history_radius > 4) return "its radius is past 4";
         if (!h.history_channels || h.history_channels > 0xF) return "its channels are none of R, G, B and A";
         return nullptr;
+    case GAME_HOOK_WORLD:
+        return h.program ? nullptr : "it names no program";
     default:
         return "it is of a kind the renderer does not know";
     }
@@ -328,6 +336,7 @@ inline std::shared_ptr<const Table> take(const GameProgramHookList* l) {
         }
         switch (h.kind) {
         case GAME_HOOK_WATCH: t->watched.push_back(h.program); break;
+        case GAME_HOOK_SKIP_DRAWS: t->skipped_draws.push_back(h.program); break;
         case GAME_HOOK_PIPELINE:
             t->pipelines.push_back({h.by_shape != 0, h.by_shape ? 0 : h.program, h.shape, h.bias_constant, h.bias_slope,
                                     h.bias_clamp, h.bias_replace != 0});
@@ -355,12 +364,15 @@ inline std::shared_ptr<const Table> take(const GameProgramHookList* l) {
             }
             t->histories.push_back({h.program, h.history_weight, h.history_radius, h.history_channels});
             break;
+        case GAME_HOOK_WORLD: t->world = h.program; break;
         default: break;
         }
     }
     t->pipelines_by_program = std::any_of(t->pipelines.begin(), t->pipelines.end(), [](const Pipeline& p) { return !p.by_shape; });
     std::sort(t->watched.begin(), t->watched.end());
     t->watched.erase(std::unique(t->watched.begin(), t->watched.end()), t->watched.end());
+    std::sort(t->skipped_draws.begin(), t->skipped_draws.end());
+    t->skipped_draws.erase(std::unique(t->skipped_draws.begin(), t->skipped_draws.end()), t->skipped_draws.end());
     // (stable: two hooks on one word both apply, in the list's order)
     std::stable_sort(t->constants.begin(), t->constants.end(), [](const Constant& a, const Constant& b) {
         return a.program != b.program ? a.program < b.program : a.buffer != b.buffer ? a.buffer < b.buffer : a.word < b.word;

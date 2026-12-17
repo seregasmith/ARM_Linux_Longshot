@@ -149,9 +149,10 @@ The anchor is placed by the game's own model bind at its update, so the view is 
 anchor with no collision of its own that matters (`actors.attach` says why a breakable one may break).
 
 Not in this version (spec 9.10): a rig's own `bone` (a bone's place read where the game builds the view, with no
-frame of delay) and hiding a part of Link's model. Each needs something of the game Longshot cannot reach yet; the
-anchor above stands in for the first, and an eye inside the head with `near` about 0.2 keeps the inside of it from
-being drawn for the second.
+frame of delay). It needs something of the game Longshot cannot reach yet; the anchor above stands in for it. For an
+eye inside Link's head, `actors.setMaterialVisible` hides his hair and face (their materials: [hiding a part of a
+model](actors.md#hiding-a-part-of-a-model)), very likely in every view, his shadow too; `near` about 0.2 keeps what
+is left of the head from being drawn.
 
 ## Tiled photos
 
@@ -225,6 +226,9 @@ Both are handles (released by `release()`, a `using` block's end, or the mod's s
   the player opens from a text box, with its blurred backdrop; the text box's button guide stays hidden. Your own UI
   stays. Counted the same way: the HUD is back when the last hide is released. It works anywhere, the title screen
   included.
+- **The lock-on cursor's arrows** are drawn in the 3D scene, not on the HUD, so `hideGameHud()` leaves them. To
+  hide the cursor too (and it alone, without the rest of the HUD), hold `setHudVisibility("lockOn", false)` from
+  `longshot/ui` (`ui.hud`: [gameplay HUD elements](ui.md#gameplay-hud-elements)).
 - 32 pauses and 32 hides at most, all mods together (`LimitError`).
 
 A game build without them says so: `has("game.pause")` is false and `game.pause()` throws `NotAvailableError`, and so

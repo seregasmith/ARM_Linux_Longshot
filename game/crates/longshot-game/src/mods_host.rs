@@ -125,6 +125,14 @@ impl ModsTabHost for Game {
     fn cheat_set(&self, index: usize, on: bool) {
         sysmod_cheats::tab::ask(index, on);
     }
+
+    fn open_logs(&self) -> bool {
+        if !self.builder() {
+            return false;
+        }
+        // (the builder's open waits for its answer: never on a frame's thread)
+        std::thread::Builder::new().name("open-logs".into()).spawn(|| crate::builder_link::open("logs")).is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +167,8 @@ mod tests {
             value: value.into(),
             is_default: false,
             editable: true,
+            hint: String::new(),
+            locked: String::new(),
         }
     }
 
@@ -175,6 +185,7 @@ mod tests {
             can_restart: false,
             settings: vec![keybind("open", r#"{"key":"F2","pad":null}"#), keybind("none", r#"{"key":null,"pad":"L"}"#)],
             debug_key: Some(keybind("$debugKey", r#"{"key":"F9","pad":null}"#)),
+            debug_page: false,
             changes: String::new(),
             permissions: Vec::new(),
         };

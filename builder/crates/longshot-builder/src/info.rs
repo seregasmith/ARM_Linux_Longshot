@@ -13,7 +13,8 @@
 //!  "profile": {"dir", "exists", "name", "color", "version", "game", "last_played", "copy_of", "start_slot",
 //!              "upscalers": [...], "keys": [every key in the file]},
 //!  "build": {"folder", "present", "up_to_date", "stale": null | "<why>", "builder", "stamp": {...} | null,
-//!            "game", "upscalers", "streamline": "placed" | "kept" | "skipped" | null},
+//!            "game", "upscalers", "left_out": [...], "archives": {"dlss": "<the ZIP>", ...},
+//!            "streamline": "placed" | "kept" | "skipped" | "deferred" | null},
 //!  "features": [...],                        (the game's, as capabilities.game: longshot_version.txt's features= today)
 //!  "game": {"path": "<the profile's copy, resolved>" | null, "exists": bool},
 //!  "upscalers": [...]}                       (the choices used for this build)
@@ -35,7 +36,9 @@ pub const PROTOCOL: u32 = 2;
 /// `streamline`: `build --streamline on|off` writes the profile's choice of NVIDIA Streamline, and a build of a profile
 /// that takes it (its licenses' receipt at this builder's pin, DLSS, Windows) puts Streamline's runtime beside the game.
 /// `dev_runtime`: `dev runtime` (a build, a copy, `--prepare-only`, `--give-back`: docs/dev/reference/build.md).
-pub const BUILDER_CAPABILITIES: [&str; 13] = [
+/// `gamebanana`: `mod gamebanana` (GameBanana's mods searched and installed with their origin, a RAR or 7z unpacked by
+/// `mod add`/`mod import`) and packs' `gamebanana` pins (docs/dev/reference/mod-ops.md, "GameBanana").
+pub const BUILDER_CAPABILITIES: [&str; 15] = [
     "play",
     "profiles",
     "fetch",
@@ -44,11 +47,13 @@ pub const BUILDER_CAPABILITIES: [&str; 13] = [
     "verify",
     "doctor",
     "mod",
+    "modpack",
     "channel",
     "storage",
     "streamline",
     "steam-art",
     "dev_runtime",
+    "gamebanana",
 ];
 
 /// Who is asked: this program and what it carries.
@@ -85,18 +90,21 @@ fn answer(
     get: &dyn Fn(&str) -> Option<String>,
 ) -> serde_json::Map<String, Value> {
     let version = me.exe.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let read = Profile::read(profile);
+    let read = Profile::read(build_driver::modhook::packs::parent(profile).unwrap_or(profile));
     let readable = read.is_ok();
     let mut p = read.ok().flatten();
     let file = p.as_ref().map(|p| &p.file);
     let s = |k: &str| file.and_then(|f| f.string(k));
+    let pack = build_driver::modhook::packs::parent(profile)
+        .and_then(|_| launcher_profile::Profile::read(&profile.join("modpack.json")).ok());
+    let active = pack.as_ref().or(file);
     let profile_json = json!({
         "dir": profile.display().to_string(),
         "exists": profile.join(play::PROFILE_FILE).is_file(),
         "readable": readable,
-        "name": s("name"), "color": s("color"), "version": s("version"), "game": s("game"),
-        "last_played": s("last_played"), "copy_of": s("copy_of"),
-        "start_slot": file.and_then(|f| f.start_slot()).and_then(Result::ok),
+        "name": active.and_then(|f|f.name()), "color": s("color"), "version": active.and_then(|f|f.version()), "game": s("game"),
+        "last_played": active.and_then(|f|f.string(if pack.is_some() {"played"} else {"last_played"})), "copy_of": s("copy_of"),
+        "start_slot": active.and_then(|f| f.start_slot()).and_then(Result::ok),
         "upscalers": file.map(|f| f.upscaler_names()).unwrap_or_default(),
         "keys": file.map(|f| f.keys().map(str::to_string).collect::<Vec<_>>()).unwrap_or_default(),
     });
@@ -121,6 +129,10 @@ fn answer(
                                                                           "game": s.game, "mods": s.mods})),
         "game": rec.as_ref().map(|r| serde_json::to_value(&r.game).unwrap_or(Value::Null)),
         "upscalers": rec.as_ref().map(|r| r.upscalers.iter().map(|u| u.name()).collect::<Vec<_>>()),
+        // (asked for, left out of the last build for files that could not be downloaded: runtimes import adds them)
+        "left_out": rec.as_ref().map(|r| r.left_out.iter().map(|u| u.name()).collect::<Vec<_>>()),
+        // (for each, the vendor's ZIP at this builder's own pins: the one its import checks against)
+        "archives": archives(rec.as_ref().map_or(&[][..], |r| &r.left_out)),
         "streamline": rec.as_ref().and_then(|r| r.streamline.clone()),
     });
     let game = p.as_ref().and_then(|p| p.game_in(profile));
@@ -154,9 +166,14 @@ pub fn run(args: &[String], me: &Me<'_>) -> ExitCode {
     };
     let json = asked == Some(crate::output::Output::Json);
     let mut profile: Option<String> = None;
+    let mut pack = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--modpack" => match it.next() {
+                Some(name) => pack = Some(name),
+                None => return crate::usage_error("--modpack needs a folder".into(), json),
+            },
             "--profile" => match it.next() {
                 Some(p) => profile = Some(p.clone()),
                 None => return crate::usage_error("--profile needs a value".into(), json),
@@ -174,9 +191,32 @@ pub fn run(args: &[String], me: &Me<'_>) -> ExitCode {
     }
     let o = crate::output::set(asked.or(Some(crate::output::Output::Text)));
     let version = me.exe.parent().unwrap_or(Path::new("."));
-    let fields = answer(me, &profile.dir, profile.upscalers(version), &build_driver::env);
+    let dir = match pack {
+        Some(name) => match build_driver::modhook::packs::resolve(&profile.dir, name) {
+            Ok(dir) => dir,
+            Err(e) => return crate::usage_error(e.to_string(), json),
+        },
+        None => profile.dir.clone(),
+    };
+    let fields = answer(me, &dir, profile.upscalers(version), &build_driver::env);
     Reporter::stdout(o.format()).send(Event::Info { fields });
     ExitCode::SUCCESS
+}
+
+/// The vendor's ZIP of each upscaler in `left_out`, at this builder's pins (build_driver::runtimes::archive_url), by
+/// its name: what a launcher links for `runtimes import`. The record says which, not this program's system: a build
+/// leaves out only an upscaler with files to download for its target (FSR 4 and XeSS: Windows, a Linux builder's
+/// cross-build too; DLSS: the same ZIP for both), so each is that target's ZIP.
+fn archives(left_out: &[build_driver::Upscaler]) -> Value {
+    use build_driver::runtimes::archive_url;
+    Value::Object(
+        left_out
+            .iter()
+            .filter_map(|u| {
+                archive_url(*u, true).or_else(|| archive_url(*u, false)).map(|url| (u.name().to_string(), url.into()))
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -191,6 +231,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn an_upscaler_left_out_is_named_with_its_zip_at_this_builder_s_pins() {
+        use build_driver::{Upscaler, runtimes};
+        // (whatever system this builder runs on: a Linux builder's cross-build for Windows records FSR 4 and XeSS too)
+        let got = super::archives(&[Upscaler::Dlss, Upscaler::Fsr4, Upscaler::Xess]);
+        assert_eq!(got["dlss"], json!(runtimes::archive_url(Upscaler::Dlss, true).unwrap()));
+        assert_eq!(runtimes::archive_url(Upscaler::Dlss, true), runtimes::archive_url(Upscaler::Dlss, false));
+        assert!(got["dlss"].as_str().unwrap().starts_with("https://github.com/NVIDIA/DLSS/archive/"));
+        assert_eq!(got["fsr4"], json!(runtimes::archive_url(Upscaler::Fsr4, true).unwrap()));
+        assert_eq!(got["xess"], json!(runtimes::archive_url(Upscaler::Xess, true).unwrap()));
+        // (none left out: an empty object)
+        assert_eq!(super::archives(&[]), json!({}));
     }
 
     #[test]

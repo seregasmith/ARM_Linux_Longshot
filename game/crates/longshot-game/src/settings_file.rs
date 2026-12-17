@@ -109,7 +109,8 @@ impl Schema {
             }
             let line = d.native.codec.binding_line(&d.key).unwrap_or_else(|| d.key.to_string());
             if d.native.codec.has_line() || d.native.codec == Codec::Binding {
-                for old in &d.renamed_from {
+                // (a slider that was a choice: its choice's line is an old line of it, read by [`legacy_value`])
+                for old in d.renamed_from.iter().chain(d.native.legacy_choice.iter().map(|(id, _)| id)) {
                     let old_line = d.native.codec.binding_line(old).unwrap_or_else(|| old.clone());
                     renamed.entry((mod_id.clone(), old_line)).or_insert_with(|| line.clone());
                 }
@@ -199,6 +200,10 @@ pub fn encode(d: &SettingDecl, text: &str) -> Value {
     if d.native.codec == Codec::Preset {
         return Value::String(api::reshade::canonical(text));
     }
+    // (a key's name as text, the digit keys' too: a number is an older file's choice, [`old_choice`])
+    if matches!(d.kind, SettingKind::Keybind) {
+        return Value::String(text.to_owned());
+    }
     if matches!(d.kind, SettingKind::Toggle) || d.native.codec == Codec::Binding {
         return Value::Boolean(options_store::atoi(text) != 0);
     }
@@ -249,6 +254,10 @@ pub fn decode(d: &SettingDecl, v: &Value) -> Result<String, String> {
             }
             Ok(format!("{w}x{h}"))
         }
+        // The picker now uses the same labels as the selected row. Keep old profile spellings.
+        Value::String(s) if d.key == "sim_turf_actor_renderer" && name_of(s) == name_of("Game's") => Ok("0".into()),
+        Value::String(s) if d.key == "sim_turf_actor_preset" && name_of(s) == "default" => Ok("2".into()),
+        Value::String(s) if d.key == "sim_turf_actor_preset" && name_of(s) == "max" => Ok("4".into()),
         Value::String(s) if d.key == "layout_preset" && name_of(s) == name_of("Nintendo (Def)") => Ok("0".to_owned()),
         Value::String(s) => match choice_names(d) {
             Some(names) => names
@@ -271,7 +280,8 @@ pub fn decode(d: &SettingDecl, v: &Value) -> Result<String, String> {
 }
 
 /// A choice's or a slider's line value `n` as its text, `Err` when it is past the choices (the setting's first and
-/// one a choice; a choice whose options the PC fills in has no end known here) or the slider's ends.
+/// one a choice; a choice whose options the PC fills in has no end known here; the Aspect ratio's shapes, 2 on, are the
+/// monitor's shape to the host) or the slider's ends.
 fn in_range(d: &SettingDecl, n: i64) -> Result<String, String> {
     if matches!(d.kind, SettingKind::Slider { .. })
         && let Some(field) = crate::fog_profiles::get(&d.key)
@@ -279,10 +289,17 @@ fn in_range(d: &SettingDecl, n: i64) -> Result<String, String> {
         return Ok(field.normalized(n));
     }
     match &d.kind {
-        SettingKind::Slider { lo, hi, .. } if !(*lo..=*hi).contains(&n) => Err(format!("{n} is not from {lo} to {hi}")),
+        SettingKind::Slider { lo, hi, .. }
+            if !(*lo..=*hi).contains(&n) && !d.native.presets.iter().any(|p| p.value == n) =>
+        {
+            Err(format!("{n} is not from {lo} to {hi}"))
+        }
         SettingKind::Choice { choices, .. } => {
             let count = i64::try_from(choices.len()).unwrap_or(i64::MAX);
             let first = d.native.first;
+            // (the Aspect ratio: a shape, 2 or more, is the monitor's shape to the host, which reads `!= 0`; the
+            // Output resolution of its own shape draws it)
+            let n = if d.native.codec == Codec::Aspect && n > first { first + 1 } else { n };
             // (its own options are the list's start alone when it goes on with the PC's: the Menu language's is "Auto")
             let ends = count > 0 && d.native.choices_from.is_none();
             if n < first || (ends && n - first >= count) {
@@ -292,6 +309,15 @@ fn in_range(d: &SettingDecl, n: i64) -> Result<String, String> {
             }
         }
         _ => Ok(n.to_string()),
+    }
+}
+
+/// The Compact menu key where 4.0 and 4.1 wrote an older file's choice into the profile's as the number it was (#3747):
+/// the key that choice was. A key bound in the game is written as text.
+fn old_choice(v: &Value) -> Option<&'static str> {
+    match v.as_integer() {
+        Some(n @ (0 | 1)) => options_store::old_compact_menu_key(&n.to_string()),
+        _ => None,
     }
 }
 
@@ -346,6 +372,16 @@ pub fn preset_fill(doc: &OptionsDoc) -> BTreeMap<String, String> {
 /// file's own tables), by line key.
 #[must_use]
 pub fn write(doc: &OptionsDoc, schema: &Schema, owners: &BTreeMap<String, String>) -> String {
+    write_preserving(doc, schema, owners, &Table::new())
+}
+
+/// During pack play the parent's other tables pass through untouched. They never enter the active line map.
+pub(crate) fn write_preserving(
+    doc: &OptionsDoc,
+    schema: &Schema,
+    owners: &BTreeMap<String, String>,
+    inactive: &Table,
+) -> String {
     let fill = preset_fill(doc);
     let mut tables: BTreeMap<String, Table> = BTreeMap::new();
     for key in doc.keys() {
@@ -356,7 +392,11 @@ pub fn write(doc: &OptionsDoc, schema: &Schema, owners: &BTreeMap<String, String
         }
         let (table, value) = match schema.owner(key) {
             Some(Owner { mod_id, decl: Some(d) }) => {
-                if is_default(key, d, text) {
+                // Keep Auto explicit beside a saved slider. Otherwise legacy migration would infer a manual
+                // preset from the value underneath a run-only override on the next launch.
+                let keep_auto = key == api::settings::sim_turf::PRESET
+                    && api::settings::sim_turf::ROWS.iter().any(|row| doc.value_text(row).is_some());
+                if !keep_auto && is_default(key, d, text) {
                     continue;
                 }
                 (mod_id.clone(), encode(d, text))
@@ -377,6 +417,7 @@ pub fn write(doc: &OptionsDoc, schema: &Schema, owners: &BTreeMap<String, String
     if let Some(t) = lines {
         all.insert(LINES.to_owned(), Value::Table(t));
     }
+    all.extend(inactive.clone());
     let body = toml::to_string(&all).unwrap_or_default();
     format!("{HEADER}{body}")
 }
@@ -393,11 +434,44 @@ pub struct Read {
     pub dropped: Vec<String>,
     /// The lines filled in from the file's Quality preset, not the file's own.
     pub from_preset: Vec<String>,
+    /// The key an older file's Compact menu key chose, where this one holds its number ([`old_choice`]): for the
+    /// profile's own file to take. The lines hold the number, which in a file of the run's own is the digit key.
+    pub old_compact_menu_key: Option<&'static str>,
+    /// The menu shortcuts an older Longshot kept as choices (`options_store::OLD_SHORTCUTS`), for the profile's own
+    /// file to take as the keybinds they were (`OldShortcuts::apply`); their lines left out of `doc`.
+    pub old_shortcuts: options_store::OldShortcuts,
+}
+
+/// The number a slider that was a choice (`legacyChoice`) holds for its old line `old`'s value `v`: the option's name the
+/// file kept (or its index), as the option's own value. `None` when `d` was no such choice or `v` names no option.
+fn legacy_value(d: &SettingDecl, old: &str, v: &Value) -> Option<Value> {
+    let (_, was) = d.native.legacy_choice.as_ref().filter(|(id, _)| id == old)?;
+    let value = match v {
+        Value::String(name) => was.iter().find(|(label, _)| name_of(label) == *name)?.1,
+        Value::Integer(i) => was.get(usize::try_from(*i).ok()?)?.1,
+        _ => return None,
+    };
+    Some(Value::Integer(value))
 }
 
 /// The file's text read. `Err`: not TOML (the reason), every setting at its default.
 pub fn read(text: &str, schema: &Schema) -> Result<Read, String> {
-    let all: Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    read_profile(text, schema, None)
+}
+
+/// Set aside the tables belonging to the parent's own mods while a pack plays. Filter by table before any
+/// key is interpreted as an engine setting.
+pub(crate) fn read_profile(text: &str, schema: &Schema, inactive: Option<&mut Table>) -> Result<Read, String> {
+    let mut all: Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    if let Some(inactive) = inactive {
+        all.retain(|id, value| {
+            if api::settings::pack::shared(id) {
+                return true;
+            }
+            inactive.insert(id.to_owned(), value.clone());
+            false
+        });
+    }
     let mut out = Read::default();
     let mut lines = String::new();
     for (table, v) in &all {
@@ -406,6 +480,10 @@ pub fn read(text: &str, schema: &Schema) -> Result<Read, String> {
             continue;
         };
         for (key, v) in t {
+            // (a menu shortcut an older Longshot kept as a choice, its number or its option's name: the keybind it was)
+            if out.old_shortcuts.take(key, v.as_integer(), v.as_str()) {
+                continue;
+            }
             // (a setting's value under its id before a rename, and none under its id now: read as its own once, and
             // written back under its id)
             let renamed = schema.owner(key).is_none().then(|| schema.renamed(table, key)).flatten();
@@ -414,6 +492,14 @@ pub fn read(text: &str, schema: &Schema) -> Result<Read, String> {
                 if t.contains_key(now) || lines.lines().any(|l| l.split_once('=').is_some_and(|(k, _)| k == now)) {
                     continue;
                 }
+                // (a slider that was a choice: the old option's number, or the default when it was none of the old choices)
+                let was_choice = d.native.legacy_choice.as_ref().is_some_and(|(id, _)| id == key);
+                let converted = was_choice.then(|| legacy_value(d, key, v));
+                if converted == Some(None) {
+                    out.dropped.push(format!("{table}.{key}: not one of its old choices"));
+                    continue;
+                }
+                let v = &converted.flatten().unwrap_or_else(|| v.clone());
                 match decode(d, v) {
                     Ok(text) if !text.contains(['\n', '\r']) => lines.push_str(&format!("{now}={text}\n")),
                     Ok(_) => out.dropped.push(format!("{table}.{key}: not a line the game keeps")),
@@ -450,6 +536,10 @@ pub fn read(text: &str, schema: &Schema) -> Result<Read, String> {
                 continue;
             }
             lines.push_str(&format!("{key}={text}\n"));
+            // (of a key in two tables the last line is the one read: the repair is its, or none)
+            if key == "compact_menu_key" {
+                out.old_compact_menu_key = old_choice(v);
+            }
         }
     }
     out.doc = OptionsDoc::parse(&lines);
@@ -514,6 +604,34 @@ pub fn overrides(
 /// Mod `id`'s setting `key` at `value` as its line, `None` when it is none the file keeps (a script mod's: the
 /// service's) or `value` is none of its values (said in `bad`).
 fn one_value(schema: &Schema, id: &str, key: &str, value: &str, bad: &mut Vec<String>) -> Option<(String, String)> {
+    // (the key of a slider that was a choice, as a run's `--set` or LONGSHOT_SET still names it: an option's index or name,
+    // as the number that option meant, set on the slider)
+    if schema.find(id, key).is_none()
+        && let Some(now) = schema.renamed(id, key)
+        && let Some(Owner { decl: Some(d), .. }) = schema.owner(now)
+        && let Some((_, was)) = d.native.legacy_choice.as_ref()
+    {
+        // (as a choice's value always was: a bare whole number is its place, anything else, or a quoted one, its name)
+        let raw = value.trim();
+        let text = raw.trim_matches('"');
+        let picked = if raw.starts_with('"') {
+            // (a quoted one: the name, else the place a choice's index read from a string was)
+            was.iter()
+                .find(|(label, _)| name_of(label) == text)
+                .or_else(|| text.parse::<usize>().ok().and_then(|i| was.get(i)))
+        } else {
+            raw.parse::<usize>()
+                .ok()
+                .map_or_else(|| was.iter().find(|(label, _)| name_of(label) == text), |i| was.get(i))
+        };
+        return match picked {
+            Some((_, number)) => one_value(schema, id, d.key.as_ref(), &number.to_string(), bad),
+            None => {
+                bad.push(format!("{id}:{key}={value}: not one of its old choices (now {})", d.key));
+                None
+            }
+        };
+    }
     let (line, Owner { decl: Some(d), .. }) = schema.find(id, key)? else { return None };
     let value = value.trim();
     let v = value.parse::<i64>().map_or_else(
@@ -558,7 +676,7 @@ pub fn list(schema: &Schema) -> String {
         let default_text = match values.get(d.key.as_ref()) {
             Some(options_store::Saved::Int(n)) => encode(d, &n.to_string()).to_string(),
             Some(options_store::Saved::Size(w, h)) => format!("\"{w}x{h}\""),
-            Some(options_store::Saved::Key(vk)) => format!("\"{}\"", key_names::name(*vk).unwrap_or_default()),
+            Some(options_store::Saved::Key(vk, pad)) => format!("\"{}\"", options_store::keybind_line(*vk, pad)),
             _ => String::from("-"),
         };
         let kinds = match (&d.kind, choice_names(d)) {

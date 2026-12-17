@@ -2,7 +2,7 @@
    ffi.rs is made from it (game/tools/ffi-gen: cargo run -p ffi-gen; docs/dev/reference/ffi.md), so every function and
    global the game's Rust calls is declared here, below the "ffi-gen" line, once, with its doc comment; the host's C
    that defines one includes this header, so the compiler holds the definition to it. The other side of the line is
-   game/game.h, what the game gives the host (generated from the Rust). tests/test_game_boundary.py checks the includes:
+   game/game.h, what the game gives the host (generated from the Rust). tests/repo/tests/game_boundary.rs checks the includes:
    game/ reaches nothing else of host/ or gpu/, and host/ and gpu/ reach the game only through game/game.h.
    game/README.md says what belongs on which side.  The headers it re-exports, each the host's own: -
    the game folder's paths (hos_paths.h: first, as it brings windows.h on Windows and host/posix's on Linux); - guest
@@ -10,8 +10,9 @@
    game's own functions (game_call.h: game_call, game_call_more); - the RomFS and its file readers (romfs.h), the
    resource size tables (restbl.h); - the settings file's path (options_path.h); - the switches' one rule (env_on:
    gpu/vk/compat/longshot_env.h); - the widescreen picture's size (hos_wide_size.h), the sun shadows' size
-   (shadow_res.h); - the input recording's clock and its menu choices (input_movie.h), the control bridge's watches
-   (control.h); - the walks hot reload makes of the mods' folders (mod_watch.h: mod_watch_hash, mod_watch_file_sig).
+   (shadow_res.h); - the input recording's clock, its menu choices and its status (input_movie.h), the control bridge's
+   watches (control.h); - the walks hot reload makes of the mods' folders (mod_watch.h: mod_watch_hash,
+   mod_watch_file_sig); - the System page's Guide (prompt_guides.h: PgStartupPlacement).
    The hook sites' flags and slots and the frame's phases (game/phases.h) are the game's own (game/crates/game-sites); the replace
    sites' callee is the host's thread-local, which the lifted code writes (host/game_call.c). */
 #ifndef LONGSHOT_GAME_HOST_H
@@ -28,6 +29,7 @@
 #include "input_movie.h"
 #include "control.h"
 #include "mod_watch.h"
+#include "prompt_guides.h"
 #include "../gpu/vk/vk_api.h"
 #ifndef LONGSHOT_ENV_H
 #include "../gpu/vk/compat/longshot_env.h"
@@ -39,6 +41,7 @@ extern "C" {
 /* ---- the host's own, which host/'s files share through this header and the game side does not bind */
 extern volatile uint32_t hos_frame_seconds_bits;   /* the frame's seconds, a float's bits */
 extern volatile uint64_t hos_step_probe;
+extern volatile uint32_t hos_hud_lock_on_hidden;   /* (host/game_host.c: a mod hides the lock-on cursor, the value hud.lockOnHidden) */
 extern volatile int hos_fps_timing;
 extern volatile uint64_t hos_wide_scene;   /* (host/hos_main.c: the wide screen's scene size; hos_wide_out below) */
 extern volatile float hos_wide_ratio, hos_wide_squeeze, hos_wide_margin;
@@ -52,6 +55,9 @@ HANDLE hos_fs_open_read(const char *path);
 int hos_mem_mapped(uint64_t addr, uint64_t n);
 uint64_t hos_guest_load(Ctx *c, uint64_t a, unsigned size);            /* 1, 2, 4 or 8 bytes, as recomp_load* */
 void hos_guest_store(Ctx *c, uint64_t a, unsigned size, uint64_t v);   /* as recomp_store*: its pages marked */
+/* the frame pacing's (host/nn_vi.c), defined in host/rx_backend.c: */
+int rx_menu_open(void);   /* the Insert menu is open: 1, else 0 */
+int rx_display_refresh_mhz(void);   /* the window's display's refresh in mHz (version 98), 0 not known */
 
 /* ---- the mods' controller's state (host/pad_mods.c, host/pad_sdl.c). Buttons are the HID's bits (A 0, B 1, X 2, Y 3,
    LS 4, RS 5, L 6, R 7, ZL 8, ZR 9, Plus 10, Minus 11, Left 12, Up 13, Right 14, Down 15); sticks -32767 to 32767 an
@@ -108,6 +114,13 @@ uint64_t hos_guest_tls_get(uint32_t slot);
 void hos_guest_tls_set(uint32_t slot, uint64_t value);
 /* Frees what the host allocated and handed the game side (`hos_romfs_read`'s, `hos_zs_read_romfs`'s buffers). */
 void hos_free(void *p);
+/* The end of the game side's wait for memory at the commit limit (host/mkw_glue.c): the out-of-memory line and notice
+   (waited for), then the game stops with a FATAL line that says out of memory. `n` is the bytes asked for (0: not known),
+   `what` names the allocations. Does not return. */
+void hos_alloc_gave_up(size_t n, const char *what);
+/* hos_alloc_gave_up for the game's Rust allocations (game/crates/host-sys/src/alloc.rs): on Windows the same; on Linux the
+   line and the FATAL with no notice, as Linux's notice is shown through the game's Rust (host/mkw_glue.c). Does not return. */
+void hos_alloc_gave_up_rust(size_t n, const char *what);
 /* The claimed channel's ends handed to their one owner (host/builder_channel.c): 1 with `rd` and `wr` set, 0 none,
    -1 not a usable pair. */
 int bc_take(long long *rd, long long *wr);
@@ -132,6 +145,11 @@ Ctx *hos_ctx(void);
 uint64_t hos_site_callee_get(void);
 /* Sets the thread's `hos_site_callee`. */
 void hos_site_callee_set(uint64_t callee);
+/* The guest address of a host call named `name` (host/hos_hostcall.c): made on the first request, the same address
+   after; a guest call to it runs `fn` with the caller's context and `user`. */
+uint64_t hos_hostcall(const char *name, void (*fn)(Ctx *c, void *user), void *user);
+/* The game module's indirect call (`rt/a64_rt.c`'s a64_icall, through the module's table: host/game_module.c). */
+void hos_game_icall(Ctx *c, uint64_t target);
 
 /* ---- the lift's exact float helpers (a64.h, builder/rt/a64_fp.c) */
 /* `addend + a * b` rounded once, single precision, as the lifted code computes it (FPCR's FZ and DN read from `c`,
@@ -170,7 +188,7 @@ void hos_mouse_cam_aim_ran(void);
 void hos_mouse_cam_turn_ran(void);
 /* host/mouse_native.c: the menu's Mouse aim sensitivity as a factor of the camera's (1 the same). */
 double hos_mouse_cam_aim_scale(void);
-/* host/mouse_native.c: 1 with HOS_MOUSE_DEBUG on. */
+/* host/mouse_native.c: 1 with `HOS_MOUSE_DEBUG` on. */
 int hos_mouse_cam_debug(void);
 /* host/nn_hid.c: the menu's Mouse sensitivity (1 the default). */
 double hos_mouse_sensitivity(void);
@@ -201,6 +219,13 @@ int hos_wait_bound(void);
 void hos_wait_on(volatile uint32_t *word, uint32_t expected, uint32_t ms);
 /* Wakes every waiter on the host-memory word `word`. */
 void hos_wake_all(volatile uint32_t *word);
+/* Locks the guest nn::os mutex at `guest` as the game's LockMutex does (recursive for the calling thread), on a guest
+   thread, for a mutex the game initialised; `lr` the guest return address, for HOS_MUTEX_WATCH. 1 when its first attempt
+   found the mutex owned by another thread (the lock waited), 0 when not. */
+int hos_guest_mutex_lock(uint64_t guest, uint64_t lr);
+/* Unlocks the guest nn::os mutex at `guest` that the calling guest thread holds, as the game's UnlockMutex does; `lr` as
+   for the lock. */
+void hos_guest_mutex_unlock(uint64_t guest, uint64_t lr);
 /* The calling guest thread gives its virtual core up for a block: 1 when it held one (then [`hos_vcore_back`]). */
 int hos_vcore_away(void);
 /* The calling guest thread takes a virtual core back after a block. */
@@ -212,6 +237,18 @@ extern volatile int hos_chain_on;
 void hos_chain_note(int kind, uint64_t key, uint64_t lr);
 /* A guest sleep the host did not make itself, for the FPS counter's Breakdown. */
 void hos_note_slept(int64_t ns);
+/* The calling thread's spin before a wait sleeps, in nanoseconds (HOS_SPIN_US, HOS_SPIN_OTHER_US; host/hos_thread.c). */
+int64_t hos_spin_ns(void);
+/* A lock of the guest mutex `key` has waited 10 s: the log line naming the waiter and the holder `owner`
+   (host/nn_os_sync_native_hle.h). `owner` is any number: the host names it only when it is one of its live threads'
+   (hos_thread_name_live), and reads nothing through it until then. */
+void hos_sync_native_stuck(uint64_t key, uint64_t owner, uint32_t waiters);
+/* The mutex's number `id` stored in its guest word `word` and the word's page marked written
+   (host/nn_os_sync_native_hle.h). `word` is the pointer the host gave the lookup for this call. */
+void hos_sync_native_store_word(uint32_t *word, uint32_t id);
+/* An object was made here at the guest address `key`: host/nn_os_sync.c's own object there, a queue, a timer, a
+   multi-wait or a holder the game left without a Finalize, is ended (it takes that file's table lock). */
+void hos_sync_native_drop_c(uint64_t key);
 
 /* ---- the A/B within a run (host/hos_ab.c) and the control bridge (host/control.c) */
 /* The A/B's side now: -1 none (or its warm-up), 0 the switches' normal values, 1 the A/B's. */
@@ -258,6 +295,10 @@ int hos_zs_write(const char *path, const uint8_t *data, size_t n);
 int hos_fs_save_root(char *out, size_t cap);
 /* host/nn_fs.c: lets go of what `hos_fs_save_root` held. */
 void hos_fs_save_end(void);
+/* host/nn_fs.c: the game's saves by number, one for each progress.sav opened for writing: the latest opened, the latest
+   committed with its caption (0 none), and when that was (hos_now_ns). Returns 1 while a progress.sav writer is open
+   or the host is processing its close, else 0. */
+int hos_fs_save_progress(uint32_t *begun, uint32_t *done, int64_t *done_ns);
 /* host/hos_mem.c: the class of guest memory `[addr, addr + size)` is wholly in (1 the image, 2 the system region,
    3 the heap, 4 an address region), 0 when it is not wholly mapped. */
 int hos_mem_region(uint64_t addr, uint64_t size);
@@ -329,6 +370,9 @@ int rx_pipeline_list(LsPipelineList *out);
 void rx_clipboard_put(const char *utf8, size_t len);
 /* The Output resolution's live preview, the game's op (version 76, `LS_PREVIEW_*`). */
 int rx_output_preview(int op, uint32_t width, uint32_t height);
+/* The game's window asked to show the 1024x576 output from the 1280x720 one before the player keeps it
+   (host/nvn_native.c), taken at the guest's next applet poll: 1 taken, 0 not (one under way, or another size). */
+int nvn_output_preview_request(uint32_t width, uint32_t height);
 /* The start-up screen as the renderer has it now (version 78): 1 filled. */
 int rx_startup_view(LsStartupView *out);
 /* The frame statistics a mod reads (version 79), measured from now at `detail` (`LS_STATS_*`): 1 filled. */
@@ -336,8 +380,6 @@ int rx_frame_stats(LsFrameStats *out, int detail);
 /* The frames presented after `since_ns` (the host's clock), oldest first, the last 4 s at most (version 87): their count, `out`
    filled up to `cap` of them (the newest). */
 int rx_frame_samples(LsStatsColumn *out, int cap, int64_t since_ns);
-int rx_menu_open(void);   /* the Insert menu is open */
-int rx_display_refresh_mhz(void);   /* the window's display's refresh in mHz, 0 not known */
 /* A mod's screen effects (version 74): their count, `out` filled up to `cap` of them. */
 int rx_renderer_effects(const char *mod_id, LsEffectStatus *out, int cap);
 
@@ -405,6 +447,10 @@ int hos_window_menu_mouse(int free, int esc_opened);
 int hos_vk_take_key_press(int key);
 /* The pads' and the controls' buttons now, by position (HOS_PAD_*). */
 uint32_t hos_pad_raw(void);
+/* What the mods' chords read, as the game's input took it at the last read: `*kind` 1, the pads' inputs (`HOS_PAD_*`)
+   while they were the game's input; 2, a replay's word given to the game (`HOS_SW_*` buttons); 0, none (an exclusive
+   source, or the pads not counting): the mods' controller read has the buttons then. */
+uint32_t hos_pad_raw_player(int *kind);
 /* 1 when the Keyboard row (Auto, On, Off) lets this key count. */
 int hos_keyboard_counts(int vk);
 /* The face of the prompts in use (HOS_PROMPT_*). */
@@ -440,19 +486,23 @@ extern volatile uint64_t hos_hid_given;
 int hos_input_movie_active(void);
 /* 1 while a recording is played (started, not over). */
 int hos_input_movie_playing(void);
+/* Record one Back handled by a pause page's editor or binding listener. */
+void hos_input_movie_pause_cancel(void);
 /* The Debug tools' action to take at Link's update, given the live one (0 none); `*dropped` 1 when a playback took
    the live one away. */
 int hos_input_movie_action(int live, int *dropped);
 /* The action the game took, recorded (0 none). */
 void hos_input_movie_action_taken(int a);
-/* Link's position after his update: 1 with `to` when he is to be put back there. */
-int hos_input_movie_link(const float pos[3], float to[3]);
+/* Link's position and facing (radians, atan2 of his facing's x and z; NaN when not read) after his update: 1 with
+   `to` when he is to be put there, and `*to_face` the facing to turn him to (NaN: left as it is). */
+int hos_input_movie_link(const float pos[3], float face, const float *vel, float to[3], float *to_face, float to_vel[3],
+                         int *exact);
 /* The game clock in 60ths while a recording runs, else -1 (hos.h). */
 double hos_input_movie_clock(void);
-/* Recording: a menu choice of the mouse's (kind 1 a focus change, `button`; 2 an item choice, `key`). */
+/* Recording: a menu choice (kind 1 a focus change, `button`; 2 an item or pause tab, `key`). */
 void hos_input_movie_menu(int kind, uint64_t screen, uint64_t button, const char *key);
-/* Playing: the next of the recording's menu choices for this screen at this frame (1, `*out`), else 0. */
-int hos_input_movie_menu_take(uint64_t screen, MovieMenu *out);
+/* Playing: the next choice for this screen at this frame (1, `*out`), else 0. Tabs require `pause`, other choices the recorded screen address. */
+int hos_input_movie_menu_take(uint64_t screen, int pause, MovieMenu *out);
 /* Whether the choice taken was given (1) or not met (0). */
 void hos_input_movie_menu_done(int met);
 /* At each player camera update: -1 nothing recorded or played; 0 recording (`c.n` set); 1 playing (`c` the
@@ -460,6 +510,25 @@ void hos_input_movie_menu_done(int met);
 int hos_input_movie_cam_begin(MovieCam *c, uint32_t *block, uint32_t *inputs);
 /* The camera update's decisions, recorded (after a `hos_input_movie_cam_begin` that gave 0 or 1). */
 void hos_input_movie_cam_end(const MovieCam *c);
+/* What is recorded or played now, `*out` filled whole: the Insert menu's rows and the control bridge's status. */
+void hos_input_movie_status(HosInputMovieStatus *out);
+/* The `i`th newest file of the player's recordings folder, its path written into `out` (`cap` bytes): 1, or 0 past
+   the last. */
+int hos_input_recording_at(int i, char *out, size_t cap);
+/* A recording from Link's next update, to `path` (null: the folder's new file); `route`: no guest words. 1 started, 0
+   something is recorded or played already. */
+int hos_input_record_start(const char *path, int route);
+/* The recording stopped (nothing when none is recorded). */
+void hos_input_record_stop(void);
+/* A playback of `path` (null: the last recording made) from Link's next update, put back at every `sync`th update
+   while within `sync_max` metres (`sync` 0: never). 1 started; 0 something is recorded or played already; -1 no such
+   file, or not a recording; -2 the recording starts on a map no teleport goes to. */
+int hos_input_play_start(const char *path, int sync, float sync_max);
+/* A playback of `path` in Follow, whatever HOS_INPUT_VERIFY says (the benchmark's route); as `hos_input_play_start`
+   otherwise. */
+int hos_input_play_follow(const char *path);
+/* The playback stopped (nothing when none plays). */
+void hos_input_play_stop(void);
 
 /* ---- the RomFS the host indexes (host/romfs.c, host/zs.c) */
 /* 1 once the host's RomFS index is read. */
@@ -510,9 +579,10 @@ int hos_romfs_case(const char *rel, char *out, size_t cap);
 /* ---- files (host/nn_fs.c, host/game_host.c) */
 /* A file written whole or not at all (`<path>.hosnew` written, flushed and moved over `path`): 1, or 0. */
 int hos_write_whole(const char *path, const void *data, size_t size);
-/* A change of the trust file asked of the builder (a confined game cannot write it): 1 kept, 0
-   refused or failed, -1 no builder. */
-int hos_trust_set(const char *id, const char *key, const char *value);
+/* A change of the trust file asked of the builder (a confined game cannot write it), for the copy of the mod `from`
+   names (its "from"; NULL none, the builder's own): 1 kept, 0 refused or failed (also when the profile has no copy of
+   the mod), 2 not made, the builder finding another copy of the mod in the profile, -1 no builder. */
+int hos_trust_set(const char *id, const char *key, const char *value, const char *from);
 /* host/control.h: a control bridge client the builder handed over (an fd or a handle), the bridge's: 1 taken. */
 int hos_control_adopt(intptr_t h);
 /* A host path's part under the RomFS folder (a pointer into `path`), null when it is not in it. */
@@ -525,19 +595,43 @@ int hos_fs_resolve_read(const char *guest, char *out, size_t cap);
 /* The button prompts' file for a RomFS path by its key (lower case, '/'), written into `out` (`cap` bytes, UTF-8,
    NUL-ended): 1 with one, 0 none. `mod_file`: a mod's file for the path (UTF-8), or null. */
 int hos_prompts_romfs(const char *key, const char *mod_file, char *out, size_t cap);
+/* The launch's accepted Guide resource, if this exact RomFS key belongs to it. */
+int hos_prompts_startup_file(const char *key, char *out, size_t cap);
 /* The entry the button prompts' font needs in a size table whose entry for the game's font is `entry`: `entry`
    when that fits, 0 when no prompts' font is served. */
 uint32_t hos_prompts_font_entry(uint32_t entry);
+/* The System page's Guide for this launch (host/prompt_guides.c), laid out from the controls' `geometry` (`size` bytes)
+   and their 16 bindings (`bind`, HOS_SW_* order): its placement written to `result` and its pictures drawn into the
+   five `textures` (`lengths` bytes each; `gobs` their blocks' heights in GOBs). 1 when a page was made; the solver
+   keeps none of the pointers. */
+int pg_prepare_startup(const uint8_t *geometry, size_t size, const int *bind, PgStartupPlacement *result,
+                       uint8_t *const textures[PG_GUIDE_TEXTURES], const size_t lengths[PG_GUIDE_TEXTURES],
+                       const int gobs[PG_GUIDE_TEXTURES]);
 
-/* ---- the mouse in the game's own menus (host/display.c): Windows only, as the game's menus' mouse is (game-core's
-   menus.rs has it under `_WIN32`; host/posix's display has none of it). */
-#ifdef _WIN32
-/* One of the game's menus is open this frame: the free mouse is its. */
-void hos_mouse_game_menu(void);
-/* Frames go on with none of the game's menus open. */
-void hos_mouse_game_menu_gone(void);
-/* The item carousel ran a frame (host/nn_hid.c): the mouse's motion steers nothing meanwhile. */
+/* ---- textures the host makes for the game's own 2D UI to bind (host/nvn_native.c, beside its memory pools and
+   textures): a mod's PNG as a map marker's picture (game_core::map) */
+/* Slot `slot`'s texture (256 slots, each one texture at a time) made again of `width` x `height` pixels (each side 1
+   to 256), rows top first: `format` 0 RGBA8 in sRGB (4 bytes a pixel), 1 one channel (R8, 1 byte: a shadow, as the
+   game's own are). Its storage is guest memory of the slot's own, which the renderer reads as any game texture's, and
+   it is registered in the game's texture pool past the game's own descriptors. The texture's id there (the handle the
+   game's UI binds) once made; 0 when it cannot be (no texture pool yet, a slot or a size out of range, no guest
+   memory). A slot made again keeps its id while the game's pool does; its texture before is released. */
+uint32_t hos_ui_texture_make(uint32_t slot, uint32_t format, uint32_t width, uint32_t height, const uint8_t *pixels);
+
+/* The item carousel ran a frame (host/nn_hid.c): the mouse's motion is no right stick meanwhile, but steps it. */
 void hos_mouse_item_choice_shown(void);
+/* The wheel's notches over the item carousel (host/nn_hid.c presses the row with them), positive away from the player. */
+void hos_mouse_item_wheel(int notches);
+
+/* ---- the mouse in the game's own menus (host/display.c; on Linux host/posix/display_sdl.c, which has no pointing in
+   them: only a game screen up or gone). The rest is Windows only, as the game's menus' pointing is (game-core's
+   menus.rs MOUSE_MENUS). */
+/* One of the game's menus is open this frame: the free mouse is its (Windows: its pointer; Linux: a mod window's clicks,
+   its buttons the game's controls, host/posix/display_sdl.c). Every platform. */
+void hos_mouse_game_menu(void);
+/* Frames go on with none of the game's menus open. Every platform. */
+void hos_mouse_game_menu_gone(void);
+#ifdef _WIN32
 /* The wheel's notches since the last call, for a screen that takes only the wheel. */
 int hos_mouse_wheel_take(void);
 /* The free mouse over the game's menus: 1 shown, 2 hidden (the wheel only), 0 not the game's (and nothing). */
@@ -562,6 +656,9 @@ extern volatile uint32_t hos_fixed_scale_bits;
 /* The 3D's resolution object (`f_831f3200`'s, whose +0xe5c is the 3D's scale), as `render.fixedScaleFlags` saw it. */
 extern volatile uint64_t hos_res_module;
 
+/* Mark the native pause header's first NVN draw with the page displayed in this guest frame. */
+void hos_nvn_pause_body_before(uint64_t frame, uint64_t page);
+
 /* ---- the present's and the output preview's C site callbacks (`game_host.h`; host/nvn_native.c, which keeps their
    state, and host/hos_thread.c for the poll's sleep), which the core installs as the engine's
    callbacks on their sites. */
@@ -573,6 +670,8 @@ int hos_site_present_event_poll(Ctx *c);
 int hos_site_frame_limiter_wait(Ctx *c);
 /* `present.pollSleep`, the next sleep counted as the present poll's. */
 int hos_site_present_poll_sleep(Ctx *c);
+/* `shadow.characterSide`, a character's shadow map side rounded up to a multiple of 64 (HOS_SHADOW_SIDE). */
+int hos_site_shadow_character_side(Ctx *c);
 /* `present.queueWait`, the presentation thread's idle wait watched. */
 int hos_site_present_queue_wait(Ctx *c);
 /* `present.preAcquire`, the preview window published or swapped back. */
@@ -619,6 +718,9 @@ int hos_sdl_gyro_status(void);
 /* (host/prompts.c, any thread) The kind of controller the player plays with, `HOS_PROMPT_*`: 0 Switch, 1 Xbox,
    2 PlayStation 4, 3 PlayStation 5, 4 Steam Deck, 5 keyboard. */
 int hos_pad_device(void);
+/* (host/pad_sdl.c, any thread) 1 when the controller used last is a Switch 2 Pro Controller: the Controls page names
+   the back buttons for it. */
+int hos_sdl_pad_used_is_switch2_pro(void);
 
 /* ---- the run's switches, the quit and background threads, and the mods' network and local IPC (`host/game_host.h`:
    `host/game_host.c`, `host/hos_close.c`, `host/hos_thread.c`, `host/net_link.c`). */

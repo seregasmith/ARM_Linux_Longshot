@@ -32,13 +32,14 @@
 //! This is host/mouse_native.c's `hos_mouse_camera`, ported with its exact maths (f32 angles, an f64 scale, the IEEE
 //! remainder for the wrap).
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 use host_sys::movie::Cam;
 
 use crate::layout::camera as layout;
 use crate::locations::Location;
+use crate::lock;
 
 /// Degrees a mouse count turns the camera by at sensitivity 1.
 const DEG_PER_COUNT: f64 = 0.1;
@@ -329,7 +330,11 @@ impl MouseLook {
         // target is a turn behind, and putting it back would snap the view back for a frame as the stick is let go)
         let stick = held || self.was_held;
         self.was_held = held;
-        if !self.target_ok || self.own_camera != cam || stick || settling {
+        // (a replay wrote the recording's view into the camera at this update (HOS_INPUT_SYNC, or its start): the
+        // angles held here are the replay's own, which drifted; the recording's are the camera's now. Without this the
+        // correction was written over by the held angles below and never reached the game)
+        let put = movie == 1 && mc.put != 0;
+        if !self.target_ok || self.own_camera != cam || stick || settling || put {
             let (Some(yaw), Some(pitch)) = (layout::PLAYER_CAMERA_YAW.read(cam), layout::PLAYER_CAMERA_PITCH.read(cam))
             else {
                 end(h, movie, &mc);
@@ -572,7 +577,7 @@ pub fn lock_on(node: u64, mode: u32, axis: usize) -> f32 {
 }
 
 fn look() -> std::sync::MutexGuard<'static, MouseLook> {
-    LOOK.lock().unwrap_or_else(PoisonError::into_inner)
+    lock(&LOOK)
 }
 
 mod nodes;

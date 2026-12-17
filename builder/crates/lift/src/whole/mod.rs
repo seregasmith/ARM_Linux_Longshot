@@ -21,9 +21,9 @@ pub mod switches;
 pub mod units;
 
 use crate::{Program, Skip};
-use build_core::key::Key;
+use build_base::key::Key;
+use build_base::{Error, IoContext, Result, fsx};
 use build_core::report::{Reporter, Stage};
-use build_core::{Error, IoContext, Result, fsx};
 use edits::Edits;
 use host::Host;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +32,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use units::{Listed, Sizing, Unit};
+
+pub use llvm::Slim;
 
 /// The lift's key file in gen/: the key, then a line per count (written last: a lift that stopped has none).
 pub const KEY_FILE: &str = "lift.key";
@@ -218,7 +220,10 @@ fn tables_key(k: &mut Key, tables: &Path) -> Result<()> {
 
 /// The options that change every function's IR.
 fn codegen_text(o: &LiftOptions) -> String {
-    format!("{:?} mark_each={} no_simplify={} split={:?}", o.codegen, o.mark_each, o.no_simplify, o.split)
+    let text = format!("{:?} mark_each={} no_simplify={} split={:?}", o.codegen, o.mark_each, o.no_simplify, o.split);
+    // (the inline assembly's register constraint: a native arm64 builder's IR and a Rosetta x86-64 builder's, from the
+    // same sources and options, never share a lift store's units)
+    if llvm::ASM_ARCH == "x86_64" { text } else { format!("{text} asm={}", llvm::ASM_ARCH) }
 }
 
 /// What of [`LiftOptions::fp_nan_mid`] a hot unit of `functions` is made with: on, and which of its functions are
@@ -299,6 +304,109 @@ pub fn hot_split_of(gen_dir: &Path) -> Option<Option<BTreeSet<u64>>> {
             .find_map(|l| l.strip_prefix(HOT_SPLIT_LINE))
             .map(|rest| rest.split_whitespace().filter_map(|w| u64::from_str_radix(w, 16).ok()).collect()),
     )
+}
+
+/// The preprocessor's spaces within a directive (and a CRLF line's carriage return).
+fn pp_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\x0b' | '\x0c' | '\r')
+}
+
+/// A C header as the preprocessor's first phases leave it (Clang's, which compiles it): a UTF-8 byte order mark at its
+/// start dropped; each line end one LF, read left to right as Clang reads the one after a splice's backslash (a CR and an
+/// LF together, either first, one line end; any other CR or LF one alone); line splices (a backslash, any spaces or tabs after it, then the line's end, LF or CRLF) joined in one
+/// pass (a backslash a splice leaves before a line's end is not spliced again); each comment (`/* */`, over as many lines
+/// as it spans, and `//`) a space; string and character literals as written.
+fn c_code(text: &str) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut ends = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' || c == '\n' {
+            chars.next_if(|&d| (d == '\r' || d == '\n') && d != c); // (a pair's second half: the same line end)
+            ends.push('\n');
+        } else {
+            ends.push(c);
+        }
+    }
+    let text = ends;
+    let mut spliced = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find('\\') {
+        spliced.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let line_end = after.trim_start_matches([' ', '\t', '\x0b', '\x0c']);
+        rest = match line_end.strip_prefix("\r\n").or_else(|| line_end.strip_prefix('\n')) {
+            Some(next) => next,
+            None => {
+                spliced.push('\\');
+                after
+            }
+        };
+    }
+    spliced.push_str(rest);
+    let text = spliced;
+    let (b, mut out, mut i) = (text.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'') => {
+                let from = i;
+                i += 1;
+                while i < b.len() && b[i] != q && b[i] != b'\n' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(b.len());
+                out.extend_from_slice(&b[from..i]);
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = text[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+                out.push(b' ');
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(b' ');
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The game module's ABI a runtime header speaks (rt/a64.h), read as the preprocessor's first phases leave it
+/// ([`c_code`]; its comments may name it): the name A64_MODULE_ABI used once in its code, by its one definition,
+/// `#define A64_MODULE_ABI <n>` (`#` or its digraph `%:`, the spaces a directive allows around it, `define` and the name),
+/// `<n>` a plain decimal number (no leading 0, which C reads as octal). None for anything else: no such definition, the
+/// name used anywhere else in the header's code (a second definition, in any branch, an `#undef`, a condition on it), or a
+/// value that is not a plain decimal number (an expression such as `3 - 1`, a suffix, parentheses), so that a check
+/// refuses the header rather than misread it.
+pub fn module_abi(a64_h: &str) -> Option<u32> {
+    const NAME: &str = "A64_MODULE_ABI";
+    let code = c_code(a64_h);
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let mut uses = code
+        .match_indices(NAME)
+        .map(|(at, _)| at)
+        .filter(|&at| !ident(code[..at].chars().next_back()) && !ident(code[at + NAME.len()..].chars().next()));
+    let at = uses.next()?;
+    if uses.next().is_some() {
+        return None;
+    }
+    let line = &code[code[..at].rfind('\n').map_or(0, |n| n + 1)..code[at..].find('\n').map_or(code.len(), |e| at + e)];
+    let l = line.trim_start_matches(pp_space);
+    let l = l.strip_prefix('#').or_else(|| l.strip_prefix("%:"))?.trim_start_matches(pp_space);
+    let l = l.strip_prefix("define")?.strip_prefix(pp_space)?.trim_start_matches(pp_space);
+    let v = l.strip_prefix(NAME)?.strip_prefix(pp_space)?.trim_matches(pp_space);
+    (v.bytes().all(|c| c.is_ascii_digit()) && !v.starts_with('0')).then(|| v.parse().ok())?
+}
+
+/// The game module's ABI this builder's lift writes (its own rt/a64.h, [`files::RUNTIME`]).
+pub fn module_abi_here() -> u32 {
+    let h = files::RUNTIME.iter().find(|(n, _)| *n == "a64.h").map(|(_, t)| *t).unwrap_or_default();
+    module_abi(h).expect("rt/a64.h defines A64_MODULE_ABI")
 }
 
 /// The gen/ files a lift writes besides the units.
@@ -485,7 +593,7 @@ impl Made {
             cost: units::compile_cost(&self.sizes),
             bytes: self.text.len() as u64,
             key: unit.key.clone(),
-            content: build_core::key::sha1_hex(self.text.as_bytes()),
+            content: build_base::key::sha1_hex(self.text.as_bytes()),
             functions: self.functions,
         }
     }
@@ -513,6 +621,110 @@ pub struct Session {
     fp_nan_mid: Mutex<(sem::NanMidStats, BTreeSet<String>)>,
     /// What [`sem::native`] did in the units made so far, and those units (as `fp_nan_mid`).
     fp_native: Mutex<(sem::NativeStats, BTreeSet<String>)>,
+    /// The program's summaries ([`llvm::summarize`]) when the lift makes them (LONGSHOT_SLIM's `summaries`), and for each
+    /// function the summaries of the functions it calls, as its key holds them.
+    summaries: Option<(Arc<llvm::Summaries>, BTreeMap<u64, String>)>,
+}
+
+/// The summaries of the program's functions ([`llvm::summarize`]), worked out together: each function lifted as a unit
+/// lifts it (its passes, before it is split), its shape kept, then each summary made again from its callees' until none
+/// changes (from nothing read: a call cycle reads what some way through it does). A function the mods' switches change,
+/// one with a wrapper, or one the lift refuses has none: a call of it reads everything. With them, for each function
+/// the text its key holds: the summary of each function its code calls (its body's, its wrapper's and its versions':
+/// a function without a summary of its own still syncs its calls by its callees').
+fn program_summaries(s: &Session, jobs: usize, r: &Reporter) -> (llvm::Summaries, BTreeMap<u64, String>) {
+    let program = s.program();
+    let entries: Vec<u64> = s.plan.functions.keys().copied().collect();
+    let per = entries.len().div_ceil(jobs.max(1)).max(1);
+    // (each function's shape, None for one without a summary, and the functions its code calls)
+    let prepared = |f: &mut mir::Function| {
+        if s.o.fp_native {
+            sem::native(f);
+        }
+        if !s.o.mark_each {
+            passes::share_marks(f);
+        }
+        if !s.o.no_simplify {
+            passes::simplify(f);
+        }
+        llvm::Shape::of(f)
+    };
+    let shape = |e: u64| -> (Option<llvm::Shape>, BTreeSet<u64>) {
+        let Ok(mut l) = program.lift(e) else { return (None, BTreeSet::new()) };
+        let body = prepared(&mut l.body);
+        let mut callees: BTreeSet<u64> = body.callees().collect();
+        if let Some(w) = &mut l.wrapper {
+            callees.extend(prepared(w).callees());
+        }
+        let switched = s.switched.get(&e);
+        for v in switched.into_iter().flat_map(|sw| &sw.versions) {
+            if let Ok(mut lv) = program.version(v).lift(e) {
+                callees.extend(prepared(&mut lv.body).callees());
+            }
+        }
+        ((switched.is_none() && l.wrapper.is_none()).then_some(body), callees)
+    };
+    let all_shapes: Vec<(u64, Option<llvm::Shape>, BTreeSet<u64>)> = std::thread::scope(|sc| {
+        let parts: Vec<_> = entries
+            .chunks(per)
+            .map(|c| {
+                sc.spawn(move || {
+                    c.iter()
+                        .map(|&e| {
+                            let (sh, callees) = shape(e);
+                            (e, sh, callees)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        parts.into_iter().flat_map(|h| h.join().expect("a summary worker panicked")).collect()
+    });
+    let mut shapes: BTreeMap<u64, llvm::Shape> = BTreeMap::new();
+    let mut called: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for (e, sh, callees) in all_shapes {
+        if let Some(sh) = sh {
+            shapes.insert(e, sh);
+        }
+        called.insert(e, callees);
+    }
+    let mut callers: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for (&e, sh) in &shapes {
+        for t in sh.callees() {
+            callers.entry(t).or_default().insert(e);
+        }
+    }
+    let mut sums: llvm::Summaries = shapes.keys().map(|&e| (e, llvm::Summary::default())).collect();
+    let mut work: std::collections::VecDeque<u64> = shapes.keys().copied().collect();
+    let mut queued: BTreeSet<u64> = shapes.keys().copied().collect();
+    while let Some(e) = work.pop_front() {
+        queued.remove(&e);
+        let n = shapes[&e].summary(&sums);
+        if n != sums[&e] {
+            sums.insert(e, n);
+            for &c in callers.get(&e).into_iter().flatten() {
+                if queued.insert(c) {
+                    work.push_back(c);
+                }
+            }
+        }
+    }
+    let all = llvm::sync_every();
+    let partial = sums.values().filter(|x| x.reads != all).count();
+    r.log(format!(
+        "lift: summaries: {} of {} functions, {partial} of them reading less than every location",
+        sums.len(),
+        entries.len()
+    ));
+    let texts = called
+        .iter()
+        .map(|(&e, callees)| {
+            let t: Vec<String> =
+                callees.iter().map(|t| format!("{t:x}:{:x}", sums.get(t).map_or(all, |x| x.reads))).collect();
+            (e, t.join(" "))
+        })
+        .collect();
+    (sums, texts)
 }
 
 impl Session {
@@ -577,7 +789,12 @@ impl Session {
             key,
             fp_nan_mid: Mutex::new(Default::default()),
             fp_native: Mutex::new(Default::default()),
+            summaries: None,
         };
+        if o.codegen.slim.summaries {
+            let (sums, texts) = program_summaries(&s, o.jobs, r);
+            s.summaries = Some((Arc::new(sums), texts));
+        }
         let program = s.program();
         let key_of = |entry: u64| -> String {
             let r = s.runs(entry);
@@ -600,7 +817,12 @@ impl Session {
             if let Some(skip) = s.o.hot_split.as_ref().filter(|_| hot.contains(&entry)) {
                 text.push_str(if skip.contains(&entry) { "\nhot_split left out" } else { "\nhot_split" });
             }
-            build_core::key::sha1_hex(text.as_bytes())
+            // (with the summaries, a function's code depends on its callees' too)
+            if let Some((_, texts)) = &s.summaries {
+                text.push_str("\nsummaries ");
+                text.push_str(texts.get(&entry).map_or("none", String::as_str));
+            }
+            build_base::key::sha1_hex(text.as_bytes())
         };
         let list: Vec<(u64, u64)> = s.plan.functions.iter().map(|(&e, f)| (e, f.len() as u64)).collect();
         let cold: BTreeSet<u64> = list.iter().map(|&(e, _)| e).filter(|&e| s.runs(e).cold).collect();
@@ -692,6 +914,9 @@ impl Session {
         };
         // (its file's name inside: an object's file symbol is the same whether clang read the file or the text)
         m.set_source_filename(&format!("{}.ll", unit.name));
+        if let Some((sums, _)) = &self.summaries {
+            m.set_summaries(sums.clone());
+        }
         if let Some(skip) = self.o.hot_split.as_ref().filter(|_| unit.name.starts_with("lifted_hot_")) {
             // (left out: the skip list's functions and those the edits change: hook sites, patches, entry hooks)
             let left =
@@ -984,17 +1209,23 @@ pub fn run(o: &LiftOptions, r: &Reporter) -> Result<LiftOutcome> {
     run_with(o, r).map(|(out, _)| out)
 }
 
+/// The game's image the lift reads, in `image`: its two files there, or the player told it is missing.
+pub fn image_there(image: &Path) -> Result<()> {
+    if !image.join("image.bin").is_file() || !image.join("image.json").is_file() {
+        return Err(Error::player(
+            "image_missing",
+            format!("The game's image is missing from {} (image.bin, image.json).", image.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// The whole lift, and its [`Session`] when it was worked out (a lift done now; not one unchanged or restored), for
 /// [`Texts`].
 pub fn run_with(o: &LiftOptions, r: &Reporter) -> Result<(LiftOutcome, Option<Arc<Session>>)> {
     let t0 = Instant::now();
     r.stage(Stage::Lift, "Translating the game's code");
-    if !o.image.join("image.bin").is_file() || !o.image.join("image.json").is_file() {
-        return Err(Error::player(
-            "image_missing",
-            format!("The game's image is missing from {} (image.bin, image.json).", o.image.display()),
-        ));
-    }
+    image_there(&o.image)?;
     let differs = o.codegen.abi_differs();
     if !differs.is_empty() {
         // (a game module's IR has the runtime's fixed choices: builder/rt/a64_config.h)
@@ -1002,6 +1233,9 @@ pub fn run_with(o: &LiftOptions, r: &Reporter) -> Result<(LiftOutcome, Option<Ar
             "the lift's options",
             format!("{} differ from the runtime's fixed lift ABI (builder/rt/a64_config.h)", differs.join(", ")),
         ));
+    }
+    if o.codegen.slim != Slim::default() {
+        r.log(format!("lift: LONGSHOT_SLIM: {:?}", o.codegen.slim));
     }
     let image = image::Image::load(&o.image).map_err(|e| Error::format("the game's image", e.to_string()))?;
     let host = match &o.host {
@@ -1021,17 +1255,38 @@ pub fn run_with(o: &LiftOptions, r: &Reporter) -> Result<(LiftOutcome, Option<Ar
         r.log(format!("lift: unchanged (key {}), {:.1} s", &key[..12], t0.elapsed().as_secs_f64()));
         return Ok((described(&o.gen_dir, key, How::Unchanged, t0), None));
     }
-    // (the lift of this key marked in use in the store until the lift is done: another build's prune leaves it)
-    let _in_use = o.store.as_deref().map(|s| store::in_use(s, &key)).transpose()?;
+    // (the lift of this key marked in use in the store until the lift is done: another build's prune leaves it. A
+    // store that cannot be used costs this build a lift, never the build)
+    let mut store = o.store.as_deref();
+    let _in_use = match store.map(|s| store::in_use(s, &key)).transpose() {
+        Ok(u) => u,
+        Err(e) => {
+            r.log(format!("lift: the store of lifts not used: {e}"));
+            store = None;
+            None
+        }
+    };
     if !o.force
-        && let Some(store) = &o.store
-        && store::restore(store, &key, &o.gen_dir)?
-        && unchanged(&o.gen_dir, &key, keep_text)
+        && let Some(s) = store
     {
-        r.log(format!("lift: taken from the store (key {})", &key[..12]));
-        return Ok((described(&o.gen_dir, key, How::Restored, t0), None));
+        match store::restore(s, &key, &o.gen_dir) {
+            Ok(true) if unchanged(&o.gen_dir, &key, keep_text) => {
+                r.log(format!("lift: taken from the store (key {})", &key[..12]));
+                return Ok((described(&o.gen_dir, key, How::Restored, t0), None));
+            }
+            Ok(_) => {}
+            // (a restore that stopped took the key file out first, so gen/ is not taken for this lift; the files it
+            // placed are this key's, which the lift keeps or writes again as it does the last lift's)
+            Err(e) => r.log(format!("lift: not taken from the store: {e}")),
+        }
     }
-    let _ = std::fs::remove_file(o.gen_dir.join(KEY_FILE)); // (written last again: a lift that stops leaves none)
+    // (written last again: a lift that stops leaves none. One that cannot be taken out stops the lift here, before the
+    // header or a unit is touched: the last lift's key over this one's units would take them for the last lift's)
+    fsx::remove_file(&o.gen_dir.join(KEY_FILE))?;
+    // (and the runtime header, the module's ABI the compile checks, written after units.txt: a lift that stops before
+    // leaves none, never the last lift's header over the units this one has begun to replace. One that cannot be taken
+    // out stops the lift here, before a unit is written)
+    fsx::remove_file(&o.gen_dir.join("rt").join("a64.h"))?;
 
     let session = Session::new(o, image, &host, base, key.clone(), r)?;
     let s = &session;
@@ -1147,7 +1402,6 @@ pub fn run_with(o: &LiftOptions, r: &Reporter) -> Result<(LiftOutcome, Option<Ar
         ("functions.txt".into(), functions_text),
         (EDITS_FILE.into(), s.edits.list_text()),
     ];
-    out.extend(files::RUNTIME.iter().map(|(n, t)| (format!("rt/{n}"), (*t).to_string())));
     match &o.npdm {
         Some(p) => {
             let npdm =
@@ -1165,6 +1419,10 @@ pub fn run_with(o: &LiftOptions, r: &Reporter) -> Result<(LiftOutcome, Option<Ar
         fsx::remove_file(&o.gen_dir.join("profile_map.txt"))?;
     }
     out.push((UNITS_FILE.into(), units::list_text(&all)));
+    // (the runtime's files last, after units.txt: their a64.h says the module's ABI the compile checks the tree against
+    // (build-driver check_module_abi), so a lift stopped before the end leaves the last lift's header with the last
+    // lift's units, refused as a whole where the ABI changed, never this lift's header over the units of another ABI)
+    out.extend(files::RUNTIME.iter().map(|(n, t)| (format!("rt/{n}"), (*t).to_string())));
     mod_sites::write(&o.gen_dir, s.edits.mod_list.as_deref())?;
     for (name, text) in &out {
         fsx::write_if_changed(&o.gen_dir.join(name), text.as_bytes())?;
@@ -1218,8 +1476,11 @@ pub fn run_with(o: &LiftOptions, r: &Reporter) -> Result<(LiftOutcome, Option<Ar
         key_text.push_str(&format!("{HOT_SPLIT_LINE}{}\n", hot_split_words(skip)));
     }
     fsx::write_atomic(&o.gen_dir.join(KEY_FILE), key_text.as_bytes())?;
-    if let Some(store) = &o.store {
-        store::save(store, &key, &o.gen_dir)?;
+    // (the lift is whole in gen/ already: a store that cannot keep it costs another work folder a lift, not this one)
+    if let Some(store) = store
+        && let Err(e) = store::save(store, &key, &o.gen_dir)
+    {
+        r.log(format!("lift: not kept in the store for other work folders: {e}"));
     }
     let seconds = t0.elapsed().as_secs_f64();
     r.log(format!("lift: done in {seconds:.1} s ({units_lifted} units lifted, {units_written} written)"));

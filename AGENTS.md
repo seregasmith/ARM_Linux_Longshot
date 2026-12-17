@@ -47,7 +47,7 @@ everyone. This page is what an agent does on top.
   (`game/mods/<mod>/`), placed by its own `place` (`game/mods/menu/src/layout.ts` keeps the tabs, pages and headings); the renderer or the host reads it
   from the game's snapshot (`LsSettings`), never from a row of its own; the renderer's part of a setting (an applier,
   a button, a lock) goes in a file of `gpu/vk/settings/`. A saved setting's key is its line in the profile's `settings.toml`:
-  a new key goes in `tests/test_menu_ini_keys.py`'s FROZEN, and a setting renamed or moved keeps its key
+  a new key goes in `game/crates/api/tests/settings_keys.rs`'s FROZEN, and a setting renamed or moved keeps its key
   ([the Insert menu](docs/dev/reference/architecture.md#the-insert-menu)).
 - **Mark your pull request ready yourself** (`pr ready`), in the same session, once `pr status` passes and
   [Ready for review](docs/dev/standards.md#ready-for-review-out-of-wip) holds. Leave `pr ready --force` unused.
@@ -57,12 +57,15 @@ everyone. This page is what an agent does on top.
 | Task | Read |
 |---|---|
 | Discovering project commands | `mise tasks`; [setup](docs/dev/setup.md), [developing](docs/dev/developing.md) |
+| Adding a pause menu tab, centre pane content, footer actions or a System button | [Pause menu API feature index](docs/modding/pause-menu.md#feature-index), [agent instructions](docs/modding/agents.md#adding-a-pause-page), [blank Test page](docs/modding/examples/pause-page/src/main.tsx) |
+| Testing or changing the pause page framework | [Automated tests](docs/modding/examples/pause-page/test/page.test.ts), [F8 inspector](docs/modding/pause-menu.md#checking-a-page-in-the-game), [implementation notes](docs/modding/pause-menu.md#registered-pages) |
 | Choosing or claiming work | [From claim to merge](docs/dev/developing.md#from-claim-to-merge), from the open issues (highest severity first); the [team-updates skill](https://git.magicbean.dev/MagicBeanDev/Tooling/src/branch/main/skills/team-updates/SKILL.md) before claiming |
 | Before starting or claiming a change | the [prior-work skill](.claude/skills/prior-work/SKILL.md) |
 | Building, running or testing a change | [developing](docs/dev/developing.md) |
 | What a change must meet (switches, code rules, PRs) | [standards](docs/dev/standards.md) |
 | Fixing a bug | the [fix-with-test skill](.claude/skills/fix-with-test/SKILL.md) |
 | Measuring a change or a switch against `main` | the [measure skill](.claude/skills/measure/SKILL.md) |
+| Seeing what limits the frame now, visually (threads, layers, slow frames) | the [function map](scripts/function_map/README.md#measured-time-overhead-threads-and-frames): make a few sampled runs of the build, then `update_map.py --samples <run folder>...`; its `REPORT.md` and `map.html` stay on your PC (game-derived) |
 | Benchmarking a stable release against `main` | the [release-benchmark skill](.claude/skills/release-benchmark/SKILL.md) |
 | The same input on every run (a bug again, a fix checked along a route) | [replay a recording](docs/dev/developing.md#replay-a-recording): record once, replay through the queue, read the log's `input: playback over` line |
 | Changing the builder (the lift, hook sites, the compile, the caches) | [the builder](docs/dev/reference/builder.md), [the build](docs/dev/reference/build.md), [hook sites](docs/dev/reference/hooks.md) |

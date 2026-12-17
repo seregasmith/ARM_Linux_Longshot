@@ -33,7 +33,11 @@ rest of a real tag is encrypted and not needed. A tag is never written back: the
 
 The game calls `StartDetection`, polls `GetDeviceState` until a tag is found, mounts and reads it, then stops. In the
 NFC tab, **NFC tag** picks a file, **Tap tag** holds it to the reader until the game has read it (so it can be tapped
-ahead of time), and **Remove tag** takes it away.
+ahead of time), and **Remove tag** takes it away. The game's read ends with the tag taken off (StopDetection), so the next
+time it asks one is tapped again; a tag it has not found yet stays through its stops. As on the console, tapping another
+figure while the game has found or is reading a tag ends that read early: the first is taken off (the game is told it
+was removed) and the new one held for the game's next look. The same figure's tag again (its UID and model) changes
+nothing.
 
 ## Switch 2 Pro Controller reader (Windows, USB)
 
@@ -55,4 +59,4 @@ reader's commands and their answers are documented in a comment in `host/nn_nfp.
 | `HOS_NFP_SEARCH=1` | The reader looks for a tag from the start, without the game's NFC screen |
 | `HOS_NFP_TRACE=1` | Logs the application-area calls and their results |
 
-`tests/test_nfc_list_cap.py` checks the 256-file list.
+`host/tests/nfc/list_cap.c` checks the 256-file list.

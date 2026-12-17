@@ -16,7 +16,9 @@
 pub mod call;
 pub mod layout;
 pub mod locations;
+pub mod log_lines;
 pub mod mem;
+mod note_ring;
 
 pub mod flag_exp;
 pub mod flags;
@@ -28,11 +30,17 @@ pub mod anim;
 pub mod attach;
 pub mod bridge;
 pub mod camera;
+pub mod controls;
 pub mod debug;
+pub mod heart_gauge;
 pub mod heart_protection;
+pub mod hud;
 pub mod invincible;
 pub mod items;
 pub mod layouts;
+pub mod magic;
+pub mod map;
+pub mod materials;
 pub mod menus;
 pub mod narration;
 pub mod nav;
@@ -46,18 +54,22 @@ pub mod player;
 pub mod pose;
 pub mod prompts;
 pub mod queries;
+pub mod quick_select;
 pub mod rays;
 pub mod render;
 pub mod rewards;
 pub mod rules;
+pub mod save_now;
 pub mod session;
 pub mod skips;
 pub mod songs;
+pub mod sounds;
 pub mod spawn;
 pub mod state;
 pub mod state_tap;
 pub mod texts;
 pub mod title;
+pub mod title_menu;
 pub mod travel;
 pub mod triggers;
 pub mod video;
@@ -66,3 +78,9 @@ pub mod watch;
 pub mod engine;
 pub mod equipment;
 pub mod fixes;
+pub mod gear;
+
+/// A mutex's lock, taken whether or not a holder panicked (the game build aborts on a panic; tests go on).
+pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

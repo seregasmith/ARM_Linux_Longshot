@@ -1,9 +1,10 @@
 //! `longshot-builder`: a player's own dump to a game folder (docs/dev/reference/builder.md).
 //!
 //! ```text
-//! longshot-builder [play] [--profile <id | dir>] [--set <mod id>:<key>=<value> ...] [--] [game arguments]   (ensure_built, then the game: play.rs)
+//! longshot-builder [play] [--profile <id | dir>] [--set <mod id>:<key>=<value> ...]
+//!                  [--benchmark [--passes N] [--preset P] [--benchmark-out FILE]] [--] [game arguments]   (ensure_built, then the game: play.rs)
 //! longshot-builder build --profile <id | dir> [the profile's settings]   (the settings written, then ensure_built)
-//! longshot-builder check --game <file.nup | dump folder>
+//! longshot-builder check --game <file.nup | file.nx | dump folder>
 //! longshot-builder verify (--profile <id | dir> | --out <folder>) [--repair]
 //! longshot-builder steam-art --game <game folder>
 //! longshot-builder doctor [--profile <id | dir>]           (doctor.rs)
@@ -11,6 +12,7 @@
 //! longshot-builder perf-report <folder> [--send | --tick on|off [--keep-sent on|off]]
 //! longshot-builder from-source (--archive <file> | --commit <40 hex>) --out <version folder>   (from_source/)
 //! longshot-builder fetch <tag | stable | nightly> --out <version folder>   (fetch_cmd.rs)
+//! longshot-builder runtimes import <zip | folder>         (runtimes_cmd.rs)
 //! longshot-builder info [--profile <id | dir>]             (info.rs: its protocol among it)
 //! longshot-builder mod [--profile <id | dir>] <command> ...   (modhook.rs)
 //! longshot-builder dev build|runtime|image|index|compile|prepare|share|sources|stamps|storage ...   (developers: here)
@@ -23,15 +25,15 @@
 //! environment (LONGSHOT_CACHE, LONGSHOT_STORE, LONGSHOT_SHADER_STORE, LONGSHOT_ROOT), never a player command's
 //! flags.
 //!
-//! In a version folder (a `builds/` or `profile/` beside it, build_driver::play) and given no arguments, or named
-//! `Longshot.exe`
-//! or `Longshot` (RecompLauncher's zip) and given no command, it plays (play.rs).
+//! Given no arguments where a person may be looking (a desktop, output.rs) or in a version folder (a `builds/` or
+//! `profile/` beside it, build_driver::play), or named `Longshot.exe` or `Longshot` (RecompLauncher's zip) and given no
+//! command, it plays (play.rs): the first time, its setup window asks for the game and the optional modules.
 //!
 //! A release's program carries the sources it builds the game from (build_driver::sources), unpacked into its cache at
 //! the first use; `--root <checkout>` (or `LONGSHOT_ROOT`) builds from a checkout instead, as a developer's must.
 //!
-//! `--output json|text|user|recomplauncher` (output.rs): versioned JSON Lines events on stdout (build-core's report),
-//! text for a person, text and a person's windows, or RecompLauncher's lines; without it, `user` or `text` as output.rs
+//! `--output json|text|recomplauncher` (output.rs): versioned JSON Lines events on stdout (build-core's report),
+//! text for a person, or RecompLauncher's lines; without it, text and a person's windows, or text alone, as output.rs
 //! decides. Exit
 //! status: 0 done (`check`: the supported build), 1 stopped (the `error` event says why; `check`: another build), 2 a
 //! command line it does not take.
@@ -45,6 +47,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod after;
+mod benchmark;
 mod dev;
 mod doctor;
 mod fetch_cmd;
@@ -54,22 +57,26 @@ mod output;
 mod play;
 mod progress;
 mod romfs;
+mod runtimes_cmd;
 #[cfg(target_os = "linux")]
 mod setup_saves;
 mod single;
 
 const USAGE: &str =
     "usage: longshot-builder [play] [--profile <id | dir>] [--builds-dir <dir>] [--output ..] [--safe-start]
-                            [--set <mod id>:<key>=<value> ...] [--] [game arguments]
+                            [--set <mod id>:<key>=<value> ...]
+                            [--benchmark [--passes N] [--preset P] [--benchmark-out FILE]] [--] [game arguments]
                             (the profile's game folder built when it must be (build's routine, its events the
                             same), then the game started; by the name Longshot.exe or Longshot, or with no
-                            arguments in a version folder, it plays)
-       longshot-builder build --profile <id | dir> [--builds-dir <dir>] [--game <file.nup | dump folder>] [--upscaler dlss,fsr4,xess|none]
+                            arguments in a version folder, it plays; --benchmark: the game's benchmark, N passes
+                            (1 to 10, default 1), --preset 720p|1080p|1440p|4k or your settings, its results printed
+                            and, with --benchmark-out, written as JSON)
+       longshot-builder build --profile <id | dir> [--builds-dir <dir>] [--game <file.nup | file.nx | dump folder>] [--upscaler dlss,fsr4,xess|none]
                             [--language <code>] [--accept-licenses nvidia,amd,intel] [--prepare-shaders on|off]
                             [--streamline on|off] [--compile-shaders most|all] [--jobs N]
                             (the settings given written into the profile's profile.json, then its game folder made
                             current: built, built again, its shaders prepared, or nothing when it is)
-       longshot-builder check --game <file.nup | dump folder>
+       longshot-builder check --game <file.nup | file.nx | dump folder>
        longshot-builder verify (--profile <id | dir> | --out <folder>) [--repair] [--jobs N]
                             (the game folder's files checked against what the build put there; --repair, with
                             --profile: put back)
@@ -77,7 +84,7 @@ const USAGE: &str =
                             (make the Steam banner from the game folder's romfs, unless it already exists)
        longshot-builder doctor [--profile <id | dir>]
                             (what on this PC could stop Longshot building or running, each with its fix)
-       longshot-builder extract-romfs --game <file.nup | dump folder> --out <folder>
+       longshot-builder extract-romfs --game <file.nup | file.nx | dump folder> --out <folder>
        longshot-builder perf-report <game folder> [--send | --tick on|off [--keep-sent on|off]]
        longshot-builder sandbox-revoke
                             (Windows: the grants the game's sandbox recorded taken back from its AppContainer, and the
@@ -90,27 +97,32 @@ const USAGE: &str =
        longshot-builder fetch <tag | stable | nightly> --out <version folder> [--from <version folder> ...]
                             [--platform linux-x64|windows-x64]
                             (a release's builder installed into a version folder, its signature checked)
+       longshot-builder runtimes import <zip | folder>
+                            (an upscaler's files added by hand: its vendor's repository ZIP at the pinned commit)
        longshot-builder info [--profile <id | dir>]
                             (this builder's version, protocol and capabilities, the profile and its game folder)
-       longshot-builder mod [--profile <id | dir>] [--output ..] <command> [its arguments]
+       longshot-builder modpack list|search|show|new|plan|install|update|reset|duplicate|remove|export|check|set [--profile <dir>] [--output json]
+       longshot-builder fits --profile <dir> [--modpack <folder>] [--versions <tags>] [--version-info <file>]
+       longshot-builder mod [--profile <id | dir>] [--modpack <folder>] [--output ..] <command> [its arguments]
                             (the mod tools, the Mod API's modtool crate: `mod help` lists them)
        longshot-builder dev <command> ...   (developers: longshot-builder dev help)
        longshot-builder --version
 Locations come from the environment (docs/dev/reference/build.md, \"Build switches\"): LONGSHOT_CACHE, LONGSHOT_STORE,
 LONGSHOT_SHADER_STORE, LONGSHOT_ROOT, LONGSHOT_NGX_SDK, LONGSHOT_BUILDER_EXE. Every command that builds or plays takes
---output json|text|user|recomplauncher (json: the events alone on stdout, no window of the builder's, the start-up
-events a launcher shows; text; the builder's windows for a person; RecompLauncher's lines. Default: user when started
-from a desktop with no terminal, else text). play and build take --send-build-statistics (the player's yes, which a
+--output json|text|recomplauncher (json: the events alone on stdout, no window of the builder's, the start-up
+events a launcher shows; text, no window; RecompLauncher's lines). Without it, play and build show the builder's
+windows (the setup, the progress, errors) wherever a desktop is there, and the other commands when no terminal reads
+them either. play and build take --send-build-statistics (the player's yes, which a
 launcher passes: each build's end sent, with no log)";
 
 /// `dev`'s usage of the build's stages (the rest of `dev`'s is dev/mod.rs's).
 const DEV_USAGE: &str =
-    "usage: longshot-builder dev build --game <file.nup | dump folder> --out <folder> [--work <dir>]
+    "usage: longshot-builder dev build --game <file.nup | file.nx | dump folder> --out <folder> [--work <dir>]
                             [--store <dir>] [--root <tools>] [--jobs N] [--language <code>] [--upscaler ..]
                             [--compile-shaders most|all] [--no-prepare-shaders] [--log <file>]
                             [--accept-licenses ..] [--guest-profile <file> | generate]
                             (a game folder for no profile, as a developer's tools make one)
-       longshot-builder dev runtime <dir> --game <file.nup | dump folder> [--base <game folder>] [dev build's flags]
+       longshot-builder dev runtime <dir> --game <file.nup | file.nx | dump folder> [--base <game folder>] [dev build's flags]
                             (dev build --out <dir>, its files that are the base's hard links of them, its shader
                             caches seeded from the base and the PC's shared shader cache, prepared only when they
                             hold no preparation (or the shader list is not the base's), and published after one)
@@ -125,7 +137,7 @@ const DEV_USAGE: &str =
                             (the caches a run of <dir> made or grew, copied into the base's (of the same
                             translator and program cache format alone) and published)
        longshot-builder dev image --game <...> --work <dir> [--out <folder>] [--root <tools>]
-       longshot-builder dev index --game <file.nup | dump folder> --out <folder>
+       longshot-builder dev index --game <file.nup | file.nx | dump folder> --out <folder>
        longshot-builder dev compile --work <dir> [--root <tools>] [--store <dir>] [--jobs N] [--upscaler ..]
                               [--only renderer|game | --dry-run | --third-party-objects <dir>]
        longshot-builder dev prepare <folder> [--compile-shaders most|all] [--jobs N]
@@ -182,6 +194,7 @@ struct Args {
     guest_profile: Option<GuestProfile>,
     /// `--profile <id | dir>`: a launcher's profile id or a profile folder (play::resolve_profile).
     profile: Option<String>,
+    modpack: Option<String>,
     /// `perf-report --send`: the waiting summaries sent.
     send: bool,
     /// `perf-report --tick on|off`.
@@ -319,6 +332,7 @@ fn parse(args: &[String], dev: bool) -> std::result::Result<Args, Usage> {
                 }
                 a.flags.push((build_driver::play::BUILDS_DIR_VAR, dir));
             }
+            "--modpack" if !dev && cmd == "build" => a.modpack = Some(value()?),
             "--profile" if !dev && matches!(cmd, "build" | "doctor" | "verify") => a.profile = Some(value()?),
             flag if !dev && matches!(cmd, "build" | "doctor" | "verify") && flag.starts_with("--profile=") => {
                 a.profile = Some(flag["--profile=".len()..].to_string())
@@ -402,9 +416,12 @@ fn parse(args: &[String], dev: bool) -> std::result::Result<Args, Usage> {
             "from-source" if a.archive.is_none() && a.commit.is_none() => {
                 Some(Usage("from-source needs --archive <file> or --commit <40 hex>".into()))
             }
-            "from-source" if a.url.is_some() && a.archive.is_some() => {
-                Some(Usage("from-source: --url goes with --commit alone, not --archive".into()))
-            }
+            // (`--self` with `--archive`, `--commit` and `--url` is the hand-off of `from-source --commit`: the URL its
+            // archive was downloaded from, which `source.json` records)
+            "from-source" if a.url.is_some() && a.archive.is_some() && !(a.this && a.commit.is_some()) => Some(Usage(
+                "from-source: --url goes with --commit, not --archive (but with --self --commit, the hand-off's)"
+                    .into(),
+            )),
             "from-source" => need(&a.out, "--out"),
             #[cfg(debug_assertions)]
             "panic-test" => None,
@@ -505,7 +522,7 @@ fn say_error(r: &Reporter, e: Error, log: Option<&Path>) -> String {
     text
 }
 
-/// The events' format of `a`'s `--output` (text without one: `user` and `text` speak alike on stdout).
+/// The events' format of `a`'s `--output` (text without one: with the windows or without, a person's text alike on stdout).
 fn format(a: &Args) -> Format {
     a.output.map_or(Format::Text, |o| o.format())
 }
@@ -537,6 +554,8 @@ fn settings(a: &Args) -> play::Settings {
         licenses: a.licenses.clone(),
         prepare_shaders: a.prepare_shaders,
         streamline: a.streamline,
+        streamline_license: false,
+        upscaler_edits: Vec::new(),
     }
 }
 
@@ -554,14 +573,22 @@ fn profile_of(a: &Args, exe: &Path) -> std::result::Result<(PathBuf, PathBuf, bu
     } else {
         None
     };
-    let mut p = play::profile_for(&r.dir, &settings, &|| None).map_err(|(_, text)| text)?;
+    let mut p = play::profile_for(&r.dir, &settings, &|| play::SetUp::NoWindow).map_err(|(_, text)| text)?;
     if let Some((cache, _)) = r.managed {
         build_driver::set_flag("LONGSHOT_CACHE", &cache.to_string_lossy());
     }
     if let Some(modules) = effective {
         p.upscalers = modules;
     }
-    Ok((version, r.dir, p))
+    let dir = match &a.modpack {
+        Some(name) => {
+            let dir = build_driver::modhook::packs::resolve(&r.dir, name).map_err(|e| e.to_string())?;
+            play::check_pack(&version, &dir)?;
+            dir
+        }
+        None => r.dir,
+    };
+    Ok((version, dir, p))
 }
 
 /// `build --profile` (`ensure_built`, play's routine) or `dev build` (and `dev runtime --game`), by the builder of stamp `builder` (play's fast
@@ -577,7 +604,14 @@ fn build_cmd(a: &Args, exe: &Path, release: Option<&str>, builder: &str) -> Exit
         let done = match dev_build_options(a) {
             Ok(o) => {
                 after::build_began(&o, crash::build_report::FIRST_BUILD);
-                let done = play::shown_build(&o, run_build, format(a), Some("Longshot is building the game"), false);
+                let done = play::shown_build(
+                    &o,
+                    run_build,
+                    format(a),
+                    Some("Longshot is building the game"),
+                    false,
+                    !o.update,
+                );
                 after::build_ended(&done, release, builder);
                 after::wait_sent();
                 done
@@ -593,7 +627,7 @@ fn build_cmd(a: &Args, exe: &Path, release: Option<&str>, builder: &str) -> Exit
     };
     // (one at a time per profile: a play of it (building, or its game running) or another build of it stops this one
     // here, said (single.rs); the work folder's lock stops a build of another profile sharing it)
-    let _held = match single::hold(&dir) {
+    let _held = match single::hold(build_driver::modhook::packs::parent(&dir).unwrap_or(&dir)) {
         Ok(held) => held,
         Err(status) => return ExitCode::from(u8::try_from(status).unwrap_or(1)),
     };
@@ -607,12 +641,23 @@ fn build_cmd(a: &Args, exe: &Path, release: Option<&str>, builder: &str) -> Exit
         let kind =
             if why == RebuildReason::NotBuilt { crash::build_report::FIRST_BUILD } else { crash::build_report::UPDATE };
         after::build_began(&o, kind);
-        let done = play::shown_build(&o, run_build, format(a), Some("Longshot is building the game"), false);
+        let done = play::shown_build(&o, run_build, format(a), Some("Longshot is building the game"), false, !o.update);
         after::build_ended(&done, release, builder);
         done
     };
-    let done = build_driver::play::ensure_built(&version, &dir, &p, builder, None, &env, &mut checked, &mut build);
+    // (an upscaler the last build left out: a Rebuild tries its download again, whatever the cache holds)
+    let force = build_driver::play::left_out_pending(&version, &dir, &p, builder)
+        .then_some(build_driver::play::RebuildReason::Upscaler);
+    let done = build_driver::play::ensure_built(&version, &dir, &p, builder, force, &env, &mut checked, &mut build);
     after::wait_sent();
+    if done.is_ok() && build_driver::modhook::packs::parent(&dir).is_some() {
+        let stamp = build_driver::play::mods_stamp(&dir);
+        if let Err(e) =
+            build_driver::modhook::packs::remember(&dir, &version, stamp.as_deref().unwrap_or("default"), false)
+        {
+            return fail(e.to_string());
+        }
+    }
     match done {
         Ok(Some(_)) => ExitCode::SUCCESS,
         Ok(None) => {
@@ -729,6 +774,7 @@ fn verify_cmd(a: &Args, exe: &Path, builder: &str) -> ExitCode {
 /// subcommand; everything from the subcommand on is the hook's, untouched. Its cache is LONGSHOT_CACHE's.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ModArgs {
+    modpack: Option<String>,
     profile: Option<String>,
     output: Option<output::Output>,
     rest: Vec<std::ffi::OsString>,
@@ -742,7 +788,7 @@ fn split_mod_args(args: &[String]) -> std::result::Result<ModArgs, String> {
             Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
             _ => (arg.as_str(), None),
         };
-        if !matches!(name, "--profile" | "--output") {
+        if !matches!(name, "--profile" | "--output" | "--modpack") {
             break;
         }
         i += 1;
@@ -755,6 +801,7 @@ fn split_mod_args(args: &[String]) -> std::result::Result<ModArgs, String> {
         };
         match name {
             "--profile" => m.profile = Some(value),
+            "--modpack" => m.modpack = Some(value),
             _ => m.output = Some(output::Output::parse(&value)?),
         }
     }
@@ -768,13 +815,47 @@ fn split_mod_args(args: &[String]) -> std::result::Result<ModArgs, String> {
 fn mod_line(args: &[String]) -> Option<Vec<String>> {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
+        if matches!(arg.as_str(), "modpack" | "fits" | "version-info") {
+            let mut line = args[..i].to_vec();
+            let mut rest = vec![arg.clone()];
+            let mut it = args[i + 1..].iter();
+            while let Some(a) = it.next() {
+                if a == "--" {
+                    rest.push(a.clone());
+                    rest.extend(it.cloned());
+                    break;
+                }
+                let name = a.split('=').next().unwrap_or_default();
+                let global = matches!(name, "--profile" | "--output" | "--modpack");
+                let target = if global { &mut line } else { &mut rest };
+                target.push(a.clone());
+                if !a.contains('=')
+                    && (global || build_driver::modhook::packs::OPTIONS.contains(&name))
+                    && let Some(value) = it.next()
+                {
+                    target.push(value.clone());
+                }
+            }
+            line.extend(rest);
+            return Some(line);
+        }
         if arg == "mod" {
             let mut line = args[..i].to_vec();
-            line.extend_from_slice(&args[i + 1..]);
+            // A profile-scoped mod command also accepts --modpack after its verb. Preserve arguments
+            // after -- (e.g. the game's own command line).
+            let mut rest = args[i + 1..].to_vec();
+            let end = rest.iter().position(|a| a == "--").unwrap_or(rest.len());
+            if let Some(at) = rest[..end].iter().position(|s| s == "--modpack" || s.starts_with("--modpack=")) {
+                let count = if rest[at] == "--modpack" { 2 } else { 1 };
+                if at + count <= end {
+                    line.extend(rest.drain(at..at + count));
+                }
+            }
+            line.extend(rest);
             return Some(line);
         }
         let (name, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(n, _)| (n, true));
-        if !matches!(name, "--profile" | "--output") {
+        if !matches!(name, "--profile" | "--output" | "--modpack") {
             return None;
         }
         i += if inline { 1 } else { 2 };
@@ -793,7 +874,7 @@ fn mod_cmd(
         Ok(m) => m,
         Err(why) => return usage_error(why, output::json_requested(args)),
     };
-    let out = output::set(m.output);
+    let out = output::set_tool(m.output);
     let profile = match m.profile.as_deref().map(|v| play::resolve_profile(exe, Some(v))).transpose() {
         Ok(r) => r.map(|r| {
             if let Some((cache, _)) = &r.managed {
@@ -821,11 +902,26 @@ fn mod_cmd(
     };
     let version = exe.parent().unwrap_or(Path::new("."));
     let cache = layout::cache_root(build_driver::env_os);
-    let cx = build_driver::modhook::BuilderCx::resolve(version, profile.as_deref(), cache, out, &play, &play::confirm);
+    let mut cx =
+        build_driver::modhook::BuilderCx::resolve(version, profile.as_deref(), cache, out, &play, &play::confirm);
+    if let Some(name) = m.modpack {
+        if m.rest.first().is_some_and(|s| s == "modpack") {
+            return usage_error("select the parent profile for modpack commands".into(), out == output::Output::Json);
+        }
+        cx.profile_dir = match build_driver::modhook::packs::resolve(&cx.profile_dir, &name) {
+            Ok(dir) => dir,
+            Err(e) => return usage_error(e.to_string(), out == output::Output::Json),
+        };
+        if m.rest.first().is_some_and(|s| s == "fits")
+            && let Err(e) = build_driver::read::source_mods_whole(&cx.cache_dir, &cx.profile_dir, &mut |_| {})
+        {
+            return usage_error(e.to_string(), out == output::Output::Json);
+        }
+    }
     hook(&m.rest, &cx)
 }
 
-/// `doctor` (doctor.rs) for the program at `exe`: its checks as one event (text with `--output text` or `user`). Exit
+/// `doctor` (doctor.rs) for the program at `exe`: its checks as one event (text without `--output json`). Exit
 /// status 0 when none failed, 1 when one did.
 fn doctor_cmd(a: &Args, exe: &Path) -> ExitCode {
     if a.vulkan_probe {
@@ -1100,6 +1196,7 @@ fn on_panic(format: Format, logs: Vec<PathBuf>) {
                     Reporter::to(format, Box::new(tee)).send(event.clone());
                 }
             }
+            after::stop_before_exit();
             std::process::exit(if ended == Some(true) { 0 } else { 1 });
         }));
     });
@@ -1238,6 +1335,8 @@ fn game_cmd(args: &[String]) -> ExitCode {
         &cwd,
         Path::new(program).parent(),
     );
+    let mut pack_saves = None;
+    let mut foreground = false;
     loop {
         let mut cmd = std::process::Command::new(program);
         cmd.args(rest);
@@ -1266,7 +1365,7 @@ fn game_cmd(args: &[String]) -> ExitCode {
         }
         let _stderr_tee =
             crate::play::redacting_tee(log.map(|(_, file)| file), &tails, build_core::game_log::nowhere());
-        let mut channel = match game_channel(&mut cmd, save_folder) {
+        let mut channel = match game_channel(&mut cmd, &mut pack_saves, save_folder) {
             Ok(c) => c,
             Err(why) => {
                 eprintln!("longshot-builder: {why}");
@@ -1274,13 +1373,19 @@ fn game_cmd(args: &[String]) -> ExitCode {
             }
         };
         let start = channel.passed.start.clone();
+        // (the menu's benchmark request, as play's starts take it: benchmark.rs)
+        if let Some(profile) = game_profile(&cmd) {
+            crate::benchmark::menu_start(&mut cmd, &profile);
+        }
         let (status, _) = game_start(
             &mut cmd,
             wait,
             paths.as_ref(),
             &mut |pid| {
-                channel.child = None;
-                channel.passed.pid.store(pid, std::sync::atomic::Ordering::SeqCst);
+                if foreground {
+                    build_core::allow_game_foreground(pid);
+                }
+                channel.started(pid);
                 if wait {
                     eprintln!("longshot-builder: the game is process {pid}, waiting for a debugger to attach");
                 }
@@ -1288,9 +1393,10 @@ fn game_cmd(args: &[String]) -> ExitCode {
             Some(&start),
         );
         let restart = channel.end();
-        if let Some(code) = game_ended(&status, restart, program) {
+        if let Some(code) = game_ended(&status, restart.action, program) {
             return code;
         }
+        foreground = restart.foreground;
     }
 }
 
@@ -1304,15 +1410,7 @@ fn game_start(
     on_start: &mut dyn FnMut(u32),
     start: Option<&build_core::channel::SharedStart>,
 ) -> (std::io::Result<std::process::ExitStatus>, Option<String>) {
-    let block = if wait {
-        None
-    } else {
-        build_core::crash_block::Block::new()
-            .map_err(|e| {
-                eprintln!("longshot-builder: the crash block could not be made ({e}): a crash is not recorded")
-            })
-            .ok()
-    };
+    let block = if wait { None } else { crate::play::crash_block(|why| eprintln!("longshot-builder: {why}")) };
     let started = crash::store::now();
     let mut game_pid = 0;
     let status = build_core::run_game_with(
@@ -1404,16 +1502,65 @@ fn game_record(
 /// `game`'s channel for the game `cmd` starts: a play's ([`play::open_channel`], every op), for the profile its
 /// `LONGSHOT_PROFILE` names (its environment's, else this process's), this program's folder its version folder, any
 /// builder's game taken. Why not, when there is no profile or no channel.
-fn game_channel(cmd: &mut std::process::Command, save_folder: Option<&Path>) -> Result<play::GameChannel, String> {
+fn game_channel(
+    cmd: &mut std::process::Command,
+    pack_saves: &mut Option<build_base::lock::SaveLock>,
+    save_folder: Option<&Path>,
+) -> Result<play::GameChannel, String> {
     let profile = game_profile(cmd)
         .ok_or("game: LONGSHOT_PROFILE must name the profile the game plays (its channel serves that profile)")?;
     let exe = std::env::current_exe().unwrap_or_default();
     let version = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let builder = builder_stamp(&exe, build_driver::sources::embedded());
-    play::open_channel(cmd, &profile, &version, &builder, true, save_folder).ok_or_else(|| "no channel for the game".to_owned())
+    let pack = match cmd.get_envs().find(|(k, _)| *k == "LONGSHOT_MODPACK") {
+        Some((_, v)) => v.map(std::ffi::OsStr::to_os_string),
+        None => std::env::var_os("LONGSHOT_MODPACK"),
+    };
+    let mut active = profile.clone();
+    if let Some(pack) = pack.filter(|p| !p.is_empty()).map(PathBuf::from) {
+        let name = pack.file_name().and_then(|s| s.to_str()).ok_or("invalid pack folder")?;
+        active = build_driver::modhook::packs::resolve(&profile, name).map_err(|e| e.to_string())?;
+        if active != pack {
+            return Err("LONGSHOT_MODPACK must be a pack of LONGSHOT_PROFILE".into());
+        }
+        if pack_saves.is_none() {
+            *pack_saves = Some(
+                build_base::lock::SaveLock::take_existing(&active)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("pack saves in use")?,
+            );
+            build_driver::modhook::packs::resolve(&profile, name).map_err(|e| e.to_string())?;
+        }
+        cmd.env("LONGSHOT_MODPACK", &active);
+    }
+    // A modpack always keeps its own saves, even when Setup supplies a shared folder.
+    let save_folder = save_folder.filter(|_| active == profile);
+    play::open_channel(cmd, &active, &version, &builder, true, save_folder).ok_or_else(|| "no channel for the game".to_owned())
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new(build_driver::shaders::PIPELINE_CACHE_PROBE_ARG)) {
+            let validation = args.next().as_deref() == Some(std::ffi::OsStr::new("1"));
+            let devices = build_core::vulkan::pipeline_cache_devices(validation);
+            return match serde_json::to_string(&devices) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+    }
+    let code = main_inner();
+    // (the windows closed and their thread ended before the process does: ui's close)
+    after::ui().close();
+    code
+}
+
+fn main_inner() -> ExitCode {
     build_core::report::console::init("longshot", "longshot_builder");
     // (Windows: the version folder's Longshot.exe is a windowed program, release::swap::windowed: what it starts opens
     // no window; started from a terminal, it says what it does there)
@@ -1463,11 +1610,17 @@ fn main() -> ExitCode {
     if let Some(line) = mod_line(&args) {
         return mod_cmd(&exe, &line, &build_driver::modhook::run);
     }
-    if let Some(game_args) = play::wanted(&exe, &args) {
+    // (no arguments at all where a person may be looking: a play too, whatever the program's name and folder, so the
+    // builder downloaded and opened shows its setup rather than its usage)
+    let bare = args.is_empty() && output::desktop_here();
+    if let Some(game_args) = play::wanted(&exe, &args).or_else(|| bare.then(Vec::new)) {
         let release = build_driver::sources::carried_release(carried).map(|(release, _)| release);
         let builder = builder_stamp(&exe, carried);
         // (the game's status as it is: on Windows a 32-bit one)
-        std::process::exit(play::run(&exe, &game_args, run_build, release.as_deref(), &builder));
+        let status = play::run(&exe, &game_args, run_build, release.as_deref(), &builder);
+        // (the windows closed and their thread ended before the process does: ui's close)
+        after::ui().close();
+        std::process::exit(status);
     }
     match args.first().map(String::as_str) {
         Some("dev") if !args.get(1).is_some_and(|c| DEV_COMMANDS.contains(&c.as_str())) => {
@@ -1479,6 +1632,7 @@ fn main() -> ExitCode {
         Some("game") => return game_cmd(&args[1..]),
         Some("diagnostics") => return ExitCode::from(after::diagnostics(&exe, &args[1..]) as u8),
         Some("fetch") => return fetch_cmd::run(&args[1..]),
+        Some("runtimes") => return runtimes_cmd::run(&args[1..]),
         Some("info") => {
             let carries = build_driver::sources::carried_release(carried);
             let stamp = builder_stamp(&exe, carried);
@@ -1510,7 +1664,12 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(Usage(why)) => return usage_error_in(why, json, dev),
     };
-    output::set(a.output);
+    // (a player's build shows the windows from a terminal too; the other commands are tools: output.rs)
+    if a.command == "build" && !a.dev {
+        output::set(a.output);
+    } else {
+        output::set_tool(a.output);
+    }
     for (var, value) in &a.flags {
         build_driver::set_flag(var, value);
     }
@@ -1632,7 +1791,7 @@ mod tests {
     /// The ops a served channel's `hello` (with `stamp`) names, sorted; `Err` its refusal.
     #[cfg(unix)]
     fn hello_ops(ch: &mut play::GameChannel, stamp: &str) -> std::result::Result<Vec<String>, String> {
-        use build_core::frame;
+        use wire::frame;
         let (r, mut w) = ch.child.take().unwrap().into_files().unwrap();
         let hello = serde_json::json!({"id": 1, "op": "hello", "v": build_core::channel::VERSION, "stamp": stamp});
         frame::write_message(&mut w, frame::BUILDER_JSON, hello.to_string().as_bytes()).unwrap();
@@ -1649,6 +1808,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn game_serves_a_pack_under_the_same_save_lock_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("longshot-game-locked-{}", std::process::id()));
+        let pack = dir.join("modpacks/local.test");
+        std::fs::create_dir_all(&pack).unwrap();
+        for file in ["profile.json", "modpack.json"] {
+            std::fs::write(pack.join(file), r#"{"v":1,"name":"Test","mods":[]}"#).unwrap();
+        }
+        let mut game = std::process::Command::new("true");
+        game.env("LONGSHOT_PROFILE", &dir).env("LONGSHOT_MODPACK", &pack).env_remove("HOS_CONTROL");
+        let mut lock = None;
+        for _ in 0..2 {
+            let channel = game_channel(&mut game, &mut lock, None).unwrap();
+            assert!(matches!(game_channel(&mut game, &mut None, None),Err(e) if e.contains("saves in use")));
+            let _ = channel.end();
+            assert!(build_base::lock::SaveLock::take(&pack).unwrap().is_none());
+        }
+        drop(lock);
+        assert!(build_base::lock::SaveLock::take(&pack).unwrap().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn game_serves_every_op_a_play_does() {
         // (dev.py's runs start the game through `game`: it once served hello alone, so a developer's run was not
         // the game a player gets, the builder's ops never asked)
@@ -1656,7 +1838,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut game = std::process::Command::new("true");
         game.env("LONGSHOT_PROFILE", &dir).env_remove("HOS_CONTROL");
-        let mut g = game_channel(&mut game, None).unwrap();
+        let mut g = game_channel(&mut game, &mut None, None).unwrap();
         let game_ops = hello_ops(&mut g, "another builder's game").unwrap();
         let mut player = std::process::Command::new("true");
         player.env_remove("HOS_CONTROL");
@@ -1673,7 +1855,7 @@ mod tests {
         // (and `game` needs the profile it serves)
         let mut none = std::process::Command::new("true");
         none.env("LONGSHOT_PROFILE", "");
-        assert!(game_channel(&mut none, None).is_err());
+        assert!(game_channel(&mut none, &mut None, None).is_err());
         for ch in [g, p, q] {
             let _ = ch.end();
         }
@@ -1854,10 +2036,34 @@ mod tests {
             "from-source --commit 72beb786 --out v".into(),
             format!("from-source --commit {c} --out v --url http://example.org/o/r"),
             "from-source --archive a --url https://example.org/o/r --out v".into(),
+            "from-source --self --archive a --url https://example.org/o/r --out v".into(),
+            format!("from-source --archive a --commit {c} --url https://example.org/o/r --out v"),
             format!("from-source --commit {c} --out v --name ../x"),
             format!("from-source --commit {c} --out v --cache /c"),
         ] {
             assert!(args(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// The commit's own builder takes the command line `from-source --commit` hands it (its archive downloaded, the
+    /// repository it came from, `--self`): the hand-off of a build from a commit is not refused as a usage error.
+    #[test]
+    fn the_compiled_builder_takes_the_hand_off_s_command_line() {
+        let c = "72beb786419f0123456789abcdef0123456789ab";
+        for (url, jobs, json) in [(Some(build_tools::source::REPOSITORY), None, false), (None, Some(3), true)] {
+            let given =
+                from_source::hand_over_args(Path::new("a.tar.gz"), c, "main-72beb786", Path::new("v"), url, jobs, json);
+            let w: Vec<String> = given.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+            let a = match parse(&w, false) {
+                Ok(a) => a,
+                Err(Usage(e)) => panic!("{w:?}: refused: {e}"),
+            };
+            assert!(a.this, "{w:?}");
+            assert_eq!((a.commit.as_deref(), a.archive.as_deref()), (Some(c), Some(Path::new("a.tar.gz"))));
+            assert_eq!((a.url.as_deref(), a.jobs, a.name.as_deref()), (url, jobs, Some("main-72beb786")));
+            // (the folder and the output mode are the outer run's own)
+            assert_eq!(a.out.as_deref(), Some(Path::new("v")), "{w:?}");
+            assert_eq!(format(&a) == Format::Json, json, "{w:?}");
         }
     }
 
@@ -1916,7 +2122,19 @@ mod tests {
             let said = args(c).err().map(|u| u.0).unwrap_or_default();
             assert!(!said.contains("unknown command") && !said.contains("developer"), "{c}: {said}");
         }
-        taken.extend(["dev", "game", "diagnostics", "mod", "fetch", "info", "--version", "--help", "-h", "help"]);
+        taken.extend([
+            "dev",
+            "game",
+            "diagnostics",
+            "mod",
+            "fetch",
+            "runtimes",
+            "info",
+            "--version",
+            "--help",
+            "-h",
+            "help",
+        ]);
         for c in &taken {
             assert!(play::COMMANDS.contains(c), "{c} is a command, missing from play.rs's COMMANDS");
             let exe = Path::new("/v/Longshot.exe");
@@ -1979,6 +2197,12 @@ mod tests {
         let line = |s: &str| mod_line(&s.split_whitespace().map(String::from).collect::<Vec<_>>());
         let v = |s: &str| Some(s.split_whitespace().map(String::from).collect::<Vec<_>>());
         assert_eq!(line("mod installed"), v("installed"));
+        assert_eq!(line("mod installed --modpack local.test"), v("--modpack local.test installed"));
+        assert_eq!(line("modpack new --name --modpack --profile /p"), v("--profile /p modpack new --name --modpack"));
+        assert_eq!(
+            line("fits --profile /p --modpack local.test --versions v4"),
+            v("--profile /p --modpack local.test fits --versions v4")
+        );
         assert_eq!(line("--profile /p --output json mod tags"), v("--profile /p --output json tags"));
         assert_eq!(line("--output=json --profile mod mod source list"), v("--output=json --profile mod source list"));
         assert_eq!(line("--profile /p"), None, "a play");
@@ -2232,7 +2456,7 @@ mod tests {
             line.extend(fill(&o["args"]));
         }
         let a = parse(&line, false).ok().unwrap_or_else(|| panic!("{line:?} is not taken"));
-        assert_eq!((a.command.as_str(), a.profile.as_deref()), ("build", Some("/c/Longshot")));
+        assert_eq!((a.command.as_str(), a.profile.as_deref()), ("build", Some("/i/profile")));
         assert_eq!(format(&a), Format::Lines);
         let options = m["prepare"]["options"].as_array().unwrap();
         let upscalers = options.iter().filter(|o| o["args"][0] == "--upscaler").count();
@@ -2251,7 +2475,7 @@ mod tests {
         assert_eq!(start, programs, "the one program players start, and the one that builds");
         // (its arguments: the same profile as prepare's)
         let start_args = fill(&m["start"]["args"]);
-        assert_eq!(start_args, ["--profile", "/c/Longshot"]);
+        assert_eq!(start_args, ["--profile", "/i/profile"]);
         assert_eq!(play::wanted(name, &start_args), Some(start_args.clone()));
         assert!(play::wanted(name, &[]).is_some());
         assert_eq!(m["exit_codes"][play::NOT_BUILT.to_string()].as_str().map(|t| t.contains("Easy Setup")), Some(true));
@@ -2263,7 +2487,11 @@ mod tests {
         let game = build_driver::play::game_folder(Path::new("{install}"), None);
         assert_eq!(m["folders"]["game"][0]["path"], slashed(&game));
         assert_eq!(m["prepare"]["done"][0], slashed(&game.join(build_driver::folder::RECORD_FILE)));
-        let saves = build_driver::play::saves(Path::new("{config}/Longshot"));
+        let saves = build_driver::play::saves(Path::new("{install}/profile"));
         assert_eq!(m["saves"][0], slashed(&saves.join("save")));
+        assert_eq!(m["folders"]["saves"][0]["path"], slashed(&saves.join("save")));
+        // (the earlier profile's saves stay in the list: RecompLauncher backs them up, and restores older backups there)
+        let former = build_driver::play::saves(Path::new("{config}/Longshot"));
+        assert_eq!(m["saves"][1], slashed(&former.join("save")));
     }
 }

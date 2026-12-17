@@ -1,14 +1,14 @@
-//! One copy per profile: play holds its profile ([`build_core::lock::ProfileLock`], `<profile>/.longshot.lock`) while
+//! One copy per profile: play holds its profile ([`build_base::lock::ProfileLock`], `<profile>/.longshot.lock`) while
 //! it builds and while the game runs, so a second start for the same profile (a second click on the icon, Steam's Play
 //! again, the game started by itself while one runs) never starts a second game writing the same saves. Other profiles
 //! play at once.
 //!
-//! The second start, under `--output user`: the running game's window brought forward (Windows; Linux: not done), then
+//! The second start, in the builder's windows: the running game's window brought forward (Windows; Linux: not done), then
 //! exit status 0 with a short message (a message box when there was no window to bring: the game is still being built).
 //! Under the other outputs: said (stderr; `--output json` or `recomplauncher`: an `error` event, `profile_in_use`), exit
 //! status [`IN_USE`] (recomplauncher.json's `exit_codes` explain it).
 
-use build_core::lock::ProfileLock;
+use build_base::lock::ProfileLock;
 use build_core::report::{Event, Reporter};
 use std::path::Path;
 

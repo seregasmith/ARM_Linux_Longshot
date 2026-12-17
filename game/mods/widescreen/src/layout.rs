@@ -158,32 +158,18 @@ pub const DRAW_DRAWER_REG: usize = 0;
 /// ... and what it draws with (x1).
 pub const DRAW_WITH_REG: usize = 1;
 
-/// A layout's file resource (the UIL header).
-pub const LAYOUT_RES: Field<u64> = Field::new(0xf8);
-/// The resource's layout name (a guest string).
-pub const RES_NAME: Field<u64> = Field::new(0x18);
-/// The resource's pane names: one string pointer a pane, in the panes' order.
-pub const RES_PANE_NAMES: Field<u64> = Field::new(0x20);
-/// A layout's panes (an array of [`PANE_SIZE`] each).
-pub const LAYOUT_PANES: Field<u64> = Field::new(0x100);
-/// A layout's pane count (its low 16 bits).
-pub const LAYOUT_COUNT: Field<u32> = Field::new(0x13c);
-/// One pane's size in the array.
-pub const PANE_SIZE: u64 = 0xb0;
+pub use game_core::layout::menus::{
+    LAYOUT_COUNT, LAYOUT_PANES, LAYOUT_RES, PANE_LAYOUT, PANE_SIZE, PANE_X, PANE_Y, RES_NAME, RES_PANE_NAMES,
+};
 /// A pane's dirty bits (its first word).
 pub const PANE_DIRTY: Field<u32> = Field::new(0);
-/// A pane's layout.
-pub const PANE_LAYOUT: Field<u64> = Field::new(0x18);
-/// A pane's final 3x4 transform, by rows (+0x28 ... +0x54): 12 floats; the translation is each row's last.
+/// A pane's final 3x4 transform (+0x28 ... +0x54): 12 floats, four columns of three: the across axis, the up axis, the
+/// depth axis, then the translation (floats 9 to 11, [`PANE_X`] and [`PANE_Y`] its first two).
 pub const PANE_TRANSFORM: u64 = 0x28;
-/// The transform's across scale (row 0, column 0).
+/// The transform's across scale (float 0: the across axis's first).
 pub const PANE_XX: Field<f32> = Field::new(0x28);
-/// The transform's up scale (row 1, column 1).
+/// The transform's up scale (float 4: the up axis's second).
 pub const PANE_YY: Field<f32> = Field::new(0x38);
-/// The translation across.
-pub const PANE_X: Field<f32> = Field::new(0x4c);
-/// The translation up.
-pub const PANE_Y: Field<f32> = Field::new(0x50);
 /// The pane's own width.
 pub const PANE_W: Field<f32> = Field::new(0x58);
 /// The pane's own height.
@@ -207,6 +193,8 @@ pub const REC_OUT: u64 = 8;
 pub const REC_MTX: u64 = 0x40;
 /// The record's size across.
 pub const REC_SIZE: Field<f32> = Field::new(0xb0);
+/// The record's size up and down.
+pub const REC_HEIGHT: Field<f32> = Field::new(0xb4);
 /// The record's texture count (its low 3 bits).
 pub const REC_TEXTURES: Field<u32> = Field::new(0x630);
 /// Each texture's corner coordinates (top left, top right, bottom left, bottom right; u, v each: 8 floats), by
@@ -226,13 +214,9 @@ pub const BG_DRAW: GameFn = GameFn(0x8155_0720);
 /// The HUD screens' update (0x802f1380, which the builder wraps in `hos_gameplay_hud_screen`): the screen (x0).
 pub const HUD_SCREEN_REG: usize = 0;
 /// The screen's canvas projections: two 4x4 float matrices from `screen + 0x1b8 + 8`, the second flipping up.
-pub const HUD_PROJECTION: u64 = 0x1b8 + 8;
+pub const HUD_PROJECTION: u64 = game_core::layout::menus::SCREEN_PROJECTION;
 /// The four floats of the projections whose zero collapses a draw: across and up of each (by the float's index).
 pub const HUD_PROJECTION_SCALES: [u64; 4] = [0, 5, 16, 21];
-/// UIMapMenuScreen's vtable: it runs both maps (the minimap and the pause menu's).
-pub const MAP_SCREEN_VTABLE: u64 = 0x84c0_8300;
-/// UIMapMenuScreen's IsMiniMap byte: 1 while it draws the minimap.
-pub const MAP_IS_MINIMAP: Field<u8> = Field::new(0x2350);
 /// The gameplay HUD's screens, by vtable: UIPlayerStatusScreen (hearts, magic, items), PlayerStatus3D_00 (the dive
 /// gauge), UIDoCommandScreen (the action prompts), UIActionGuideScreen, UICtrlGuideScreen, UIHorseGaugeScreen.
 pub const GAMEPLAY_HUD_VTABLES: [u64; 6] =
@@ -248,13 +232,18 @@ pub const PLAYER_STATUS_VTABLE: u64 = 0x84c0_b710;
 /// by the player as the pause menu) and UISystemWindowScreen are left alone.
 pub const MOD_HIDDEN_VTABLES: [u64; 7] =
     [0x84c0_91f8, 0x84c0_56b8, 0x84c0_9678, 0x84c0_8e60, 0x84c0_42e8, 0x84c0_ffb0, 0x84c0_a4f8];
+/// UIAttentionLockOnScreen, the lock-on cursor's 2D screen, by vtable as [`MOD_HIDDEN_VTABLES`]: undrawn while a mod
+/// hides the lock-on cursor (`setHudVisibility("lockOn", false)`, `game_core::hud::lock_on`), the cursor's arrows by the
+/// core's site `hud.lockOnHidden`.
+pub const LOCK_ON_VTABLE: u64 = 0x84c0_3f50;
+
 /// The HUD's other screens a mod's `hideGameHud` hides while a conversation has the 2D layer let go for its log (as
 /// the layer hides them otherwise, those drawn on it), by vtable as [`MOD_HIDDEN_VTABLES`]: UIAttentionLockOnScreen,
 /// UINumDisplayScreen, UINumDisplayMiniGameScreen, UIPlayerStatusMiniGameScreen, UITimerScreen, UIPickUpScreen,
 /// UIActionGuideTipsScreen, UIActionGuideTutorialScreen, UIEventSkipScreen, UIPointerScreen, UIEnemyInfoScreen. Menus,
 /// fades and the system's screens are left alone.
 pub const CONVERSATION_HIDDEN_VTABLES: [u64; 11] = [
-    0x84c0_3f50,
+    LOCK_ON_VTABLE,
     0x84c0_a140,
     0x84c0_9da8,
     0x84c0_b378,

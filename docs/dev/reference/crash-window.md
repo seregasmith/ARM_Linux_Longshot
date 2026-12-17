@@ -1,7 +1,7 @@
 # Crash window
 
-The builder starts the game (`longshot-builder play`) and waits for it. When the game crashed, the builder says so; under
-`--output user` it shows a window that offers **Report automatically**, **Report manually**, **Open the log folder**,
+The builder starts the game (`longshot-builder play`) and waits for it. When the game crashed, the builder says so; in its
+windows (no `--output`, a person looking: [output](build.md#output)) it shows a window that offers **Report automatically**, **Report manually**, **Open the log folder**,
 **Save diagnostics** and **Close**. Nothing leaves the PC unless the player presses **Send** (or opted in to automatic
 sending, below). The crash records are the builder's too: the game writes no file of them, starts no helper and shows
 no window. Crash records and logs themselves are covered in [developing](../developing.md#crash-records).
@@ -45,11 +45,21 @@ no window. Crash records and logs themselves are covered in [developing](../deve
    A crash (not an unclean end) with a ray tracing row on in the run's settings file takes those rows and the preset out
    of it (`crash::safe`: a setting at its default has no line), so the next start has ray tracing off; the player turns
    it on again in the menu. A row set only for the run (`--set`, `LONGSHOT_SET`, `RX_VK_RT`) is not in the file.
+   A crash or an unclean end before any map is loaded (shader preparation included), with Frame generation Fixed at 3x
+   or more in the file, takes both frame generation rows out of it, so the next start has it off and a multiplier of 2x:
+   a card that cannot take the multiplier would otherwise stop every start, before the menu is there to turn it off in.
+   The file is read as the game reads it (a setting by its key under any table) and the rest is kept as written. Left
+   alone: Off, 2x and Auto (which picks its own), a quit, a crash once a map is loaded, an end for memory, the game's
+   files, Vulkan or the window, a run whose frame generation was set for it alone (`--set`, `--settings`,
+   `LONGSHOT_SET`, `RX_VK_FRAMEGEN=0`), and a run whose settings writer had not ended 10 s after the game. The run's log
+   gets a `[builder crash]` line with the stage and the multiplier. The window, the `crash` event and a record shown at
+   the next start say what was turned off, or that the file could not be rewritten (also with `send=1`), and the reports
+   hold the settings as the run had them (`bug-reports/turned-off.txt`).
 4. The verdict, the cause and the stage are decided as the game's own crash window decided them before, rule for rule.
    These are not crashes, and the builder says nothing for them: a normal exit (0) and a quit (the record's
    `quit_asked: yes`, from the block's `quit` word).
 5. What it shows depends on `--output`:
-   - `user`: the crash window.
+   - none, a person looking: the crash window.
    - `text`: what happened, and the record's path.
    - `json`: a `crash` event with the record's path ([build events](build-events.md#the-events)).
 
@@ -127,6 +137,6 @@ with it.
 - `cargo test -p crash`: the decisions (`builder/crates/crash/src/facts/tests.rs`) and a run's end read from made-up
   folders (`builder/crates/crash/tests/after_run.rs`).
 - `cargo test -p build-core crash_block`: the block's layout, and a stopped child read from outside (Linux).
-- `tests/test_crash_record.py`: the game's half (host/hos_crash_record.c) in a tiny child that faults, fails or is
+- `host/tests/crash/record.cpp`: the game's half (host/hos_crash_record.c) in a tiny child that faults, fails or is
   killed, started and read by the builder's own code (`crash`'s `record_child` example), its records checked.
-- `tests/test_crash_window_moved.py`: the game has no crash helper or window any more.
+- `host/tests/crash/wiring.toml`: the game has no crash helper or window any more.

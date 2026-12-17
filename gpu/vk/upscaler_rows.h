@@ -1,5 +1,5 @@
 /* The Insert menu's scaling rows (gpu/vk/settings/), as plain functions: what the Render resolution row steps through for each
-   Upscaler, and the names it shows for DLSS's (and FSR 3.1's, FSR 4's and XeSS's) modes. No Vulkan, no menu: tests/test_upscaler_rows.cpp checks them. */
+   Upscaler, and the names it shows for DLSS's (and FSR 3.1's, FSR 4's and XeSS's) modes. No Vulkan, no menu: gpu/vk/tests/upscale/upscaler_rows.cpp checks them. */
 #pragma once
 
 #include <algorithm>
@@ -56,19 +56,16 @@ inline int percent(int v) { return v > 0 && v < kValues ? kPercent[v] : 0; }
 /// Performance; Auto too, since DLSS follows the game's dynamic size (vk_dlss.cpp makes its feature again when the size
 /// leaves the mode's range; FSR 4's context takes any size up to the output). DLAA, FSR 4's native AA: none (the 3D is drawn at
 /// full size)
-/// Off: the game's and 33% (no network to have one for each share: any size is stretched the same way), Auto too (the game's
-/// dynamic size, stretched as it comes)
-/// MAKO Scaler: FSR 3.1's stops (any size is scaled the same way; 100 % is its sharpening alone)
+/// Off and MAKO Scaler: FSR 3.1's stops (no network to have one for each share: any size is scaled the same way; 100 % is
+/// native size or MAKO's sharpening alone), Auto too (the game's dynamic size, stretched as it comes)
 /// FSR 3.1 and Snapdragon GSR 2 (no Native of their own, so not on the slider): Auto, 100 % (FSR 3.1's native AA: it takes any size up to the
 /// output), then the slider's stops, 92 % down to 33 % (players asked for sharper than Quality without going to full size)
 constexpr int kGameSteps[] = {0, 1, 2, 3, 4};
 constexpr int kDlssSteps[] = {0, 3, 5, 4, 6};
 constexpr int kFsr3Steps[] = {0, 1, 9, 8, 2, 3, 5, 4, 6};
-constexpr int kOffSteps[] = {0, 1, 2, 3, 4, 6};
 inline const int* steps(int upscaler, int& n) {
-    if (upscaler == FSR3 || upscaler == SGSR2 || upscaler == MAKO) return n = sizeof kFsr3Steps / sizeof kFsr3Steps[0], kFsr3Steps;
+    if (upscaler == FSR3 || upscaler == SGSR2 || upscaler == MAKO || upscaler == OFF) return n = sizeof kFsr3Steps / sizeof kFsr3Steps[0], kFsr3Steps;
     if (scales_by_mode(upscaler)) return n = sizeof kDlssSteps / sizeof kDlssSteps[0], kDlssSteps;
-    if (upscaler == OFF) return n = sizeof kOffSteps / sizeof kOffSteps[0], kOffSteps;
     return n = sizeof kGameSteps / sizeof kGameSteps[0], kGameSteps;
 }
 
@@ -84,7 +81,7 @@ inline const char* dlss_mode_name(int v) {
 }
 
 /// Intel XeSS's mode for a Render resolution value: the preset whose range of render sizes holds it (gpu/vk/xess_rules.h
-/// preset_for, which tests/test_xess_rules.py checks this against: since XeSS 1.3 each preset takes any size from its own
+/// preset_for, which gpu/vk/tests/upscale/xess_rules.cpp checks this against: since XeSS 1.3 each preset takes any size from its own
 /// ratio up to the output, so 92% and 83% run under Ultra Quality Plus (1.3x), 75% and 67% Ultra Quality (1.5x), 58% and 50%
 /// Balanced (2x: 7/12 is past Quality's 1.7x), 33% Ultra Performance (3x)). nullptr for Auto, or a share no stop has
 inline const char* xess_mode_name(int v) {
@@ -180,10 +177,11 @@ inline bool render_fixed(int upscaler) { return full_scale(upscaler) && native_o
 /// The twelfth of the output a share is given to the game as (every twelfth asked came out exact at the three outputs:
 /// 2048x1152 at 0.58 drew 1195x672, so 0.67 draws 8/12, 2560x1440 at 3840x2160), 1 to 12
 inline int twelfths(float scale) { return std::min(std::max((int)(scale * 12.0f + 0.5f), 1), 12); }
-/// The size the game draws the 3D at for a share of an output of ow x oh: its twelfth, the width rounded up
+/// The size the game draws the 3D at for a share of an output of ow x oh: its twelfth, both sides rounded up (a third of
+/// 4416x1864 drew 1472x622, gpu/vk/tests/dlss/dlss_checks.cpp)
 inline void share_size(uint32_t ow, uint32_t oh, float scale, uint32_t& w, uint32_t& h) {
     const uint32_t k = (uint32_t)twelfths(scale);
-    w = (ow * k + 11) / 12, h = oh * k / 12;
+    w = (ow * k + 11) / 12, h = (oh * k + 11) / 12;
 }
 /// The size the 3D is drawn at for Render resolution value v under upscaler, at an output of ow x oh: the value snapped to
 /// the upscaler's steps (snap_render), the full size under a full-scale one (DLAA, FSR 4's and XeSS's native AA). False and
@@ -224,18 +222,19 @@ inline bool fsr4_model_fixed(int upscaler) { return !is_fsr4(upscaler); }
 
 /// The DLSS model row (opts.dlss_model, saved as dlss_model): which of NVIDIA's networks DLSS and DLAA draw with, by its
 /// preset (NVSDK_NGX_DLSS_Hint_Render_Preset_*). 0 the transformer, preset K (the default here, the one tested), or on a
-/// card with less than 7 GB of video memory the CNN, preset E (cnn_for_vram); 1 the second generation transformer, preset M
-/// (NVIDIA's own pick for Performance); 2 the same generation as tuned for Ultra Performance, preset L; 3 NVIDIA's default,
-/// preset 0 (the runtime picks per mode, and a runtime update can change it)
+/// card with a small VRAM heap the CNN, preset E (cnn_for_vram); 1 the second generation transformer, preset
+/// M (NVIDIA's own pick for Performance); 2 the same generation as tuned for Ultra Performance, preset L; 3 NVIDIA's
+/// default, preset 0 (the runtime picks per mode, and a runtime update can change it)
 enum { MODEL_K = 0, MODEL_M = 1, MODEL_L = 2, MODEL_DEFAULT = 3, MODEL_E = 4, MODEL_F = 5, kModels = 6 };
 /// Preset E, NVIDIA's last CNN model (vk_dlss.cpp checks the number against the SDK's)
 constexpr unsigned kPresetE = 5;
-/// The K row draws with preset E on a card with less than 7 GB of video memory (vram: device_vram_bytes(), 0 when not known:
-/// K), the same rule for DLSS (vk_dlss.cpp wanted_preset) and the row's text: less video memory and GPU time than K (an RTX
-/// 3050 6 GB at Performance, 1080p: 1.55 ms less GPU time and 27 MB less of NGX's memory, the same picture)
-inline bool cnn_for_vram(int model, uint64_t vram) { return model == MODEL_K && vram && vram < (7ull << 30); }
-inline unsigned model_preset(int model, uint64_t vram = 0) {
-    if (cnn_for_vram(model, vram)) return kPresetE;
+/// Below 7 GiB, the K row uses E in every mode (#1096). Extend this to heaps below 9 GiB only for the measured NGX
+/// MaxQuality mode (mode 2), including when Auto uses that feature. A heap of zero means its size is unknown.
+inline bool cnn_for_vram(int model, uint64_t vram, bool quality = false) {
+    return model == MODEL_K && vram && vram < ((quality ? 9ull : 7ull) << 30);
+}
+inline unsigned model_preset(int model, uint64_t vram = 0, bool quality = false) {
+    if (cnn_for_vram(model, vram, quality)) return kPresetE;
     switch (model) {
     case MODEL_M: return 13;
     case MODEL_L: return 12;
@@ -250,8 +249,8 @@ inline unsigned model_preset(int model, uint64_t vram = 0) {
 inline bool preset_env(const char* env) {
     return env && ((*env >= 'A' && *env <= 'Z') || (*env >= 'a' && *env <= 'z') || (env[0] == '0' && !env[1]));
 }
-inline unsigned dlss_preset(int model, const char* env, uint64_t vram = 0) {
-    if (!preset_env(env)) return model_preset(model, vram);
+inline unsigned dlss_preset(int model, const char* env, uint64_t vram = 0, bool quality = false) {
+    if (!preset_env(env)) return model_preset(model, vram, quality);
     if (*env == '0') return 0;
     return (unsigned)(*env >= 'a' ? *env - 'a' + 1 : *env - 'A' + 1);
 }

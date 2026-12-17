@@ -23,6 +23,12 @@ impl Scratch {
         let base = std::env::var_os("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/tmp"));
+        // (the base resolved as the kernel resolves it, its `..` through any link, before the test's own folder is
+        // named in it: a path with no `..`, which the game's staged files need (cmd::live's staged_at), and the one
+        // path every create, read, write and removal below uses. Windows' `\\?\` is taken off, as vendor's
+        // real_dir does)
+        std::fs::create_dir_all(&base).expect("scratch base");
+        let base = crate::cmd::vendor::real_dir(&base).expect("scratch base resolved");
         let dir = base.join(format!("modtool-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch folder");
@@ -74,6 +80,10 @@ pub(crate) struct FakeBuilder {
     pub(crate) cache: Scratch,
     pub(crate) profile_dir: Option<PathBuf>,
     pub(crate) version_dir: Option<PathBuf>,
+    /// The game folders' folder (`BuilderCx::builds_dir`).
+    pub(crate) builds_dir: Option<PathBuf>,
+    /// The release the builder carries (`BuilderCx::release`).
+    pub(crate) release: Option<String>,
     pub(crate) output: OutputMode,
     /// The plays asked for.
     pub(crate) plays: Rc<RefCell<Vec<PlayRequest>>>,
@@ -89,6 +99,8 @@ impl FakeBuilder {
             cache: Scratch::new(&format!("{name}-cache")),
             profile_dir: None,
             version_dir: None,
+            builds_dir: None,
+            release: None,
             output: OutputMode::Text,
             plays: Rc::default(),
             asked: Rc::default(),
@@ -112,6 +124,8 @@ impl FakeBuilder {
             profile_dir: self.profile_dir.clone(),
             game_input: None,
             version_dir: self.version_dir.clone(),
+            builds_dir: self.builds_dir.clone(),
+            release: self.release.clone(),
             cache_dir: self.cache.path().to_path_buf(),
             output: self.output,
             play: &play,

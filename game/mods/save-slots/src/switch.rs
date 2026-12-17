@@ -16,7 +16,7 @@
 //! The screen manager is the UI module's (`[saves.screenMgrRef]`): a screen by its name's hash through its index (`+0x48`,
 //! slot 10), `+8` the count, `+0x10` the screens.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use game_core::call;
 use game_core::locations::Location;
@@ -25,6 +25,7 @@ use guest::{GameFn, GuestCtx};
 
 use crate::layout as l;
 use crate::log;
+use game_core::lock;
 
 /// Where a change is: closing the screen shown, loading the other, opening it, done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,15 +142,22 @@ fn confirm_setup(g: &mut GuestCtx<'_>, s: u64) -> bool {
 
 // ---- the change
 
+/// The confirm's mode word made now (`false` when the system region is full), before the list takes the confirm's
+/// place: without it the confirm could not be set up for a save, so the Save keeps the game's own confirm.
+#[must_use]
+pub fn reserve() -> bool {
+    mode_word() != 0
+}
+
 /// A change asked for, to start at the wait's next update.
 pub fn begin(to_confirm: bool) {
-    *CHANGE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Change { to_confirm, step: Step::Close, frames: 0 });
+    *lock(&CHANGE) = Some(Change { to_confirm, step: Step::Close, frames: 0 });
 }
 
 /// Whether a change is under way.
 #[must_use]
 pub fn busy() -> bool {
-    CHANGE.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    lock(&CHANGE).is_some()
 }
 
 /// What one frame of the change did.
@@ -169,7 +177,7 @@ pub enum Progress {
 /// One frame of the change under way (at the wait's update). The lock is not held while the game is called (a call
 /// may reach the mod's other sites).
 pub fn step(g: &mut GuestCtx<'_>, on_list_open: impl FnOnce()) -> Progress {
-    let Some(mut c) = *CHANGE.lock().unwrap_or_else(PoisonError::into_inner) else { return Progress::Failed };
+    let Some(mut c) = *lock(&CHANGE) else { return Progress::Failed };
     c.frames += 1;
     let (from, to) = if c.to_confirm { (l::H_LIST, l::H_CONFIRM) } else { (l::H_CONFIRM, l::H_LIST) };
     let mut done = None;
@@ -206,6 +214,27 @@ pub fn step(g: &mut GuestCtx<'_>, on_list_open: impl FnOnce()) -> Progress {
             }
         }
     }
-    *CHANGE.lock().unwrap_or_else(PoisonError::into_inner) = if done.is_some() { None } else { Some(c) };
+    *lock(&CHANGE) = if done.is_some() { None } else { Some(c) };
     done.unwrap_or(Progress::Going)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_full_system_region_makes_no_mode_word_and_a_later_one_is_made_once() {
+        host_sys::fake::reset();
+        MODE.store(0, Ordering::Release);
+        host_sys::fake::set_sys_fail(true);
+        assert!(!reserve(), "no memory: the Save keeps the game's confirm");
+        assert_eq!(MODE.load(Ordering::Acquire), 0);
+        host_sys::fake::set_sys_fail(false);
+        assert!(reserve());
+        let made = MODE.load(Ordering::Acquire);
+        assert!(made != 0 && mem::read::<u32>(made, 0) == Some(0), "Mode Save, a 0 word");
+        assert!(reserve());
+        assert_eq!(MODE.load(Ordering::Acquire), made, "made once");
+    }
 }

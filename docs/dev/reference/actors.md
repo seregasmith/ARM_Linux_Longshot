@@ -66,12 +66,165 @@ link, which names that actor only while it still has that serial (f_8039ad80). A
 handle object whose +0x48 must still be the id and whose +0x40 is the actor, in a state other than 7 to 11 (being torn
 down).
 
+A handle kept in a slot is the slot owner's to release (`actors.handleRelease`, f_80b4fa30 with the slot and 1: it
+returns a handle in state 9 to the free list, lets go of one in 8 (its actor already cut off) without touching it, and
+clears the slot in both; in 7 it still drives the actor's teardown, and it declines 10 and 11). The owned horse manager (OwnedHorseMgr) keeps
+a registered horse's copy so at +208 and never releases it once the copy is torn down with its map, while the scene
+load's wait for its horses counts such a handle as pending for ever: the core's `owned.horseWait`, at the wait's check
+(f_8102dd80), releases the slot of a copy whose handle is in 8 or 9 and marks the copy free (+368 = -1), as the manager's own reset does
+(`game_core::fixes::owned_horse`).
+
 ### Lifting and throwing
 
 The liftable component's state numbers are mapped to Longshot's: 2 lifting, 3 carried, 6 thrown, 7 fell, 4 putting
 down, 5 put down, 8 putting away, 9 put away; any other number is free. A change between polls is the `lifted`,
 `thrown` and `dropped` events. A bomb put back in the bag is not deleted: the game hides it (`shown` false, put away)
 and keeps it to use again.
+
+### Link's lock-on
+
+`player.target()` is `game_core::player::target`: the attention system, an object the variable at the named location
+`player.attention` holds, keeps what Link is locked on to as an actor link at its +0xb68 (handle +0xb70, id +0xb78,
+the id `u32::MAX` when none). An attention sender is "locked on" for the game when that link names its own actor:
+QueryAttentionSenderGetCheckIsLockedOn (f_80b52560) tests the id, then the link as `link_actor` does, then compares
+ids; QueryAttentionSystemLockOnCursorInfo (f_829d85d0) reads the same object's cursor points. The read is
+`rules::link_state` on that link, in copies that never fault (`Reads::Copied`: the system updates on the job threads
+and may give records back meanwhile, and on Windows a plain read of a decommitted page would commit it): the id, the
+handle, the actor and its serial, then the handle again, so a link caught mid-change, or a handle given to another
+actor between the reads, reads as none rather than as the wrong actor. Link's presence check before it (his last
+updated actor still his: its vtable and its movement pointing back) is read in copies too (`now_actor_copied`), since a
+map change may give his records back within the presence window (the check's other callers, `player.state()`'s
+included, keep its bounded reads). It is read at each call, not cached for the
+frame, and the API names the actor through the list's `by_address` as the list is then (an actor spawned this frame is
+there from its `spawned` event on), so an actor the list does not have reads null. Whether Link locks on to an actor
+(distance, angle, an attention client turned off, a client whose files are wrong) is the game's, and only
+`player.target()` with the target button held shows it.
+
+Runs (2026-12-08, `dev.py game-tests` from `kokiri-start`, Windows, this PC's NVIDIA GPU): with ZL held by hand on
+Saria, `player.target()` named her (`Npc_Kokiri_Saria_Child`) from the frame the game set the link and
+the camera's own lock-on flag (bit 0x1000 of the halfword at +0x250 of the object at 0x84e40c08, what
+QueryGenericIsGameCameraLockOn tests) came on, and null from the frame both went off, twice in a run and again in a
+second run. Not an actor's attention sender's own state: every actor with a prompt has one (hearts and rupees too,
+valid with a client), so it says nothing about Z-targeting alone and is not read.
+
+With ZL held by hand on a Peahat larva in Hyrule Field (from `market-entrance`, on the copied presence check) while
+Link walked away from it, twice: the lock-on held while the distance grew (read every 2 s, last 8.6 m and 11.7 m),
+then the game dropped it, and `player.target()` and `player.attention()` both read null from the same frame.
+Killed with the Kokiri Sword while locked on, twice: in the frame the larva's life read 0, Navi's attention read null
+and `player.target()` still named it (life 0); from the next frame it read null too, and the actor left the list
+about 110 frames later.
+
+### Link's lock-on blocked
+
+`player.blockLockOn()` is `game_core::player::lock_on_link_update`, made by Link's own update (the site `player.update`,
+on his job thread, as [the writes](#writes) are: never from the main thread) while the main thread has published at the
+frame's serial point, after the update listeners (`services.lock_on`, `game_core::player::hold_lock_on_block`), that a
+running mod holding `state.write` has a block. It does what the game's BT action OneShotSetTimerInvalidAttentionLockOn
+(f_8295dea0) does to an actor's attention component, and in the same place, inside the actor's update, for Link's: the
+component is the one f_80992d40 answers (the actor's components at +0x270, its +0x158), taken only when its vtable is
+the named location `player.attentionClass` and its actor (+0x18) is Link. The candidates (count +0x78, an array of nodes
++0x80, a free list +0x88) are emptied by the named function `player.attentionClear` (f_82de62e0), which takes the list's
+own mutex (+0x98); the core calls it in each of his updates while the block holds, and the function reads the count
+itself under that mutex. Then the lock-on invalid timer: +0x180 and +0x184 the seconds (`LOCK_ON_BLOCK_SECS`,
+0.501953125, set again in each of his updates), +0x188 -1.0, as the BT action writes them; a longer time the game set
+itself (+0x184 another number, the timer above the block's) is left to run. A time of the game's own that the block's
+replaces (shorter, or a longer one once counted down below it) is kept apart with its +0x184, less what the game counts
+off the block's timer from one update to the next; a time the game sets while the block holds replaces the one kept,
+as its write would with no block. While the timer is above about 1e-7 the component's registration (its
+vtable slot 0x88, f_82de63f0) leaves it out of the system's active receivers, so nothing is picked for it. The release,
+when +0x184 still holds the block's time and the timer is at most it, writes back what is left of the game's own
+time kept apart (with its own +0x184), else 0 (a timer the game set itself after the block's last update, another
+number, is left to run out): a block never cuts the game's own time short. The block's
+time is half a second and a 512th, exactly an `f32`, so that it tells the block's timer from the game's: the trees' own
+times were not read, and a round 0.5 could be one of them. A block released while Link is absent (a pause, a load: no
+update of his) is given back at his next update. Where the game counts the timer down was not found; the release does
+not wait for it. A frame longer than the block's time (a hitch past half a second) could let the timer run out for a
+frame if the game counts it down by the frame's real time: a press of the button in that frame alone would lock on (not
+seen).
+
+Runs (2026-12-15, `dev.py game-tests` from `kokiri-start`, Windows, this PC's NVIDIA GPU, the block made in Link's
+update as above; Link moved 2.5 m from the
+game's own Saria by the mod, as spawned copies of her have no attention client, then turned with a stick tap until
+Navi attended her): with no block, ZL locked on to her in 5 frames (body animation `LockOnWait`). With a block taken
+before the press and ZL held 90 frames: never locked on, Navi's attention null every frame, the same `LockOnWait`
+stance. Released with ZL still held: no lock-on within 60 frames (the game locks on at a press, so this is its own
+behaviour); a fresh press after it locked on. A block taken while locked on ended the lock-on in the next frame. A
+press in the frame after a release locked on in 5 frames, as with no block. From `castle-gate` with nothing to lock
+on to: ZL gave `Wait` then `LockOnWait` with and without a block. No fault in any run.
+
+On enemies and across a map change (2026-12-16, run 20261216-012516, and again on the rebased code in
+20261216-015328): a test mod took a block at its start, as Kokiri Forest loaded, and took Link Inside the Deku Tree with
+it through the game's own map change, then set him 5 m from three Deku Babas (two of the room's, one it spawned beside
+them), still facing as he arrived. ZL held 90 frames there: no lock-on, Navi's attention null every frame. After the
+release, in the same pose, a fresh press locked on to a Deku Baba in 5 frames; then (Link turned toward them by the mod
+meanwhile) a block taken while locked on to it ended the lock-on in the next frame; 10 frames on, still no target and
+Navi attended nothing. No fault. Not seen: Linux.
+
+### Link's preferred lock-on target
+
+`player.preferTarget(actor)` picks among the game's own candidates where the game picks. The attention system's update
+(the named location `player.attentionUpdate`, f_8022ffc0, on the job threads) looks at Link's attention component (the
+same component as above) once a frame: while its state (+0x108, its low bit aside) is 2, the target button held, it
+takes the list's mutex (+0x98), reads the count (+0x78) and the first node of the array (+0x80), lets the mutex go, and
+sets the system's lock-on link (+0xb68) to the actor that node's record names (+0x8); with no candidate, or another
+state, it clears the link (f_8022b6f0). So the target is picked again in every frame the button is held, from the
+list's first node, and a lock-on that stands moves when that node changes.
+
+The site `player.lockOnPick` is an inline table rule there (`lock_on_pick`, [hook sites](hooks.md)), at the load of
+the first node, before the unlock: `hos_lock_on_pick(table, component, node)` answers the node to take, in the X
+register (its whole 64 bits). `game_core::player::site_pick` looks through the candidates, still under the game's own
+mutex, for the table's entries in order (an actor and its serial, `crate::layout::actors::SERIAL`, so an actor whose
+memory holds another since is not taken), and answers the first one's node, or the game's node when none is there, no
+table is published or the list is unreadable. It writes no game memory: the game sets the link from the node as
+always. The table is `game_core::player::prefer_target`'s, published by the main thread at the frame's serial point
+(`services.lock_on`) from every running mod's preferred actor that holds `state.write`, in the mods' load order, only
+when it changed; the counts (reached, a candidate found, a node other than the game's) are the site's own.
+
+What the candidates are is the game's: a node a candidate the component's registration (on the job threads) adds.
+At a press they were every actor near enough in front of Link; while the lock-on held they narrowed to what was in
+front of him: the target he had faced since the press (once with the other still a candidate about 60 frames), or, a
+few frames after a swap to an actor beside him, the one he still faced, though not the target (the lock-on went back
+to it, the other still preferred). So a held lock-on moves to a preferred actor only while the list holds it, and may
+not stay there.
+
+Runs (2026-12-15, `dev.py game-tests` from `kokiri-start`, Windows, this PC's NVIDIA GPU; Link taken Inside the Deku
+Tree by `world.travel` and set 5 m to the side of two of its Deku Babas, about 6 m apart, on their floor): with
+nothing preferred the button locked on to the one he faced, twice; with the other preferred, a press locked on to the
+other, twice. Held on the other, the first preferred: the lock-on moved in the next frame and stayed 60 frames.
+Preferred back: it moved for 1 to 4 frames, then the game's list held the first alone and the lock-on went back to it.
+Held on the game's own pick, the other preferred 30 frames after the press: the list held the target alone, and the
+lock-on stayed. Nothing preferred, and an actor that was no candidate (82 m away) preferred: the game's own pick. A
+log of the list each frame (a diagnostic, not kept) showed 2 nodes at the press and while the other stood in front of
+him, then 1. No fault.
+
+Three candidates (2026-12-16, the same way; Link 5 m from three Deku Babas Inside the Deku Tree, 6.4 m apart, turned to
+face them): each preferred in turn at a fresh press was locked on to, all three; held, each preferred in turn for 30
+frames was the target from the next frame, all 30; cleared while held, the game's own pick from the next frame. Placed
+6 m away with the third at 45 degrees to his facing, that one was never locked on to, preferred or not: not among the
+game's candidates. No fault. Not seen: Linux.
+
+### What Navi attends to
+
+`player.attention()` is `game_core::player::attention`, read as the game's QueryNaviGetAttentionActorLink
+(f_82a8c810) and QueryNaviAttentionType (f_82a8b6e0) read it. Both find Navi through f_80ccf800: the object the
+variable at the named location `player.naviOwner` holds, its +0x1f0 a parts table (count +0x50, array +0x58), the part
+at index 34 when the count is above it and the part's vtable's slot 0 is the named function `player.naviClass` (the
+game's own class test). In that part, +0xa68 is an actor link to what she attends to (the next two links, +0xa80 and
++0xa98, are not read: +0xa80 kept the last one after she left it). The kind is the u32 at +0xb48 while her mode (the
+u32 at +0x1084) is 4, the mode otherwise, as QueryNaviAttentionType answers. The walk and the link are read as the
+lock-on's are (copies, `link_state`, at each call); the kind is read after the link, so when she turns to another
+actor between the two reads the kind may be the new one's for a frame. f_80ccf800's first test (the owner's
++0x430 object's +0x18 against a value it asks for, and a flag at the owner's +0x490, answering no part) is not
+repeated, and what it guards is not known yet.
+
+Runs (2026-12-08, the same set-up): Link walked by hand, without the target button, near Kokiri 005 and 012, Saria and
+a sign: the link named each as he came near, and emptied as he went away; the kind read 1 on the Kokiri and Saria, 2
+on the sign, 0 with none; the mode stayed 4. ZL then locked on (the lock-on link above) to the actor the link named.
+Navi's colour did not change with the kind: she turned red only while locked on. In Hyrule Field (from
+`market-entrance`), on the revised reads: the kind read 3 on Peahat larvae; ZL switched the lock-on between two of
+them, and Navi's link with it, in the same frames; letting go ended the lock-on while she still attended to the larva,
+and walking away ended her attention. In a short cutscene just after a lock-on her mode read 0 (so the kind read 0)
+while her link still named the larva; back in play it read 4 and the kind 3 again.
 
 ## Writes
 
@@ -83,17 +236,52 @@ in it and makes the write on the thread about to update it, before anything of t
 - life: the life parameter, by compare-and-swap (as the game writes it), held to the maximum;
 - position, rotation, velocity: the character controller's own methods (its vtable +0xe8, +0x110, +0x78); an actor
   without a controller has its main rigid body's transform or velocity set instead;
+- an exact position (`setPosition`'s `exact`): the actor's own direct set (`SeqOneShotSetPlayerPos`'s, the location
+  `actors.setPositionDirect`, called with 0): its world matrix as a pending warp, its body and its controller at once,
+  no sweep and its velocity kept; the actor's position shows it from its second update on;
 - shown: the model controller's byte and its change bit 0x800, as OneShotSetModelVisible sets them;
 - a hit: a one-shot internal hit (type 9) registered with the life component's internal damage calculator, which the
   life apply later in the update makes, with the game's own death processing. The calculator holds the hit at +0x18
   until the life apply takes it (and puts it back to 0); a pause between the two holds it. The life apply takes its
   hit from elsewhere (a held hit with 0 written there still took Link's life), so the word is only read. A stopped
   mod's `player.kill` hit still held there is refused when the life apply makes it, at `player.lifeHit` (by its life
-  component and its amount), as heart protection refuses a hit.
+  component and its amount), as heart protection refuses a hit;
+- Link's air peak (`player.resetAirPeak`, his address only): his y into his player object's fall start (+0x18d4 and
+  +0x18ec) and the life component's air peak (+0x1898), the highest y since he stood, which his update then grows or
+  resets ([game-events.md](game-events.md#links-air-peak)). A write of its own, as a hit is, at both queues (the API's
+  frame list and the pending table): never merged with another field, so a move that cannot be made does not hold it
+  back, and it never joins an entry a table published before it holds (a site could take that entry without it). All
+  three destinations are checked before the first store.
+- a sound (`actors.playSound`, a listed actor only): one of the actor's own sound events played by the game's play by
+  name (the location `actors.soundPlay`), in mode 1 (the sound user's event alone), with the actor's sound object
+  (components +0x68) and a cell on the site's stack holding the event's own key text, the 16-byte handle it fills
+  below that (x8). The write carries the text's pointer and the event's index, both read from the live table on the
+  main thread; the site plays only when that index of the table it reads still holds that pointer, so no mod string
+  ever reaches the game. A write of its own, as a hit is: each play its own entry, never merged.
+
+**An actor's sound events** ([`layout::sounds`](../../../game/crates/game-core/src/layout/sounds.rs), from the play by
+name's own search, `f_80460170` in e0f3ccfa): the sound object's user (+0x78) holds at +0x58, then +0x18, a holder of
+two tables, its u32 at +0x18 the live one (2 or more: the first). A table is set up when its byte +0xb0 is 1; its
+header (+0x08) has the count at +0x08 and its events (+0x28) are 0x30 bytes each, the first word the key's text (the
+search compares the texts with `strcmp` through a sorted index at +0x20). `actors.sounds` lists those texts in the
+events' order (at most 4,096, each 1 to 127 printable bytes).
 
 A write not taken within 3 frames (`WRITE_FRAMES`: the actor frozen or gone) is dropped. Each pending write has a
 ticket, `(epoch << 2) | state`, taken by compare-and-swap, so a site holding an older table never takes a write the main
 thread has handed on or dropped, and two sites never take one.
+
+A later setter on the same actor joins its pending entry, one setter entry an actor (`WriteQueue::queue`). One a
+published table holds is taken back first: its waiting ticket compare-and-swapped to dropped, as a site takes one, so
+no site makes that table's entry without the new field; it is armed again in the next table. One a site took first is
+that update's, and the later setter gets an entry and ticket of its own. A joining setter starts the 3 frames again
+for the whole entry, the fields already in it too, so a setter never expires before a hit of its frame. Hits and Link's
+air peak reset are never joined. In each table an actor's setter comes before its hits; a site that cannot take a
+setter writing the life (taken back, handed on, or made already) leaves the actor's hits of that table, so a hit is
+made at or after the update that takes the life it was queued after, never before it. It can come at a later update:
+when the main thread hands the hit's ticket on to the next table after a site took the setter but before it reached
+the hit, the hit goes on in that table. Each hit keeps its own age, so it is made within its three frames or dropped.
+A missed setter of other fields holds back no hit, and an air peak reset is made at the update it reaches
+(`take_writes`).
 
 ## Bombs
 
@@ -107,7 +295,7 @@ other. With nothing published the site is one relaxed load. How long a fuse has 
 ## Answers
 
 `actors.answer` answers a question an actor's behaviour tree asks the game, in place of the game's answer, for the
-actors its filter names. Each query has a table (at most 256 answers), built whole by the main thread and published
+actors its filter names. Each query has a table (at most 4,096 answers: every hook's 32), built whole by the main thread and published
 with one exchange; the site of each, an inline table rule just before the query stores its answer, finds the node's
 actor (node +8, +8, +0x1f0) and answers the mod's value, the game's for every other actor. No mod code runs on the
 game's thread: the table holds what the mods answered at the frame's serial point.
@@ -215,6 +403,97 @@ behaviour alone, the physics alone) was looked for. The held actors are every mo
 Runs (2026-11-30): a rolling rock of Kokiri Forest held for 2 s kept its place exactly, and rolled on from it when let
 go; Navi held for 2 s was drawn in the same place and the same wing pose in two screenshots a second apart, and flew
 on when let go.
+
+## Hiding a part of a model
+
+`actors.setMaterialVisible` hides one material of an actor's model; `actors.materials` reads them. A model's shapes are
+cut one a material (Link's: 25 shapes, 25 materials; his hair is one, his face another), so a material is the smallest
+part the game itself can hide. `Longshot.exe mod shapes` lists a model's shapes, their materials, vertices, levels of
+detail and bones from the player's game files ([tools](../../modding/tools.md#shapes)).
+
+**The game's switch** (read from the lifted code of build e0f3ccfa). An actor's model (its components' +0x08, the
+model component; its +0x18, the model) holds its units: a count at +0x20, an array of pointers at +0x28, each to an
+entry whose first word is the unit (f_83b3d2f0 walks them so). A unit keeps a bit a material, 32 to a word, in the
+array at +0xe8, and a bit a bone at +0xe0. Its class's virtual +0x1c8 (f_835b61f0, the named location
+`actors.materialSetVisible`) sets one material's bit (the unit, the index, shown) and, when the bit changed, calls the
+unit's change callback at +0x148 with the unit's +0xd8; +0x1d0 reads it. The bone's pair is +0x90 and +0x98. Three
+unit classes have the same function in that slot (vtables 0x84b41960, 0x84c28cc8, 0x84c772e0); a unit whose slot holds
+anything else is left alone. The unit's material methods +0xd0 (an index by name, through the model file's material
+dictionary) and +0xd8 (a name by index) read the model file's FMDL at the unit's +0xd8 → +0x60 → +0x10; the core reads
+the names there itself (the FMAT records at the FMDL's +0x38, 0xb0 bytes each, the name at +0x08, the count at +0x6c),
+so finding a material by name calls nothing.
+
+The game's gear uses the same bits: an armour's `EquipmentUserParam` lists `HideMaterialGroupNameList`, groups of the
+player's materials it covers (a tunic hides the green one's vest and hood, the iron boots hide the boots). The four
+readers of that list were found (0x80adbae0, 0x82d56de0, 0x82d577c0, 0x82d5a380: where the parameter's name is
+used); the function that turns a group into setter calls was not traced. A mod reads the groups with
+`await read.component(file, "EquipmentUserParam")`, `file` the file name of the actor whose pack holds them, and
+hides their materials by name.
+
+The per-bone bit hides nothing here: every shape of Link's model hangs on the bone `Root` (a shape is shown by the
+bone it hangs on), so clearing `Head`'s bit changes nothing.
+
+**Where it runs.** The main thread keeps each hidden material (the actor, and each unit of its model with a material
+of that name, with the index) and publishes them as the table `actors.materials` when they change, once a frame after
+the last of the mods' code and the journal's undos (a stop's releases). The site `actors.material` (`actor_materials`,
+an inline table rule at the entry of GameActor's per-frame method, after `actors.bind`, x0 the actor) makes the
+entries of its actor on the thread about to update it, through the setter: never from the main thread, as the game's
+own gear writes the same words from the actor's update. With nothing hidden and nothing being given back no table is
+published, and the site is one relaxed load.
+
+**The game's own changes.** The site `actors.materialSet` (`material_set`, an inline table rule at the setter's entry,
+x0 the unit, w1 the index, w2 shown; it answers w2) reads the same table: a call of the game's for a material in it,
+on a unit still of the entry's actor's model and of the entry's model resource, has the game's value noted, and one
+held hidden is made with `shown` 0, so the game's show is kept back while the mod holds it and its hide is remembered.
+The core's own calls from `actors.material` pass as they are (a flag of the calling thread's, set around them). With
+no table published it is one relaxed load.
+
+**Held and given back.** Each entry carries the number of the main thread's intent (each hide and release a new one),
+and the site acknowledges the number it made, the newest kept: a site still reading the table of a hide cannot make
+its release look done. A held material found shown (first seen so, or shown by a way the setter's site did not see) is
+hidden again and the game's state noted shown. Let go, it is set as the game last asked: shown when the game showed
+it, left hidden when the game hid it, before or during the hide (a tunic put on while it was held). A release is kept
+until the actor's update has made it, however long the actor waits; it ends unmade only when the actor is gone or made
+again, or the unit is no longer that unit (below). An actor the list removes (no update for a while) has its hides
+turned to releases, made should it update again.
+
+**Units.** Each frame the main thread matches the model's units one by one, by the unit and its model resource: a unit
+that stays keeps what was seen of it, and so does one away (not in the model now: the model being made again), its hide
+or release made when it comes back; a new one with a material of that name takes the hide. One away is waited for
+however long the model has no readable units (its count held), and for 60 frames of its own (`AWAY_FRAMES`) once it has
+others: then the model was made again without it, and it is let go of, what was seen of it with it (a release so let go
+of needs nothing: the new units carry the game's own values). So is one whose address is back in the model for another
+resource, or that no longer reads as a unit of the setter's classes with that resource, except a unit still in the
+model's list whose resource cannot be read as a model for now: that is a gap too, kept with its count held, until it
+reads again (as its own resource: matched again; as another: let go of) or leaves the list (away: as above). Both sites
+skip it meanwhile, so a change the game makes to it then is not noted. Each entry carries the unit's resource, and both
+sites check it, and that the unit is in the actor's model now, before they use the index: a model made again between the
+table's publication and the update, its unit at the same address, is left alone. `actors.materials` says a name is shown
+when any unit with it shows it.
+
+Why a unit that stays away is the model made again, in the lifted code (build e0f3ccfa): the actor's model part
+(vtable 0x84c81020, made by f_808c77a0) makes its model in its set-up f_83b36330 (f_809dcd00, the model stored at its
++0x18), adds its units there (f_8051b820, a new unit and its entry pushed) and groups them once (f_835ae9b0, its only
+caller); its tear-down f_83b391d0 destroys the model and clears +0x18. No other writer of the model's +0x20 and
++0x28 was found (a scan of the image for the model's writers), and none takes an entry out in one call and puts it
+back in a later one. The grouping takes entries out for good in the set-up call itself (a group's first is put back
+at the end in that call) (their units are reached through the group, never through +0x28, so they are not
+listed and cannot be hidden by name). Units taken out and put back at the same address were found only in
+models that managers own (f_83b0a9e0, f_831e1e80: emptied and filled again from a pool), none of which an actor's
+part was found to hold (not every caller of the function that pushes an existing unit, f_80ddc350, was traced:
+f_80ddc670 and f_80ddd700 not at all). So a unit away from an actor's model is in a model being made again, gone, or
+one the grouping took out at set-up (alive, its setter still callable, seen only by a read during that call): the
+setter's site skipping a unit away misses nothing the release would act on, apart from that last, which a hide never
+reaches after the set-up. (A unit still listed whose resource cannot be read is not away: see above.)
+
+**Every pass.** The bit is the model's, not a view's, so the part is very likely gone from the main view, the shadow
+maps and any other view the model is drawn in alike (not yet seen in a scene with the sun's shadow). Keeping a part's
+shadow while it is gone from the main view (what a first-person view wants for Link's head) needs a choice made per
+view: the game's per-view culling of a shape, or the renderer leaving the shape's draws out of the main view only.
+Neither is offered here.
+
+In the game (a test mod, Kokiri Forest from the repository's `kokiri-start`): child and adult Link's hair, face and
+eyes, and adult Link's tunic, hidden and given back; each held for 120 frames with none shown.
 
 ## Animations
 
@@ -330,7 +609,10 @@ read with its reader count). Which of the two a hit goes through is said in the 
   (filled before the write and kept after it, so it is left out of a write with no external part): a projectile, or
   the attacker for a blow;
 - its owner: the source's Shootable component's creator link (+0x70), else its own creator link (+0x438, what
-  QueryActorGetCreatorLink reads), else the source itself;
+  QueryActorGetCreatorLink reads), else the source itself, but only when neither link names a creator (its id all
+  ones, or no handle: never filled in): a creator
+  link that is set but stale, being deleted or unreadable leaves the owner unknown (`rules::link_source`), never the
+  source itself;
 - the source kind: `player` when the internal part is marked Link's (bit 0 of +0x1370, written with the internal part
   and copied to +0x18b8 after the write, which QueryGetLastInternalDamageIsDamagedFromPlayer reads) or the external
   part's owner is Link (`Player`); unknown when the external part's attacker link is set but stale, being deleted or
@@ -412,8 +694,28 @@ Radeon RX 7800 XT, 2026-12-05):
   written again only after the main thread has taken it, so a writer held up across a wrap cannot overwrite a newer
   note; past 256 notes between two frames the newest are dropped and counted). The main thread takes them after the
   frame's other events (`guarded` is order 32, the last).
-- Not told yet: who dealt the blocked hit and with what (whether the attacker's link and the damage kinds are fresh at a
-  guard was not checked).
+- Who dealt it: the hit's first field (`+0x00`, `game_core::layout::guard::HIT_SOURCE_AT`) is an actor link to what
+  hit. A run that logged every live actor link in the hit's first `0xa0` bytes and the record's first `0x100` at each
+  block (Windows 10, Radeon RX 7800 XT, 2026-12-06, two runs, 43 blocks) found it alone in the hit, and the same link
+  kept in the record at `+0x80` (life `+0x108`): Link's sword when a Wolfos blocked it (the Master Sword 18, Biggoron's
+  Sword 5), a Wolfos on his shield (8), a rock on his shield (2), a Tektite his Nayru's Love took (6) or his shield
+  took (4). It is read at the site as the damage's write reads its attacker (`rules::link_source`: the actor, then its
+  owner from the Shootable component's creator, else its creator link, else itself when neither names a creator, as
+  above) and told as `sourceKind`,
+  `sourceKey`, `sourceType`, `ownerKey` and `ownerType`, as `actors.damaged` has them. At a block they are read on the
+  game's worker with copies that never fault (`rules::Reads::Copied`, `host_sys::mem::copy_out`): the attacker or its
+  creator may have been released since, and on Windows a plain read of a page the game gave back would fault and commit
+  it. The actor's serial is read while its handle still names it (the handle is read again after), so a handle given to
+  another actor between the reads is unknown rather than the new actor. Link's blow is told by his
+  sword's actor (a blocked hit's link names the weapon), where `damaged` names him; its owner is Link.
+- A run of this reading (same PC, 2026-12-06, 31 blocks, a mod logging each `guarded`): a Wolfos blocking Link's
+  Master Sword (19) read `player`, source `Weapon_Sword_Master`, owner `Player`; his shield on a Wolfos's blow (5)
+  `other`, source and owner `Enemy_Wolfos`; his shield or Nayru's Love on an Octorok's rock (3) `other`, source
+  `ScrubDeku_DekuNut`, owner `Enemy_Octorok`; Nayru's Love on a Tektite (4) `other`, source and owner
+  `Enemy_Tektite_Blue`. Not run: a hit with no attacker at a block (an empty link: its id all ones, or no handle; read as `other` with no source), a
+  stale link (unknown), Linux.
+- Not told: what it was dealt with. At every block of the logging runs the defender's external damage (its attacker
+  link, its hit and its kinds of damage) was empty, so `damageType` has nothing fresh to read there.
 - In the Hall of Fallen Foes (a dream stage) a run saw neither Link nor any hit, so neither event may be told there.
 
 ### An actor's life at spawn
@@ -461,9 +763,13 @@ also after a map change; turned off in play, the next hit landed.
 
 - Whether the game freezes far actors, and how far: such an actor is removed and spawned again with a new key.
 - The fields marked read from the code (`lifter`, `target`, `action`, velocity, ground) on a few actors.
+- `player.target()` and `player.attention()` on an enemy removed (not killed) while locked on.
+- `player.attention()` with Navi in a mode other than 4 and 0 (0 seen in a cutscene).
 - `sourceKind` and `damageType` on Linux.
 - `actors.guarded` on Linux.
 - Writes: a life, a position and `shown` set on an Octorok hold, and a scripted hit kills it the game's way.
+- Sounds: an event that loops (whether the play's handle ever stops it), and an actor whose table changes with its
+  state.
 - A lit bomb lights, counts down and blows up; an answered `isDead` changes what its tree does, and nothing else.
 - Attaching: which bones follow as expected, each mode, and a child that lasts (an unbreakable one, such as
   `Weapon_DekuStick`).

@@ -11,8 +11,10 @@ ARM64 runs the lifted cloth routines. The host kernels use x86-64 SSE and AVX in
 
 - `kernels/`: the kernels, C++ written from the specs (`cloth_*.cpp`, each with its C interface `cloth_*.h`; the Arm's
   float rules they share in `cloth_common.hpp` and `cloth_wlane.hpp`). `build.rs` compiles them with `cc` (C++17, no
-  exceptions, no RTTI, no C++ runtime, no contraction, x86-64-v3) into this crate, so they reach the game inside
-  `liblongshot_rs.a`; `kernels/layout.cpp` measures their structs for `src/ffi.rs`'s test.
+  exceptions, no RTTI, no C++ runtime, no contraction, a CPU level never above the game's: the Rust's `-Ctarget-cpu`, a
+  checkout build's; else `LONGSHOT_CLOTH_CPU`'s, x86-64-v3 for a release and this PC's level for a build from source;
+  else the Rust's own features, its x86-64 baseline for a plain `cargo test`: `target_cpu.rs`) into this crate, so they
+  reach the game inside `liblongshot_rs.a`; `kernels/layout.cpp` measures their structs for `src/ffi.rs`'s test.
 - `src/lib.rs`: the switch, the float-mode gate, and `callbacks()`, the engine callbacks `game_core::engine` installs
   at start (none with `HOS_NATIVE_CLOTH=0`; the loops' ways out only in check mode); `end()` at the close.
 - `src/whole.rs` (the three whole functions), `src/links.rs` (the link, bend link and tether loops), `src/loops.rs` (the
@@ -31,12 +33,7 @@ memory, the log, the switches, running the lifted routine) and `game-sites` (the
 
 ```
 cargo test -p cloth
-python -I -B tests/test_cloth_kernels.py
-python -I -B tests/test_cloth_loops.py
-python -I -B tests/test_cloth_step8.py
-python -I -B tests/test_cloth_step9.py
-python -I -B tests/test_cloth_step12.py
-python -I -B tests/test_cloth_sphere.py
+mise run test -- game -R cloth   # (the kernels: game/tests/cloth, each built several ways)
 ```
 
 The Rust tests run the hooks on the stand-in host (what each hands back and writes against the kernel on the same

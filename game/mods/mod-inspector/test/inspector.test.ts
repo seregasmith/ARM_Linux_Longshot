@@ -63,7 +63,7 @@ async function pressButton(game: FakeGame, label: string): Promise<void> {
   await game.frames(2);
   await drawn(game);
 }
-/** Shows a tab: 0 Mods, 1 Log, 2 Frame */
+/** Shows a tab by index (0 Mods, 1 Log, 2 Frame, 3 Pause in dev mode). */
 async function tab(game: FakeGame, i: number): Promise<void> {
   game.ui.change(game.ui.find({ kind: "Tabs" }), i);
   await game.frames(2);
@@ -205,18 +205,98 @@ export default {
     assert.equal(Math.round(Number(stacked?.w)), Math.round(big.width - 64 - 10), "drawn at its size too");
   },
 
+  "a saved Pause tab falls back to Mods outside dev mode": async (game, assert) => {
+    game.seedStorage("global", { view: { page: 3 } });
+    await open(game);
+    const tabs = game.ui.find({ kind: "Tabs" });
+    assert.deepEqual(tabs.props?.options, ["Mods", "Log", "Frame"]);
+    assert.equal(tabs.props?.selected, 0);
+    assert.equal(game.ui.findAll({ focusKey: "pause-pages" }).length, 0);
+  },
+
+  "the developer Pause tab follows the live menu and jumps to a selected stock page": async (game, assert) => {
+    game.devMode = true;
+    game.enterMap("test-field");
+    await open(game);
+    assert.deepEqual(game.ui.find({ kind: "Tabs" }).props?.options, ["Mods", "Log", "Frame", "Pause"]);
+    await tab(game, 3);
+    const text = windowText(game);
+    for (const word of ["Collection", "Equipment", "Items", "System", "Stock", "Open the game's pause menu"])
+      assert.ok(text.includes(word), text);
+    assert.equal(button(game, "Jump").props?.disabled, true);
+    await pressButton(game, "Pause");
+    game.menu.openPause("items");
+    await nextRead(game);
+    assert.equal(button(game, "Jump").props?.disabled, true, "the inspector is holding the closed snapshot");
+    await pressButton(game, "Resume");
+    await nextRead(game);
+    const pages = game.ui.find({ kind: "List", focusKey: "pause-pages" });
+    assert.equal(pages.props?.selected, 2);
+    assert.ok(game.ui.text(pages).includes("Active"), game.ui.text(pages));
+    game.ui.change(pages, 0);
+    await drawn(game);
+    assert.equal(game.menu.activePage, "items", "inspecting another tab leaves the menu alone");
+    await pressButton(game, "Jump");
+    assert.equal(game.ui.windows().length, 0);
+    assert.equal(game.menu.activePage, "collection");
+    game.menu.closePause();
+  },
+
+  "the developer Pause tab follows a mod's caption, visibility and footer actions": async (game, assert) => {
+    game.devMode = true;
+    game.addMod("test/pages");
+    game.enterMap("test-field");
+    await game.frames(1);
+    game.menu.openPause("items");
+    await open(game);
+    await tab(game, 3);
+    const pages = () => game.ui.find({ kind: "List", focusKey: "pause-pages" });
+    // Hidden pages stay in the inspector but cannot be selected in the game.
+    game.ui.change(pages(), 3);
+    await drawn(game);
+    assert.ok(windowText(game).includes("Drafts"));
+    assert.equal(button(game, "Jump").props?.disabled, true);
+    game.ui.change(pages(), 2);
+    await drawn(game);
+    const text = windowText(game);
+    for (const word of ["Journal", "test/journal", "Read note", "ZR", "Disabled", "New entry", "Hidden"])
+      assert.ok(text.includes(word), text);
+    await pressButton(game, "Jump");
+    assert.equal(game.ui.windows().length, 0);
+    assert.deepEqual(game.menu.pauseFooter, [{ label: "Read note", button: "zr", enabled: false }]);
+    assert.deepEqual(game.menu.activePage, { id: "notes", owner: "test/journal", label: "Journal" });
+    game.menu.closePause();
+  },
+
+  "a stale pause selection keeps the inspector open": async (game, assert) => {
+    game.devMode = true;
+    game.seedStorage("global", { view: { page: 3 } });
+    game.enterMap("test-field");
+    await game.frames(1);
+    game.menu.openPause("items");
+    await open(game);
+    assert.equal(game.ui.find({ kind: "Tabs" }).props?.selected, 3);
+    await pressButton(game, "Pause");
+    game.menu.closePause();
+    assert.notEqual(button(game, "Jump").props?.disabled, true);
+    await pressButton(game, "Jump");
+    assert.ok(game.ui.window(TITLE)?.open);
+    assert.equal(game.menu.activePage, null);
+  },
+
   "every pane inside the window, each tab: nothing laid out past the screen": async (game, assert) => {
+    game.devMode = true;
     game.fakeMod("mooki/heart-hud", {});
     game.modStats("mooki/heart-hud", { history: ramp(120, () => 1), lastSlow: SLOW, native: { frameMs: 0.4, averageMs: 0.4,
       maxMs: 1, sitesMs: 0.1, siteCalls: 3, totalMs: 4 } });
     await open(game);
     await choose(game, 1);
-    for (let page = 0; page < 3; page++) {
+    for (let page = 0; page < 4; page++) {
       await tab(game, page);
       const box = game.ui.layout(root(game));
       // (the panes of each tab: the mod pane's content scrolls inside its Scroll, so only the Scroll itself is checked)
       const panes: UiQuery[][] = [[{ kind: "Tabs" }, TABLE, { kind: "Scroll" }], [{ kind: "Tabs" }, { kind: "List" }],
-        [{ kind: "Tabs" }, { kind: "Canvas" }]];
+        [{ kind: "Tabs" }, { kind: "Canvas" }], [{ kind: "Tabs" }, { kind: "List" }, { kind: "Pressable", label: "Jump" }]];
       for (const q of panes[page] ?? [])
         for (const n of game.ui.findAll(q)) {
           const r = game.ui.layout(n);
@@ -266,7 +346,7 @@ export default {
     await choose(game, 1);
     assert.equal(game.ui.find(TABLE).props?.selected, 1);
     const text = windowText(game);
-    for (const s of ["mooki/heart-hud", "3.00 ms", "2.50 ms", "6.00 ms", "38% of 8 ms", "2.0 MB", "of 64.0 MB", "0.50 ms", "7 runs",
+    for (const s of ["mooki/heart-hud", "3.00 ms", "2.50 ms", "6.00 ms", "6% of 50 ms", "2.0 MB", "of 64.0 MB", "0.50 ms", "7 runs",
       "12 nodes", "40 ops", "camera", "Slow frames", "over 2 ms", "the slowest of the last 3: 9.00 ms, the newest"])
       assert.ok(text.includes(s), `${s} in: ${text}`);
   },
@@ -304,7 +384,7 @@ export default {
 
   "the graph: a bar a frame, the budget lines, the frame marked; within its commands' cap": async (game, assert) => {
     game.fakeMod("mooki/heart-hud", {});
-    game.modStats("mooki/heart-hud", { frameMs: 1, history: ramp(120, (i) => (i === 100 ? 12 : 0.5 + (i % 7) * 0.5)) });
+    game.modStats("mooki/heart-hud", { frameMs: 1, history: ramp(120, (i) => (i === 100 ? 55 : i === 90 ? 12 : 0.5 + (i % 7) * 0.5)) });
     await open(game);
     await choose(game, 1);
     let draw = game.ui.canvas();
@@ -312,14 +392,17 @@ export default {
     assert.equal(rects.length, 121, "the plot and 120 bars");
     assert.ok(draw.length <= 120 + 18, `${draw.length} commands`);
     const danger = JSON.stringify(game.ui.color("$danger"));
-    assert.equal(rects.filter((r) => JSON.stringify(r.fill) === danger).length, 1, "the 12 ms frame, past a callback's budget");
-    for (const label of ["warning 2 ms", "callback 5 ms", "fault 8 ms"])
+    const warn = JSON.stringify(game.ui.color("$warn"));
+    assert.equal(rects.filter((r) => JSON.stringify(r.fill) === danger).length, 1, "the 55 ms frame, past a callback's budget");
+    assert.ok(rects.filter((r) => JSON.stringify(r.fill) === warn).length >= 1, "the 12 ms frame, past warning");
+    for (const label of ["warning 2 ms", "callback / fault 50 ms"])
       assert.ok(texts(draw).includes(label), label);
-    assert.equal(lines.length, 5, "the middle, three budget lines and the cursor");
+    assert.ok(!texts(draw).includes("callback 50 ms") && !texts(draw).includes("fault 50 ms"), "combined equal budget line");
+    assert.equal(lines.length, 4, "the middle, two budget lines and the cursor");
     await pressButton(game, "Slowest");
-    assert.ok(windowText(game).includes("19 frames ago: 12.0 ms"), windowText(game));
+    assert.ok(windowText(game).includes("19 frames ago: 55.0 ms"), windowText(game));
     draw = game.ui.canvas();
-    assert.ok(texts(draw).includes("12.0 ms"), "the marked frame's value");
+    assert.ok(texts(draw).includes("55.0 ms"), "the marked frame's value");
     await set(game, { kind: "Slider", label: "Frames ago" }, 3);
     assert.ok(windowText(game).includes("3 frames ago: "), windowText(game));
   },

@@ -22,8 +22,7 @@ namespace mkwvk {
 
 namespace ur = upscaler_rows;
 
-/// The DLSS model row (opts.dlss_model): NVIDIA's network by its preset (the K row's E on a card with less than 7 GB of video
-/// memory: upscaler_rows.h cnn_for_vram, as DLSS is made), or RX_VK_DLSS_PRESET's for this run
+/// RX_VK_DLSS_PRESET overrides the DLSS model row, including its automatic preset for the heap and quality mode.
 const char* dlss_preset_env() {
     static const char* const e = getenv("RX_VK_DLSS_PRESET");
     return ur::preset_env(e) ? e : nullptr;
@@ -66,10 +65,11 @@ ON_SETTINGS(upscaler, "dlss", "dlss_model", "fsr4_model", "resolution") {
 
 // (#2434: DLAA before the bloom, held while its lock says why it cannot change, and Dynamic resolution minimum floor;
 // Sharpness is read from the snapshot where it is used)
-ON_SETTINGS(upscaler_rows, "dlss_pre_bloom", "drs_min_scale", "skip_upscaler_wait") {
+ON_SETTINGS(upscaler_rows, "dlss_pre_bloom", "drs_min_scale", "drs_target_fps", "skip_upscaler_wait") {
     take_setting(opts.skip_upscaler_wait, now.skip_upscaler_wait);
     skip_tail_want.store(opts.skip_upscaler_wait, std::memory_order_relaxed);   // (the replay's and the limiter's copy)
     take_setting(opts.dlss_pre_bloom, now.dlss_pre_bloom, lock_dlss_pre_bloom);
+    take_setting(opts.drs_target_fps, now.drs_target_fps);   // (drs_tick reads it; update starts its hysteresis again on a new budget, keeping the stop)
     if (take_setting(opts.drs_min_scale, now.drs_min_scale)) {
         drs_reset();
         samplers_changed();

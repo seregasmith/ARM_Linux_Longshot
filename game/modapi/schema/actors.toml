@@ -9,7 +9,8 @@
 # actors.bind; game_core::attach, api::services::actors); answer() fills the tables the sites actors.query.* read where a
 # behaviour tree's query stores its answer (game_core::queries). Posing (pose, poseBone, setPose, clearPose) writes the bones'
 # local transforms as a skeleton is about to make its matrices (the site actors.pose), freeze sets the flag that skips
-# an actor's update (the site actors.hold): game_core::pose.
+# an actor's update (the site actors.hold): game_core::pose. setMaterialVisible hides a material of the actor's model
+# through its units' own setter, at the actor's update (the site actors.material): game_core::materials.
 
 [namespace]
 name = "actors"
@@ -81,7 +82,7 @@ since = "0.1"
 permission = "actors.write"
 contexts = ["mod"]
 method = true
-doc = """Sets an actor's health. The write is made at the actor's next update, on the game's own thread for it, before that update's hits are applied; `info()` shows it from the frame after. In play only: outside play, or for an actor that is gone, has no health, was defeated (its life is 0), or is Link (his is `player.set`'s), nothing is written and the call returns false. A value from 1 to its `maxLife` is taken; 0 is not (a defeat is the game's, from a hit) and anything else is refused, not clamped. A mod writes to at most 64 actors a frame (LimitError). A later write to the same actor in the frame wins, and a write its actor does not take within three frames (frozen out of range, gone) is dropped."""
+doc = """Sets an actor's health. The write is made at the actor's next update, on the game's own thread for it, before that update's hits are applied; `info()` shows it from the frame after. In play only: outside play, or for an actor that is gone, has no health, was defeated (its life is 0), or is Link (his is `player.set`'s), nothing is written and the call returns false. A value from 1 to its `maxLife` is taken; 0 is not (a defeat is the game's, from a hit) and anything else is refused, not clamped. A mod writes to at most 64 actors a frame (LimitError). A later write to the same actor wins, in the frame or while an earlier one still waits for the actor: it joins that write, made with it. A write its actor does not take within three frames (frozen out of range, gone) is dropped; a later write that joins it starts the three frames again for the whole write, so its earlier fields wait longer too."""
 params = [
   { name = "actor", type = "Actor", doc = "The actor, from the list or an event." },
   { name = "life", type = "QuarterHearts", doc = "Its new health: 1 to its `maxLife`." },
@@ -95,10 +96,11 @@ since = "0.1"
 permission = "actors.write"
 contexts = ["mod"]
 method = true
-doc = """Moves an actor, as the game's own events move one: a character's controller is moved to the point, or, for a physics object without one (a bomb, a pot), its rigid body's transform is set (with the rotation it has), at the actor's next update, on the game's own thread for it (where it stands then is the game's: a point inside a wall or over a drop is the game's to resolve). `info()` shows it from the frame after. In play only: outside play, for an actor that is gone, or one with neither, nothing is written and the call returns false. A point more than 1,000 km from the origin, or not finite, is refused. A later write to the same actor in the frame wins, and one its actor does not take within three frames is dropped."""
+doc = """Moves an actor, as the game's own events move one: a character's controller is moved to the point, or, for a physics object without one (a bomb, a pot), its rigid body's transform is set (with the rotation it has), at the actor's next update, on the game's own thread for it (where it stands then is the game's: a point inside a wall or over a drop is the game's to resolve). `info()` shows it from the frame after. In play only: outside play, for an actor that is gone, or one with neither, nothing is written and the call returns false. A point more than 1,000 km from the origin, or not finite, is refused. A later write to the same actor wins, in the frame or while an earlier one still waits for the actor: it joins that write, made with it. A write its actor does not take within three frames (frozen out of range, gone) is dropped; a later write that joins it starts the three frames again for the whole write, so its earlier fields wait longer too."""
 params = [
   { name = "actor", type = "Actor", doc = "The actor, from the list or an event." },
   { name = "position", type = "Vec3", doc = "Where it goes, in metres." },
+  { name = "options", type = "PositionOptions", optional = true, doc = "How: `exact` sets a character there at once, with no collision; left out, its controller's move or its body's transform." },
 ]
 returns = { type = "bool", doc = "True when the write is taken (made at the actor's next update); false when it cannot be now." }
 throws = ["LimitError"]
@@ -109,7 +111,7 @@ since = "0.1"
 permission = "actors.write"
 contexts = ["mod"]
 method = true
-doc = """Turns an actor, as the game's own events turn one: a character's controller takes the rotation (the method `OneShotCctChangeRotation` calls), or a physics object's rigid body its transform (with the position it has), at the actor's next update, on the game's own thread for it. The actor's own behaviour may turn it again after (an enemy facing Link): the write is one turn, not a lock. `info()` shows it from the frame after. In play only: outside play, for an actor that is gone, or one with neither, nothing is written and the call returns false. An angle that is not finite, or beyond 3,600 degrees, is refused. A later write to the same actor in the frame wins, and one its actor does not take within three frames is dropped."""
+doc = """Turns an actor, as the game's own events turn one: a character's controller takes the rotation (the method `OneShotCctChangeRotation` calls), or a physics object's rigid body its transform (with the position it has), at the actor's next update, on the game's own thread for it. The actor's own behaviour may turn it again after (an enemy facing Link): the write is one turn, not a lock. `info()` shows it from the frame after. In play only: outside play, for an actor that is gone, or one with neither, nothing is written and the call returns false. An angle that is not finite, or beyond 3,600 degrees, is refused. A later write to the same actor wins, in the frame or while an earlier one still waits for the actor: it joins that write, made with it. A write its actor does not take within three frames (frozen out of range, gone) is dropped; a later write that joins it starts the three frames again for the whole write, so its earlier fields wait longer too."""
 params = [
   { name = "actor", type = "Actor", doc = "The actor, from the list or an event." },
   { name = "rotation", type = "Rotation", doc = "Which way it faces: yaw, pitch and roll in degrees (all three given)." },
@@ -123,7 +125,7 @@ since = "0.1"
 permission = "actors.write"
 contexts = ["mod"]
 method = true
-doc = """Sets how an actor moves, in metres a second, through the game's own setter: a character's controller takes it as its velocity (what `ExecutePhysicsCctSetLinearVelocityMps` calls, each frame it runs: a character's own behaviour sets its velocity again, so one write moves it for a moment), a physics object's rigid body as its linear velocity (`OneShotPhysicsRigidBodySetVelocityMps`'s: the game then flies it). At the actor's next update, on the game's own thread for it. In play only: outside play, for an actor that is gone, or one with neither, nothing is written and the call returns false. A velocity not finite, or beyond 100 m/s on an axis, is refused. A later write to the same actor in the frame wins, and one its actor does not take within three frames is dropped."""
+doc = """Sets how an actor moves, in metres a second, through the game's own setter: a character's controller takes it as its velocity (what `ExecutePhysicsCctSetLinearVelocityMps` calls, each frame it runs: a character's own behaviour sets its velocity again, so one write moves it for a moment), a physics object's rigid body as its linear velocity (`OneShotPhysicsRigidBodySetVelocityMps`'s: the game then flies it). At the actor's next update, on the game's own thread for it. In play only: outside play, for an actor that is gone, or one with neither, nothing is written and the call returns false. A velocity not finite, or beyond 100 m/s on an axis, is refused. A later write to the same actor wins, in the frame or while an earlier one still waits for the actor: it joins that write, made with it. A write its actor does not take within three frames (frozen out of range, gone) is dropped; a later write that joins it starts the three frames again for the whole write, so its earlier fields wait longer too."""
 params = [
   { name = "actor", type = "Actor", doc = "The actor, from the list or an event." },
   { name = "velocity", type = "Vec3", doc = "Its velocity, in metres a second." },
@@ -137,7 +139,7 @@ since = "0.1"
 permission = "actors.write"
 contexts = ["mod"]
 method = true
-doc = """Shows or hides an actor's model, as the game's event action `OneShotSetModelVisible` does (its model's shown flag, at the actor's next update): a hidden actor is still there, and still hits and can be hit. The game's own events may show or hide it again. In play only: outside play, for an actor that is gone or has no model, nothing is written and the call returns false. A later write to the same actor in the frame wins."""
+doc = """Shows or hides an actor's model, as the game's event action `OneShotSetModelVisible` does (its model's shown flag, at the actor's next update): a hidden actor is still there, and still hits and can be hit. The game's own events may show or hide it again. In play only: outside play, for an actor that is gone or has no model, nothing is written and the call returns false. A later write to the same actor wins, in the frame or while an earlier one still waits for the actor: it joins that write, made with it. A write its actor does not take within three frames (frozen out of range, gone) is dropped; a later write that joins it starts the three frames again for the whole write, so its earlier fields wait longer too."""
 params = [
   { name = "actor", type = "Actor", doc = "The actor, from the list or an event." },
   { name = "visible", type = "bool", doc = "True to show it, false to hide it." },
@@ -357,6 +359,48 @@ params = [
 returns = { type = "bool", doc = "True when it is held (or let go) from its next frame; false when it cannot be now." }
 throws = ["ArgumentError", "LimitError"]
 
+[[function]]
+name = "materials"
+since = "0.1"
+permission = "actors.read"
+contexts = ["mod"]
+method = true
+doc = """The materials of the actor's model, each once in the model's order, and whether each is shown now (by the game \
+and the mods together; a material in several units of the model is shown when any of them shows it). A model is drawn one shape a material, so a material is the part `setMaterialVisible` hides; \
+`Longshot.exe mod shapes` lists a model's shapes and their materials from the game's files. The names are the game's \
+own (Link's hair is one material): the docs list none. Null for an actor gone, one with no model, or a build that \
+cannot read them. **Preview**: docs/dev/reference/actors.md#hiding-a-part-of-a-model."""
+params = [{ name = "actor", type = "Actor", doc = "The actor, Link too." }]
+returns = { type = "list<MaterialState>?", doc = "Its materials, or null." }
+
+[[function]]
+name = "setMaterialVisible"
+since = "0.1"
+permission = "actors.write"
+contexts = ["mod"]
+method = true
+doc = """Hides one material of the actor's model, or shows it again: from the actor's next frame, every shape drawn \
+with that material is left out through the game's own switch, the one its gear uses to hide the parts it covers. \
+The switch is the model's, not a view's, so the part is very likely gone from its shadow too. Hidden, it stays hidden \
+until `setMaterialVisible(actor, name, true)`, the actor going, or the mod stopping, even when the game shows it \
+again; shown again, it is as the game last set it, the game's own changes while it was held kept (still hidden where \
+the game hid it, as a tunic does the one it replaces). Several mods may hide the same material: it is shown when none \
+hides it. A part that shares its material with others (a cap drawn with the tunic) \
+cannot be hidden alone. The name is the model's (`materials`, `Longshot.exe mod shapes`); an actor's named groups of \
+materials (`EquipmentUserParam`'s, which its gear hides) are read with `read.component`, by the file name of the \
+actor whose pack holds them. A mod hides at most 64 materials at once (LimitError); all mods together at most 256 \
+(past that, false). A new hide is made in play only: outside play, for an actor gone, or a model with no such \
+material, false. Showing again one the mod hides, or hiding again one it holds, is true outside play too, so a mod \
+can let go in any mode. \
+**Preview**: docs/dev/reference/actors.md#hiding-a-part-of-a-model."""
+params = [
+  { name = "actor", type = "Actor", doc = "The actor, Link too." },
+  { name = "material", type = "string", doc = "The material's name, 1 to 63 bytes of printable ASCII (`Mt_Hairs`)." },
+  { name = "visible", type = "bool", doc = "False to hide it, true to show it again." },
+]
+returns = { type = "bool", doc = "True when it is hidden (or shown again) from the actor's next frame, or held already; false when a new hide cannot be made now, or when the mod shows one it did not hide." }
+throws = ["ArgumentError", "LimitError"]
+
 [[constant]]
 name = "animSlots"
 type = "AnimSlots"
@@ -389,6 +433,39 @@ so a list differs from one kind of actor to the next. Empty for an actor with no
 whose controller cannot be read. **Preview**: docs/dev/reference/actors.md#animations."""
 params = [{ name = "actor", type = "Actor", doc = "The actor, Link too." }]
 returns = { type = "list<string>?", doc = "The names, in the game's order; null when they cannot be read." }
+
+[[function]]
+name = "sounds"
+since = "0.1"
+permission = "actors.read"
+contexts = ["mod"]
+method = true
+doc = """The keys of the actor's own sound events, which `playSound` takes: as the game's data names them for that kind \
+of actor (a Hylian soldier's voice: `Greeting`, `Happy`...), read from the actor's live table when called, in its order. \
+Empty for an actor whose table has none; null for an actor gone, or with no sound events to read."""
+params = [{ name = "actor", type = "Actor", doc = "The actor, Link too." }]
+returns = { type = "list<string>?", doc = "The keys, in the game's order; null when they cannot be read." }
+
+[[function]]
+name = "playSound"
+since = "0.1"
+permission = "actors.sound"
+contexts = ["mod"]
+method = true
+doc = """Plays one of the actor's own sound events by its key (`sounds` lists them): the game's own sound, heard from \
+the actor as its own sounds are, started at the actor's next update on its own thread. Only the actor's own events, \
+by key: no sound of the mod's, and none of another actor; not Link's (his are read only). A key the actor has not is \
+ArgumentError. A mod asks at most 8 a second: each call that returns true counts when it is made, whether or not the \
+play is made later; a call past that plays nothing and returns false. Each is a write of its own (the frame's limit of \
+writes applies). True says the play is queued, not that it was heard: it is dropped if the actor is gone or its table \
+changes before its update, and how it sounds is the game's (an event may play only in some of the actor's states). In \
+play only: outside play, or for Link, an actor gone or one with no sound events, false."""
+params = [
+  { name = "actor", type = "Actor", doc = "The actor (Link: false)." },
+  { name = "key", type = "string", doc = "One of its sound events' keys (`sounds`)." },
+]
+returns = { type = "bool", doc = "True when the request is queued for the actor's next update; it can still be dropped there if the actor or its sound table changes. False when it cannot be queued now." }
+throws = ["ArgumentError", "LimitError"]
 
 [[function]]
 name = "play"
@@ -546,7 +623,7 @@ serial point after the update listeners, with its snapshot; it returns true or f
 the game's own answer. Its answer stands for the actor's trees from the next frame until the next call. `fn` must \
 return at once: each call has 1 ms; one that throws, runs over, or returns anything else gives no answer that frame (the \
 game's stands) and counts as a fault of the mod's. Where two mods answer for the same actor, the first in load order \
-wins. The filter must name a type, a type prefix, a file or a key. A mod has at most 8 hooks at once, all mods together 64. \
+wins. The filter must name a type, a type prefix, a file or a key. A mod has at most 16 hooks at once, all mods together 128. \
 With no hook, nothing is read or called: the game's query costs one load more than it did. What a game run must \
 confirm: docs/dev/reference/actors.md."""
 params = [
@@ -614,7 +691,7 @@ phase = "acquire"
 order = 32
 payload = "ActorGuard"
 filter = "ActorFilter"
-doc = """An actor blocked a hit since the last frame: once a block, with what it did to the actor (`reaction`) and whether Link's Nayru's Love took it. Seen where the game hands a blocked hit to the actor that blocked (Link's shield or Nayru's Love, an enemy's guard), noted on the game's own thread and told at the next frame, after the frame's other events: an actor the list does not have yet is left out. A blocked hit is not an `actors.damaged` hit. Who dealt it is not told yet. While no mod listens, the game's hook there has no callback: a hit costs one check of a flag."""
+doc = """An actor blocked a hit since the last frame: once a block, with what it did to the actor (`reaction`), whether Link's Nayru's Love took it, and who dealt it (`sourceKind`, `sourceKey`, `ownerKey`). Seen where the game hands a blocked hit to the actor that blocked (Link's shield or Nayru's Love, an enemy's guard), noted on the game's own thread and told at the next frame, after the frame's other events: an actor the list does not have yet is left out. A blocked hit is not an `actors.damaged` hit. While no mod listens, the game's hook there has no callback: a hit costs one check of a flag."""
 
 [[event]]
 name = "lifted"

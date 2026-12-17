@@ -10,6 +10,9 @@ mod](getting-started.md#make-it-with-a-coding-agent). Tell the agent "I want to 
 Longshot's program is <path>; read
 https://git.magicbean.dev/MagicBeanDev/Longshot/src/branch/main/docs/modding/agents.md", and it has what it needs.
 
+For pause tabs, body content, footer actions or System buttons, start with
+[Adding a pause page](#adding-a-pause-page) and the [pause menu API feature index](pause-menu.md#feature-index).
+
 ## The builder's command line
 
 The builder is the program the launcher runs to build your game: `Longshot.exe` on Windows, the builder's binary of the
@@ -59,10 +62,32 @@ Longshot has it, with its documentation: read it before guessing a name, and pre
    the game with `mod status` and `mod log` ([below](#watching-the-running-game)).
 5. To share it: the id's owner changed from `local` to the person's name, the folder pushed to a git repository and
    each release tagged with its version (`v0.1.0`). Players add that repository as a source and install from it; no
-   package is needed. `mod publish` adds a release to a repo's index, and `mod pack` makes an `.lsmod` only for a
-   file handed out or hosted ([Your first mod](getting-started.md#9-check-and-share-it)).
+   package is needed. A release goes into the Longshot mods index by a submission, or into an index of the person's own
+   built with LongshotMods' tools ([running your own mod index](publishing.md)), and `mod pack` makes an `.lsmod` only
+   for a file handed out or hosted ([Your first mod](getting-started.md#9-check-and-share-it)).
 
 Keep the mod's folder under version control (`git init` in it).
+
+## Adding a pause page
+
+Use the [pause menu feature index](pause-menu.md#feature-index), [blank Test page](examples/pause-page/src/main.tsx)
+and [manifest](examples/pause-page/mod.toml).
+Register once with `createPausePage` from `longshot/ui`. Use `page.mount(element)` for the body and
+[`<PauseMenu actions={actions}>`](pause-menu.md#declaring-actions-in-jsx) from `longshot/ui/kit` for footer actions.
+Each action has a label, an `onPress` callback and an optional shortcut. Use `page.addFooterButton(options)`
+for independently managed buttons. Both require the `game.pauseMenu.addFooterButton` feature.
+The game supplies Back, layout, navigation and transitions.
+Keep the registration across menu closes. See [page lifetime](pause-menu.md#hiding-clearing-or-releasing-a-page).
+
+Use `ui.pausemenu` for the page and its contents. Check the [feature names](pause-menu.md#adding-a-page)
+for the manifest. Exercise the page through [`game.menu` in fake tests](testing.md#pause-pages) and
+use [F8 → Pause](pause-menu.md#checking-a-page-in-the-game) in developer mode. The inspector's
+`mods.inspect` and `mods.control` permissions belong to system mods.
+
+In a source checkout, [the native schema](../../game/modapi/schema/game.pauseMenu.toml)
+defines the registration calls. [The UI declarations](../../game/modapi/ui/longshot-ui.d.ts)
+describe `PausePage`, and [the testing declarations](../../game/modapi/testing/longshot-testing.d.ts)
+describe `FakeMenu`. The [example tests](examples/pause-page/test/page.test.ts) show the expected event order.
 
 ## Watching the running game
 
@@ -93,11 +118,12 @@ say what they saw. The tests in the real game run in its test mode, which the pe
 Some things only you do, in the game, with your own keys, mouse or controller:
 
 - turning a mod on, and accepting a mod's code when it is new or changed;
-- granting a permission the mod asks for.
+- granting a permission the mod asks for (but those of a mod of low-risk permissions with no way off the PC, which
+  the game grants as the mod is turned on: [the permission prompt](scripting.md#the-permission-prompt)).
 
 No command and no agent can answer those questions for you: your profile's `trust.json` gains an acceptance or a grant
 only from your Accept, in the game or in the builder's own window (`mod allow`). An agent tells you before a question will come, asks before it adds a permission, and never adds an unsafe one
-(`native`, `memory.read`, `memory.write`, `hooks.unsafe`, `exefs`) unless you ask for it by name
+(`native`, `memory.read`, `memory.write`, `hooks.unsafe`, `hooks.call`, `exefs`) unless you ask for it by name
 ([permissions](permissions.md), [unsafe mods](unsafe.md)).
 
 **`mod test` runs the mod's code on your PC**, outside the game's sandbox, and `check --types` runs tsgo: run them only

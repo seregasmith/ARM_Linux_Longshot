@@ -25,7 +25,7 @@ use crate::limits::{
     ALL_FRAME_WARN_NS, CALLBACK_NS, ENTRY_NS, MOD_FRAME_FAULT_NS, SETTLE_A_FRAME, SETTLE_NS, WARN_EVERY_NS,
 };
 use crate::natives::NativeSpec;
-use crate::runtime::{HostHooks, InspectLog, InspectNumbers, ModState, ModStats, Shared};
+use crate::runtime::{InspectLog, InspectNumbers, ModState, ModStats, Shared};
 use crate::worker::{Pool, WorkerServices};
 
 /// The script engine of the game's mods.
@@ -92,12 +92,11 @@ pub enum TestPoll {
 
 impl QuickJsHost {
     /// The host over the generated tables, with the services' native members of Longshot's JavaScript (the game's:
-    /// [`crate::NATIVES`]), the hooks (the game's: [`crate::ServiceHooks`]), and what a worker's runtime calls the API
-    /// with.
+    /// [`crate::NATIVES`]) and what a worker's runtime calls the API with.
     #[must_use]
-    pub fn new(natives: &'static [NativeSpec], hooks: Box<dyn HostHooks>, worker_services: WorkerServices) -> Self {
+    pub fn new(natives: &'static [NativeSpec], worker_services: WorkerServices) -> Self {
         let tables = bind::tables::tables();
-        let shared = Shared::new(tables, natives, hooks, Arc::new(Settlements::default()));
+        let shared = Shared::new(tables, natives, Arc::new(Settlements::default()));
         let pool = Pool::new(tables, natives, worker_services);
         *shared.pool.borrow_mut() = Some(Arc::clone(&pool));
         Self {
@@ -174,7 +173,7 @@ impl QuickJsHost {
         services: &Services,
         ei: usize,
         handle: Option<Handle>,
-        payload: &Value,
+        payload: &mut bind::Payload<'_>,
         to: Option<&ModId>,
     ) {
         let t = self.shared.tables;
@@ -283,6 +282,12 @@ impl QuickJsHost {
         self.pool.settle(limit)
     }
 
+    /// The workers' turns run only in [`Self::workers_settle`] (a fake game's, `mod test`, between its frames): a
+    /// worker's answer is there at the same frame every run, not a frame early when its threads happen to be quick.
+    pub fn workers_hold(&self) {
+        self.pool.hold();
+    }
+
     /// The control bridge's `mod_eval` started in mod `id`: its serial, or why not.
     pub fn eval_start(
         &mut self,
@@ -382,8 +387,9 @@ impl QuickJsHost {
         // (the runner holds the mod's grants alone, as they change: its tests run as the mod does; its setup API adds
         // the runner's own for each of its calls, testing.rs's native.setup)
         let setup = api::perms::Grants::from_names(crate::testing::RUNNER_GRANTS.iter().copied());
-        services.perms.get_mut().runner_of(&format!("tests:{id}"), id.as_str(), setup);
-        let host = RuntimeHost::for_mod(ModId::new(format!("tests:{id}")), root.to_path_buf(), false);
+        let runner = format!("tests:{id}");
+        services.perms.get_mut().runner_of(&runner, id.as_str(), setup);
+        let host = RuntimeHost::for_mod(ModId::new(runner.as_str()), root.to_path_buf(), false);
         let limits = self.limits;
         let shared = Rc::clone(&self.shared);
         let filter = filter.filter(|f| !f.is_empty()).map(str::to_string);
@@ -407,7 +413,10 @@ impl QuickJsHost {
                 return Err(why);
             }
             Ok(m)
-        })?;
+        });
+        // (a runner that did not start stops as a reaped one does: its grants go, none of its setup's reaching a later
+        // frame, and what its files did as they loaded with them, a grant they queued too)
+        let made = made.inspect_err(|_| services.mod_stopped(main, &ModId::new(runner.as_str())))?;
         host_sys::log::info(&format!(
             "mod tests: {id}: {n} test file{} of test/ run{}{}",
             if n == 1 { "" } else { "s" },
@@ -577,7 +586,7 @@ impl ScriptHost for QuickJsHost {
         if to_mod && to.is_none() {
             return; // (an event of scope "mod" goes to one mod at a time)
         }
-        self.fire_one(main, services, ei, None, payload, to);
+        self.fire_one(main, services, ei, None, &mut bind::Payload::One(payload), to);
     }
 
     fn settle(&mut self, main: &MainThread, services: &mut Services) {
@@ -684,7 +693,17 @@ impl ScriptHost for QuickJsHost {
     }
 
     fn fire_handle(&mut self, main: &MainThread, services: &mut Services, event: u16, handle: Handle, payload: &Value) {
-        self.fire_one(main, services, usize::from(event), Some(handle), payload, None);
+        self.fire_one(main, services, usize::from(event), Some(handle), &mut bind::Payload::One(payload), None);
+    }
+
+    fn fire_each(
+        &mut self,
+        main: &MainThread,
+        services: &mut Services,
+        event: u16,
+        payload: &mut dyn FnMut(Option<&Value>) -> Option<Value>,
+    ) {
+        self.fire_one(main, services, usize::from(event), None, &mut bind::Payload::Each(payload), None);
     }
 
     fn filter(&mut self, main: &MainThread, services: &mut Services, filter: u16, draft: Value) -> Option<Value> {

@@ -17,6 +17,7 @@
 //! Native mods are gone: a manifest that asks for the permission `native`, or
 //! has a `native` block, is refused with [`permission::NATIVE_GONE`].
 
+pub mod listing;
 pub mod native;
 pub mod normal;
 pub mod permission;
@@ -35,7 +36,7 @@ pub use setting::{SettingScope, SettingSpec, SettingType};
 pub use version::{Dep, DepKind, DepOp, Version, id_valid};
 
 /// Names in `"exports"`, at most.
-pub const EXPORTS_MAX: usize = 256;
+pub const EXPORTS_MAX: usize = 1024;
 /// Origins in `"net"` (and `net:` permissions together), at most.
 pub const NET_MAX: usize = 64;
 /// Other mods' settings in `"reads"`, at most.
@@ -173,6 +174,13 @@ pub struct ModManifest {
     pub description: Option<String>,
     /// Where its source can be read (`"sourceCode"`, an https:// address), `None` when not given.
     pub source_code: Option<String>,
+    /// Its icon (`"icon"`), a PNG or JPEG inside the mod, `None` when not given.
+    pub icon: Option<String>,
+    /// Its pictures (`"images"`), each a PNG or JPEG inside the mod, the first one its cover; at most
+    /// [`listing::IMAGES_MAX`].
+    pub images: Vec<String>,
+    /// Its page's text (`"longDescription"`), a UTF-8 Markdown file inside the mod, `None` when not given.
+    pub long_description: Option<String>,
     /// Its runtime, `None` for a mod of files alone.
     pub runtime: Option<Runtime>,
     /// Its entry module, a path inside the mod.
@@ -306,12 +314,15 @@ fn path_ok(s: &str) -> bool {
         && s.split('/').all(|p| !p.is_empty() && p.len() <= 255 && p != "." && p != "..")
 }
 
-fn build_ok(s: &str) -> bool {
+/// A `game.builds` entry: `*`, or a game build id (8 to 64 lower-case hex digits).
+#[must_use]
+pub fn build_ok(s: &str) -> bool {
     s == "*" || ((8..=64).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
 }
 
 /// An API feature's name: dotted parts, each starting with a lower-case letter, then letters, digits and `_`.
-fn feature_ok(s: &str) -> bool {
+#[must_use]
+pub fn feature_ok(s: &str) -> bool {
     s.len() <= 128
         && s.split('.').all(|p| {
             p.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -453,27 +464,44 @@ fn read(root: &serde_json::Map<String, J>, reader: Reader) -> Result<ModManifest
     if id.starts_with("system/") && !system {
         return bad("id", "system/ is Longshot's own built-in mods");
     }
+    // (one line, as the menu shows it: a line break said so, a text shown as paragraphs takes them)
+    const ONE_LINE: &str = "empty, longer than 128 bytes, or with a control character (it is one line: no line break)";
     let name = req_str(root, "name")?;
     if !setting::text_ok(name, 128) {
-        return bad("name", "empty, longer than 128 bytes, or with a control character");
+        return bad("name", ONE_LINE);
     }
     let ver = req_str(root, "version")?;
     let Some(version) = Version::parse(ver, false) else {
-        return bad("version", format!("\"{}\" is not major.minor.patch", short(ver, 40)));
+        // (what to write instead: a test build is a beta, "1.2.3-beta" or "1.2.3test" never a version)
+        return bad(
+            "version",
+            format!(
+                "\"{}\" is not major.minor.patch: three whole numbers from 0 to 65535 such as 1.2.0, no leading zero, \
+                 letter, - or + (a test build gets its own number and is marked a beta in the mod index)",
+                short(ver, 40)
+            ),
+        );
     };
     let text128 = |field: &'static str| -> Result<Option<String>, ManifestError> {
         match opt_str(root, field)? {
             None => Ok(None),
             Some(s) if setting::text_ok(s, 128) => Ok(Some(s.to_owned())),
-            Some(_) => bad(field, "empty, longer than 128 bytes, or with a control character"),
+            Some(_) => bad(field, ONE_LINE),
         }
     };
     let license = text128("license")?;
     let author = text128("author")?;
     let description = match opt_str(root, "description")? {
         None => None,
-        Some(s) if setting::text_ok(s, 1024) => Some(s.to_owned()),
-        Some(_) => return bad("description", "empty, longer than 1024 bytes, or with a control character"),
+        Some(s) => match setting::para_text(s, 1024).filter(|d| !d.is_empty()) {
+            Some(d) => Some(d),
+            None => {
+                return bad(
+                    "description",
+                    "empty, longer than 1024 bytes, or with a control character other than a line break",
+                );
+            }
+        },
     };
     // (where the mod's source can be read: a web page the launcher opens in a browser, so https alone)
     let source_code = match opt_str(root, "sourceCode")? {
@@ -481,6 +509,23 @@ fn read(root: &serde_json::Map<String, J>, reader: Reader) -> Result<ModManifest
         Some(s) if source_url_ok(s) => Some(s.to_owned()),
         Some(s) => return bad("sourceCode", format!("\"{}\" is not an https:// address", short(s, 80))),
     };
+    // (the mod's listing: files inside it, judged by `mod check` against what it ships: listing.rs)
+    let inside = |field: &'static str| -> Result<Option<String>, ManifestError> {
+        match opt_str(root, field)? {
+            None => Ok(None),
+            Some(s) if path_ok(s) => Ok(Some(s.to_owned())),
+            Some(s) => bad(field, format!("\"{}\" is not a path inside the mod", short(s, 80))),
+        }
+    };
+    let icon = inside("icon")?;
+    let long_description = inside("longDescription")?;
+    let images = match root.get("images") {
+        None => Vec::new(),
+        Some(v) => strings("images", v, path_ok, "a path inside the mod")?,
+    };
+    if images.len() > listing::IMAGES_MAX {
+        return bad("images", format!("{} pictures, more than {}", images.len(), listing::IMAGES_MAX));
+    }
     let runtime = match opt_str(root, "runtime")? {
         None => None,
         Some("js") => Some(Runtime::Js),
@@ -826,6 +871,9 @@ fn read(root: &serde_json::Map<String, J>, reader: Reader) -> Result<ModManifest
         author,
         description,
         source_code,
+        icon,
+        images,
+        long_description,
         runtime,
         entry,
         content,
@@ -1039,6 +1087,118 @@ fn read_save_flags(v: &J, storage: bool) -> Result<Vec<SaveFlag>, ManifestError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `mod.toml` of the mod `a/b` with `top` among its top-level keys (its name `B` unless `top` names it) and
+    /// `settings` after them.
+    fn toml(top: &str, settings: &str) -> Result<ModManifest, ManifestError> {
+        let name = if top.starts_with("name ") { "" } else { "name = \"B\"\n" };
+        let t = format!("id = \"a/b\"\n{name}version = \"1.0.0\"\n{top}\n{settings}");
+        parse_toml(t.as_bytes(), Reader::Player)
+    }
+
+    /// A refused version names itself and says what to write instead: three whole numbers from 0 to 65535 with no
+    /// leading zero (`1.2.0`), and a test build as a beta, since a letter, a `-` or a `+` is refused (a modder asked
+    /// why `1.2.3test` was).
+    #[test]
+    fn a_refused_version_says_what_to_write() {
+        for bad in ["1.2.3test", "1.2.3-beta.1", "1.2.3+abc", "1.2", "v1.2.3", "01.2.3", "1.70000.0"] {
+            let t = format!("id = \"a/b\"\nname = \"B\"\nversion = \"{bad}\"\n");
+            let e = parse_toml(t.as_bytes(), Reader::Player).unwrap_err();
+            assert_eq!(e.field, "version", "{bad}: {e}");
+            let says =
+                ["three whole numbers", "0 to 65535", "no leading zero", "1.2.0", "marked a beta in the mod index"];
+            for says in std::iter::once(format!("\"{bad}\"")).chain(says.map(String::from)) {
+                assert!(e.message.contains(&says), "{bad}: {e} (no {says})");
+            }
+        }
+    }
+
+    /// A choice `speed` locked by the toggle `other`, `fields` its own beside them.
+    fn speed(fields: &str) -> String {
+        format!(
+            "[[settings]]\nid = \"other\"\ntype = \"toggle\"\nlabel = \"Other\"\n\n\
+             [[settings]]\nid = \"speed\"\ntype = \"choice\"\n{fields}"
+        )
+    }
+
+    /// Text shown as paragraphs (a description, a help, a choice's hints, a lock's reason) keeps the line breaks
+    /// `mod.toml` writes (`\n`, a `"""` or a `'''` string), a `\r\n` read as one; one line of text (a name, a label,
+    /// an option) is refused one, saying so; any other control character stays refused everywhere.
+    #[test]
+    fn line_breaks_in_paragraphs_and_not_in_one_line_text() {
+        let man = toml(
+            "description = \"\"\"\nOne.\nTwo.\"\"\"",
+            &speed(
+                "label = \"Speed\"\nhelp = \"Faster.\\n\\nOr slower.\"\noptions = [\"Slow\", \"Fast\"]\n\
+                 hints = ['''\nSlow.\nCalm.''', \"\"]\nlockedBy = { setting = \"other\", why = \"Turn off\\nOther.\" }",
+            ),
+        )
+        .unwrap();
+        assert_eq!(man.description.as_deref(), Some("One.\nTwo."));
+        let s = &man.settings[1];
+        assert_eq!(s.help.as_deref(), Some("Faster.\n\nOr slower."));
+        assert_eq!(s.hints, ["Slow.\nCalm.", ""]);
+        assert_eq!(s.locked_by.as_ref().map(|l| l.why.as_str()), Some("Turn off\nOther."));
+        let crlf = toml("description = \"One.\\r\\nTwo.\"", "").unwrap();
+        assert_eq!(crlf.description.as_deref(), Some("One.\nTwo."), "a \\r\\n is one line break");
+        let tables = toml(
+            "",
+            &speed("label = \"Speed\"\noptions = [{ label = \"Slow\", hint = \"One.\\nTwo.\" }, { label = \"Fast\" }]"),
+        )
+        .unwrap();
+        assert_eq!(tables.settings[1].hints, ["One.\nTwo.", ""], "an option table's hint");
+
+        let refused = |top: &str, fields: &str, field: &str| {
+            let e = toml(top, &speed(fields)).unwrap_err();
+            assert_eq!(e.field, field, "{top} {fields}: {e}");
+            e.message
+        };
+        let ok = "label = \"Speed\"\noptions = [\"Slow\", \"Fast\"]";
+        for (top, fields, field) in [
+            ("name = \"B\\nC\"", ok, "name"),
+            ("author = \"\"\"\nA\nB\"\"\"", ok, "author"),
+            ("", "label = \"Spe\\ned\"\noptions = [\"Slow\", \"Fast\"]", "settings"),
+            ("", "label = \"Speed\"\noptions = [\"Slow\", \"Fa\\nst\"]", "settings"),
+        ] {
+            let m = refused(top, fields, field);
+            assert!(m.contains("one line"), "{top} {fields}: {m}");
+        }
+        for (top, fields, field) in [
+            ("description = \"One.\\tTwo.\"", ok, "description"),
+            ("description = \"One.\\rTwo.\"", ok, "description"),
+            ("", "label = \"Speed\"\nhelp = \"Fast\\u001b[2Jer\"\noptions = [\"Slow\", \"Fast\"]", "settings"),
+        ] {
+            let m = refused(top, fields, field);
+            assert!(m.contains("control character"), "{top} {fields}: {m}");
+        }
+    }
+
+    /// The listing's keys: paths inside the mod, at most `IMAGES_MAX` pictures; their files are `mod check`'s.
+    #[test]
+    fn the_listing_is_paths_inside_the_mod() {
+        let m = |more: &str| {
+            parse(format!(r#"{{"id":"a/b","name":"B","version":"1.0.0"{more}}}"#).as_bytes(), Reader::Player)
+        };
+        let got = m(r#","icon":"media/icon.png","images":["media/a.png","b.jpg"],"longDescription":"DESCRIPTION.md""#)
+            .unwrap();
+        assert_eq!(got.icon.as_deref(), Some("media/icon.png"));
+        assert_eq!(got.images, ["media/a.png", "b.jpg"]);
+        assert_eq!(got.long_description.as_deref(), Some("DESCRIPTION.md"));
+        let none = m("").unwrap();
+        assert_eq!((none.icon, none.images.len(), none.long_description), (None, 0, None));
+        for (more, field, says) in [
+            (r#","icon":"../x.png""#, "icon", "not a path inside the mod"),
+            (r#","icon":"/x.png""#, "icon", "not a path inside the mod"),
+            (r#","longDescription":"a/./b.md""#, "longDescription", "not a path inside the mod"),
+            (r#","images":["a.png","c:/x.png"]"#, "images", "not a path inside the mod"),
+            (r#","images":["a.png","a.png"]"#, "images", "twice"),
+            (r#","images":["1","2","3","4","5","6","7","8","9"]"#, "images", "9 pictures, more than 8"),
+        ] {
+            let e = m(more).unwrap_err();
+            assert_eq!(e.field, field, "{more}");
+            assert!(e.to_string().contains(says), "{more}: {e}");
+        }
+    }
 
     /// Every case of `game/crates/api/vectors/manifest.json`, the launcher's too: taken, or refused naming its field.
     #[test]

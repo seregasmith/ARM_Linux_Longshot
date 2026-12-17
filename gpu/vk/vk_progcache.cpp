@@ -3,8 +3,9 @@
 //
 // Not part of the translator stamp (builder/crates/build-compile/src/generated/shader_stamp.rs: vk_shader.cpp, vk_bank.cpp, vk_state.h and the recompiler's
 // folders): a change here keeps every player's translated programs. What the cache is good for is program_cache_stamp: the
-// translator's stamp (translator_stamp, vk_shader.cpp) and kProgramCacheFormat below. A change to what a record holds or how it is
-// laid out (put_head/get_head, put_info/get_info, program_cache_save/program_cache_read, the file and index heads) must raise
+// translator's stamp (translator_stamp, vk_shader.cpp), kProgramCacheFormat below and, on MoltenVK, the pipeline key's fan word
+// (fan_key.h kStampWord). A change to what a record holds or how it is laid out (put_head/get_head, put_info/get_info,
+// program_cache_save/program_cache_read, the file and index heads) must raise
 // kProgramCacheFormat: a cache of the old format is then not read, and the next start prepares again. That includes the types
 // written as they lie in memory: Program::Answer, the questions, Stage::c1 and the head's words (vk_shader.h, which the translator
 // stamp does not cover); the static_asserts beside kProgramCacheFormat stop a build whose layout of those changed, so that it is
@@ -48,6 +49,7 @@
 #include "start_steps.h"
 #include "fallback_size_policy.h"
 #include "fallback_lanes.h"
+#include "spirv_lengths.h"
 #include "vk_paths.h"
 #include "spirv_pack.h"
 #include "vk_internal.h"
@@ -55,7 +57,10 @@
 #include "prepare_workers.h"
 #include "threaded_rendering.h"   // (longshot: usable_cores counts by threaded::cores_of)
 #include "vk_programs.h"
+#include "fan_key.h"   // (FanKey: the stamp's word on MoltenVK)
 #include "vk_rt.h"   // (gi_patch_fragment)
+#include "thread_stack.h"   // (thread_stack::thread: the loaders' threads, a big stack on macOS)
+#include "vk_temporal.h"   // (longshot, #1449: temporal_meshcap_program / temporal_meshcap_translated, the mesh capture's code)
 
 namespace mkwvk {
 
@@ -63,7 +68,14 @@ namespace mkwvk {
 /// 2: a stage's SPIR-V may be a reference into the shader store (spirv_pack.h), and the file's head names the store
 /// 3: the reference keeps the words' hash too, which a read of them checks
 /// 4: the references name places in the compressed store (spirv.zpack): a cache naming a spirv.pack starts over
-constexpr uint32_t kProgramCacheFormat = 4;
+/// 5: a record's answers may hold texel buffer codecs (Program::Answer with desc | Program::kTexelAnswer, vk_shader.cpp texel_entries)
+/// 6: a record's head holds Program::presence_words (NullShader: the presence bits its stages read, Profile::emulate_null_descriptors)
+constexpr uint32_t kProgramCacheFormat = 6;
+/// The format this device's cache is written and read in: kProgramCacheFormat on MoltenVK, where formats 5 and 6 add what only it
+/// fills (texel codecs' answers, presence_words); 4 elsewhere, so every other GPU keeps its cache's format and records as they were
+uint32_t program_cache_format() {
+    return dev.driver_id == VK_DRIVER_ID_MOLTENVK ? kProgramCacheFormat : 4u;
+}
 // (what a record holds as it lies in memory, as format 1 has it: a build that changes one stops here. Raise kProgramCacheFormat, then
 // change these to the new layout)
 static_assert(sizeof(Program::Answer) == 6 && offsetof(Program::Answer, stage) == 0 && offsetof(Program::Answer, desc) == 2 &&
@@ -78,17 +90,25 @@ static_assert(std::is_same_v<decltype(Program::workgroup), std::array<uint32_t, 
               std::is_same_v<decltype(Program::fallback_vertices_per_workgroup), uint32_t> &&
               std::is_same_v<decltype(Program::fallback_record_words), uint32_t> &&
               std::is_same_v<decltype(Program::fallback_payload_words), uint32_t> &&
-              std::is_same_v<decltype(Program::fallback_task_threads), uint32_t>, "the record head's words (put_head)");
+              std::is_same_v<decltype(Program::fallback_task_threads), uint32_t> &&
+              std::is_same_v<decltype(Program::presence_words), uint16_t>, "the record head's words (put_head)");
 
 /// The program cache's stamp for this translator had its format been `format`
 uint64_t program_cache_stamp_of(uint32_t format) {
     uint64_t h = translator_stamp();
     for (size_t i = 0; i < sizeof format; i++) h = (h ^ ((const uint8_t*)&format)[i]) * 1099511628211ull;
+    // (longshot, FanKey: fan_key.h) and on MoltenVK the pipeline key that keeps fans apart ("fank"): the pipeline notes, the
+    // predicted keys and the prepare record of before it keyed fans with their class, and a note made by a fan handed its fan
+    // pipeline to the class's lists and strips. Only there, as the Apple words: every other GPU keeps its caches
+    if (dev.driver_id == VK_DRIVER_ID_MOLTENVK) {
+        const uint32_t fans = fan_key::kStampWord;
+        for (size_t i = 0; i < sizeof fans; i++) h = (h ^ ((const uint8_t*)&fans)[i]) * 1099511628211ull;
+    }
     return h;
 }
 
 uint64_t program_cache_stamp() {
-    static const uint64_t stamp = program_cache_stamp_of(kProgramCacheFormat);
+    static const uint64_t stamp = program_cache_stamp_of(program_cache_format());
     return stamp;
 }
 
@@ -104,7 +124,7 @@ bool pipelines_stamp_ok(uint64_t stamp) {
         for (uint32_t format = 1; format < kProgramCacheFormat; format++) s[format] = program_cache_stamp_of(format);
         return s;
     }();
-    for (uint32_t format = 1; format < kProgramCacheFormat; format++)
+    for (uint32_t format = 1; format < program_cache_format(); format++)
         if (stamp == earlier[format]) return true;
     return false;
 }
@@ -481,7 +501,7 @@ RecordedProbe probe_recorded_with_deadline(const StoreRecord& rec, const std::st
 #endif
         std::promise<RecordedProbe> result;
         auto ready = result.get_future();
-        std::thread([rec, def, result = std::move(result)]() mutable {
+        thread_stack::thread([rec, def, result = std::move(result)]() mutable {
             result.set_value(probe_recorded(rec, def));
         }).detach();
         if (ready.wait_for(std::chrono::milliseconds(750)) == std::future_status::ready) return ready.get();
@@ -771,6 +791,7 @@ void put_head(std::vector<uint8_t>& o, const Program& p) {
     put(o, p.fallback_record_words);
     put(o, p.fallback_payload_words);
     put(o, p.fallback_task_threads);
+    if (program_cache_format() >= 6) put(o, p.presence_words);   // (format 6)
 }
 void get_head(Reader& r, Program& p) {
     const uint32_t kind = r.get<uint32_t>();
@@ -784,6 +805,7 @@ void get_head(Reader& r, Program& p) {
     p.fallback_record_words = r.get<uint32_t>();
     p.fallback_payload_words = r.get<uint32_t>();
     p.fallback_task_threads = r.get<uint32_t>();
+    if (program_cache_format() >= 6) p.presence_words = r.get<uint16_t>();
 }
 
 /// Shader::Info is plain data but for these members (the boost containers are heap vectors here, static_vector too);
@@ -896,38 +918,136 @@ std::unordered_map<uint64_t, SavedCode> saved_code;   // (by key, variant and st
 uint64_t saved_key(uint64_t key, uint64_t variant, uint64_t stage) { return ((key * 0x9e3779b97f4a7c15ull ^ variant) * 0xff51afd7ed558ccdull) ^ (stage + 1); }
 }   // namespace
 
+// (longshot) The programs this run read from the cache or kept in it, each by a hash of its key, kind, answers, questions and
+// stages' code: program_cache_save keeps none of them again. A preparation translates a state list record whose answers do not
+// fit its program into a variant the cache has already (vk_shader.cpp seed_variant_made, which finds the one in memory only
+// after the translation kept its own), and put the same ~300 in the file each time
+namespace {
+std::mutex kept_ids_mu;   // (alone: nothing is taken under it)
+std::unordered_set<uint64_t> kept_ids;
+uint64_t kept_id_mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x9e3779b97f4a7c15ull ^ (h >> 29); }
+uint64_t kept_id_head(const Program& p) {
+    uint64_t h = kept_id_mix(p.key, (p.compute ? 1 : 0) | (p.mesh ? 2 : 0) | (p.fallback ? 4 : 0) | (p.fallback_task ? 8 : 0));
+    h = kept_id_mix(h, p.answers.size());
+    for (const Program::Answer& a : p.answers) h = kept_id_mix(h, (uint64_t)a.stage << 32 | (uint64_t)a.desc << 16 | (uint64_t)a.type << 1 | a.image);
+    h = kept_id_mix(h, p.questions.size());
+    for (const uint8_t q : p.questions) h = kept_id_mix(h, q);
+    return h;
+}
+uint64_t kept_id_stage(uint64_t h, const Stage& st, const spirv_pack::Hash& code) {
+    return kept_id_mix(kept_id_mix(kept_id_mix(h, (uint64_t)st.vk_stage), code.a), code.b);
+}
+/// Whether id is new to this run
+bool kept_id_add(uint64_t id) {
+    std::lock_guard lk(kept_ids_mu);
+    return kept_ids.insert(id).second;
+}
+/// A stage's code hash at r, r past the code: the store's hash when its words are in the store, else the words' own (read
+/// from the record, never made into a module)
+bool code_hash_at(Reader& r, spirv_pack::Hash& h) {
+    if (!r.has(8)) return false;
+    uint64_t n;
+    std::memcpy(&n, r.p, 8);
+    if (n & kStoreWords) {
+        r.p += 8;
+        r.get<int64_t>();
+        h.a = r.get<uint64_t>(), h.b = r.get<uint64_t>();
+        return !r.bad;
+    }
+    std::vector<uint32_t> spirv;
+    r.list(spirv);
+    if (r.bad || spirv.empty()) return false;
+    h = spirv_pack::hash_words(spirv.data(), spirv.size());
+    return true;
+}
+/// (longshot) Whether a record, read as far as its stages (r there, by value), is a program of variants again: its key, kind,
+/// answers and questions, and every stage's kind and code. Not by the record's bytes: a stage's Info is written as it lay in
+/// memory, and no two writes of one program are alike. A variant is looked at only once it is ready (acquired first: a worker
+/// may still be translating one), and the record's stages are read, past their c1 and Info, only when some variant matches
+/// the rest. (Older preparations kept ~300 programs of the state list again each time: a start that loads every listed program
+/// made each copy)
+bool record_repeats(Reader r, uint64_t stages, const Program& p, const std::vector<std::unique_ptr<Program>>& variants) {
+    static_assert(sizeof(Program::Answer) == 6, "the answers are compared whole: no padding");
+    if (variants.empty() || r.bad || !stages || stages > 8) return false;
+    std::vector<const Program*> same;
+    for (const auto& q : variants) {
+        if (!q->ready.load(std::memory_order_acquire) || q->failed) continue;   // (ready first: nothing a worker writes is read before)
+        if (q->key != p.key || q->variant != p.variant || q->compute != p.compute || q->mesh != p.mesh || q->fallback != p.fallback ||
+            q->fallback_task != p.fallback_task || q->stages.size() != stages || q->questions != p.questions ||
+            q->answers.size() != p.answers.size() ||
+            (!p.answers.empty() && std::memcmp(q->answers.data(), p.answers.data(), p.answers.size() * sizeof p.answers[0])))
+            continue;
+        same.push_back(q.get());
+    }
+    if (same.empty()) return false;
+    // (each stage's kind and code hash: a later stage can differ where the key and the first stage do not, as a fragment stage
+    // translated against the bound buffers)
+    std::vector<std::pair<VkShaderStageFlagBits, spirv_pack::Hash>> code(stages);
+    for (auto& [kind, h] : code) {
+        r.get<int>();
+        kind = r.get<VkShaderStageFlagBits>();
+        if (r.bad || !code_hash_at(r, h)) return false;
+        std::vector<uint8_t> c1;
+        r.list(c1);
+        Shader::Info info;
+        get_info(r, info);
+        if (r.bad) return false;
+    }
+    for (const Program* q : same) {
+        bool all = true;
+        for (size_t k = 0; all && k < code.size(); k++) {
+            const Stage& st = q->stages[k];
+            all = st.vk_stage == code[k].first && st.code_hash_a == code[k].second.a && st.code_hash_b == code[k].second.b;
+        }
+        if (all) return true;
+    }
+    return false;
+}
+std::atomic<int64_t> st_cache_repeats{0};   // (records passed over by record_repeats)
+}   // namespace
+
 void program_cache_save(const Program& p, const std::vector<std::vector<uint32_t>>& spirv) {
-    // (each stage's phis, for fallback_compute_pipelines: the SPIR-V is not kept after this. Before the program is published)
+    // (each stage's phis, for fallback_compute_pipelines, and whether it reads a storage buffer's length, for layout_pushes: the
+    // SPIR-V is not kept after this. Before the program is published, so before its layout is made)
     if (spirv.size() == p.stages.size())
         for (size_t k = 0; k < p.stages.size(); k++) {
             p.stages[k].phis = fallback_size::spirv_phis(spirv[k].data(), spirv[k].size());
             p.stages[k].calls = fallback_size::spirv_calls(spirv[k].data(), spirv[k].size());
             p.stages[k].lane_free = fallback_lanes::spirv_lane_free(spirv[k].data(), spirv[k].size());
+            if (dev.policy.set_for_lengths) p.stages[k].array_length = spirv_lengths::array_length(spirv[k].data(), spirv[k].size());
         }
     descriptor_arrays_note(p);   // (its indexed descriptor arrays counted: every translated program passes here, vk_programs.cpp)
-    if (rt::on()) rt::scene_program_translated(p, spirv);
+    // (it asks itself whether ray tracing is on; and with it off it still keeps a program the motion capture lists,
+    // #1449: translated in this run it is not in the file yet, and its capturing vertex stage is made from this SPIR-V)
+    rt::scene_program_translated(p, spirv);
     disk_init();
-    if (!disk_on || spirv.size() != p.stages.size()) return;
+    // (longshot) a segmented variant (Program::seg) is made for one draw's memory layout, with the plain variant's descriptors in
+    // pieces: never kept, so the file holds plain variants only. Its phis above are still noted: the fallback's pipelines read them
+    if (!disk_on || spirv.size() != p.stages.size() || p.seg.hash != 0) return;
     std::vector<uint8_t> o;
     o.reserve(256 << 10);
     put_head(o, p);
     put(o, (uint64_t)p.stages.size());
+    uint64_t id = kept_id_head(p);
     for (size_t k = 0; k < p.stages.size(); k++) {
         const Stage& st = p.stages[k];
         put(o, st.nvn_stage);
         put(o, st.vk_stage);
         // (in the store, once for every game folder; where it can't be written, in the record as before)
-        const spirv_pack::Hash h = store_on && !spirv[k].empty() ? spirv_pack::hash_words(spirv[k].data(), spirv[k].size()) : spirv_pack::Hash{};
+        const spirv_pack::Hash h = !spirv[k].empty() ? spirv_pack::hash_words(spirv[k].data(), spirv[k].size()) : spirv_pack::Hash{};
+        st.code_hash_a = h.a, st.code_hash_b = h.b;   // (a record of it read later in this run is passed over: record_repeats)
         const int64_t at = store_on && !spirv[k].empty() ? store->put(spirv[k].data(), spirv[k].size(), h) : -1;
         if (at > 0) {   // (where a stage of this run's translation can be read again: program_cache_stage_code)
             std::lock_guard sk(saved_code_mu);
             saved_code[saved_key(p.key, p.variant, (uint64_t)k)] = {at, h.a, h.b, (uint64_t)spirv[k].size()};
         }
+        id = kept_id_stage(id, st, h);
         if (at > 0) put(o, (uint64_t)spirv[k].size() | kStoreWords), put(o, at), put(o, h.a), put(o, h.b);
         else put_list(o, spirv[k]);
         put_list(o, st.c1);
         put_info(o, st.info);
     }
+    if (!kept_id_add(id)) return;   // (in the cache already: kept_ids)
     const uint32_t flags = *(const uint32_t*)o.data();
     std::vector<uint8_t> compressed;
     bool compressed_ok = false;
@@ -1012,7 +1132,8 @@ bool program_cache_payload(const uint8_t* stored, size_t stored_size, uint32_t k
     return true;
 }
 
-/// The kept variants of key read from the file (in: a handle on it, used under mu when given) and made ready, to variants
+/// The kept variants of key read from the file (in: a handle on it, used under mu when given) and made ready, to variants, each
+/// once (record_repeats)
 void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vector<DiskRecord>& recs,
                         std::vector<std::unique_ptr<Program>>& variants) {
     for (const DiskRecord& d : recs) {
@@ -1060,7 +1181,18 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
         get_head(r, *p);
         p->variant = answers_hash(*p);
         const uint64_t n = r.count(1);
+        if (record_repeats(r, n, *p, variants)) {
+            if (!st_cache_repeats++)
+                logf("vk: program cache: program %016llx is kept more than once: made once, as every other such one (an older "
+                     "build's preparations kept ~300 again each time)", (unsigned long long)key);
+            continue;
+        }
         bool ok = !r.bad && n <= 8;   // (a program has at most a few stages)
+        uint64_t id = kept_id_head(*p);
+        // (longshot, #1449: a program the mesh capture lists keeps its stages' SPIR-V for its patched copy: a compressed
+        // record without the shader store keeps no place to read them again, program_cache_stage_code)
+        const bool keep_code = temporal_meshcap_program(key);
+        std::vector<std::vector<uint32_t>> kept_code;
         for (uint64_t k = 0; ok && k < n; k++) {
             p->stages.emplace_back();
             Stage& st = p->stages.back();
@@ -1071,9 +1203,11 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
             int64_t store_at = 0;
             spirv_pack::Hash hash;
             const bool code_ok = get_code(r, spirv, &store_at, &hash);
+            if (code_ok && !store_at && !spirv.empty()) hash = spirv_pack::hash_words(spirv.data(), spirv.size());
+            st.code_hash_a = hash.a, st.code_hash_b = hash.b;   // (the store's check of the words it reads, and record_repeats')
+            id = kept_id_stage(id, st, hash);
             if (code_ok && !spirv.empty() && (store_at || !(d.kind & kCompressedKind))) {
                 st.code_at = store_at ? store_at : d.at + (int64_t)(code_p + 8 - payload);
-                st.code_hash_a = hash.a, st.code_hash_b = hash.b;
                 st.code_words = spirv.size();
                 st.record_at = d.at, st.record_size = d.size;
             }
@@ -1083,10 +1217,12 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
                 ok = false;
                 break;
             }
+            if (keep_code) kept_code.push_back(spirv);
             st.module = make_module(spirv, key, nullptr);
             st.phis = fallback_size::spirv_phis(spirv.data(), spirv.size());
             st.calls = fallback_size::spirv_calls(spirv.data(), spirv.size());
             st.lane_free = fallback_lanes::spirv_lane_free(spirv.data(), spirv.size());
+            if (dev.policy.set_for_lengths) st.array_length = spirv_lengths::array_length(spirv.data(), spirv.size());
             ok = ok && st.module;
         }
         ok = ok && answers_fit(*p, p->answers);   // (longshot: an answer past the stages or their slots: not this record)
@@ -1105,6 +1241,8 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
             continue;
         }
         descriptor_arrays_note(*p);   // (and every program read: vk_programs.cpp)
+        if (keep_code && kept_code.size() == p->stages.size()) temporal_meshcap_translated(key, p->variant, kept_code);
+        kept_id_add(id);
         p->ready.store(true, std::memory_order_release);
         variants.push_back(std::move(p));
         st_cache_hits++;
@@ -1213,6 +1351,8 @@ bool complete_from(Program& p, FILE* in, std::mutex* mu, bool* busy = nullptr) {
     st.phis = fallback_size::spirv_phis(spirv.data(), spirv.size());
     st.calls = fallback_size::spirv_calls(spirv.data(), spirv.size());
     st.lane_free = fallback_lanes::spirv_lane_free(spirv.data(), spirv.size());
+    if (dev.policy.set_for_lengths)   // (a light program's layout may be made already; MoltenVK's set_for_lengths alone reads it)
+        st.array_length = spirv_lengths::array_length(spirv.data(), spirv.size());
     module_id_learned(p.key, p.variant, st.module);   // (the next run's load makes its pipeline without this read: vk_programs.h)
     return true;
 }
@@ -1273,8 +1413,18 @@ void program_cache_load(uint64_t key, std::vector<std::unique_ptr<Program>>& var
     // that it serves them together and not one after the other. A record's head is its first bytes, its descriptors its last)
     if (disk_in)
         for (const DiskRecord& d : recs) {
+#if defined(__APPLE__)
+            // Best-effort range reads, not a change to the file's read-ahead policy.
+            struct radvisory front{d.at - 16, 4096};
+            (void)fcntl(fileno(disk_in), F_RDADVISE, &front);
+            if (d.size > 8192) {
+                struct radvisory tail{d.at + (int64_t)d.size - 8192, 8192};
+                (void)fcntl(fileno(disk_in), F_RDADVISE, &tail);
+            }
+#else
             posix_fadvise(fileno(disk_in), d.at - 16, 4096, POSIX_FADV_WILLNEED);
             if (d.size > 8192) posix_fadvise(fileno(disk_in), d.at + (int64_t)d.size - 8192, 8192, POSIX_FADV_WILLNEED);
+#endif
         }
 #endif
     for (const DiskRecord& d : recs) {
@@ -1354,6 +1504,16 @@ std::vector<uint64_t> program_cache_compute_keys() {
         if (!kv.second.empty() && (kv.second[0].kind & 1)) keys.push_back(kv.first);
     return keys;
 }
+// A graphics note can have taken some variants already. Borrowing one key reads both lists.
+void program_cache_add_fallback_keys(std::vector<uint64_t>& keys) {
+    disk_init();
+    if (!disk_on) return;
+    std::lock_guard lk(disk_mu);
+    std::unordered_set<uint64_t> seen;
+    for (const auto* list : {&disk_records, &disk_taken})
+        for (const auto& [key, variants] : *list)
+            if (!variants.empty() && (variants.front().kind & 4) && seen.insert(key).second) keys.push_back(key);
+}
 size_t program_cache_fallback_steps() {
     disk_init();
     // (the records program_cache_load_some(..., fallbacks) would take now, then what is in memory: start_steps::create_steps)
@@ -1399,7 +1559,7 @@ std::string program_cache_path() {
 /// (the precompile, before the game: vk_draw.cpp) the kept compute programs and those named, ready, each given to fn. The rest of the
 /// game's programs stay on disk until a draw asks for one
 size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const std::function<void(Program&)>& fn, bool computes,
-                               bool fallbacks) {
+                               bool fallbacks, const std::function<bool()>& stop) {
     disk_init();
     // (read and made on several threads, each with a handle of its own on the file: one after the other, the few hundred records
     // (about 200 MB) were a second or more of the start before the first pipeline was built, a CPU or the disk at a time)
@@ -1422,12 +1582,22 @@ size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const
         }
     }
     std::vector<std::vector<std::unique_ptr<Program>>> made(work.size());
+    const int64_t repeats = st_cache_repeats.load();
     std::atomic<size_t> next{0};
+    // (stop: a start the marker took whose loads outgrew the RAM's room, vk_draw.cpp precompile_run. Asked before each record,
+    // so that a large cache is not read whole first: the review of #3370)
+    std::atomic<bool> stopped{false};
+    std::vector<char> read(work.size(), 0);
     const auto worker = [&] {
         FILE* in = fopen(disk_path.c_str(), "rb");
         for (;;) {
+            if (stop && (stopped.load(std::memory_order_relaxed) || stop())) {
+                stopped.store(true, std::memory_order_relaxed);
+                break;
+            }
             const size_t i = next++;
             if (i >= work.size()) break;
+            read[i] = 1;
             if (in) program_cache_read(in, nullptr, work[i].first, work[i].second, made[i]);
             else program_cache_read(disk_in, &disk_mu, work[i].first, work[i].second, made[i]);
         }
@@ -1435,10 +1605,31 @@ size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const
     };
     {
         const unsigned cpus = usable_cpus();
-        std::vector<std::thread> threads;
+        std::vector<thread_stack::thread> threads;
         for (unsigned i = 1; i < std::min({cpus, 16u, (unsigned)work.size()}); i++) threads.emplace_back(worker);
         worker();
-        for (std::thread& t : threads) t.join();
+        for (thread_stack::thread& t : threads) t.join();
+    }
+    if (const int64_t again = st_cache_repeats.load() - repeats)
+        logf("vk: programs: %lld records of programs the cache holds more than once passed over", (long long)again);
+    // (the records not read when stop said so: back in the list as they were, read when a draw first asks for them)
+    if (stopped.load(std::memory_order_relaxed)) {
+        size_t left = 0;
+        {
+            std::lock_guard lk(disk_mu);
+            for (size_t i = 0; i < work.size(); i++) {
+                if (read[i]) continue;
+                auto taken = disk_taken.find(work[i].first);
+                if (taken != disk_taken.end()) {
+                    taken->second.resize(taken->second.size() - std::min(taken->second.size(), work[i].second.size()));
+                    if (taken->second.empty()) disk_taken.erase(taken);
+                }
+                disk_records[work[i].first] = std::move(work[i].second);
+                left++;
+            }
+        }
+        logf("vk: programs: %zu of %zu programs left on disk: read when first drawn (the loads before the title outgrew the RAM's "
+             "room)", left, work.size());
     }
     std::lock_guard lk(shader_mu);
     size_t n = 0;
@@ -1702,7 +1893,7 @@ size_t program_cache_drop_modules() {
 // What stays in memory: a mesh fallback program (its compute pipelines are made before the title: fallback_loaded.h), a
 // compute program, one with a pipeline or modules let go already, and a variant made in this start whose record the list
 // does not name (its head did not read by position, or the cache is off or compressed).
-// tests/test_state_list_give_back.py
+// gpu/vk/tests/pipeline/state_list_give_back.cpp
 namespace {
 /// (shader_mu held) Whether p, a program in memory of key, has its record in the list again (or still): then it can be let go
 bool give_back_record(uint64_t key, const Program& p, FILE* own_in) {
@@ -1794,8 +1985,8 @@ std::vector<uint64_t> program_cache_keys(std::vector<Program*>* loaded) {
     for (const auto& a : at) keys.push_back(a.second);
     std::lock_guard lk(shader_mu);
     for (const auto& kv : programs)
-        for (const auto& p : kv.second)
-            if (p->ready.load(std::memory_order_acquire) && !p->failed && !p->compute) loaded->push_back(p.get());
+        for (const auto& p : kv.second)   // (longshot: not a segmented variant, which is no kept program's)
+            if (p->ready.load(std::memory_order_acquire) && !p->failed && !p->compute && p->seg.hash == 0) loaded->push_back(p.get());
     return keys;
 }
 
@@ -1861,10 +2052,10 @@ void program_cache_each(const std::function<void(const KeptProgram&)>& fn) {
         if (in) fclose(in);
     };
     const unsigned cpus = usable_cpus();
-    std::vector<std::thread> threads;
+    std::vector<thread_stack::thread> threads;
     for (unsigned i = 1; i < std::min<size_t>({cpus, 16u, (all.size() + kRun - 1) / kRun}); i++) threads.emplace_back(worker);
     worker();
-    for (std::thread& t : threads) t.join();
+    for (thread_stack::thread& t : threads) t.join();
 }
 
 unsigned usable_cpus() {
@@ -1910,13 +2101,17 @@ bool segment_heap() {
     return false;
 #endif
 }
+uint64_t prepare_reserved_mb() {
+    const char* e = env_on("LONGSHOT_PREPARE_ONLY") ? getenv("LONGSHOT_PREPARE_MB") : nullptr;
+    return e ? strtoull(e, nullptr, 10) : 0;
+}
 unsigned prepare_cpus() {
     uint64_t avail_mb = 0;
 #ifdef _WIN32
     MEMORYSTATUSEX m{sizeof m};
     if (GlobalMemoryStatusEx(&m)) avail_mb = m.ullAvailPhys >> 20;
 #endif
-    return prepare_workers::count(half_cpus(), usable_cpus(), avail_mb, segment_heap());
+    return prepare_workers::count(half_cpus(), usable_cpus(), avail_mb, segment_heap(), prepare_reserved_mb());
 }
 
 } // namespace mkwvk

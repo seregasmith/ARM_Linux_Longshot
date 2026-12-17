@@ -1,5 +1,5 @@
 //! The mouse look against a stand-in host that keeps host/mouse_native.c's half (its clock, the controller's
-//! handshake, the mouse's motion and the menu's rows) and a fake guest camera: the cases tests/test_mouse_native.py
+//! handshake, the mouse's motion and the menu's rows) and a fake guest camera: the cases host/tests/input/mouse_native.c
 //! checked of the C's `hos_mouse_camera`, with the same numbers.
 
 use super::*;
@@ -506,6 +506,30 @@ fn a_recording_takes_the_decisions_down_and_a_replay_gives_them_back() {
     t.frame(0, 0);
     assert!(near(yaw(), 7.0), "recorded off: the camera left alone");
     assert_eq!(t.h.ended.len(), 4, "every update recorded");
+}
+
+#[test]
+fn a_replays_put_back_view_is_the_mouses_new_start() {
+    let mut t = T::new();
+    state(CAM, 4);
+    t.h.movie = 1;
+    t.h.play = Cam { native: 1, free: 1, ..Cam::default() };
+    t.seed_at(0.0, 10.0);
+    // (the replay's own angles drifted from the recording's: HOS_INPUT_SYNC writes the recording's into the block)
+    putf(CAM + 0x1a4, 16.0);
+    putf(CAM + 0x18c, 2.0);
+    t.frame(0, 0);
+    assert!(near(yaw(), 10.0) && near(pitch(), 0.0), "not put: the angles held are put back over the block's");
+    putf(CAM + 0x1a4, 16.0);
+    putf(CAM + 0x18c, 2.0);
+    t.h.play.put = 1;
+    t.frame(0, 0);
+    assert!(near(yaw(), 16.0) && near(pitch(), 2.0), "put: the recording's view is kept: {} {}", yaw(), pitch());
+    // (and the recording's turns go on from it)
+    t.h.play = Cam { native: 1, free: 1, moved: 1, dyaw: 1.0, dpitch: 0.5, ..Cam::default() };
+    putf(CAM + 0x1a4, -50.0);
+    t.frame(0, 0);
+    assert!(near(yaw(), 15.0) && near(pitch(), 2.5), "the turn from the put view: {} {}", yaw(), pitch());
 }
 
 #[test]

@@ -265,6 +265,8 @@
       return call("sitesReach", { name, args: plain, answer: options?.answer ?? null });
     },
     value(name) { return call("sitesValue", { name }); },
+    answer(name, results) { call("sitesAnswer", { name, results }); return sites; },
+    calls(name) { return call("sitesCalls", { name }); },
     get dropped() { return 0; },
   };
   const utf8 = (text) => {
@@ -380,7 +382,46 @@
     const info = call("info");
     // (UI's helpers: a target is a node (as tree() and find() give it), a node id or a text shown; each acts as the
     //  player at a present of its own)
+    // (the UI tree, parsed once per change: ui.tree's text is compared with the last one's, and only a different text
+    //  is parsed again, once a helper needs it (tree() parses its own copy alone), so a read after any frame, input,
+    //  reload or start sees the tree as it is now. The parsed tree and the nodes walked from it are frozen and shared
+    //  between queries; tree() and nodes() hand out copies, as before)
+    let treeText = null, treeRoots = null, treeWalks = new Map();
+    const freeze = (x) => {
+      if (x && typeof x === "object" && !Object.isFrozen(x)) {
+        for (const v of Object.values(x))
+          freeze(v);
+        Object.freeze(x);
+      }
+      return x;
+    };
+    const uiTreeText = () => {
+      const t = native.fake("ui.tree", "null");
+      if (t.charCodeAt(0) === 33)
+        throw new Error(t.slice(1));
+      if (t !== treeText) {
+        treeRoots = null;
+        treeText = t;
+        treeWalks = new Map();
+      }
+      return t;
+    };
+    const uiRoots = () => {
+      const t = uiTreeText();
+      if (treeRoots === null)
+        treeRoots = freeze(JSON.parse(t));
+      return treeRoots;
+    };
     const uiNodes = (surface) => {
+      const roots = uiRoots();
+      let walked = treeWalks.get(surface);
+      if (!walked) {
+        walked = freeze(uiWalk(roots, surface));
+        treeWalks.set(surface, walked);
+      }
+      return walked.map((n) => ({ ...n }));
+    };
+    const uiWalk = (roots, surface) => {
       const out = [];
       const walk = (n, r, parent) => {
         if (!n || n.hidden)   // (a tab's panel not shown, a Box of display "none": what is in it)
@@ -390,7 +431,7 @@
         for (const c of n.children ?? [])
           walk(c, r, n.id);
       };
-      for (const r of call("ui.tree"))
+      for (const r of roots)
         if (!r.closed && (surface === undefined || r.surface === surface))
           walk(r.node, r, 0);
       return out;
@@ -475,20 +516,32 @@
     // The controls the focus can reach by Up, Down, Left and Right from where it is (ui.reachable): a walk of the focus
     // graph, each control's ways tried once (Left and Right not on a control they change: a Slider, a Choice, a Compare,
     // a Tabs), a control met before gone back to along the ways known. What the player's keys and pad reach, with no press, no
-    // confirm and no value changed.
+    // confirm and no value changed. A focusEnter row is entered (its Confirm presses nothing) and left (Back) as two ways
+    // more, its controls places of their own while it is entered.
     const VALUE_KINDS = new Set(["Slider", "Choice", "Compare", "Tabs"]);
     const FOCUS_KINDS = new Set(["Pressable", "Choice", "Slider", "Compare", "TextInput", "Keybind", "List", "Tabs"]);
     const uiReachable = (options) => {
       const all = uiNodes(options?.surface);
       const kindOf = new Map(all.map((n) => [n.id, n.kind]));
+      const byId = new Map(all.map((n) => [n.id, n]));
+      const inEnterRow = (id) => {
+        for (let x = byId.get(byId.get(id)?.parent); x; x = byId.get(x.parent))
+          if (x.props?.focusEnter)
+            return true;
+        return false;
+      };
       // (not a banner's menu: the tab bar's last stop, reached by the tab keys)
       const wanted = all.filter((n) => FOCUS_KINDS.has(n.kind) && !n.props?.disabled && !n.props?.banner
         && (options?.focusKeyOnly !== true || typeof n.props?.focusKey === "string"));
-      const at = () => call("ui.focused").control;
-      if (at() === null)
+      // (a place: a control's id, its negative while the row it is in is entered; 0 no control)
+      const at = () => {
+        const f = call("ui.focused");
+        return (f.entered === null ? 1 : -1) * (f.control ?? 0);
+      };
+      if (at() === 0)
         call("ui.nav", "down");
-      const edges = new Map();   // (id -> { dir: id })
-      const seen = new Set(at() === null ? [] : [at()]);
+      const edges = new Map();   // (place -> { way: place })
+      const seen = new Set(at() === 0 ? [] : [Math.abs(at())]);
       const go = (dir) => {
         const from = at();
         call("ui.nav", dir);
@@ -496,11 +549,21 @@
         if (!edges.has(from))
           edges.set(from, {});
         edges.get(from)[dir] = to;
-        if (to !== null)
-          seen.add(to);
+        if (to !== 0)
+          seen.add(Math.abs(to));
       };
-      const open = (id) => (VALUE_KINDS.has(kindOf.get(id)) ? ["down", "up"] : ["down", "up", "right", "left"])
-        .filter((d) => !(d in (edges.get(id) ?? {})));
+      const waysOf = (place) => {
+        const id = Math.abs(place);
+        const entered = place < 0;
+        const kind = kindOf.get(id);
+        // (Left and Right step no Choice of an entered row: they go between its controls)
+        const across = !VALUE_KINDS.has(kind) || entered && kind === "Choice";
+        const row = entered ? ["back"] : inEnterRow(id) ? ["confirm"] : [];
+        // (nor Up and Down the items of an entered row's List)
+        const along = !(entered && kind === "List");
+        return [...(along ? ["down", "up"] : []), ...(across ? ["right", "left"] : []), ...row];
+      };
+      const open = (place) => waysOf(place).filter((d) => !(d in (edges.get(place) ?? {})));
       // (the ways known from `from` to the nearest control with a way not tried yet: [its id, the ways], or null)
       const nearestOpen = (from) => {
         const back = new Map([[from, null]]);
@@ -514,7 +577,7 @@
             return [u, ways];
           }
           for (const [dir, v] of Object.entries(edges.get(u) ?? {}))
-            if (v !== null && !back.has(v)) {
+            if (v !== 0 && !back.has(v)) {
               back.set(v, [u, dir]);
               queue.push(v);
             }
@@ -522,7 +585,7 @@
         return null;
       };
       const cap = options?.maxSteps ?? 20000;
-      for (let steps = 0; steps < cap && at() !== null; steps++) {
+      for (let steps = 0; steps < cap && at() !== 0; steps++) {
         const found = nearestOpen(at());
         if (found === null)
           break;
@@ -532,11 +595,13 @@
         if (at() === target)   // (else a way went elsewhere this time: the walk goes on from there)
           go(open(target)[0]);
       }
+      if (at() < 0)
+        call("ui.nav", "back");
       return { reached: wanted.filter((n) => seen.has(n.id)), missed: wanted.filter((n) => !seen.has(n.id)) };
     };
     let debugKey = null;   // (the Open debug page key the test set, game.ui.setDebugKey)
     const uiDebug = (mod) => {
-      const r = call("ui.tree").find((x) => x.surface === "debug" && (mod === undefined ? true : x.modId === mod));
+      const r = uiRoots().find((x) => x.surface === "debug" && (mod === undefined ? true : x.modId === mod));
       if (!r)
         return null;
       const h = call("ui.hosted");
@@ -544,7 +609,7 @@
         open: h !== null && h.mod === r.mod && h.root === r.root };
     };
     const ui = Object.freeze({
-      tree: () => call("ui.tree"),
+      tree: () => JSON.parse(uiTreeText()),
       /** Every node of the roots shown (a surface's alone, when given), depth first, each with its mod, root, surface and
        *  parent's id. */
       nodes: (surface) => uiNodes(surface),
@@ -569,6 +634,10 @@
       layout: (target) => call("ui.layout", uiTarget(target)),
       press: (target) => { call("ui.press", uiTarget(target)); },
       click: (target) => { call("ui.click", uiTarget(target)); },
+      /** The pointer's left button pressed over it and held, the frames presenting it held, until up(). */
+      down: (target) => { call("ui.down", uiTarget(target)); },
+      /** The left button held since down() let go where it went down. */
+      up: () => { call("ui.up"); },
       /** The player gives a control a value at once: a Slider's or a Choice's number, a Tabs' tab, a List's row, a
        *  TextInput's text, a Keybind's key. */
       change: (target, value) => { call("ui.change", { target: uiTarget(target), value }); },
@@ -604,6 +673,19 @@
       /** The pointer moved onto a node's middle (null: off every window); hovered() is the control it hovers, or null. */
       hover: (target) => { call("ui.hover", target === null ? null : uiTarget(target)); },
       hovered: () => call("ui.hovered"),
+      /** The player turns the mouse wheel over target's middle (the pointer moved there now), or where the pointer is
+       *  (null or none: where the last hover, press, click or drag left it, on the picture), by notches (1 when left
+       *  out; down positive, up negative). The UI gets it with the next frame's present, as the game's does, and scrolls
+       *  the Scroll or List under it: a whole number is a mouse's notches, each a fling that glides 100 virtual px; a
+       *  fraction (the fake game's alone: the game's renderer gives whole notches) a touchpad's move, 40 virtual px a
+       *  unit at once, then a glide over the frame's dt; its fraction more than 0.001 in f32, as the UI gets it. Turned
+       *  again before that frame: at another place it throws; at the same place they add up, their sum held to the
+       *  same cutoff. */
+      wheel: (target, notches) => {
+        // (a count left out is one notch; null, a string or a boxed number is no count, which the fake game refuses)
+        const n = notches === undefined ? 1 : typeof notches === "number" ? notches : null;
+        call("ui.wheel", { target: target == null ? null : uiTarget(target), notches: n });
+      },
       /** What the help card beside the menu shows now: the focused control's label and help, or the hovered row's. */
       help: () => call("ui.help"),
       /** The row the focus lights now (the keys' and the pad's mode: a labelled row's whole box), by its id, or null. */
@@ -627,6 +709,10 @@
        *  point } (x and y target px; point its world point, offset included; not visible: behind the camera, too far,
        *  off the picture). */
       worlds: () => call("ui.worlds"),
+      /** The map screens up ({ clip, round, alpha, cursor }: clip target px; null while down) and each map root: the
+       *  map it shows on ("pause", "minimap", null: hidden), its anchors shown ({ node, x, y, box }: x and y the spot's
+       *  point, box { x, y, width, height } where the anchor is drawn, target px) and its sides drawn ({ node, box }). */
+      maps: () => call("ui.maps"),
       /** A window by its title (open or closed by the player), or null. */
       window: (title) => call("ui.windows").find((w) => w.title === title) ?? null,
       /** The player presses a window's close box (a window as windows() gives it, or its title). */
@@ -779,6 +865,36 @@
       get rumbles() { return call("rumbles"); },
     });
     // (each returns itself, for chaining: game.menu.declare(...).open())
+    // The map screens (game/crates/modtool/src/testing_game/map.rs): a page's map space is the world's x and z; the
+    // pause map draws it from (640, 360) at 1 pixel a metre, the minimap from (1180, 140) at a quarter.
+    const map = Object.freeze({
+      /** The pause map opens on a page ({ floor, view: "area" | "world", origin: [x, y], scale }); null: it closes */
+      open(page, options) { call("mapOpen", { page: page ?? null, options: options ?? {} }); return map; },
+      close() { call("mapOpen", { page: null }); return map; },
+      /** The minimap shows a page ({ floor, origin, scale }); null: it is hidden */
+      minimap(page, options) { call("mapMinimap", { page: page ?? null, options: options ?? {} }); return map; },
+      /** A page's floors and the game's icons on it: { floors: [n], icons: [{ kind, xz, placement?, floor?, shown?,
+       *  done? }] } */
+      page(page, options) { call("mapPage", { page, options: options ?? {} }); return map; },
+      /** What pageAt answers, by map: { [map | "*"]: { page, floor? } } */
+      places(p) { call("mapPlaces", p ?? {}); return map; },
+      /** Every marker the mods' layers hand the game: { layer, order, id, page, xz, floor, icon, done, state, pause,
+       *  minimap, scale }, an icon { game } or { texture } */
+      get markers() { return call("mapMarkers"); },
+      /** The overrides of the game's icons: { icons: [{ kind | placement, show, done }], totals } */
+      get overrides() { return call("mapOverrides"); },
+      /** The cursor: { on, snap, at: { x, y } | null } */
+      get cursor() { return call("mapCursor"); },
+      /** The player moves the cursor there: focused is told at the next frame when what it is on changed */
+      moveCursor(point) { call("mapMoveCursor", point); return map; },
+      /** The player chooses what the cursor is on: chosen at the next frame (false: on nothing, nothing told) */
+      choose() { return call("mapChoose"); },
+      /** Navi's lines from now on */
+      naviLines(lines) { call("naviLines", lines ?? []); return map; },
+      /** What Navi was asked to say: [{ line, ifIdle }] */
+      get naviSaid() { return call("naviSaid"); },
+    });
+
     const menu = Object.freeze({
       declare(decls) { call("menuDeclare", decls ?? []); return menu; },
       /** Every Insert menu row the system mods declare, in declare's shape: { mod, key, kind, label, page, section,
@@ -801,6 +917,19 @@
       status(st) { call("menuStatus", st ?? null); return menu; },
       /** The menu's language as a code ("pt-BR"): what longshot/i18n looks texts up in (en until set) */
       setLang(code) { call("menuSetLang", String(code)); return menu; },
+      /** The language the game runs in, one of its codes ("fr"): longshot/i18n's tGame and gameLang (en-US until set).
+       *  The game reads it at its start, so a mod's text made then is not made again */
+      setGameLang(code) { call("menuSetGameLang", String(code)); return menu; },
+      /** The texts of the buttons the mods put on the pause menu, in the page's order */
+      get pauseButtons() { return call("menuPauseButtons"); },
+      get pausePages() { return call("menuPausePages"); },
+      get activePage() { return call("menuActivePage"); },
+      openPause(page = "items") { call("menuOpenPause", page); return menu; },
+      selectPage(page) { call("menuSelectPage", page); return menu; },
+      closePause() { call("menuClosePause"); return menu; },
+      get pauseFooter() { return call("menuPauseFooter"); },
+      pressFooter(index) { call("menuPressFooter", index); return menu; },
+      pressFooterButton(button) { call("menuPressFooterButton", button); return menu; },
       open(on = true) { call("menuOpen", !!on); return menu; },
       /** What the renderer answers the Output resolution's preview: { take, seconds (-1 waiting, positive shown, -2
        *  ended, 0 refused), keep }; the game then starts at 1280x720, docked, so a change to 1024x576 previews */
@@ -863,6 +992,8 @@
       /** The Insert menu as the renderer declares it (longshot/settings-host): declarations, rows, texts, whether it is
        *  open, and what the mod asked ("set <key> <value>", "press <key>", "text <key> <text>") */
       get menu() { return menu; },
+      /** The map screens (longshot/map): pages opened, the mods' markers as drawn, the cursor, Navi's lines */
+      get map() { return map; },
       /** The Mods tab (longshot/mods-host): put(tab) gives it, edits() what the mod asked since the last look */
       get modsTab() { return modsTab; },
       /** The game started again for this mod (a new session: a new world, every permission granted, the mod
@@ -1046,6 +1177,18 @@
         call("setActor", { key, spec: actor });
         return self();
       },
+      setTarget(key) {
+        call("setTarget", key ?? null);
+        return self();
+      },
+      lockOn(keys) {
+        return call("lockOn", keys);
+      },
+      setAttention(key, kind) {
+        finite(kind, "setAttention: the kind");
+        call("setAttention", { key: key ?? null, kind: kind ?? null });
+        return self();
+      },
       get actorWrites() { return call("actorWrites"); },
       get writes() { return call("writes"); },
       get hostLogs() { return call("hostLogs"); },
@@ -1066,11 +1209,15 @@
       setGamePaused(on) { call("setGamePaused", !!on); return self(); },
       setGameHudShown(on) { call("setGameHudShown", !!on); return self(); },
       get paused() { return call("paused"); },
+      get watched() { return call("watched"); },
       get hudHidden() { return call("hudHidden"); },
+      get markers() { return call("markers"); },
       get actionPrompt() { return call("actionPrompt"); },
+      get lockOnHidden() { return call("lockOnHidden"); },
       allowPause(on = true) { call("allowPause", !!on); return self(); },
       allowHideHud(on = true) { call("allowHideHud", !!on); return self(); },
       allowActionPrompt(on = true) { call("allowActionPrompt", !!on); return self(); },
+      allowHideLockOn(on = true) { call("allowHideLockOn", !!on); return self(); },
       get audio() {
         return {
           get plays() { return call("audio").plays; },
@@ -1102,12 +1249,24 @@
         return self();
       },
       get rulesPublished() { return call("rulesPublished"); },
+      get speedRate() { return call("speedRate"); },
+      setGait(gait) {
+        call("setGait", gait ?? null);
+        return self();
+      },
+      setEquipment(slot, item, { worn = true } = {}) {
+        call("setEquipment", { slot, item: item ?? null, worn });
+        return self();
+      },
+      get lockOnBlocked() { return call("lockOnBlocked"); },
       selectUsable(item, { cancel = false } = {}) {
         if (!cancel) call("selectUsable", item);
         return self();
       },
       usableDisplay(item) { return call("usableDisplay", item); },
       get grants() { return call("grants"); },
+      /** The game's pickup windows shown (a grant's `show`), oldest first: `{ item, frame }`, frame the fake game's */
+      get pickUpWindows() { return call("pickUpWindows"); },
       get content() { return call("content"); },
       /** The game's data content.read answers from (tables, texts by archive code, components, maps, language) */
       contentData(data) {
@@ -1125,6 +1284,11 @@
       bones(key) { return call("bones", key); },
       /** The actor's animation controller: its nine slots (state name, speed, cross-fade, time played) and the variables set */
       animation(key) { return call("animation", key); },
+      /** The actor's sound user has these sound events, by key, in this order (actors.sounds, actors.playSound) */
+      setSounds(key, keys) {
+        call("setSounds", { key, keys });
+        return this;
+      },
       /** The actor's animation graph also has these states (its face animations begin with `Face`) */
       setFaces(key, names) {
         call("setFaces", { key, names });
@@ -1253,6 +1417,14 @@
       },
       setHeld(item, count) {
         call("setHeld", { item, count });
+        return self();
+      },
+      setNoRoom(item, none = true) {
+        call("setNoRoom", { item, none });
+        return self();
+      },
+      setMost(item, most = null) {
+        call("setMost", { item, most });
         return self();
       },
       removeActor(key) {

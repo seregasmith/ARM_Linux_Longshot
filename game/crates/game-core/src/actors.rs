@@ -56,6 +56,7 @@ use crate::layout::attach as bind_layout;
 use crate::locations::Location;
 use crate::mem::{self, Field};
 
+use crate::lock;
 pub use lights::{LIGHT_FRAMES, LIGHTS_MAX, LightEntry, LightTable, site_lights};
 pub use list::{Actor, ActorList, ActorsSink, Behaviour, PollEvents};
 pub use writes::{
@@ -106,6 +107,10 @@ impl Features {
     pub const TARGET: Self = Self(1 << 9);
     /// Behaviour: the game's query that names a verb is in this build.
     pub const BEHAVIOUR: Self = Self(1 << 10);
+    /// Exact position writes: the actor's own direct set (`SeqOneShotSetPlayerPos`'s) is in this build.
+    pub const WRITE_POS_EXACT: Self = Self(1 << 11);
+    /// Sounds: the game's play by name is in this build (`crate::sounds`).
+    pub const SOUND: Self = Self(1 << 12);
 
     /// The bits, as the C numbered them.
     #[must_use]
@@ -163,6 +168,9 @@ pub fn features() -> Features {
     if has(Location::actors_cctChangePosition) {
         f |= Features::WRITE_POS;
     }
+    if has(Location::actors_setPositionDirect) {
+        f |= Features::WRITE_POS_EXACT;
+    }
     if has(Location::actors_shootableState) {
         f |= Features::LIGHT;
     }
@@ -174,6 +182,9 @@ pub fn features() -> Features {
     }
     if has(Location::actors_bsaVerbName) {
         f |= Features::BEHAVIOUR;
+    }
+    if has(Location::actors_soundPlay) {
+        f |= Features::SOUND;
     }
     f
 }
@@ -253,18 +264,6 @@ impl Lift {
     pub const fn is_bound(self) -> bool {
         matches!(self, Lift::Lifting | Lift::Carried | Lift::PuttingDown | Lift::PuttingAway)
     }
-}
-
-/// `game_lift_of`: see [`Lift::of_game`].
-#[must_use]
-pub fn lift_of(state: u32) -> Lift {
-    Lift::of_game(state)
-}
-
-/// `game_lift_value`: see [`Lift::game_value`].
-#[must_use]
-pub fn lift_value(lift: Lift) -> Option<u32> {
-    lift.game_value()
 }
 
 // ---- bounded reads of the game's records ----
@@ -489,6 +488,58 @@ pub fn life_now(actor: u64) -> Option<i32> {
     layout::LIFE_PARAM_VALUE.read(at)
 }
 
+/// The actor's most life, as its life component holds it (Link's: his heart containers, which the game copies into the
+/// flag PlayerStatus.MaxLife each frame, as it does his life): `None` as for [`life_now`]. Bounded reads, any thread.
+#[must_use]
+pub fn max_life_now(actor: u64) -> Option<i32> {
+    max_life_at(actor).and_then(|at| layout::LIFE_PARAM_VALUE.read(at))
+}
+
+/// Sets the actor's most life in its life component (Link's heart containers, with the flag: a write of the flag alone
+/// is put back by the game's copy of this). Main thread: the game writes it only when a heart is given, as Link's magic
+/// record is written from there. Whether it was written.
+pub fn set_max_life(actor: u64, value: i32) -> bool {
+    let Some(at) = max_life_at(actor) else { return false };
+    let Some(addr) = layout::LIFE_PARAM_VALUE.addr(at) else { return false };
+    if value < 1 || !mem::write::<i32>(addr, 0, value) {
+        return false;
+    }
+    host_sys::mem::mark(addr, 4);
+    true
+}
+
+/// Sets the actor's life in its life component, as it was before a mod's write is undone (the flag
+/// PlayerStatus.Life follows it: the game copies the component into the flag each frame). Main thread. Whether it was
+/// written; below 0 is refused. (Above his most life too is the caller's to keep from: an undo puts life back before
+/// the hearts it was above.)
+pub fn set_life(actor: u64, value: i32) -> bool {
+    if value < 0 || !is_game_actor(actor) {
+        return false;
+    }
+    let Some(addr) = ptr(actor, layout::COMPONENTS)
+        .and_then(|c| ptr(c, layout::LIFE_COMPONENT))
+        .and_then(|l| ptr(l, layout::LIFE_CURRENT))
+        .and_then(|at| layout::LIFE_PARAM_VALUE.addr(at))
+    else {
+        return false;
+    };
+    if !mem::write::<i32>(addr, 0, value) {
+        return false;
+    }
+    host_sys::mem::mark(addr, 4);
+    true
+}
+
+/// The life component's parameter of the most life.
+fn max_life_at(actor: u64) -> Option<u64> {
+    if !is_game_actor(actor) {
+        return None;
+    }
+    let components = ptr(actor, layout::COMPONENTS)?;
+    let life = ptr(components, layout::LIFE_COMPONENT)?;
+    ptr(life, layout::LIFE_MAX)
+}
+
 /// A name of letters, digits and `_` (an actor's type or file), as read: `None` for anything else, as a freed or torn
 /// record's bytes would be, and for an empty or unended one.
 fn word(bytes: &[u8]) -> Option<String> {
@@ -527,7 +578,7 @@ static VERBS: std::sync::Mutex<[VerbName; BSA_VERBS as usize]> =
     std::sync::Mutex::new([VerbName::Unasked; BSA_VERBS as usize]);
 
 fn verbs() -> std::sync::MutexGuard<'static, [VerbName; BSA_VERBS as usize]> {
-    VERBS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock(&VERBS)
 }
 
 /// The game's name of a BSA action's verb, asked of its own query (`actors.bsaVerbName`) once a verb and kept for the
@@ -774,13 +825,14 @@ pub fn fake_update(actor: u64) {
 }
 
 /// The site `actors.write` as a fake game reaches it (the feature `fake`): the frame's published writes for `actor`
-/// handed to `made`, the fake game's way of making each (`false`: dropped).
+/// (with `only`, just those of exactly those kinds) handed to `made`, the fake game's way of making each (`false`:
+/// dropped).
 #[cfg(feature = "fake")]
-pub fn fake_writes(actor: u64, made: &mut dyn FnMut(&WriteEntry) -> bool) {
+pub fn fake_writes(actor: u64, only: Option<WriteKinds>, made: &mut dyn FnMut(&WriteEntry) -> bool) {
     let Some(id) = game_sites::TableId::by_name(writes::TABLE) else { return };
     game_sites::rules::with_published::<WriteTable, _>(id, |t| {
         if let Some(t) = t {
-            writes::fake_site_writes(t, actor, made);
+            writes::fake_site_writes(t, actor, only, made);
         }
     });
 }
@@ -861,11 +913,6 @@ pub fn poll(main: &MainThread, sink: &mut dyn ActorsSink, frame: i64) {
     events.fire(sink);
 }
 
-/// Runs `f` with the list as the last poll made it (the actors in the order they were first seen).
-pub fn with_list<R>(main: &MainThread, f: impl FnOnce(&ActorList) -> R) -> R {
-    f(&STATE.borrow(main).list)
-}
-
 /// How many actors the list holds (`game_actors_count`).
 #[must_use]
 pub fn count(main: &MainThread) -> usize {
@@ -905,8 +952,9 @@ pub fn can_write(main: &MainThread, handle: Handle, what: WriteKinds) -> bool {
 }
 
 /// The frame's writes (`game_actors_writes`; the acquire phase, after the mods' update): each resolved to its actor
-/// now, merged with the writes still pending (a later write of the same actor's field wins), and published for the
-/// actors' next updates. None given and nothing pending: nothing is done (the site stays one load). How many were
+/// now, merged with that actor's write still pending (a later write of the same actor's field wins; one a published
+/// table holds is taken back from it first, and one an actor's update took is left to it, the later write getting a
+/// ticket of its own), and published for the actors' next updates. None given and nothing pending: nothing is done (the site stays one load). How many were
 /// queued.
 pub fn writes(main: &MainThread, w: &[ActorWrite]) -> usize {
     let features = features();
@@ -1213,6 +1261,20 @@ mod tests {
         fake::write_u64(actor(4), 0x1234);
         assert_eq!(life_now(actor(4)), None, "not a GameActor");
         assert_eq!(life_type_name(life(4)), Some("Enemy_Octorok".into()));
+    }
+
+    #[test]
+    fn the_most_life_is_read_and_written_in_the_component() {
+        world();
+        put_actor(5, 1);
+        assert_eq!(max_life_now(actor(5)), None, "no life component");
+        assert!(!set_max_life(actor(5), 40));
+        put_life(5, "Player", 12, 12);
+        assert_eq!(max_life_now(actor(5)), Some(12));
+        assert!(set_max_life(actor(5), 40));
+        assert_eq!((max_life_now(actor(5)), life_now(actor(5))), (Some(40), Some(12)), "the life left as it was");
+        assert!(!set_max_life(actor(5), 0), "no actor has a most life of 0");
+        assert_eq!(max_life_now(actor(5)), Some(40));
     }
 
     #[test]

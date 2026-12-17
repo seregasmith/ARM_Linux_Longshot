@@ -20,7 +20,9 @@ cp -a "$DEPS/python" "$APPDIR/usr/python"
 install -m 755 "$BUILDER" "$APPDIR/usr/bin/longshot-builder"
 
 # The Rust builder consumes the source tree and the target's prebuilt Rust library.
-git ls-files -z -- Cargo.toml Cargo.lock host game gpu third_party longshot-rs assets LICENSE tools.lock builder/crates/gen-shaders |
+# It copies both display font notices from this tree when it installs the game.
+git ls-files -z -- Cargo.toml Cargo.lock host game gpu third_party longshot-rs assets LICENSE tools.lock builder/crates/gen-shaders \
+    builder/crates/ui/fonts/LongshotDisplay-{OFL.txt,SOURCE.md} |
     tar --null -T - -cf - | tar -xf - -C "$T"
 while IFS= read -r line; do
     case "$line" in

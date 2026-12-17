@@ -17,13 +17,13 @@ doc = """Gives Link an item, and answers with a Promise that settles when it has
 queue, saved on the PC, and is given at the next frame where the game can take an item (in play, not in a cutscene, \
 not loading); when the game has taken it, `granted` fires with this mod's id and the key, and the Promise settles \
 `given` at the same frame. With a key, a grant is made once: a second grant with the same key does nothing and settles \
-`known`, in this session and later ones, as a multiworld client needs. A name the game takes nothing of settles \
-`dropped`. A pouch with no room keeps it waiting (the Promise too). A grant given since the game last saved is given \
+`known`, in this session and later ones, as a multiworld client needs. A name the game has no pouch content of \
+settles `dropped`: its `PouchActorInfo` read and no row of it (one that cannot be read keeps it waiting). Ammunition with no room in its bag keeps it waiting (the Promise too), tried again until there is room. So does a grant a gift (`rules.rewards`) gives ammunition in place of, with no room for that ammunition, even of a name with no pouch content: it is given once there is room, and dropped only while no gift gives an item in its place. A grant given since the game last saved is given \
 again when a save is loaded; its Promise has settled already. A grant waiting from an earlier session has no Promise, \
 and a mod that stops leaves its Promises pending (the grants still wait in the queue)."""
 params = [
   { name = "item", type = "string", doc = "The item by the game's own actor name, such as `Item_Bomb` or `Item_Melody_SariaSong`; a dungeon's item as `Item_Dungeon_<Map|Compass|BossKey|SmallKey>_<dungeon>` (`Item_Dungeon_SmallKey_ForestTemple`: the game's DungeonInfo flags)." },
-  { name = "options", type = "GrantOptions", optional = true, doc = "How many, and the grant's key; left out, one with no key." },
+  { name = "options", type = "GrantOptions", optional = true, doc = "How many, the grant's key, and whether to ask for the game's pickup window (best effort); left out, one with no key and no window." },
 ]
 returns = { type = "GrantResult", async = true, doc = "Settles `given` once the item reached Link, `known` for a key granted before, `dropped` for an item the game would not take." }
 throws = ["UnknownNameError", "LimitError"]
@@ -68,6 +68,119 @@ returns = { type = "bool", doc = "True when the game took it (or Link had none t
 throws = ["UnknownNameError"]
 unknown_name = { list = "items", param = "item" }
 
+[[function]]
+name = "equipmentEligible"
+since = "0.1"
+permission = "items.read"
+contexts = ["mod"]
+doc = "Checks whether the game's Equipment list allows this actor in the requested slot right now."
+params = [
+  { name = "slot", type = "EquipmentSlot", doc = "The native equipment slot." },
+  { name = "item", type = "string", doc = "The game's actor name." },
+]
+returns = { type = "bool?", doc = "True when eligible, false when ineligible, null when the game cannot say." }
+throws = ["UnknownNameError"]
+unknown_name = { list = "items", param = "item" }
+
+[[function]]
+name = "setEquipment"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = "Assigns an eligible equipment actor to a slot in gameplay through the game's normal equipment operation. Longshot journals confirmed changes to this slot."
+params = [
+  { name = "slot", type = "EquipmentSlot", doc = "The native equipment slot." },
+  { name = "item", type = "string", doc = "The game's actor name." },
+]
+returns = { type = "bool", doc = "True when the change was made or the slot already had the requested value." }
+throws = ["UnknownNameError"]
+unknown_name = { list = "items", param = "item" }
+
+[[function]]
+name = "clearEquipment"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = "Clears an equipped actor from the requested slot in gameplay using the game's own clear operation. Longshot journals confirmed changes to this slot."
+params = [{ name = "slot", type = "EquipmentSlot", doc = "The native equipment slot." }]
+returns = { type = "bool", doc = "True when the change was made or the slot was already empty." }
+
+[[function]]
+name = "equipmentWorn"
+since = "0.1"
+permission = "items.read"
+contexts = ["mod"]
+doc = "Reads whether Link has activated the assigned boots or accessory. An empty slot returns false."
+params = [{ name = "slot", type = "EquipmentSlot", doc = "The boots or accessory slot." }]
+returns = { type = "bool?", doc = "Null for other slots or if no assignment can be read now." }
+
+[[function]]
+name = "setEquipmentWorn"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = "Changes the active state of the assigned boots or accessory without replacing its assignment. Longshot journals confirmed changes."
+params = [
+  { name = "slot", type = "EquipmentSlot", doc = "The boots or accessory slot." },
+  { name = "worn", type = "bool", doc = "True to put on, false to take off." },
+]
+returns = { type = "bool", doc = "True when the change was made or the assignment was already in the requested wear state." }
+
+[[function]]
+name = "setAccessoryWorn"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = "Changes whether Link wears the assigned accessory through the native wear operation. The accessory remains assigned. Longshot journals confirmed changes to its wear state."
+params = [{ name = "worn", type = "bool", doc = "True to wear, false to take off." }]
+returns = { type = "bool", doc = "True when the game accepted the request or already had the requested wear state." }
+
+[[function]]
+name = "nativeItemEligible"
+since = "0.1"
+permission = "items.read"
+contexts = ["mod"]
+doc = "Checks whether the game's Quick Select accepts this native item right now, through its normal inventory and age rules."
+params = [{ name = "item", type = "string", doc = "The game's actor name, such as `Item_DinFire` or `Item_Arrow_Fire`." }]
+returns = { type = "bool?", doc = "True for an eligible item, false for a missing or ineligible item, null when the game cannot say." }
+throws = ["UnknownNameError"]
+unknown_name = { list = "items", param = "item" }
+
+[[function]]
+name = "nativeItemSelected"
+since = "0.1"
+permission = "items.read"
+contexts = ["mod"]
+doc = "Reports whether this actor is assigned to the native item slot now, even when it is hidden or unable to be used."
+params = [{ name = "item", type = "string", doc = "The game's actor name." }]
+returns = { type = "bool?", doc = "True when selected, false when it is not selected, or null when the game cannot say." }
+throws = ["UnknownNameError"]
+unknown_name = { list = "items", param = "item" }
+
+[[function]]
+name = "selectNativeItem"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = "Assigns an eligible native Quick Select item in gameplay using the game's own confirmation operation. Selection leaves the item available for the player's next use. Longshot journals confirmed changes to the selection."
+params = [{ name = "item", type = "string", doc = "The game's actor name, such as `Item_DinFire` or `Item_Arrow_Fire`." }]
+returns = { type = "bool", doc = "True when the game confirmed the selected item, false when the item or game state did not permit it." }
+throws = ["UnknownNameError"]
+unknown_name = { list = "items", param = "item" }
+
+[[function]]
+name = "setQuickSelectHidden"
+since = "0.1"
+permission = "input.write"
+contexts = ["mod"]
+doc = """Hides a native item from the wheel's candidate list the next time it builds. Each mod owns its requests, and an item stays hidden as long as any owner requests it. Requests end when their mod stops or loses permission. Inventory ownership and assignments follow the game's normal rules."""
+params = [
+  { name = "item", type = "string", doc = "The game's actor name." },
+  { name = "hidden", type = "bool", doc = "True to hide the item, false to release this mod's request." },
+]
+throws = ["LimitError", "UnknownNameError"]
+unknown_name = { list = "items", param = "item" }
+
 [[event]]
 name = "checked"
 since = "0.1"
@@ -89,6 +202,30 @@ payload = "ItemGrantedEvent"
 doc = """An item reached Link's inventory, whatever gave it: a chest, a drop, a shop, a gift, an event, or a mod's \
 `items.grant`. The game adds it on its own threads; the event is delivered at the next serial point, in the order the \
 items were added. Rupees and hearts are not items here (`player.state()` has them)."""
+
+[[event]]
+name = "equipmentChanged"
+since = "0.1"
+permission = "items.read"
+phase = "acquire"
+order = 43
+payload = "EquipmentChangedEvent"
+doc = """What Link wears changed: his sword, shield or tunic equipped, a mask put on or taken off (the accessory, on \
+D-pad Up), his boots put on or off (on D-pad Down). Once for each slot that changed, at the frame's serial point after \
+the game shows the change in his `PlayerStatus` flags (a frame or so after it), whoever made it (the player, the \
+game, a mod's `setEquipment`). Read from the frame a mod first listens: what he wears then is not told, and a save \
+loaded from the title is not a change (read it with `game.flags.text` and `equipmentWorn`)."""
+
+[[event]]
+name = "checksReset"
+since = "0.1"
+permission = "items.read"
+phase = "acquire"
+order = 34
+payload = "ItemChecksReset"
+doc = """The watch took a new baseline for placement flags, such as after a save load, a bulk change, or the watch turned
+on again (a check made while it was off is not told).
+Individual placement checks are skipped in that poll. A tracker can refresh its saved placement flags here."""
 
 # Experimental usable-item adapter; content must already supply the native inventory row.
 [[function]]

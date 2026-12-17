@@ -12,13 +12,14 @@ api.workspace = true
 # (game.ui: UI's Core run headless, its reference renderer for snapshot())
 game-ui = { workspace = true, features = ["reference"] }
 base64.workspace = true
+build-base.workspace = true
 build-core.workspace = true
 content.workspace = true
 # (the profile's edit lock: #2286's, the one every program that writes a profile takes)
 launcher-profile.workspace = true
+# (the Progress catalogue and a save read and marked: save_progress, save_progress_mark)
+progress.workspace = true
 ed25519-dalek.workspace = true
-# (mod publish --new-key: a key's seed from the OS)
-getrandom.workspace = true
 # (mod data: the game's files as the builder reads them: the romfs index of a version folder, a dump's folder, and
 #  the .zs files with the game's zstd dictionaries)
 build-assets.workspace = true
@@ -35,6 +36,8 @@ script.workspace = true
 # (`mod test`'s fake game: the game under the API's services as the stand-in host, guest memory laid out as the game's
 #  and the main thread's token, the same stand-ins the game's crates test with)
 host-sys = { workspace = true, features = ["fake"] }
+# (a controller chord's inputs: the fake game's UI hears the test's controller as the game's does)
+binds.workspace = true
 game-sites = { workspace = true, features = ["fake"] }
 # (a mod's rules, read by the game's reader: `mod check`)
 site-table.workspace = true
@@ -45,6 +48,12 @@ serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 # (mod pack: a package's deflate, the archive reader's own)
 miniz_oxide.workspace = true
+# (a git release fetched as its host's archive of the commit, a .tar.gz: no git needed to install it)
+flate2.workspace = true
+tar.workspace = true
+# (a mod downloaded or given as a RAR or a 7z: GameBanana's files, `mod add` and `mod import`)
+rar-reader.workspace = true
+sevenz-rust2.workspace = true
 # (mod check and mod vendor: a module's imports, the API members it uses and the names it binds, read by the game
 # compiler's parser; mod vendor: where a package import leads, found with oxc's resolver)
 oxc_allocator.workspace = true
@@ -60,10 +69,15 @@ oxc_semantic.workspace = true
 oxc_span.workspace = true
 oxc_syntax.workspace = true
 # (mod check: a mod's sites.toml, by the builder's own reader of it; mod sites port: its sites found in a lift's image
-#  of another build, read by the lift's own image reader)
+#  of another build, read by the lift's own image reader; a function to call checked against the lift's discovery)
+cfg.workspace = true
 image.workspace = true
 sites.workspace = true
 toml.workspace = true
+# (mod sites port --write: an entry put where the parser says its row is)
+toml_edit.workspace = true
+# (mod re: the code index of the player's own game, made and read as `longshot-builder dev facts` makes it)
+re-index.workspace = true
 
 # (the shot a confined game staged, read through no link: O_NOFOLLOW)
 [target.'cfg(unix)'.dependencies]
@@ -71,6 +85,12 @@ libc.workspace = true
 
 [dev-dependencies]
 content = { workspace = true, features = ["testkit"] }
+# (mod re's tests: the synthetic image and its index)
+re-index = { workspace = true, features = ["testkit"] }
+# (the flag name list against the game's hash and its doc: tests/flag_names.rs)
+regex.workspace = true
+# (the tests' 7z archives, written with its writer)
+sevenz-rust2 = { workspace = true, features = ["compress"] }
 
 [lints]
 workspace = true

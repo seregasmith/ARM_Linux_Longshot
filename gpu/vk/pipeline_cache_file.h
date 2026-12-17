@@ -87,7 +87,7 @@ class PipelineCacheFile {
         const auto digits = [](const std::string& s) {
             return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
         };
-        if (stem != "longshot_vk_pipelines" && stem != "longshot_fsr4_pipelines") {   // (vk_fsr4.cpp's own cache too)
+        if (stem != "longshot_vk_pipelines" && stem != "longshot_fsr4_pipelines" && stem != "longshot_xess_pipelines") {   // (vk_fsr4.cpp's and vk_xess.cpp's own caches too)
             if (stem.compare(0, play.size(), play)) return false;
             const std::string number = stem.substr(play.size());
             if (number.size() > 9 || !digits(number)) return false;
@@ -164,6 +164,21 @@ class PipelineCacheFile {
 #endif
     }
 public:
+#if defined(_WIN32)
+    // Same sidecar and byte-range convention as the program cache and the builder's dev runtime transfers.
+    // The caller owns the returned handle and keeps it open from before the read through the last save.
+    static HANDLE try_lock(const std::string& path) {
+        const auto name = wide(path + ".lock");
+        if (name.empty()) return INVALID_HANDLE_VALUE;
+        HANDLE lock = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (lock == INVALID_HANDLE_VALUE) return lock;
+        OVERLAPPED ov{};
+        if (LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) return lock;
+        CloseHandle(lock);
+        return INVALID_HANDLE_VALUE;
+    }
+#endif
     PipelineCacheFile() = default;
     PipelineCacheFile(const PipelineCacheFile&) = delete;
     PipelineCacheFile& operator=(const PipelineCacheFile&) = delete;
@@ -266,6 +281,15 @@ public:
         PipelineCacheFile result;
         if (!capacity || capacity > (uint64_t)INT64_MAX || !result.create_temporary(path)) return {};
         result.size_ = capacity;
+#if defined(__APPLE__)
+        // The new temporary is empty: reserve every byte before setting its
+        // logical length. ftruncate alone leaves holes that can SIGBUS on write.
+        fstore_t store{};
+        store.fst_flags = F_ALLOCATEALL;
+        store.fst_posmode = F_PEOFPOSMODE;
+        store.fst_length = (off_t)capacity;
+        if (fcntl(result.file_, F_PREALLOCATE, &store) == -1 || !result.resize(capacity)) return {};
+#else
         if (!result.resize(capacity)) return {};
 #if !defined(_WIN32)
         // ftruncate can leave sparse holes. Reserve backing storage before the
@@ -273,10 +297,25 @@ public:
         // posix_fallocate returns an error number directly, not -1/errno.
         if (posix_fallocate(result.file_, 0, (off_t)capacity) != 0) return {};
 #endif
+#endif
         if (!result.map(true)) return {};
         return result;
     }
     // Validate the small header BEFORE mapping the full payload.
+    /// The size of the file at path (UTF-8), 0 when there is none to read
+    static uint64_t size_of(const std::string& path) {
+#if defined(_WIN32)
+        auto name = wide(path);
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (name.empty() || !GetFileAttributesExW(name.c_str(), GetFileExInfoStandard, &a) ||
+            (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+        return (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+#else
+        struct stat st{};
+        return path.empty() || stat(path.c_str(), &st) || !S_ISREG(st.st_mode) ? 0 : (uint64_t)st.st_size;
+#endif
+    }
+
     template<class Valid> static PipelineCacheFile read(const std::string& path, Valid valid) {
         PipelineCacheFile result;
         uint8_t header[32]{};

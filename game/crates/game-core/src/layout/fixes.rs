@@ -1,6 +1,6 @@
 //! The layout the core fixes read: the heaps of the OptimizeChangeBank thread, the job barriers' mask words, the
-//! high-fps fixes' time object, bodies and registers, the texture heap's ask, the preload manager, and the damaged
-//! textures' stand-ins.
+//! high-fps fixes' time object, bodies and registers, the texture heap's ask, the preload manager, the owned horse
+//! manager, and the damaged textures' stand-ins.
 //!
 //! Everything here is of the supported build (e0f3ccfa). A hook site's register is named here too (a `usize`, the X or
 //! vector register's number), as the site's table entry gives it.
@@ -165,6 +165,11 @@ pub mod high_fps {
     /// The one-frame cues' module (its vt+0x30 is f_80ac6780, which starts the cues the game queues for a frame: the
     /// Lens of Truth's on and off, the day's and night's start).
     pub const EVENT_CUE_VTABLE: u64 = 0x84bf_6cb0;
+    /// The sound system's engine's slot: the object f_80435860 calls after the update, the one the sound system's
+    /// getter (f_80894fe0) returns; the effects' system has its own (0x84ea40d8).
+    pub const SOUND_ENGINE_SLOT: u64 = 0x84ea_4120;
+    /// The sound system's call count (f_8012f9c0 adds 1 at its end).
+    pub const SOUND_COUNT: Field<u32> = Field::new(0x998);
     /// The music manager's change flags byte (x26 + 0x898; [[0x84c9dda0]]+0x4898 as the battle manager writes it).
     pub const BGM_FLAGS: u64 = 0x898;
     /// music.time: the time object's step beside the loaded seconds (x8 + 16).
@@ -209,6 +214,12 @@ pub mod high_fps {
     pub const SOUND_STEP_VREG: usize = 0;
     /// sound.moduleUpdate*: the module (x0).
     pub const SOUND_MODULE_REG: usize = 0;
+    /// sound.systemHeld: the system (x19).
+    pub const SOUND_SYSTEM_REG: usize = 19;
+    /// sound.systemHeld: its engine (x21).
+    pub const SOUND_ENGINE_REG: usize = 21;
+    /// sound.systemHeld: the epilogue's count before its add (w8).
+    pub const SOUND_COUNT_REG: usize = 8;
     /// music.time: the step (s8).
     pub const MUSIC_STEP_VREG: usize = 8;
     /// ... the seconds (s9).
@@ -249,6 +260,8 @@ pub mod high_fps {
     pub const NAVI_HEADING_VREGS: [usize; 3] = [0, 1, 2];
     /// ... her up vector (s8, s9, s10).
     pub const NAVI_UP_VREGS: [usize; 3] = [8, 9, 10];
+    /// camera.followSpeed: the distance Link moved since the camera's last update (s0).
+    pub const FOLLOW_DIST_VREG: usize = 0;
 }
 
 /// The texture heap's compaction ([`crate::fixes::tex_compact`]).
@@ -277,6 +290,13 @@ pub mod box_light {
     pub const ONES: &[u64] = &[592, 596, 600, 628];
     /// Its dirty bits: bit 0 makes the transform update make its matrices again.
     pub const DIRTY: Field<u8> = Field::new(632);
+}
+
+/// A module of the sound manager with a queue of sounds to stop ([`crate::fixes::sound_queue`]), as its update
+/// (f_83330fc0) and its adder (f_833316a0) use it.
+pub mod sound_queue {
+    /// Its nn::os mutex, which the update and the module's other users hold around the queue.
+    pub const MUTEX: u64 = 0x30;
 }
 
 /// The preload manager, OptimizeChangeBancMgr ([`crate::fixes::ocb_hold`]), as f_80d32c00 builds it and f_832b9880,
@@ -330,12 +350,46 @@ pub mod ocb {
     pub const CHOSEN_REG: usize = 21;
 }
 
+/// The owned horse manager, OwnedHorseMgr ([`crate::fixes::owned_horse`]), as its register (f_832bd500), its
+/// unregister (f_832bd820), its reset (f_832bbee0) and the scene load's wait for its horses (f_8102dd80) read it.
+pub mod owned_horse {
+    use crate::mem::Field;
+
+    /// The manager's vtable: its first word, OwnedHorseMgr's (the location `actors.ownedHorseVtable`).
+    pub const VTABLE_FIELD: Field<u64> = Field::new(0);
+    /// The slot of the registered copy's actor handle (0: none); the wait polls it.
+    pub const HANDLE_FIRST: u64 = 208;
+    /// The second handle's slot, which the wait polls too.
+    pub const HANDLE_SECOND: u64 = 216;
+    /// The copy held (i32): -1 free, 0 and up held. The register sets it to 0, the unregister and the reset to -1.
+    pub const HELD: Field<i32> = Field::new(368);
+    /// [`HELD`]'s value for a free copy.
+    pub const HELD_FREE: i32 = -1;
+
+    /// An actor handle's first word: its state in the low 16 bits.
+    pub const HANDLE_STATE: Field<u32> = Field::new(0);
+    /// The state's bits of [`HANDLE_STATE`].
+    pub const STATE_MASK: u32 = 0xffff;
+    /// The states of a handle whose actor is gone, which the slot's release only lets go of (3 made, 4 in the map, 5
+    /// and 6 running: layout::spawn). The release (f_80b4fa30, then f_80b4e2e0 under the handles' lock +968 and the
+    /// handle's own +16) answers 8 with 1 and writes nothing to the handle: its actor was already cut off (the 7 to 8
+    /// step clears the handle's +8), and f_80b4fa30 then clears the slot. It returns a handle in 9 to the handles' free
+    /// list (state 0, +8 cleared). Left out: 7, where the release still drives the actor's teardown (f_806bf7d0,
+    /// f_800c6490 on the actor), and 10 and 11, which it declines.
+    pub const STATES_GONE: [u32; 2] = [8, 9];
+    /// The release's second argument, as the reset and the unregister pass it.
+    pub const RELEASE_ARG: u64 = 1;
+
+    /// owned.horseWait (the wait's entry): the manager (x0).
+    pub const MANAGER_REG: usize = 0;
+}
+
 /// The textures an incomplete dump damages ([`crate::fixes::damaged_files`]).
 pub mod damaged {
     /// Each damaged texture (its path in the RomFS) and its stand-in in the game's Tex folder: the same kind of
     /// texture by the end of its name, then the longest common start. The builder's choice
     /// (builder/crates/game-files, romfs.rs stand_ins), so a game folder looks the same whichever fixed it;
-    /// tests/test_damaged_rom_files.py holds the two to each other.
+    /// host/tests/fs/wiring.toml holds the two to each other.
     pub const STAND_INS: [(&str, &str); 3] = [
         (
             "Tex/CmnTex_Map_Soil_FairyFountain_Floor_D_Nrm.bntx.zs",

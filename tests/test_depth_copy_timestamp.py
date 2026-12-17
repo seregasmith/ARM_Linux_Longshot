@@ -5,8 +5,8 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from srccut import between, block
+sys.path.insert(0, str(Path(__file__).resolve().parent / "py"))
+from support import between, block
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
@@ -61,7 +61,7 @@ bool candidate(std::vector<uint8_t>& packets, size_t limit) {
     recorded = false;
     switch (h.op) {
 """
-    fixture += between(replay, "case NOP_CLEAR_DS:", "case NOP_DRAW:")
+    fixture += between(replay, "case NOP_CLEAR_DS:\n", "case NOP_DRAW: {")
     fixture += r"""
     }
     assert(recorded == !cleared);

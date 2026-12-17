@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::cx::BuilderCx;
+use crate::download::Downloaded;
 
 /// Why a fetch failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -28,6 +29,9 @@ pub enum NetError {
     /// More bytes than the caller takes.
     #[error("{0}: larger than {1} bytes")]
     TooBig(String, u64),
+    /// More bytes than the disk it is written to has room for: the URL, the bytes, the room.
+    #[error("{0}: {1} bytes to download, {2} free on the cache's disk")]
+    NoSpace(String, u64, u64),
     /// The caller cancelled it.
     #[error("cancelled")]
     Cancelled,
@@ -45,19 +49,6 @@ pub struct Remote {
     pub branch: Option<String>,
     /// Each tag and the commit it names (an annotated tag's commit, not the tag object), in the remote's order.
     pub tags: Vec<(String, String)>,
-}
-
-/// A mod folder's own git checkout, as `mod publish --git` pins it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LocalGit {
-    /// Its `HEAD`'s full commit id.
-    pub commit: String,
-    /// Its `origin` remote's URL (empty when it has none).
-    pub url: String,
-    /// The folder's place in the repository (`None`: its root).
-    pub path: Option<String>,
-    /// Whether the work tree is clean (nothing changed, nothing untracked that is not ignored).
-    pub clean: bool,
 }
 
 /// What a fetch may stop for: the caller's cancel flag, and where its progress goes (`done`, `total` bytes, `total`
@@ -78,16 +69,19 @@ impl Watch<'_> {
 
 /// The network, as the sources and installs use it.
 pub trait Net {
-    /// `url`'s bytes (HTTPS), refused past `cap` bytes.
+    /// `url`'s bytes (HTTPS), refused past `cap` bytes: a small file (a repo's index, its signature, an image). A
+    /// mod's package goes through [`Net::download`].
     fn get(&self, url: &str, cap: u64, watch: &Watch<'_>) -> Result<Vec<u8>, NetError>;
+    /// `url`'s bytes (HTTPS) written to a new file in `dir` as they arrive, never held in memory
+    /// ([`crate::download::to_file`]): refused past `cap` bytes (by the size the server says, before anything is
+    /// written, and where the body runs past it) or past the room on `dir`'s disk; the file removed on any error.
+    fn download(&self, url: &str, cap: u64, dir: &Path, watch: &Watch<'_>) -> Result<Downloaded, NetError>;
     /// The git remote's refs.
     fn git_remote(&self, url: &str) -> Result<Remote, NetError>;
     /// The commit `rev` names (a full commit id, a tag's or a branch's name) fetched shallow from the git remote
     /// `url` and checked out into `into` (a new or empty folder; its `.git` is left there, a dot folder no mod ships).
     /// The commit's full id.
     fn git_fetch(&self, url: &str, rev: &str, into: &Path, watch: &Watch<'_>) -> Result<String, NetError>;
-    /// The git checkout the folder `dir` is in: its commit, its `origin`, the folder's place, whether it is clean.
-    fn git_local(&self, dir: &Path) -> Result<LocalGit, NetError>;
 }
 
 #[cfg(test)]
@@ -163,6 +157,84 @@ pub struct SystemNet {
 const POLL: Duration = Duration::from_millis(100);
 
 impl SystemNet {
+    /// curl writes the body to its standard output, read here a chunk at a time into the file
+    /// ([`crate::download::to_file`]), and the responses' headers to a file of their own (`-D`, flushed as they come,
+    /// before the body): the last one's `Content-Length` is the size checked against the disk's room before the first
+    /// byte is written (curl's `--max-filesize` refuses one past `cap` itself). One try: curl's exit code beside an
+    /// error, when curl ran.
+    fn download_once(
+        url: &str,
+        cap: u64,
+        dir: &Path,
+        watch: &Watch<'_>,
+    ) -> Result<Downloaded, (NetError, Option<Duration>)> {
+        let failed = |why: String| (NetError::Failed(why), None);
+        std::fs::create_dir_all(dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+        let heads = build_base::fsx::temporary(&dir.join("headers"));
+        let mut cmd = build_core::child::command(Self::curl().map_err(|e| (e, None))?);
+        cmd.args(download_args(url, cap, &heads)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = build_core::child::spawn(&mut cmd).map_err(|e| failed(format!("curl did not start: {e}")))?;
+        let stdout = child.stdout.take().expect("piped");
+        // (the body read on a thread of its own, a few chunks ahead at most: this one watches the cancel flag)
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+        let reader = std::thread::spawn(move || {
+            let mut stdout = stdout;
+            loop {
+                let mut buf = vec![0u8; 1 << 16];
+                let sent = match std::io::Read::read(&mut stdout, &mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        tx.send(Ok(buf))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => tx.send(Err(e)),
+                };
+                if sent.is_err() {
+                    return;
+                }
+            }
+        });
+        let mut body = Piped { rx, pending: Vec::new(), at: 0, cancelled: watch.cancelled };
+        // (the first chunk waited for: the headers are in their file by then)
+        let started = body.fill();
+        let declared = crate::download::declared_length_in(&heads);
+        let got =
+            started
+                .map_err(|e| {
+                    if (watch.cancelled)() { NetError::Cancelled } else { NetError::Failed(format!("{url}: {e}")) }
+                })
+                .and_then(|()| crate::download::to_file(&mut body, declared, cap, dir, url, watch));
+        drop(body);
+        if got.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let _ = reader.join();
+        let head_text = std::fs::read(&heads).map(|h| String::from_utf8_lossy(&h).into_owned()).unwrap_or_default();
+        let _ = std::fs::remove_file(&heads);
+        let status = status.map_err(|e| failed(format!("curl: {e}")))?;
+        // (curl's 63: past --max-filesize, by the size the server said or by the body)
+        if status.code() == Some(63) {
+            return Err((NetError::TooBig(url.into(), cap), None));
+        }
+        if !status.success() {
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut e, &mut err);
+            }
+            // (`got` dropped: its file removed; a cancel or the disk's room said as such, not as curl's failure)
+            return Err(match got {
+                Err(e @ (NetError::Cancelled | NetError::NoSpace(..) | NetError::TooBig(..))) => (e, None),
+                _ => (
+                    NetError::Failed(format!("{url}: the download failed ({status}): {}", err.trim())),
+                    status.code().and_then(|c| retry_wait(c, &head_text)),
+                ),
+            });
+        }
+        got.map_err(|e| (e, None))
+    }
+
     fn curl() -> Result<PathBuf, NetError> {
         build_core::curl::downloader("curl", std::env::var_os("PATH"), &[])
             .ok_or_else(|| NetError::Failed("there is no curl on this PC (Windows 10 and 11 have one)".into()))
@@ -181,6 +253,12 @@ impl SystemNet {
                 "core.symlinks=false",
                 "-c",
                 "core.protectNTFS=true",
+                // (the commit's bytes as committed, whatever the player's git does with line ends: the content hash a
+                // repo publishes is over them)
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
             ])
             .args(["-c", "advice.detachedHead=false", "-c", "init.defaultBranch=main"])
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -189,10 +267,36 @@ impl SystemNet {
         c
     }
 
+    /// The checkout of a fetched commit into `into`, as committed: [`Self::git`] without the player's own git config
+    /// either (a global filter, such as Git LFS's, or line-end setting would change the files, and their content hash
+    /// with them). Only here: fetching keeps the player's config (a proxy, a certificate authority).
+    /// The repository's own `.gitattributes` turned off for the checkout into `into` (a fresh `git init`): its
+    /// `$GIT_DIR/info/attributes`, which git reads before (and over) any in the tree, unsets every attribute that changes
+    /// a file's bytes on the way out (line ends, filters such as Git LFS's, `$Id$` expansion, re-encoding), so the files
+    /// are the committed blobs, whatever the repository asks for.
+    fn committed_bytes_only(into: &Path) -> std::io::Result<()> {
+        let info = into.join(".git").join("info");
+        std::fs::create_dir_all(&info)?;
+        std::fs::write(info.join("attributes"), "* -text -eol -crlf -filter -ident -working-tree-encoding\n")
+    }
+
+    fn checkout_command(into: &Path) -> Command {
+        let mut c = Self::git();
+        c.arg("-C")
+            .arg(into)
+            .args(["checkout", "-q", "--detach", "FETCH_HEAD"])
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" });
+        c
+    }
+
     fn run_git(c: &mut Command, what: &str) -> Result<Vec<u8>, NetError> {
         let out = build_core::child::output(c).map_err(|e| {
             NetError::Failed(if e.kind() == std::io::ErrorKind::NotFound {
-                "git is not installed on this PC (a git source needs it: https://git-scm.com)".into()
+                concat!(
+                    "git is not installed on this PC (a git source needs it, and a mod released as a commit on a host ",
+                    "whose archive of it Longshot can't use: https://git-scm.com)"
+                )
+                .into()
             } else {
                 format!("git did not start: {e}")
             })
@@ -213,9 +317,10 @@ impl Net for SystemNet {
         }
         std::fs::create_dir_all(&self.scratch)
             .map_err(|e| NetError::Failed(format!("{}: {e}", self.scratch.display())))?;
-        let part = build_core::fsx::temporary(&self.scratch.join("download"));
+        let part = build_base::fsx::temporary(&self.scratch.join("download"));
         let mut cmd = build_core::child::command(Self::curl()?);
         cmd.args(build_core::curl::CURL)
+            .args(build_core::curl::proxy_args(url))
             .args(["-A", "longshot-mod", "--max-filesize", &cap.to_string(), "-o"])
             .arg(&part)
             .arg("--")
@@ -267,6 +372,35 @@ impl Net for SystemNet {
         Ok(bytes)
     }
 
+    /// One curl at a time (each try a new file, its own hash and headers: curl's own `--retry` can't rewind what it
+    /// wrote to its standard output, and would join a failed try's bytes to the next one's), tried again a few times
+    /// after a failure that may pass ([`try_again`]: no answer, a timeout, a connection cut), waiting a little longer
+    /// each time.
+    fn download(&self, url: &str, cap: u64, dir: &Path, watch: &Watch<'_>) -> Result<Downloaded, NetError> {
+        if !https_ok(url) {
+            return Err(NetError::Refused(url.into()));
+        }
+        let mut wait = Duration::from_secs(1);
+        let mut tries = 0;
+        loop {
+            match Self::download_once(url, cap, dir, watch) {
+                Err((NetError::Failed(_), Some(least))) if tries < TRIES_MAX => {
+                    tries += 1;
+                    let until = std::time::Instant::now() + wait.max(least);
+                    while std::time::Instant::now() < until {
+                        if (watch.cancelled)() {
+                            return Err(NetError::Cancelled);
+                        }
+                        std::thread::sleep(POLL);
+                    }
+                    wait *= 2;
+                }
+                Err((e, _)) => return Err(e),
+                Ok(got) => return Ok(got),
+            }
+        }
+    }
+
     fn git_remote(&self, url: &str) -> Result<Remote, NetError> {
         if !git_url_ok(url) {
             return Err(NetError::Refused(url.into()));
@@ -304,24 +438,96 @@ impl Net for SystemNet {
         if (watch.cancelled)() {
             return Err(NetError::Cancelled);
         }
-        Self::run_git(Self::git().arg("-C").arg(into).args(["checkout", "-q", "--detach", "FETCH_HEAD"]), url)?;
+        Self::committed_bytes_only(into).map_err(|e| NetError::Failed(format!("{}: {e}", into.display())))?;
+        Self::run_git(&mut Self::checkout_command(into), url)?;
         let head = Self::run_git(Self::git().arg("-C").arg(into).args(["rev-parse", "HEAD"]), url)?;
         Ok(String::from_utf8_lossy(&head).trim().to_owned())
     }
+}
 
-    fn git_local(&self, dir: &Path) -> Result<LocalGit, NetError> {
-        let what = dir.display().to_string();
-        let ask = |args: &[&str]| -> Result<String, NetError> {
-            let out = Self::run_git(Self::git().arg("-C").arg(dir).args(args), &what)?;
-            Ok(String::from_utf8_lossy(&out).trim().to_owned())
-        };
-        let commit = ask(&["rev-parse", "--verify", "HEAD"])?;
-        let prefix = ask(&["rev-parse", "--show-prefix"])?;
-        let clean = ask(&["status", "--porcelain", "--untracked-files=normal"])?.is_empty();
-        // (no origin: an empty URL, which the caller refuses with its own words)
-        let url = ask(&["remote", "get-url", "origin"]).unwrap_or_default();
-        let path = prefix.trim_end_matches('/');
-        Ok(LocalGit { commit, url, path: (!path.is_empty()).then(|| path.to_owned()), clean })
+/// How many times a download is tried again after a failure that may pass.
+const TRIES_MAX: u32 = 3;
+
+/// Whether curl's exit `code` is a failure that may pass if tried again: the host not found or not answering (6, 7),
+/// a transfer cut short or stalled (18, 28, 52, 55, 56), as curl's own `--retry` takes them.
+fn try_again(code: i32) -> bool {
+    matches!(code, 6 | 7 | 18 | 28 | 52 | 55 | 56)
+}
+
+/// The longest a server's `Retry-After` is waited for before a download is tried again.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
+
+/// Whether a try that ended with curl's exit `code` (the responses' `headers` beside it, curl's `-D`) is tried again,
+/// and the least wait first: a failure that may pass ([`try_again`]), or an HTTP answer that says so (curl's 22 under
+/// `-f`: 408, 429 or a 5xx, the server's `Retry-After` in seconds waited for, at most [`RETRY_AFTER_MAX`]). `None`: it
+/// is final (a 404, a 403, a bad certificate...).
+fn retry_wait(code: i32, headers: &str) -> Option<Duration> {
+    if try_again(code) {
+        return Some(Duration::ZERO);
+    }
+    let status = (code == 22).then(|| crate::download::final_status(headers)).flatten()?;
+    if !(status == 408 || status == 429 || (500..=599).contains(&status)) {
+        return None;
+    }
+    Some(crate::download::retry_after(headers).unwrap_or(Duration::ZERO).min(RETRY_AFTER_MAX))
+}
+
+/// curl's arguments for one try of a download: the builder's options but `--retry` ([`SystemNet::download`] tries
+/// again itself, each time from the start), the body to standard output, the headers to `heads`.
+fn download_args(url: &str, cap: u64, heads: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let mut skip = false;
+    for a in build_core::curl::CURL {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if a == "--retry" {
+            skip = true;
+            continue;
+        }
+        args.push(a.into());
+    }
+    args.extend(build_core::curl::proxy_args(url).into_iter().map(Into::into));
+    args.extend(["-A", "longshot-mod", "--max-filesize", &cap.to_string(), "-D"].map(Into::into));
+    args.push(heads.as_os_str().to_owned());
+    args.extend(["-o", "-", "--", url].map(Into::into));
+    args
+}
+
+/// curl's body as the reading thread passes it on: each read waits [`POLL`] at a time for the next chunk, and gives
+/// up when the caller cancels (a stalled download is curl's own to give up).
+struct Piped<'a> {
+    rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    at: usize,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl Piped<'_> {
+    /// The next chunk waited for, unless one is pending (none at the end of the body).
+    fn fill(&mut self) -> std::io::Result<()> {
+        while self.at >= self.pending.len() {
+            if (self.cancelled)() {
+                return Err(std::io::Error::other("cancelled"));
+            }
+            match self.rx.recv_timeout(POLL) {
+                Ok(Ok(chunk)) => (self.pending, self.at) = (chunk, 0),
+                Ok(Err(e)) => return Err(e),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Read for Piped<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.fill()?;
+        let n = buf.len().min(self.pending.len() - self.at);
+        buf[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
     }
 }
 
@@ -398,11 +604,19 @@ pub struct FakeNet {
     pub repos: Mutex<BTreeMap<String, FakeRepo>>,
     /// Every URL fetched (downloads, then git as `git <url> <rev>`), in order.
     pub log: Mutex<Vec<String>>,
-    /// Local folders and the git checkout each is in.
-    pub locals: Mutex<BTreeMap<PathBuf, LocalGit>>,
+    /// HTTPS URLs whose bodies are made as they are read: their length and the size the server says.
+    pub sized: Mutex<BTreeMap<String, (u64, Option<u64>)>>,
+    /// Every [`Net::download`] asked for, in order: its URL and the most bytes it took.
+    pub downloads: Mutex<Vec<(String, u64)>>,
 }
 
 impl FakeNet {
+    /// A body of `len` bytes served at `url` (made as it is read: never in memory), `declared` the size the server
+    /// says of it.
+    pub fn serve_sized(&self, url: &str, len: u64, declared: Option<u64>) {
+        self.sized.lock().expect("lock").insert(url.into(), (len, declared));
+    }
+
     /// A file served at `url`.
     pub fn serve(&self, url: &str, bytes: impl Into<Vec<u8>>) {
         self.files.lock().expect("lock").insert(url.into(), bytes.into());
@@ -411,11 +625,6 @@ impl FakeNet {
     /// A git repository served at `url`.
     pub fn serve_git(&self, url: &str, repo: FakeRepo) {
         self.repos.lock().expect("lock").insert(url.into(), repo);
-    }
-
-    /// The folder `dir` made a checkout of a git repository.
-    pub fn local_git(&self, dir: &Path, git: LocalGit) {
-        self.locals.lock().expect("lock").insert(dir.to_path_buf(), git);
     }
 
     /// Changes the repository at `url`.
@@ -444,6 +653,25 @@ impl Net for FakeNet {
         }
         (watch.progress)(bytes.len() as u64, bytes.len() as u64);
         Ok(bytes)
+    }
+
+    fn download(&self, url: &str, cap: u64, dir: &Path, watch: &Watch<'_>) -> Result<Downloaded, NetError> {
+        if !https_ok(url) {
+            return Err(NetError::Refused(url.into()));
+        }
+        if (watch.cancelled)() {
+            return Err(NetError::Cancelled);
+        }
+        self.logged(url.to_owned());
+        self.downloads.lock().expect("lock").push((url.to_owned(), cap));
+        let sized = self.sized.lock().expect("lock").get(url).copied();
+        if let Some((len, declared)) = sized {
+            let mut body = std::io::Read::take(std::io::repeat(b'm'), len);
+            return crate::download::to_file(&mut body, declared, cap, dir, url, watch);
+        }
+        let bytes = self.files.lock().expect("lock").get(url).cloned();
+        let bytes = bytes.ok_or_else(|| NetError::Failed(format!("{url}: 404")))?;
+        crate::download::to_file(&mut bytes.as_slice(), Some(bytes.len() as u64), cap, dir, url, watch)
     }
 
     fn git_remote(&self, url: &str) -> Result<Remote, NetError> {
@@ -487,15 +715,139 @@ impl Net for FakeNet {
         std::fs::create_dir_all(into.join(".git")).map_err(|e| NetError::Failed(e.to_string()))?;
         Ok(commit)
     }
-
-    fn git_local(&self, dir: &Path) -> Result<LocalGit, NetError> {
-        let locals = self.locals.lock().expect("lock");
-        locals.get(dir).cloned().ok_or_else(|| NetError::Failed(format!("{}: not a git checkout", dir.display())))
-    }
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// A download's curl never tries again itself: its `--retry` would write a second try's body after the first's
+    /// on the same standard output. The other options stay (HTTPS alone), and the tries are the downloader's own.
+    #[test]
+    fn a_download_s_curl_does_not_retry_and_its_own_tries_are_for_what_may_pass() {
+        let args = super::download_args("https://h/x.lsmod", 8 << 30, std::path::Path::new("/c/h"));
+        let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(!args.iter().any(|a| a == "--retry"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "--proto" && w[1] == "=https"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "--max-filesize" && w[1] == (8u64 << 30).to_string()), "{args:?}");
+        assert_eq!(args.last().map(String::as_str), Some("https://h/x.lsmod"));
+        for code in [6, 7, 18, 28, 52, 55, 56] {
+            assert!(super::try_again(code), "{code}");
+        }
+        // (an HTTP error, past --max-filesize, a bad option: never by curl's code alone)
+        for code in [22, 63, 2, 60] {
+            assert!(!super::try_again(code), "{code}");
+        }
+    }
+
+    /// F15: an HTTP answer that says to come back (408, 429, a 5xx) is tried again, after the server's `Retry-After`
+    /// (at most a minute); a 404 or a 403 is final, as is any answer past a redirect that ended well.
+    #[test]
+    fn a_busy_or_failing_server_is_tried_again_and_a_missing_file_is_not() {
+        use std::time::Duration;
+        let h = |status: &str, more: &str| {
+            format!("HTTP/1.1 302 Found\r\nLocation: x\r\n\r\nHTTP/2 {status}\r\n{more}\r\n")
+        };
+        assert_eq!(super::retry_wait(22, &h("429", "retry-after: 5\r\n")), Some(Duration::from_secs(5)));
+        assert_eq!(super::retry_wait(22, &h("503", "Retry-After: 3600\r\n")), Some(Duration::from_secs(60)));
+        assert_eq!(super::retry_wait(22, &h("502", "")), Some(Duration::ZERO));
+        assert_eq!(super::retry_wait(22, &h("408", "")), Some(Duration::ZERO));
+        assert_eq!(super::retry_wait(22, &h("404", "")), None);
+        assert_eq!(super::retry_wait(22, &h("403", "")), None);
+        assert_eq!(super::retry_wait(22, ""), None, "no answer read: final");
+        assert_eq!(super::retry_wait(28, ""), Some(Duration::ZERO));
+        assert_eq!(super::retry_wait(60, &h("503", "")), None, "a certificate refused: final whatever was said");
+    }
+
+    /// A commit's files are checked out as committed, whatever the player's git config says of line ends: with
+    /// `core.autocrlf = true` in it (common on Windows) git used to turn LF into CRLF and every git mod's hash failed.
+    #[test]
+    fn a_checkout_keeps_the_committed_bytes_under_the_players_autocrlf() {
+        let tmp = crate::testing::Scratch::new("checkout-autocrlf");
+        let run = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .map(|o| o.status.success());
+            ok.unwrap_or(false)
+        };
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        if !run(&src, &["init", "-q"]) {
+            return; // (no git here)
+        }
+        std::fs::write(src.join("mod.toml"), "id = \"a/b\"\nversion = \"1.0.0\"\n").unwrap();
+        assert!(run(&src, &["add", "mod.toml"]));
+        assert!(run(&src, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"]));
+        let into = tmp.path().join("into");
+        std::fs::create_dir_all(&into).unwrap();
+        assert!(run(&into, &["init", "-q"]));
+        assert!(run(&into, &["fetch", "-q", "--", src.to_str().unwrap(), "HEAD"]));
+        // (the player's own git config, as git finds it in their home)
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".gitconfig"), "[core]\n\tautocrlf = true\n").unwrap();
+        // (no committed_bytes_only here: this checks the config isolation on its own)
+        let out = SystemNet::checkout_command(&into)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read(into.join("mod.toml")).unwrap(), b"id = \"a/b\"\nversion = \"1.0.0\"\n");
+    }
+
+    #[test]
+    fn a_checkout_keeps_the_committed_bytes_whatever_the_repositorys_attributes_ask() {
+        let tmp = crate::testing::Scratch::new("checkout-attributes");
+        let run = |dir: &Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        if !run(&src, &["init", "-q"]) {
+            return; // (no git here)
+        }
+        // (line ends, $Id$ expansion and a re-encoding the repository asks for, all on the way out)
+        let attributes = "*.txt text eol=crlf ident\n*.utf16 working-tree-encoding=UTF-16LE\n";
+        std::fs::write(src.join(".gitattributes"), attributes).unwrap();
+        std::fs::write(src.join("a.txt"), "one\n$Id$\n").unwrap();
+        std::fs::write(src.join("b.utf16"), "plain\n").unwrap();
+        assert!(run(&src, &["add", "."]));
+        assert!(run(&src, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x"]));
+        let committed = |path: &str| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args(["cat-file", "blob", &format!("HEAD:{path}")])
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let into = tmp.path().join("into");
+        std::fs::create_dir_all(&into).unwrap();
+        assert!(run(&into, &["init", "-q"]));
+        assert!(run(&into, &["fetch", "-q", "--", src.to_str().unwrap(), "HEAD"]));
+        SystemNet::committed_bytes_only(&into).unwrap();
+        let out = SystemNet::checkout_command(&into).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        for path in ["a.txt", "b.utf16", ".gitattributes"] {
+            assert_eq!(std::fs::read(into.join(path)).unwrap(), committed(path), "{path}");
+        }
+        assert_eq!(std::fs::read(into.join("a.txt")).unwrap(), b"one\n$Id$\n");
+    }
+
     use super::*;
 
     #[test]

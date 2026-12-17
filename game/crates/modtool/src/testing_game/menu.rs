@@ -148,7 +148,7 @@ fn setting_of(d: &J) -> Result<J, String> {
 }
 
 /// The fields of a row's data (`hintWhen` and the like) a declaration carries as the area mods' do.
-const DATA_FIELDS: [&str; 9] = [
+const DATA_FIELDS: [&str; 10] = [
     "hintWhen",
     "textWhen",
     "noteWhen",
@@ -158,6 +158,7 @@ const DATA_FIELDS: [&str; 9] = [
     "restartWhen",
     "restartLabel",
     "shownOrder",
+    "presets",
 ];
 
 /// `game.menu.declare(decls)`: the test's settings from now on, each at its default (a native mod's, [`TEST_MOD`]); a
@@ -217,6 +218,8 @@ pub fn system_settings(root: &std::path::Path, unplaced: bool) -> Result<J, Stri
             continue;
         }
         for s in m.get("settings").and_then(J::as_array).into_iter().flatten() {
+            // (options given as tables, as the lists the game reads them as)
+            let s = &api::manifest::setting::flat_options(s)?;
             // (a hidden setting is no row anywhere, placed or not: the game never hands it to the menu)
             if s.get("hidden").and_then(J::as_bool) == Some(true) {
                 continue;
@@ -250,6 +253,16 @@ pub fn system_settings(root: &std::path::Path, unplaced: bool) -> Result<J, Stri
             ] {
                 if let Some(v) = s.get(from) {
                     d[to] = v.clone();
+                }
+            }
+            // (a slider with named values (`presets`) has the range they are values of)
+            if s.get("presets").is_some() {
+                for (from, to) in
+                    [("min", "lo"), ("max", "hi"), ("step", "step"), ("default", "default"), ("unit", "unit")]
+                {
+                    if let Some(v) = s.get(from) {
+                        d[to] = v.clone();
+                    }
                 }
             }
             for k in DATA_FIELDS {
@@ -311,7 +324,7 @@ pub fn set_row(services: &Services, main: &MainThread, a: &J) -> Result<J, Strin
     Ok(J::Null)
 }
 
-/// `game.menu.setRecordings({ files?, mode?, started?, held?, diverged?, frame?, end?, syncs?, largest?, path?, why?,
+/// `game.menu.setRecordings({ files?, mode?, started?, held?, diverged?, frame?, end?, syncs?, largest?, path?, why?, last?,
 /// playAnswer? })`: the host's input recordings (`host_sys::movies`).
 pub fn set_recordings(a: &J) -> Result<J, String> {
     bump();
@@ -336,6 +349,14 @@ pub fn set_recordings(a: &J) -> Result<J, String> {
         largest: a.get("largest").and_then(J::as_f64).unwrap_or(0.0) as f32,
         path: text(a, "path"),
         why: text(a, "why"),
+        // (`last: { clean, diverged, frame, end, syncs }`: how the last playback ended, kept until the next play)
+        last: a.get("last").and_then(J::as_object).map(|l| host_sys::movies::Ended {
+            clean: l.get("clean").and_then(J::as_bool).unwrap_or(false),
+            diverged: l.get("diverged").and_then(J::as_bool).unwrap_or(false),
+            frame: l.get("frame").and_then(J::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+            end: l.get("end").and_then(J::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+            syncs: l.get("syncs").and_then(J::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+        }),
     });
     fake::set_play_answer(int(a, "playAnswer", 1));
     Ok(J::Null)
@@ -385,14 +406,36 @@ pub fn preview(a: &J) -> Result<J, String> {
     Ok(J::Null)
 }
 
-/// `game.menu.caps({ sizes?: [[w, h], ...] })`: what this PC can run, as the renderer's capabilities say it.
+/// `game.menu.caps({ sizes?: [[w, h, pictureW?, pictureH?, "native" | "custom"?], ...], aspect?: "21:9",
+/// shapes?: ["4:3", ...] })`: what this PC can run, as the renderer's capabilities say it: each output size, the
+/// picture it makes, and whether it is the monitor's own or Custom (`[0, 0, 0, 0, "custom"]`: Custom with no size yet);
+/// the monitor's shape, the Aspect ratio's value 1 (`""` not known), and the other shapes it offers, 2 on.
 pub fn caps(a: &J) -> Result<J, String> {
     bump();
     let mut c = host_sys::settings_link::LsCapabilities::default();
     for (i, z) in a.get("sizes").and_then(J::as_array).into_iter().flatten().enumerate().take(c.sizes.len()) {
         let n = |k: usize| z.get(k).and_then(J::as_u64).and_then(|v| u16::try_from(v).ok()).unwrap_or(0);
-        c.sizes[i] = host_sys::settings_link::LsSize { w: n(0), h: n(1), ..Default::default() };
+        let flag = z.get(4).and_then(J::as_str).unwrap_or("");
+        c.sizes[i] = host_sys::settings_link::LsSize {
+            w: n(0),
+            h: n(1),
+            picture_w: n(2),
+            picture_h: n(3),
+            native: u8::from(flag == "native"),
+            custom: u8::from(flag == "custom"),
+            ..Default::default()
+        };
         c.n_sizes = u16::try_from(i + 1).unwrap_or(u16::MAX);
+    }
+    if let Some(shape) = a.get("aspect").and_then(J::as_str) {
+        let shapes = a.get("shapes").and_then(J::as_array).into_iter().flatten().filter_map(J::as_str);
+        let mut n = 0;
+        for (field, name) in c.aspects.iter_mut().zip(std::iter::once(shape).chain(shapes)) {
+            let at = name.len().min(field.len() - 1);
+            field[..at].copy_from_slice(&name.as_bytes()[..at]);
+            n += 1;
+        }
+        (c.n_aspects, c.aspect_monitors) = (n, 1);
     }
     host_sys::settings_link::fake_set(Some(c), host_sys::settings_link::status());
     Ok(J::Null)
@@ -428,11 +471,16 @@ impl api::services::host::SettingsAtStart for FakeAtStart {
     }
 }
 
-/// `game.menu.status({ question?, previewSeconds?, restart?: [keys], micState?, micLevels?: [in, out] })`: what the
+/// `game.menu.status({ question?, previewSeconds?, restart?: [keys], micState?, micLevels?: [in, out], save?: { run, state, why } })`: what the
 /// renderer does now (`settingsHost.status`), and the settings a restart applies, from now on; null: none (a renderer
 /// that gives no status).
 pub fn status(a: &J) -> Result<J, String> {
     bump();
+    let save = a.get("save");
+    game_core::save_now::set_for_tests(save.map(|s| {
+        let run = s.get("run").and_then(J::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        (run, s.get("state").and_then(J::as_str).unwrap_or(""), s.get("why").and_then(J::as_str).unwrap_or(""))
+    }));
     *RESTART.lock().unwrap_or_else(PoisonError::into_inner) = a
         .get("restart")
         .and_then(J::as_array)
@@ -596,6 +644,7 @@ fn with<R>(f: impl FnOnce(&mut Tab) -> R) -> R {
 /// A new game's tab: empty, and no answers given yet.
 pub fn reset() {
     bump();
+    game_core::save_now::set_for_tests(None);
     host_sys::settings_link::fake_set(None, None);
     let _ = host_sys::settings_link::fake_take_actions();
     RESTART.lock().unwrap_or_else(PoisonError::into_inner).clear();
@@ -680,9 +729,11 @@ fn status_of(name: &str) -> PageStatus {
 
 /// `game.modsTab.put(tab)`: the tab from now on. Each mod `{ id, name?, enabled?, system?, required?, live?, detail?,
 /// note?, listNoted?, loadsLast?, folder? (the id's last part by default), warning?, asks?, build?, dependents?, cheatsFolder?, page?: { state?, status?, version?, author?, canRestart?,
-/// changes? } }` (a mod with a page by default); and `changed`, `rebuild`, `listBad`, `builder`, `safeStart`, `reload: { later
-/// }`, `cheats: [{ name, folder, note?, kind, on }]`, `keybinds: [{ modId, action, label, key?, pad?, setting? }]`,
-/// `commands: [{ modId, id, label, help? }]` (no arguments) and `hud: [{ modId, key, label }]` (at its mod's own place). A
+/// changes?, debugKey? (its Open debug page key, last of its settings while debugPage), debugPage? (it has a debug page
+/// mounted) } }` (a mod with a page by default); and `changed`, `rebuild`, `listBad`, `builder`, `safeStart`, `reload: { later
+/// }`, `cheats: [{ name, folder, note?, kind, on }]`, `keybinds: [{ modId, action, label, key?, pad?, setting?, clashes? }]`,
+/// `commands: [{ modId, id, label, help? }]` (no arguments), `hud: [{ modId, key, label }]` (at its mod's own place) and
+/// `startupFailed` (what `startupFailed()` says; left out: null, the start still under way). A
 /// page's `settings` are declarations as `game.menu.declare`'s (no `page`), each at its default, `editable` unless false.
 pub fn put(a: &J) -> Result<J, String> {
     bump();
@@ -713,7 +764,19 @@ pub fn put(a: &J) -> Result<J, String> {
                     live,
                     can_restart: b(&p, "canRestart").unwrap_or(false),
                     settings: page_settings(&p)?,
-                    debug_key: None,
+                    // (its Open debug page key, the host's row, at its default)
+                    debug_key: b(&p, "debugKey").unwrap_or(false).then(|| {
+                        let [_, spec] = api::settings::service::host_rows();
+                        api::settings::SettingRow {
+                            value: spec.default.to_string(),
+                            is_default: true,
+                            editable: true,
+                            hint: String::new(),
+                            locked: String::new(),
+                            spec,
+                        }
+                    }),
+                    debug_page: b(&p, "debugPage").unwrap_or(false),
                     // (each { name, granted?, optional?, names? }: its words and risk the schema's)
                     permissions: p
                         .get("permissions")
@@ -769,6 +832,7 @@ pub fn put(a: &J) -> Result<J, String> {
         rebuild: list(a, "rebuild"),
         list_bad: b(a, "listBad").unwrap_or(false),
         restart_later: b(&reload, "later").unwrap_or(false),
+        startup_failed: a.get("startupFailed").and_then(J::as_u64).and_then(|n| u32::try_from(n).ok()),
         shared: api::services::shared::SharedView {
             keybinds: a
                 .get("keybinds")
@@ -782,7 +846,14 @@ pub fn put(a: &J) -> Result<J, String> {
                     key: k.get("key").and_then(J::as_str).map(str::to_owned),
                     pad: k.get("pad").and_then(J::as_str).map(str::to_owned),
                     setting: b(k, "setting").unwrap_or(false),
-                    clashes: Vec::new(),
+                    // (the others it shares an input with, by their place in the list, as the game finds them)
+                    clashes: k
+                        .get("clashes")
+                        .and_then(J::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|n| usize::try_from(n.as_u64()?).ok())
+                        .collect(),
                 })
                 .collect(),
             commands: a
@@ -844,10 +915,15 @@ fn page_settings(page: &J) -> Result<Vec<api::settings::SettingRow>, String> {
         let mut x = setting_of(d)?;
         x.as_object_mut().map(|o| o.remove("place"));
         let spec = api::manifest::setting::read(&x, true).map_err(|e| format!("modsTab.put: {e}"))?;
+        // (`hint`, `locked`: what the row says beside its help, as the settings service gives them; a locked row is
+        // not editable)
+        let locked = said(d, "locked");
         out.push(api::settings::SettingRow {
             value: spec.default.to_string(),
             is_default: true,
-            editable: d.get("editable").and_then(J::as_bool).unwrap_or(true),
+            editable: d.get("editable").and_then(J::as_bool).unwrap_or(true) && locked.is_empty(),
+            hint: said(d, "hint"),
+            locked,
             spec,
         });
     }
@@ -932,6 +1008,8 @@ pub fn stats(a: &J) -> Result<J, String> {
         put_text(line, t.as_str().unwrap_or_default());
     }
     put_text(&mut s.framegen_by, &text(a, "frameGenerationBy"));
+    // (the renderer's one value: MFG Unlocker, gpu/vk/mfg_unlocker_rules.h)
+    s.framegen_with = u32::from(text(a, "frameGenerationWith") == "MFG Unlocker");
     put_text(&mut s.version, &text(a, "version"));
     put_text(&mut s.cpu, &text(a, "cpu"));
     put_text(&mut s.gpu, &text(a, "gpu"));

@@ -43,44 +43,38 @@ use crate::watchdog::{self, InterruptHandle, Watch};
 /// inspector's service sets (`modinspect_log`).
 pub type InspectLog = Box<dyn Fn(&ModId, host_sys::log::Level, &str)>;
 
-/// What the engine asks of the services beyond the thunks: a filter's claim, and a watched event's refusal. The host
-/// is made with one (`QuickJsHost::new`); every method has a default that asks the services themselves
-/// ([`ServiceHooks`]), so a host overrides only what it answers otherwise (a test, a build without one of them).
-pub trait HostHooks {
-    /// Takes `claim` for mod `id` (an exclusive filter's): `Err` with the holder's id (or why there is no room).
-    fn claim_take(&self, services: &Services, main: &MainThread, id: &ModId, claim: &str) -> Result<(), String> {
-        services.claims.borrow_mut().take(main, id.as_str(), claim).map_err(|e| {
-            // (a ClaimError names its holder as its first field; anything else says why)
-            let [holder, _] = e.fields;
-            holder.unwrap_or(e.message)
-        })
-    }
-    /// Gives one take of `claim` back.
-    fn claim_release(&self, services: &Services, main: &MainThread, id: &ModId, claim: &str) {
-        services.claims.borrow_mut().release(main, id.as_str(), claim);
-    }
-    /// `on()` of a watched event (`filter_required`, by its path) with its filter: the service's own refusal, if any
-    /// (`game.flagChanged`: a name too long, one this build lacks, one flag more than the game watches). `watched`:
-    /// every running mod's live subscription to the event with its filter, the one asked for not among them. `Some`:
-    /// the filter to keep in place of the one given (`game.flagChanged`'s flag named by its id, as its game name).
-    fn watch_refused(
-        &self,
-        services: &Services,
-        id: &ModId,
-        event: &str,
-        filter: &api::Value,
-        watched: &[(ModId, Option<api::Value>)],
-    ) -> api::ApiResult<Option<api::Value>> {
-        match event {
-            "game.flagChanged" => services.flag_watch_refused(id, filter, watched),
-            _ => Ok(None),
-        }
-    }
+/// Takes `claim` for mod `id` (an exclusive filter's): `Err` with the holder's id (or why there is no room).
+pub(crate) fn claim_take(services: &Services, main: &MainThread, id: &ModId, claim: &str) -> Result<(), String> {
+    services.claims.borrow_mut().take(main, id.as_str(), claim).map_err(|e| {
+        // (a ClaimError names its holder as its first field; anything else says why)
+        let [holder, _] = e.fields;
+        holder.unwrap_or(e.message)
+    })
 }
 
-/// The hooks that ask the services for everything: the game's.
-pub struct ServiceHooks;
-impl HostHooks for ServiceHooks {}
+/// Gives one take of `claim` back.
+pub(crate) fn claim_release(services: &Services, main: &MainThread, id: &ModId, claim: &str) {
+    services.claims.borrow_mut().release(main, id.as_str(), claim);
+}
+
+/// `on()` of a watched event (`filter_required`, by its path) with its filter: the service's own refusal, if any
+/// (`game.flagChanged`, `game.flagsChanged`: a name too long, one this build lacks, one flag more than the game
+/// watches). `watched`: every running mod's live subscription to a watched event with its filter, the one asked for
+/// not among them. `Some`: the filter to keep in place of the one given (`game.flagChanged`'s flag named by its id, as
+/// its game name; `game.flagsChanged`'s list, by game names, each once).
+pub(crate) fn watch_refused(
+    services: &Services,
+    id: &ModId,
+    event: &str,
+    filter: &api::Value,
+    watched: &[(ModId, Option<api::Value>)],
+) -> api::ApiResult<Option<api::Value>> {
+    match event {
+        "game.flagChanged" => services.flag_watch_refused(id, filter, watched),
+        "game.flagsChanged" => services.flags_watch_refused(id, filter, watched),
+        _ => Ok(None),
+    }
+}
 
 /// What every runtime of one thread shares.
 pub(crate) struct Shared {
@@ -88,8 +82,6 @@ pub(crate) struct Shared {
     pub tables: &'static crate::bind::tables::Tables,
     /// The native members the services give the host's JavaScript.
     pub natives: &'static [crate::natives::NativeSpec],
-    /// The services' hooks.
-    pub hooks: Box<dyn HostHooks>,
     /// The TypeScript compiler (its cache, the system mods' modules compiled ahead).
     pub ts: Arc<crate::ts::Compiler>,
     /// The API's services as the thunks reach them, lent for the length of one host call (`fire`, `settle`,
@@ -124,13 +116,11 @@ impl Shared {
     pub fn new(
         tables: &'static crate::bind::tables::Tables,
         natives: &'static [crate::natives::NativeSpec],
-        hooks: Box<dyn HostHooks>,
         settlements: Arc<Settlements>,
     ) -> Rc<Self> {
         Rc::new(Self {
             tables,
             natives,
-            hooks,
             ts: Arc::new(crate::ts::Compiler::for_game()),
             services: LentRef::default(),
             full: LentRef::default(),
@@ -259,6 +249,7 @@ pub(crate) struct ModState {
     // ---- faults and stops
     faults: RefCell<FaultWindow>,
     pub faults_total: Cell<u32>,
+    slow_bucket: RefCell<crate::budget::SlowBucket>,
     pub frame_faulted: Cell<bool>,
     pub stopped: Cell<bool>,
     pub stop_why: RefCell<String>,
@@ -346,6 +337,7 @@ impl ModState {
             rejected_more: Cell::new(0),
             faults: RefCell::new(FaultWindow::default()),
             faults_total: Cell::new(0),
+            slow_bucket: RefCell::new(crate::budget::SlowBucket::default()),
             frame_faulted: Cell::new(false),
             stopped: Cell::new(false),
             stop_why: RefCell::new(String::new()),
@@ -625,7 +617,7 @@ impl ModState {
             return Called::Faulted;
         }
         // (the frame's budget, kept during the frame: a mod's outermost call gets no more than what is left of its
-        // 8 ms, so the interrupt cuts the call that crosses it; once it is spent, the mod's callbacks are not run until
+        // frame fault budget, so the interrupt cuts the call that crosses it; once it is spent, the mod's callbacks are not run until
         // the next frame, with one fault for the frame. Not a worker's: its pool thread has budgets of its own)
         let mut frame_cut = false;
         if self.depth.get() == 0 && !self.is_worker() && !self.uncounted.get() {
@@ -1049,6 +1041,13 @@ impl ModState {
         if self.stopped.get() {
             return spent;
         }
+        if self.slow_bucket.borrow_mut().record(spent, now) {
+            host_sys::log::warn(&format!(
+                "script runtime: {}: sustained slowdown detected (accumulated overrun >= {} ms)",
+                self.label,
+                crate::limits::SLOW_BUCKET_NS / 1_000_000
+            ));
+        }
         // (one slow moment is one fault: a callback that faulted for it already is not counted again for the frame)
         if self.frame_ns.get() > MOD_FRAME_FAULT_NS && !self.frame_faulted.get() {
             let cost = cut(&cost_line(&self.cost.borrow(), None), 399);
@@ -1181,10 +1180,10 @@ pub struct QuickJs {
 }
 
 impl QuickJs {
-    /// The engine over the generated tables, with the services' native members and hooks.
+    /// The engine over the generated tables, with the services' native members.
     #[must_use]
-    pub fn new(natives: &'static [crate::natives::NativeSpec], hooks: Box<dyn HostHooks>) -> Self {
-        let shared = Shared::new(crate::bind::tables::tables(), natives, hooks, Arc::new(Settlements::default()));
+    pub fn new(natives: &'static [crate::natives::NativeSpec]) -> Self {
+        let shared = Shared::new(crate::bind::tables::tables(), natives, Arc::new(Settlements::default()));
         Self { shared }
     }
 }
@@ -1314,7 +1313,6 @@ mod tests {
         let shared = Shared::new(
             crate::bind::tables::fake::tables(Vec::new(), Vec::new()),
             &[],
-            Box::new(ServiceHooks),
             Arc::new(Settlements::default()),
         );
         let host = RuntimeHost::for_mod(ModId::new("me/test"), dir.to_path_buf(), false);
@@ -1423,7 +1421,7 @@ mod tests {
         m.destroy();
     }
 
-    /// The callback `src` (a function of one argument, the native `f`), called under the 5 ms callback budget.
+    /// The callback `src` (a function of one argument, the native `f`), called under the 50 ms callback budget.
     fn call_with(m: &Rc<ModState>, src: &str, f: Val) -> bool {
         let cb = m.cx.eval_global(src, "t.js", true).expect("the callback");
         m.call(&cb, &[f], "a test callback", CALLBACK_NS)
@@ -1440,13 +1438,13 @@ mod tests {
 
     #[test]
     fn a_callback_past_its_cpu_budget_is_interrupted() {
-        // (each call spends 1 ms of user time: the script's loop is cut at the next poll past 5 ms)
+        // (each call spends 10 ms of user time: the script's loop is cut at the next poll past 50 ms)
         let (m, r) = with_entry("");
         assert_eq!(r, Ok(()));
-        let f = clock_fn(&m, || host_sys::fake::spend_user(1_000_000));
+        let f = clock_fn(&m, || host_sys::fake::spend_user(10_000_000));
         assert!(!call_with(&m, "(function (f) { for (;;) f(); })", f));
         let e = m.last_error.borrow().clone();
-        assert!(e.contains("past the 5 ms of CPU it may"), "{e}");
+        assert!(e.contains("past the 50 ms of CPU it may"), "{e}");
         m.destroy();
     }
 
@@ -1479,13 +1477,13 @@ mod tests {
 
     #[test]
     fn user_time_past_the_budget_faults_even_inside_a_native() {
-        // (6 ms of user time in one native call, where no interrupt reaches: a fault when it returns)
+        // (60 ms of user time in one native call, where no interrupt reaches: a fault when it returns)
         let (m, r) = with_entry("");
         assert_eq!(r, Ok(()));
-        let f = clock_fn(&m, || host_sys::fake::spend_user(6_000_000));
+        let f = clock_fn(&m, || host_sys::fake::spend_user(60_000_000));
         assert!(!call_with(&m, "(function (f) { f(); })", f));
         let e = m.last_error.borrow().clone();
-        assert!(e.contains("it ran 6.0 ms of CPU, over the 5 ms a callback may"), "{e}");
+        assert!(e.contains("it ran 60.0 ms of CPU, over the 50 ms a callback may"), "{e}");
         m.destroy();
     }
 
@@ -1503,20 +1501,20 @@ mod tests {
 
     #[test]
     fn the_apis_synchronous_cpu_is_the_budgets() {
-        // (an API call that spends 20 ms of user time on the mod's thread, as a costly service would: the budget is 5 ms)
+        // (an API call that spends 60 ms of user time on the mod's thread, as a costly service would: the budget is 50 ms)
         let (m, r) = with_entry("");
         assert_eq!(r, Ok(()));
         let weak = Rc::downgrade(&m);
         let f = clock_fn(&m, move || {
-            host_sys::fake::spend_user(20_000_000);
+            host_sys::fake::spend_user(60_000_000);
             if let Some(m) = weak.upgrade() {
-                m.api_cpu_spent(20_000_000);
+                m.api_cpu_spent(60_000_000);
             }
         });
         assert!(!call_with(&m, "(function (f) { f(); })", f));
         let e = m.last_error.borrow().clone();
-        assert!(e.contains("over the 5 ms a callback may"), "{e}");
-        assert_eq!(m.api_cpu_ns(), 20_000_000, "counted apart for the stats");
+        assert!(e.contains("over the 50 ms a callback may"), "{e}");
+        assert_eq!(m.api_cpu_ns(), 60_000_000, "counted apart for the stats");
         m.destroy();
     }
 
@@ -1537,31 +1535,47 @@ mod tests {
         assert!(call_with(&m, "(function (f) { f(); })", f), "{}", m.last_error.borrow());
         assert_eq!(m.faults_total.get(), 0, "{}", m.last_error.borrow());
         assert!(m.frame_ns.get() < CALLBACK_NS && m.cost.borrow().cpu_ns < CALLBACK_NS, "not the frame's");
-        // (the rest is counted: 6 ms of the call's own beside it still faults)
+        // (the rest is counted: 60 ms of the call's own beside it still faults)
         let weak = Rc::downgrade(&m);
         let g = clock_fn(&m, move || {
-            host_sys::fake::spend_user(66_000_000);
+            host_sys::fake::spend_user(120_000_000);
             if let Some(m) = weak.upgrade() {
                 m.deadline_push(60_000_000, 0);
             }
         });
         assert!(!call_with(&m, "(function (f) { f(); })", g));
-        assert!(m.last_error.borrow().contains("over the 5 ms a callback may"), "{}", m.last_error.borrow());
+        assert!(m.last_error.borrow().contains("over the 50 ms a callback may"), "{}", m.last_error.borrow());
+        m.destroy();
+    }
+
+    #[test]
+    fn a_12ms_callback_completes_without_fault_under_50ms_budget() {
+        let (m, r) = with_entry("");
+        assert_eq!(r, Ok(()));
+        m.frame_begin();
+        let f = clock_fn(&m, || host_sys::fake::spend_user(12_000_000));
+        assert!(call_with(&m, "(function (f) { f(); })", f), "{}", m.last_error.borrow());
+        let spent = m.frame_end(host_sys::time::now_ns(), 1);
+        assert_eq!(m.faults_total.get(), 0, "{}", m.last_error.borrow());
+        assert!(spent >= 12_000_000, "recorded time: {spent}");
+        assert!(m.frame_ns.get() >= 12_000_000, "callback time: {}", m.frame_ns.get());
         m.destroy();
     }
 
     #[test]
     fn work_off_the_mods_thread_is_no_budgets() {
-        // (a service's work on another thread, as romfs.load's read or a worker: 20 ms of CPU there (its own fake
-        // clocks: they are the thread's), waited for here)
+        // (a service's work on another thread, as romfs.load's read or a worker: > CALLBACK_NS of CPU there (its own
+        // fake clocks: they are the thread's), waited for here)
         let (m, r) = with_entry("");
         assert_eq!(r, Ok(()));
         let f = clock_fn(&m, || {
-            std::thread::spawn(|| host_sys::fake::spend_user(20_000_000)).join().expect("the worker thread");
+            std::thread::spawn(|| host_sys::fake::spend_user(CALLBACK_NS + 10_000_000))
+                .join()
+                .expect("the worker thread");
         });
         assert!(call_with(&m, "(function (f) { f(); })", f));
         assert_eq!(m.faults_total.get(), 0, "{}", m.last_error.borrow());
-        assert!(m.cost.borrow().cpu_ns < CALLBACK_NS, "this thread's CPU: {}", m.cost.borrow().cpu_ns);
+        assert_eq!(m.cost.borrow().cpu_ns, 0, "waiting mod thread charged CPU must be zero");
         m.destroy();
     }
 
@@ -1593,30 +1607,82 @@ mod tests {
     }
 
     #[test]
-    fn the_service_hooks_take_claims_and_refuse_watches_through_the_services() {
+    fn claims_are_taken_and_watches_refused_through_the_services() {
         host_sys::fake::reset();
         let main = MainThread::for_tests();
         let s = Services::for_tests(Arc::new(api::disk::MemDisk::new()));
         let (a, b) = (ModId::new("me/a"), ModId::new("me/b"));
-        let h = ServiceHooks;
-        assert_eq!(h.claim_take(&s, &main, &a, "input.pad"), Ok(()));
-        assert_eq!(h.claim_take(&s, &main, &b, "input.pad"), Err("me/a".to_string()));
-        h.claim_release(&s, &main, &a, "input.pad");
-        assert_eq!(h.claim_take(&s, &main, &b, "input.pad"), Ok(()));
+        assert_eq!(claim_take(&s, &main, &a, "input.pad"), Ok(()));
+        assert_eq!(claim_take(&s, &main, &b, "input.pad"), Err("me/a".to_string()));
+        claim_release(&s, &main, &a, "input.pad");
+        assert_eq!(claim_take(&s, &main, &b, "input.pad"), Ok(()));
         // (game.flagChanged is the service's to check; an event it does not watch is not)
         let empty = api::Value::Record(vec![("flag".into(), api::Value::String(String::new()))]);
-        let r = h.watch_refused(&s, &a, "game.flagChanged", &empty, &[]);
+        let r = watch_refused(&s, &a, "game.flagChanged", &empty, &[]);
         assert_eq!(r.map_err(|e| e.class), Err(api::ErrorClass::Argument));
-        assert!(h.watch_refused(&s, &a, "game.mapLoaded", &empty, &[]).is_ok());
+        assert!(watch_refused(&s, &a, "game.mapLoaded", &empty, &[]).is_ok());
         // (a flag named by its id is kept as its game name, the mod's own or another's; a ":" naming none is refused)
         let named = |n: &str| api::Value::Record(vec![("flag".into(), api::Value::String(n.into()))]);
-        let kept = |n: &str| h.watch_refused(&s, &a, "game.flagChanged", &named(n), &[]);
+        let kept = |n: &str| watch_refused(&s, &a, "game.flagChanged", &named(n), &[]);
         let game_name = |n: &str| api::services::game::flag_name(&a, n).expect("a content flag").into_owned();
         assert_ne!(game_name(":Seen"), ":Seen");
         assert_eq!(kept(":Seen"), Ok(Some(named(&game_name(":Seen")))));
         assert_eq!(kept("other/mod:Seen"), Ok(Some(named(&game_name("other/mod:Seen")))));
         assert_eq!(kept("PlayerStatus.Life").ok().flatten(), None, "a game name: the filter as it is");
         assert_eq!(kept(":9Seen").map_err(|e| e.class), Err(api::ErrorClass::UnknownName));
+    }
+
+    #[test]
+    fn a_flags_list_is_checked_kept_by_game_names_and_counted_with_single_flags() {
+        host_sys::fake::reset();
+        let s = Services::for_tests(Arc::new(api::disk::MemDisk::new()));
+        let a = ModId::new("me/a");
+        let s_ = |n: &str| api::Value::String(n.into());
+        let list = |names: &[&str]| {
+            api::Value::Record(vec![("flags".into(), api::Value::List(names.iter().map(|n| s_(n)).collect()))])
+        };
+        let refused = |f: &api::Value, watched: &[(ModId, Option<api::Value>)]| {
+            watch_refused(&s, &a, "game.flagsChanged", f, watched).map_err(|e| e.class)
+        };
+        // (each name as flagChanged's: none, an empty one, one too long, one naming no content flag)
+        assert_eq!(refused(&list(&[]), &[]), Err(api::ErrorClass::Argument));
+        assert_eq!(refused(&list(&["A", ""]), &[]), Err(api::ErrorClass::Argument));
+        assert_eq!(refused(&list(&["A", &"x".repeat(257)]), &[]), Err(api::ErrorClass::Argument));
+        assert_eq!(refused(&list(&["A", ":9Seen"]), &[]), Err(api::ErrorClass::UnknownName));
+        let many: Vec<String> = (0..=api::services::game::FLAGS_LIST).map(|i| format!("F{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(refused(&list(&many), &[]), Err(api::ErrorClass::Argument), "one more than a list holds");
+        // (kept: game names, each once, in the order given; the game's flags not made, every name taken)
+        let kept = watch_refused(&s, &a, "game.flagsChanged", &list(&["B", ":Seen", "A", "B"]), &[]);
+        let seen = api::services::game::flag_name(&a, ":Seen").expect("a content flag").into_owned();
+        let Ok(Some(api::Value::Record(kept))) = kept else { panic!("a filter kept: {kept:?}") };
+        let [(field, api::Value::Json(names))] = kept.as_slice() else { panic!("one field: {kept:?}") };
+        assert_eq!(field, "flags");
+        assert_eq!(names.as_tree(), Some(&serde_json::json!(["B", seen, "A"])));
+        // (both events' flags counted together, a flag named twice once)
+        let full: Vec<String> = (0..api::services::game::FLAGS_LIST).map(|i| format!("F{i}")).collect();
+        let full: Vec<&str> = full.iter().map(String::as_str).collect();
+        let watched = vec![(ModId::new("me/b"), Some(list(&full)))];
+        // (me/b's list holds no room while me/b lacks state.read: the game does not watch it then)
+        assert!(refused(&list(&["F0", "New"]), &watched).is_ok(), "a listener without state.read: no room held");
+        s.perms.borrow_mut().started("me/b", api::perms::Grants::from_names(["state.read"]));
+        assert!(refused(&list(&["F0", "F9"]), &watched).is_ok(), "already watched: adds nothing");
+        assert_eq!(refused(&list(&["F0", "New"]), &watched), Err(api::ErrorClass::Limit));
+        let one = |n: &str| api::Value::Record(vec![("flag".into(), s_(n))]);
+        assert!(watch_refused(&s, &a, "game.flagChanged", &one("F3"), &watched).is_ok());
+        assert_eq!(
+            watch_refused(&s, &a, "game.flagChanged", &one("New"), &watched).map_err(|e| e.class),
+            Err(api::ErrorClass::Limit),
+            "a list's flags count for flagChanged too"
+        );
+        let singles: Vec<(ModId, Option<api::Value>)> =
+            full[..full.len() - 1].iter().map(|n| (ModId::new("me/b"), Some(one(n)))).collect();
+        assert!(refused(&list(&["New"]), &singles).is_ok(), "one left");
+        assert_eq!(
+            refused(&list(&["New", "Newer"]), &singles),
+            Err(api::ErrorClass::Limit),
+            "flagChanged's count for a list"
+        );
     }
 
     #[test]

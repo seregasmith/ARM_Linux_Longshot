@@ -338,7 +338,7 @@ fn refusals_name_the_place_and_the_reason() {
     repo.edit("game.toml", "contexts = [\"mod\"]", "contexts = [\"mod\", \"worker\"]");
     assert_eq!(
         repo.refused(),
-        "game.toml [[function]] #1: only longshot, log and files are callable from a worker or the content module (spec 7.4, 6.2)"
+        "game.toml [[function]] #1: only longshot, log, files and content.read are callable from a worker, and only longshot, log, files and settings.get from the content module (spec 7.4, 6.2)"
     );
 
     let repo = Repo::new("refusals-unknown-name");
@@ -349,8 +349,8 @@ fn refusals_name_the_place_and_the_reason() {
     );
 
     let repo = Repo::new("refusals-field");
-    repo.edit("types.toml", "{ name = \"z\", type = \"number\"", "{ name = \"z\", type = \"list<number>\"");
-    assert_eq!(repo.refused(), "record Vec3 field z: a record field cannot be list<number> yet");
+    repo.edit("types.toml", "{ name = \"z\", type = \"number\"", "{ name = \"z\", type = \"list<bytes>\"");
+    assert_eq!(repo.refused(), "record Vec3 field z: a record field cannot be list<bytes> yet");
 
     let repo = Repo::new("refusals-order");
     repo.edit("game.toml", "[[event]]", "[[event]]\nname = \"tick\"\nsince = \"0.1\"\npermission = \"none\"\nphase = \"acquire\"\norder = 0\npayload = \"Frame\"\ndoc = \"Again.\"\n\n[[event]]");
@@ -416,10 +416,15 @@ fn the_guides_blocks_are_filled_and_the_rest_kept() {
                  <!-- generated:permissions --><!-- /generated:permissions -->\n<!-- generated:features --><!-- /generated:features -->\n\
                  <!-- generated:errors --><!-- /generated:errors -->\nEnd.\n";
     let out = emit::guide(&s, guide).unwrap();
-    assert!(out.starts_with(&format!(
-        "Intro.\n<!-- generated:version -->\nThis guide describes API **0.1** (schema sha256 `{}`).\n<!-- /generated:version -->\n",
-        &s.hash[..16]
-    )));
+    assert!(out.starts_with(
+        "Intro.\n<!-- generated:version -->\nThis guide describes API **0.1**.\n<!-- /generated:version -->\n"
+    ));
+    // (the committed Markdown names no schema hash, whole or shortened: two schema changes would conflict on it)
+    let mut other = s.clone();
+    other.hash = "0".repeat(64);
+    assert_eq!(emit::reference(&s), emit::reference(&other));
+    assert_eq!(emit::permissions(&s), emit::permissions(&other));
+    assert_eq!(out, emit::guide(&other, guide).unwrap());
     assert!(out.contains(
         "| `longshot/game` | The game as a whole. | `flag`, `mode`, `near`, `frame` | `none`, `state.read` |"
     ));
@@ -450,7 +455,7 @@ fn a_thunk_checks_the_context_the_permission_the_feature_and_each_argument() {
     assert!(thunk.contains(
         "    let a0 = rt::arg(rt::string(&args[0]), \"argument 1 (name) of game.flag\", \"a string\", &args[0])?;\n"
     ));
-    assert!(thunk.contains("    let r = svc.game().flag(cx, a0).map_err(|e| rt::unknown(e, \"flags\", a0))?;\n"));
+    assert!(thunk.contains("    let r = GameApi::flag(svc, cx, a0).map_err(|e| rt::unknown(e, \"flags\", a0))?;\n"));
     assert!(
         thunk.contains("    if !(rt::int_ok(*(&r))) {\n        return Err(rt::bad_result(\"game.flag\"));\n    }\n")
     );
@@ -459,7 +464,7 @@ fn a_thunk_checks_the_context_the_permission_the_feature_and_each_argument() {
     assert!(near.contains(
         "    let a0 = <Vec3 as crate::value::FromValue>::from_value(&args[0], \"argument 1 (at) of game.near\")?;\n"
     ));
-    assert!(near.contains("    let r = svc.game().near(cx, &a0)?;\n"));
+    assert!(near.contains("    let r = GameApi::near(svc, cx, &a0)?;\n"));
     // (a plain record needs every field; an unknown one is refused)
     assert!(r.contains("needs every field of Vec3 (x, y, z)"));
     assert!(r.contains("that Vec3 does not have in API 0.1"));
@@ -468,7 +473,9 @@ fn a_thunk_checks_the_context_the_permission_the_feature_and_each_argument() {
     // (the api's error classes and contexts are checked against the schema's)
     assert!(r.contains("const _: () = assert!(crate::error::ErrorClass::Argument as u16 == 1);\n"));
     assert!(r.contains("        crate::call::Context::Worker => 2,\n"));
-    assert!(r.contains("    fn game(&self) -> &dyn GameApi;\n"));
+    // (the services are each namespace's trait at once: ApiServices' supertraits)
+    let supers = r.split("pub trait ApiServices: ").nth(1).unwrap().split('{').next().unwrap();
+    assert!(supers.split(" + ").any(|t| t.trim() == "GameApi"), "{supers}");
     assert!(r.contains("EventSpec { id: EventId::GameFrame, path: \"game.frame\", namespace: Some(Namespace::Game),"));
 }
 
@@ -492,6 +499,43 @@ fn the_repositorys_schema_loads_and_makes_every_output() {
     assert!(emit::dts(&s).unwrap().contains("declare module \"longshot/game\" {"));
 }
 
+#[test]
+fn footer_options_distinguish_the_required_label_from_the_optional_shortcut() {
+    let s = Schema::load(&repository()).unwrap();
+    let dts = emit::dts(&s).unwrap();
+    let fields = dts.split_once("interface PauseMenuFooterOptions {").unwrap().1.split_once('}').unwrap().0;
+    assert!(fields.contains("readonly label: string;"));
+    assert!(fields.contains("readonly button?: PauseMenuFooterShortcut;"));
+    assert!(dts.contains(r#"type PauseMenuFooterShortcut = "a" | "x" | "y" | "zl" | "zr";"#));
+    let reference = emit::reference(&s);
+    let record = reference.split_once("### PauseMenuFooterOptions (record)").unwrap().1.split("### ").next().unwrap();
+    assert!(!record.contains("every field may be left out"));
+    assert!(record.contains("`button` (optional)"));
+}
+
+#[test]
+fn pause_placement_excludes_conflicting_anchors_in_both_bindings() {
+    let s = Schema::load(&repository()).unwrap();
+    let dts = emit::dts(&s).unwrap();
+    assert!(dts.contains("readonly before?: PauseMenuStockTab; readonly after?: never"));
+    assert!(dts.contains("readonly before?: never; readonly after?: PauseMenuStockTab"));
+    assert!(emit::rust(&s).contains("accepts at most one field (before, after)"));
+    let repo = Repo::new("exclusive-options");
+    repo.edit("types.toml", "name = \"Vec3\"", "name = \"Vec3\"\nexclusive = true");
+    assert!(repo.refused().contains("exclusive needs at least two fields, all optional"));
+}
+
+#[test]
+fn required_fields_belong_to_options_that_cannot_be_omitted() {
+    let repo = Repo::new("required-options");
+    repo.edit("types.toml", "name = \"x\",", "name = \"x\", required = true,");
+    assert!(repo.refused().contains("required applies only to fields of options records"));
+    repo.edit("types.toml", "name = \"Vec3\"", "name = \"Vec3\"\noptions = true");
+    repo.load().unwrap();
+    repo.edit("game.toml", "name = \"at\",", "name = \"at\", optional = true,");
+    assert!(repo.refused().contains("an optional parameter must accept an empty options record"));
+}
+
 /// A list-of-options-records parameter (`actors.setPose`'s bones): the service gets a slice, the thunk reads the whole
 /// list as records, and the script side is told to convert it as records (its bit in `record_args`); the declaration
 /// takes a readonly array. A list of anything else is refused.
@@ -502,7 +546,7 @@ fn a_list_of_records_parameter_reaches_the_service_whole() {
     assert!(r.contains("bones: &[BonePose]) -> crate::error::ApiResult<bool>;"));
     let thunk = r.split("fn call_actors_set_pose(").nth(1).unwrap().split("\n}\n").next().unwrap();
     assert!(thunk.contains("<Vec<BonePose> as crate::value::FromValue>::from_value(&args[1]"), "{thunk}");
-    assert!(thunk.contains("set_pose(cx, a0, &a1)"), "{thunk}");
+    assert!(thunk.contains("set_pose(svc, cx, a0, &a1)"), "{thunk}");
     let spec = r.split("path: \"actors.setPose\"").nth(1).unwrap().split('}').next().unwrap();
     assert!(spec.contains("record_args: 0x2,"), "{spec}");
     assert!(emit::dts(&s).unwrap().contains("setPose(actor: Actor, bones: readonly BonePose[]): boolean;"));
@@ -528,4 +572,27 @@ fn a_handles_own_release_is_its_dispose() {
         let f = h.functions.iter().find(|f| f.name == rel).unwrap();
         assert!(f.dispose, "{}.{rel} is not {}'s [Symbol.dispose]", h.name, h.name);
     }
+}
+
+/// A mod whose required permissions are all of the low risk, and whose manifest names no way off the PC, is never asked
+/// (#4048, `api::perms::quiet`): so no way off the PC is low, and what changes how the game plays, costs the PC with no
+/// cap or fills its disk is not low either.
+#[test]
+fn a_low_permission_is_harmless_without_asking() {
+    let s = Schema::load(&repository()).unwrap();
+    let risk = |name: &str| s.permissions.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{name}")).risk;
+    for p in s.permissions.iter().filter(|p| p.off_pc) {
+        assert!(p.risk > schema::Risk::Low, "{} is a way off the PC and is {}", p.name, p.risk.name());
+    }
+    // (the game paused and its view taken; screenshots with no quota; the GPU's work scaled with no cap)
+    for name in ["camera.write", "gfx.capture", "gfx.constants"] {
+        assert_eq!(risk(name), schema::Risk::Medium, "{name}");
+    }
+    // (reading the game and drawing over it, as a map or a HUD mod does, stays low)
+    for name in ["state.read", "input.read", "map.draw", "ui.hud", "storage", "stats.read", "hooks.observe"] {
+        assert_eq!(risk(name), schema::Risk::Low, "{name}");
+    }
+    // (the rule's one exception, by parity: typed patches change the game's data as a patches/ folder does, which needs
+    // no permission at all)
+    assert_eq!(risk("content.patch"), schema::Risk::Low);
 }

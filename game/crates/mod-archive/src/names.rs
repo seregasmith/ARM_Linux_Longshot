@@ -133,6 +133,12 @@ pub(super) fn archive_name(part: &[u8]) -> bool {
     TAILS.iter().any(|t| part.len() >= t.len() && part[part.len() - t.len()..].eq_ignore_ascii_case(t.as_bytes()))
 }
 
+/// A mod's package the limits take as an entry: a .lsmodpack's `mods/*.lsmod`, or any `.lsmod` (`packages`).
+pub(super) fn bundled(name: &str, lim: &Limits) -> bool {
+    (lim.mod_pack && name.strip_prefix("mods/").is_some_and(|p| !p.contains('/') && p.ends_with(".lsmod")))
+        || (lim.packages && name.len() > 6 && name.as_bytes()[name.len() - 6..].eq_ignore_ascii_case(b".lsmod"))
+}
+
 /// What [`check_path`] found of a name it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Checked {
@@ -199,7 +205,7 @@ pub(super) fn check_path(name: &str, lim: &Limits) -> Result<Checked, ArchiveErr
             key.push(char::from_u32(fold(v)).unwrap_or(c));
         }
         if i + 1 == parts.len() {
-            if !folder && archive_name(p) {
+            if !folder && archive_name(p) && !bundled(name, lim) {
                 return Err(ArchiveError::Nested { name: n() });
             }
         } else {
@@ -234,33 +240,35 @@ mod tests {
 
     #[test]
     fn refuses_each_rule() {
-        let cases: &[(&str, &str)] = &[
-            ("", "archive.no_name"),
-            ("/", "archive.named_slash"),
-            ("/abs", "archive.absolute"),
-            ("a//b", "archive.empty_part"),
-            ("a/../b", "archive.dot_part"),
-            ("a./b", "archive.trailing_dot"),
-            ("a /b", "archive.trailing_dot"),
-            ("con.txt", "archive.device_name"),
-            ("Lpt1", "archive.device_name"),
-            ("COM\u{b9}.x", "archive.device_name"),
-            ("PROGRA~1", "archive.short_name"),
-            ("a~12.txt", "archive.short_name"),
-            ("a\u{1}b", "archive.control_in_name"),
-            ("a\\b", "archive.backslash"),
-            ("c:x", "archive.colon"),
-            ("a?b", "archive.windows_char"),
-            ("e\u{301}", "archive.combining"),
-            ("inner.ZIP", "archive.nested"),
-            ("x.tar.gz", "archive.nested"),
+        use ArchiveError as E;
+        type Is = fn(&ArchiveError) -> bool;
+        let cases: &[(&str, Is)] = &[
+            ("", |e| matches!(e, E::NoName)),
+            ("/", |e| matches!(e, E::NamedSlash)),
+            ("/abs", |e| matches!(e, E::Absolute { .. })),
+            ("a//b", |e| matches!(e, E::EmptyPart { .. })),
+            ("a/../b", |e| matches!(e, E::DotPart { .. })),
+            ("a./b", |e| matches!(e, E::TrailingDot { .. })),
+            ("a /b", |e| matches!(e, E::TrailingDot { .. })),
+            ("con.txt", |e| matches!(e, E::DeviceName { .. })),
+            ("Lpt1", |e| matches!(e, E::DeviceName { .. })),
+            ("COM\u{b9}.x", |e| matches!(e, E::DeviceName { .. })),
+            ("PROGRA~1", |e| matches!(e, E::ShortName { .. })),
+            ("a~12.txt", |e| matches!(e, E::ShortName { .. })),
+            ("a\u{1}b", |e| matches!(e, E::ControlInName)),
+            ("a\\b", |e| matches!(e, E::Backslash { .. })),
+            ("c:x", |e| matches!(e, E::Colon { .. })),
+            ("a?b", |e| matches!(e, E::WindowsChar { .. })),
+            ("e\u{301}", |e| matches!(e, E::Combining { .. })),
+            ("inner.ZIP", |e| matches!(e, E::Nested { .. })),
+            ("x.tar.gz", |e| matches!(e, E::Nested { .. })),
         ];
-        for (name, code) in cases {
-            assert_eq!(check(name).unwrap_err().code(), *code, "{name:?}");
+        for (name, is) in cases {
+            assert!(is(&check(name).unwrap_err()), "{name:?}");
         }
-        assert_eq!(check(&"a".repeat(256)).unwrap_err().code(), "archive.part_too_long");
+        assert!(matches!(check(&"a".repeat(256)), Err(E::PartTooLong { .. })));
         let lim = Limits { max_name: 4, ..Limits::default() };
-        assert_eq!(check_path("abcde", &lim).unwrap_err().code(), "archive.name_too_long");
+        assert!(matches!(check_path("abcde", &lim), Err(E::NameTooLong { .. })));
         // (a folder named like an archive is no archive)
         assert!(check("x.zip/").is_ok());
         // (not a device: a longer stem, a digit after LPT in a longer name)

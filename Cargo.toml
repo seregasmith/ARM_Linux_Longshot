@@ -7,6 +7,7 @@ members = [
     "builder/crates/a64",
     "builder/crates/blobstore",
     "builder/crates/build-assets",
+    "builder/crates/build-base",
     "builder/crates/build-core",
     "builder/crates/build-tools",
     "builder/crates/build-compile",
@@ -18,6 +19,7 @@ members = [
     "builder/crates/cfg",
     "builder/crates/image",
     "builder/crates/sites",
+    "builder/crates/re-index",
     "builder/crates/edits",
     "builder/crates/mir",
     "builder/crates/sem",
@@ -30,6 +32,7 @@ members = [
     "builder/crates/longshot-builder",
     "builder/crates/longshot-packager",
     "builder/crates/ui",
+    "builder/crates/wire",
     "builder/crates/synthetic-game",
     "longshot-rs",
     "game/crates/guest",
@@ -37,6 +40,9 @@ members = [
     "game/crates/game-core",
     "game/crates/cloth",
     "game/crates/occ-raster",
+    "game/crates/hos-sync",
+    "game/crates/hos-audio-dsp",
+    "game/crates/wide-size",
     "game/crates/site-table",
     "game/crates/game-sites",
     "game/crates/schema",
@@ -46,6 +52,7 @@ members = [
     "game/crates/mod-format",
     "game/crates/mod-manifest",
     "game/crates/named-enum",
+    "game/crates/progress",
     "game/crates/strict-json",
     "game/crates/mods-stamp",
     "game/crates/code-mods",
@@ -60,15 +67,20 @@ members = [
     "game/crates/longshot-game",
     "game/crates/ui",
     "game/tools/schema-gen",
+    "tests/repo",
     "game/tools/ffi-gen",
     # (the native system mods with code: one crate each, game/mods/<name>; the TypeScript ones and the declarations alone
     # beside them are no crates)
     "game/mods/cheats",
     "game/mods/hdr",
+    "game/mods/detail",
+    "game/mods/heart-alert",
     "game/mods/grass",
+    "game/mods/fluid-effects",
     "game/mods/scene",
     "game/mods/shadows",
     "game/mods/prompts",
+    "game/mods/controls",
     "game/mods/sprint-walk",
     "game/mods/camera-centering",
     "game/mods/save-slots",
@@ -93,10 +105,12 @@ matroska-demuxer = "=0.8.1"
 a64 = { path = "builder/crates/a64" }
 blobstore = { path = "builder/crates/blobstore" }
 build-assets = { path = "builder/crates/build-assets" }
+build-base = { path = "builder/crates/build-base" }
 build-core = { path = "builder/crates/build-core" }
 build-tools = { path = "builder/crates/build-tools", default-features = false }
 build-compile = { path = "builder/crates/build-compile" }
 build-driver = { path = "builder/crates/build-driver" }
+wire = { path = "builder/crates/wire" }
 crash = { path = "builder/crates/crash" }
 game-files = { path = "builder/crates/game-files" }
 gen-shaders = { path = "builder/crates/gen-shaders" }
@@ -104,6 +118,7 @@ cfg = { path = "builder/crates/cfg" }
 image = { path = "builder/crates/image" }
 site-table = { path = "game/crates/site-table" }
 sites = { path = "builder/crates/sites" }
+re-index = { path = "builder/crates/re-index" }
 edits = { path = "builder/crates/edits" }
 mir = { path = "builder/crates/mir" }
 sem = { path = "builder/crates/sem" }
@@ -119,6 +134,11 @@ host-sys = { path = "game/crates/host-sys" }
 game-core = { path = "game/crates/game-core" }
 cloth = { path = "game/crates/cloth" }
 occ-raster = { path = "game/crates/occ-raster" }
+hos-sync = { path = "game/crates/hos-sync" }
+# (the audio renderer's mixing loops, which host/nn_audio.c calls: HOS_NATIVE_AUDIO_DSP)
+hos-audio-dsp = { path = "game/crates/hos-audio-dsp" }
+# (the widescreen picture's size, once: host/hos_wide_size.h's C, the widescreen mod and the menu's Output resolution)
+wide-size = { path = "game/crates/wide-size" }
 game-sites = { path = "game/crates/game-sites" }
 schema = { path = "game/crates/schema" }
 content = { path = "game/crates/content" }
@@ -131,6 +151,7 @@ mod-format = { path = "game/crates/mod-format" }
 mod-manifest = { path = "game/crates/mod-manifest" }
 mod-archive = { path = "game/crates/mod-archive" }
 named-enum = { path = "game/crates/named-enum" }
+progress = { path = "game/crates/progress" }
 strict-json = { path = "game/crates/strict-json" }
 mods-stamp = { path = "game/crates/mods-stamp" }
 code-mods = { path = "game/crates/code-mods" }
@@ -147,16 +168,22 @@ game-ui = { path = "game/crates/ui" }
 sysmod-camera-centering = { path = "game/mods/camera-centering" }
 sysmod-cheats = { path = "game/mods/cheats" }
 sysmod-hdr = { path = "game/mods/hdr" }
+sysmod-detail = { path = "game/mods/detail" }
+sysmod-heart-alert = { path = "game/mods/heart-alert" }
 sysmod-grass = { path = "game/mods/grass" }
+sysmod-fluid-effects = { path = "game/mods/fluid-effects" }
 sysmod-scene = { path = "game/mods/scene" }
 sysmod-shadows = { path = "game/mods/shadows" }
 sysmod-prompts = { path = "game/mods/prompts" }
+sysmod-controls = { path = "game/mods/controls" }
 sysmod-sprint-walk = { path = "game/mods/sprint-walk" }
 sysmod-save-slots = { path = "game/mods/save-slots" }
 sysmod-voice-language = { path = "game/mods/voice-language" }
 sysmod-widescreen = { path = "game/mods/widescreen" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# (the rule checks' patterns: tests/repo, and a few crates' tests of their own data)
+regex = "=1.13.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 miniz_oxide = "0.8"
@@ -174,6 +201,8 @@ windows = { version = "=0.62.2", features = ["Devices_Bluetooth", "Devices_Bluet
 # (preserve_order: a mod.toml's tables read in the order written, as the schema crate keeps a JSON object's; the few
 # readers whose result hung on sorted keys sort them themselves)
 toml = { version = "1.1", features = ["preserve_order"] }
+# (a settings file edited with the rest of it kept as written: crash::safe)
+toml_edit = "0.25"
 ruzstd = "=0.8.3"
 # (build-driver: the pack a release's program carries, read from its own file, mapped)
 memmap2 = "=0.9.12"
@@ -181,8 +210,6 @@ lz4_flex = { version = "=0.14.0", default-features = false, features = ["std", "
 sha2 = "=0.10.9"
 # (modtool: a mod repo's signature, Ed25519 over longshot-repo.json, and its key in base64; verify only, no RNG)
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std"] }
-# (modtool: mod publish --new-key, an author's Ed25519 seed from the OS; already in the lock through rand_core)
-getrandom = "=0.2.17"
 base64 = "=0.23.1"
 # (release: the release key's ECDSA P-256 signature of SHA256SUMS checked, pure Rust)
 p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "std"] }
@@ -192,8 +219,15 @@ libc = "=0.2.191"
 jsonschema = { version = "=0.29.1", default-features = false }
 # (build-assets: the button prompts' fonts and pictures, the pipeline lists' xz, the icon's JPEG, all pure Rust)
 ab_glyph_rasterizer = "=0.1.10"
+crc = "=3.4.0"
 crc32fast = "=1.5.5"
 flate2 = "=1.1.11"
+# (modtool: a git release fetched as its host's .tar.gz of the commit, so installing it needs no git; no xattrs)
+tar = { version = "=0.4.46", default-features = false }
+# (modtool: a mod downloaded as a RAR or a 7z (GameBanana's files), and `mod add`/`mod import` of one, unpacked by
+# the builder, pure Rust; 7z's AES and the writer left out)
+rar-reader = "=0.1.0"
+sevenz-rust2 = { version = "=0.27.0", default-features = false }
 lzma-rs = "=0.3.0"
 png = "=0.18.1"
 ttf-parser = { version = "=0.25.1", default-features = false, features = ["std", "glyph-names"] }
@@ -201,9 +235,9 @@ zune-jpeg = "=0.5.15"
 # (the builder's windows, builder/crates/ui: Slint with only its winit back end and software renderer (compat-1-18 is
 # Slint's required marker, no code); rfd's file chooser
 # with no GTK: Windows' own, the XDG desktop portal on Linux)
-slint = { version = "=1.18.1", default-features = false, features = ["compat-1-18", "backend-winit", "renderer-software"] }
-slint-build = { version = "=1.18.1", default-features = false, features = ["compat-1-18", "renderer-software"] }
-fontique = { version = "=0.11.1", default-features = false, features = ["fontconfig-dlopen"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-software"] }
+slint-build = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "renderer-software"] }
+fontique = { version = "=0.12.0", default-features = false, features = ["std", "fontconfig-dlopen"] }
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal"] }
 # (the game's TypeScript compiler: the release and the features the C build linked, game/DESIGN.md "Libraries")
 oxc_allocator = { version = "=0.157.0", default-features = false }
@@ -284,6 +318,117 @@ opt-level = 2
 [profile.dev.package.serde_json]
 opt-level = 2
 
+# (the tests hash, search and unpack whole files: a test binary's own bytes, the checkout's sources. Unoptimised, the
+# hashes and the regexes were most of the slowest tests' time; these crates build once and are not edited)
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
+[profile.dev.package.ruzstd]
+opt-level = 3
+
+# (the repository's checks, tests/repo: they read and scan every source file of the tree, some of them once for each
+# planted case, through loops of their own (game_boundary's strip, the walks); a small crate, quick to build so)
+[profile.dev.package.repo-checks]
+opt-level = 2
+
+# (the mod tool's tests again: the TOML, font, text-shaping and layout crates its fake game reads mods and lays out
+# their UI with, the zip and CRC code a package is checked with, and the fake host. Optimised: modtool's tests 77 s ->
+# 29 s on a dev PC, mod-store's large-entry test 23 s -> 2.5 s. An opt-level alone keeps the dev profile's debug
+# assertions and overflow checks in our crates)
+[profile.dev.package.toml]
+opt-level = 2
+
+[profile.dev.package.toml_parser]
+opt-level = 2
+
+[profile.dev.package.toml_edit]
+opt-level = 2
+
+[profile.dev.package.toml_datetime]
+opt-level = 2
+
+[profile.dev.package.winnow]
+opt-level = 2
+
+[profile.dev.package.indexmap]
+opt-level = 2
+
+[profile.dev.package.hashbrown]
+opt-level = 2
+
+[profile.dev.package.fontique]
+opt-level = 2
+
+[profile.dev.package.read-fonts]
+opt-level = 2
+
+[profile.dev.package.skrifa]
+opt-level = 2
+
+[profile.dev.package.harfrust]
+opt-level = 2
+
+[profile.dev.package.parley]
+opt-level = 2
+
+[profile.dev.package.parley_engine]
+opt-level = 2
+
+[profile.dev.package.taffy]
+opt-level = 2
+
+[profile.dev.package.icu_segmenter]
+opt-level = 2
+
+[profile.dev.package.icu_properties]
+opt-level = 2
+
+[profile.dev.package.icu_collections]
+opt-level = 2
+
+[profile.dev.package.icu_normalizer]
+opt-level = 2
+
+[profile.dev.package.zerovec]
+opt-level = 2
+
+[profile.dev.package.zerotrie]
+opt-level = 2
+
+[profile.dev.package.smallvec]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.adler2]
+opt-level = 2
+
+[profile.dev.package.host-sys]
+opt-level = 2
+
+[profile.dev.package.content]
+opt-level = 2
+
+# (the zip reader and its CRC-32: mod-store's large-entry test unpacks and checks 512 MiB through them)
+[profile.dev.package.mod-archive]
+opt-level = 2
+
 [profile.release]
 debug = "line-tables-only"
 # (an arithmetic overflow on what a .nup or a game folder says stops the build with internal_error, never wraps into
@@ -322,7 +467,8 @@ panic = "abort"
 overflow-checks = false
 # (optimised across its crates, as one unit: the hooks call through guest, host-sys and game-sites on every hit, and
 # those small functions only inline across crates with LTO. The CPU level is the C's, given by the builder: rust.rs
-# cc_env's -Ctarget-cpu)
+# cc_env's -Ctarget-cpu; the game's Rust a release or from-source carries has none, Rust's baseline, and its cloth
+# kernels take theirs from LONGSHOT_CLOTH_CPU: game/crates/cloth/target_cpu.rs)
 # (thin, not fat: a cold build of the game's Rust here took 96 s thin against 210 s fat, and 86 s with release's own
 # settings, thin-local and 16 units)
 lto = "thin"

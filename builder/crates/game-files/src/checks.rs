@@ -5,11 +5,15 @@
 use crate::nso;
 use crate::nup::{Nup, Part};
 use crate::romfs::{self, Index};
-use build_core::{Error, IoContext, Result};
+use build_base::{Error, IoContext, Result};
 use std::path::Path;
 
 /// The build of the game the patches, the site tables and the profiles were made for (main's build id, its start).
 pub const SUPPORTED_BUILD: &str = "e0f3ccfa";
+
+/// That build's whole id, as the game knows it (`host_sys::info::build_id`): what a mod's `game.builds` is matched
+/// against.
+pub const SUPPORTED_BUILD_ID: &str = "e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348";
 
 /// Every module of an exefs is one the builder can read: an NSO (main.npdm aside, and a `.part` an unpack left).
 pub fn check_modules(exefs: &Path) -> Result<()> {
@@ -28,7 +32,7 @@ pub fn check_modules(exefs: &Path) -> Result<()> {
                 format!(
                     "The file {name} in this dump is not a game module (it starts {}). Try another dump of the game, or send \
                      this message to the Longshot developers.",
-                    build_core::key::to_hex(&head[..n])
+                    build_base::key::to_hex(&head[..n])
                 ),
             ));
         }
@@ -88,16 +92,18 @@ pub fn check(nup: Option<&Path>, exefs: Option<&Path>) -> Result<(bool, String, 
             let t = nup.pick_title(None)?;
             let main =
                 nup.part(t, Part::Exefs).into_iter().find(|(n, _)| n == "main").ok_or_else(|| {
-                    Error::player("not_a_module", "This .nup has no game executable (no exefs/main).")
+                    Error::player("not_a_module", "This package has no game executable (no exefs/main).")
                 })?;
             let head = nup.head(main.1, 0x60)?;
             if head.len() < 0x60 || head[..4] != *b"NSO0" {
-                return Err(Error::player("not_a_module", "The .nup's exefs/main is not a game executable."));
+                return Err(Error::player("not_a_module", "The package's exefs/main is not a game executable."));
             }
-            build_core::key::to_hex(&head[0x40..0x60])
+            build_base::key::to_hex(&head[0x40..0x60])
         }
         (None, Some(e)) => main_build_id(e)?,
-        (None, None) => return Err(Error::player("no_game_files", "Choose your .nup, or the dump's exefs folder.")),
+        (None, None) => {
+            return Err(Error::player("no_game_files", "Choose your .nup, your .nx or the dump's exefs folder."));
+        }
     };
     let short = id[..8.min(id.len())].to_string();
     Ok(if id.starts_with(SUPPORTED_BUILD) {
@@ -307,6 +313,12 @@ pub fn unresolved(done: &[romfs::StandIn]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_whole_build_id_is_the_supported_build() {
+        assert!(super::SUPPORTED_BUILD_ID.starts_with(super::SUPPORTED_BUILD));
+        assert_eq!(super::SUPPORTED_BUILD_ID.len(), 40);
+    }
+
     use super::*;
     use crate::nup::tests::{sample, scratch};
 

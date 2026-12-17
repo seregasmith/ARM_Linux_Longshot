@@ -6,8 +6,8 @@
 > 12.5 and 15.4.
 
 Most of what a mod wants, the named API gives safely: facts about play, writes inside a deny list and ranges, data rules,
-named hooks. The **unsafe tier** is for what it cannot reach yet: the game's memory by address, the game's own files, and
-hooks at places in the game's code the team never named. These give a mod the run of the game, so their risk is
+named hooks. The **unsafe tier** is for what it cannot reach yet: the game's memory by address, the game's own files,
+hooks at places in the game's code the team never named, and calls of the game's own functions. These give a mod the run of the game, so their risk is
 **unsafe**: they are asked about in the game's own prompt, and reviewed by a person for every release on the portal.
 
 ## For players
@@ -20,6 +20,7 @@ before it is granted, and the mod's **Permissions** page lists the same words. W
 | `memory.read` | Can read all of the running game's memory. Full access to the running game: only for mods you trust | unsafe |
 | `memory.write` | Can change the running game's memory directly, which can run any code on your PC, as you, with full access to your files: only for mods whose source you trust | unsafe (see below) |
 | `hooks.unsafe` | Hooks the game's own code where Longshot never named a place. Full access to the running game: only for mods you trust | unsafe |
+| `hooks.call` | Can run the game's own functions with values it chooses, which can run any code on your PC, as you, with full access to your files: only for mods whose source you trust | unsafe |
 | `romfs.read` | Can read the game's own files on this PC (never with the network) | high |
 
 What that means, plainly:
@@ -27,13 +28,15 @@ What that means, plainly:
 - **It can crash the game or damage a save.** Longshot checks every address and every write against the game's memory map,
   so a mistake is refused rather than a crash, but a mod that writes the wrong value in the right place can break your
   game. Keep a copy of your saves.
+- **`hooks.call` is as much as `memory.write`**, for the same reason: the game's functions follow the pointers they are
+  given without a check. A function called with what it does not expect crashes the game.
 - **`memory.write` is as much as running native code.** The game follows its own pointers without a check (the game's
   code was compiled for the Switch, where the hardware kept it in its memory), so a mod that writes a pointer the game
   then uses makes the game read and write anywhere in its process, and so run any code, as you. Grant it only to a
   mod whose source you trust. Unlike a mod's hook sites, it has no code of its own to accept: the prompt is the only
   question.
-- **Your game data stays on your PC.** A mod that reads the game's memory or files (`memory.read`, `romfs.read`) cannot
-  also hold the network, a co-op room or your Discord status (`net:...`, `net.lan`, `session`, `discord.status`): the
+- **Your game data stays on your PC.** A mod that reads the game's memory or files (`memory.read`, `romfs.read`), or
+  calls its functions (`hooks.call`, whose results can be any of them), cannot also hold the network, a co-op room or your Discord status (`net:...`, `net.lan`, `session`, `discord.status`): the
   game refuses such a mod before it loads.
 - **The process sandbox, when on, is what bounds it.** It is off by default: an unsafe mod, like any script mod, can then
   do what you can. With `HOS_SANDBOX=1` Longshot confines the game at its start (Landlock and seccomp on Linux,
@@ -46,7 +49,8 @@ What that means, plainly:
   hand is its `mod.toml`, its scripts and its `sites.toml` as they were. Another mod installed with the same id, the
   same mod from another source, or a change to those files is asked about again.
 
-A mod with **its own hook sites** (a `sites.toml` in its folder) changes the game's code, like an ExeFS patch:
+A mod with **its own hook sites** (a `sites.toml` in its folder) changes the game's code, like an ExeFS patch. One
+whose `sites.toml` names functions to call follows the same steps:
 
 1. It is off until you accept its warning: turn it on in the Mods tab and read it. You are asked again whenever its sites
    change.
@@ -57,7 +61,7 @@ A mod with **its own hook sites** (a `sites.toml` in its folder) changes the gam
    version" with the reason, and the mod stays off. A hook is never placed by guess.
 
 An **observe-only** mod is the exception to step 1: its `sites.toml` names only the game's own sites, it asks for
-`hooks.observe` and neither `hooks.change` nor `hooks.unsafe` (nor `exefs`), so it can only hear those sites' events and
+`hooks.observe` and none of `hooks.change`, `hooks.unsafe` and `hooks.call` (nor `exefs`), so it can only hear those sites' events and
 their arguments, never change the game. It has no code warning and nothing to accept, and is not asked again when it
 is updated: you see its low-risk permission when it is installed, as any mod's. Its sites still go into the game at the
 next build (step 2). A mod asking for `hooks.change` or `hooks.unsafe` has the warning.
@@ -127,8 +131,8 @@ dungeons' map files so, and their placements' flags with `game.flags.placement`.
 
 ### Raw game data stays on the PC
 
-`memory.read` and `romfs.read` give raw game data (and `stats.system`, not of the unsafe tier, the names of the PC's
-hardware, which are kept on the PC alike). A manifest that holds any of them (in `permissions` or
+`memory.read` and `romfs.read` give raw game data, and so can what a function called under `hooks.call` returns (and
+`stats.system`, not of the unsafe tier, gives the names of the PC's hardware, which are kept on the PC alike). A manifest that holds any of them (in `permissions` or
 `optionalPermissions`) together with any `net:` permission, `net.lan`, `session`, `ipc` or `discord.status` is refused
 by the game, the launcher and the fake game alike. And nothing of a mod holding raw data reaches a mod granted any of
 those (the Discord status holds `ipc`, so a raw-data mod never sets it): its exports' answers,
@@ -180,6 +184,13 @@ game version and adds each one's entry for it ([tools](tools.md#sites-port)).
 **What a table may hold** is what the repository's tables hold: names, offsets and a few instruction words, most with
 their operands masked. Never more of the game's code than the signature needs, nor any other bytes of your dump.
 
+**Finding the function.** `Longshot.exe mod re` answers from a code index of your own game, made on your PC: which
+functions use a string (`re strings`), who calls a function and what it calls (`re callers`, `re callees`), what
+refers to an address (`re xrefs`), which functions hold a constant (`re const`), a vtable's slots (`re vtable`,
+`re vslot`), and a function's instructions with its targets named (`re dis`), the words a signature is made of
+([tools](tools.md#re), with a worked example). The index and what it prints are your game's: they stay on your PC, and
+only the row's few masked words go into your `sites.toml`.
+
 **The mods' rules**, on top of the format's (the build refuses a table that breaks one, naming the site):
 
 | Rule | Why |
@@ -199,17 +210,28 @@ their decimal digits in a string (`BigInt(x)` makes one a `BigInt`; a filter giv
 type's range), the rest as numbers and booleans.
 
 - An **event** gets them frozen. A `serial` event runs there and then, inside the game's code, under the callback budget
-  (5 ms); a `worker` one is told at the next frame's serial point, after the actors' events (at most 256 visits a frame;
+  (50 ms); a `worker` one is told at the next frame's serial point, after the actors' events (at most 256 visits a frame;
   the rest are counted and dropped).
 - A **filter** (serial only) gets a sealed draft: change its fields and they are written back into the registers when it
   returns (a value of the wrong type is a fault, and nothing is written). Its answer, `true` or `false`, is the site's
-  for the forms that ask one: `can_return` returns from the function, `branch` takes the branch, `allow` lets it be taken.
-- A serial site reached while a script is running (a host call of yours that reached the game's code) is not told: the
-  site answers 0 and changes nothing.
+  for the forms that ask one: `can_return` returns from the function, `branch` takes the branch (`false` leaves it to
+  the game's own test), `allow` lets it be taken.
+- A serial site reached while a script is running (a host call of yours that reached the game's code) is not told to
+  its listeners, which change nothing there; one reached on another of the game's threads is told to them at the next
+  frame, as a worker site is, and they don't answer that hit. Its rules still run, and may change its arguments; the
+  site's answer is theirs when one answers, else what leaves the game's code as it was (at `branch` and `allow` the
+  game's own test decides, and `can_return` does not return).
 - Several listeners a site (at most 8), called in the order they listened; `off()` stops one. A filter's listener gets
   the answer so far as its second argument (`false` when none has answered yet), and returns `true` or `false`, or
-  nothing to pass that answer on: the last answer given is the site's. A **data rule** has no listener:
-  `hooks.setValue(site, factor)` sets what the game applies from then on (0 is off), and your mod's stop sets it back to 0.
+  nothing to pass that answer on: the last answer given is the site's, over any rule's. When neither a listener
+  (events only, filters that return nothing) nor a rule answers, the site leaves the game's code as it was: at
+  `branch` and `allow` the game's own test decides, and `can_return` does not return. At `allow`, `false` stops the
+  branch, so a filter that means to leave it alone returns nothing, not the `false` it was handed. A **data rule**
+  has no listener: `hooks.setValue(site, factor)` sets what the game applies from then on (0 is off), and your mod's
+  stop sets it back to 0.
+- **Rules** (`rules.toml`, or `hooks.setRules`) may name your site by its name here: they run in the game's code on the
+  thread that reached it, at once, after its listeners, so a worker site's value can be changed before the game reads
+  it ([rules at hook sites](rules.md#rules-at-hook-sites-rulestoml)). A worker site's rules never answer.
 
 **Several mods at one place.** Where two mods' sites are found at the same point (the same function, form and offset,
 one thread, neither a data rule, their arguments' registers read the same way), the build gives them one slot and one
@@ -241,9 +263,9 @@ row hooks (`engine`), and each one's place in its chain (`place` of `chain`, 1 o
 **The life of such a mod.** Your sites are your mod's code: hashed (the SHA-256 of `sites.toml`; with ExeFS patches as
 well, of every code file, below), off until the player accepts the warning, built in by Restart to apply, held back
 whole while the game's build of them is not the `sites.toml` as it is now. The build takes a mod's sites only when its
-`mod.toml` asks for the tier its rows need (`hooks.unsafe` for a site of its own) and the player accepted it, or with no
+`mod.toml` asks for what its rows need (`hooks.unsafe` for a site of its own, `hooks.call` for a function) and the player accepted it, or with no
 acceptance when the mod is observe-only (its `sites.toml` alone, every row one of the game's sites, `hooks.observe` and
-no higher hooks tier nor `exefs`: `mods_stamp::observe_only`, the builder's and the game's one rule); it takes every such mod, on or off, so switching it
+no higher hooks tier, `hooks.call` nor `exefs`: `mods_stamp::observe_only`, the builder's and the game's one rule); it takes every such mod, on or off, so switching it
 needs no build (a site nobody listens to costs one byte load). The build reads the same mods as the game (one rule, the
 `code-mods` crate): folders in the profile's `mods/`, packages there (`.lsmod`, `.zip`, its `sites.toml` read from the
 package itself) and mods installed from a source (read from the mod store). A package's code is its `sites.toml` alone
@@ -253,6 +275,75 @@ moved lifts again. The licence: a mod built into the game carries a GPL-compatib
 
 A site several mods need is a candidate to become a named hook: open an issue with yours.
 
+### Calling the game's functions
+
+A mod can call one of the game's own functions, under the permission `hooks.call`. It names each in its `sites.toml`,
+in a `[[function]]` row, found in the player's game the way a site is: where a `builds` entry says, else by its
+signature, exactly once. A function that is not found leaves the whole mod out ("not available for your game version"),
+so a mod never calls an address it guessed. `Longshot.exe mod sites port` finds your functions in a new game version as
+it does your sites, and takes a match only where a function of the game's begins. `Longshot.exe mod re` finds the function to call in the
+first place, and what it calls and uses ([tools](tools.md#re)).
+
+```toml
+format = 1
+
+[[function]]
+name = "textLength"
+doc = "The length of a NUL-terminated text, at most max bytes of it"
+signature = "1a2b3c4d 5e6f7a8b"            # (made up: the function's first instructions)
+args = ["x0:ptr:text", "w1:u32:max"]       # <register>:<type>:<name>, as a site's arguments
+returns = ["w0:i32:length"]
+builds.01234567 = { fn = "f_80012340" }    # (made up: the function in build 0123456789abcdef...)
+```
+
+```js
+import { call } from "longshot/hooks";
+
+const { length } = await call("textLength", { text: [72, 105, 0], max: 64 });
+```
+
+| Key | What it is |
+|---|---|
+| `name`, `doc` | Its name in `call()` (at most 63 characters; an argument's or a result's at most 31), and a line saying what it does |
+| `signature`, `signature_offset`, `guards` | What finds it, as for a site ([signatures](../dev/reference/hooks.md#signatures)): `signature_offset` is where the signature is from the function's entry (0 when left out). As a site, it needs a signature: in the row, or in every `builds` entry |
+| `builds.<build>` | Where it is in a build you know: `fn`, and when they differ there `signature`, `signature_offset`, `guards`, `args` |
+| `args` | At most one a register: `x0` to `x8` (a `ptr`, `u64` or `i64`), `w0` to `w8` (an integer of 32 bits or fewer, or a `bool`), `s0` to `s7` (`f32`), `d0` to `d7` (`f64`). No arguments on the stack |
+| `returns` | What to read back: `x0` or `w0`, and `s0` to `s3` or `d0` to `d3` (a vector's floats). Left out for a function that gives nothing. A larger structure comes back through `x8`: give it as an argument, a `ptr` filled with bytes |
+
+**What you give and get.** `call(name, args)` takes every argument by name, checked against its type as a filter's
+draft is: numbers and booleans, 64-bit integers as their decimal digits in a string. A `ptr` is a guest address, or an
+**array of bytes**: Longshot puts them on the game's stack for the call (16-byte aligned, at most 1,024 bytes in one
+call), gives the function their address, and puts the bytes as the function left them in the answer under the same name.
+So a text, a vector or an out-parameter needs no memory of your own. The function must not keep that address: it is
+gone when the call returns. The Promise's value holds each of `returns` by name (a float that is not a finite number is
+`null`).
+
+**When it runs.** A script never runs the game's code itself. The call is queued, and made at this frame's serial point
+after the `update` listeners, on the game's main thread, in the order of your calls and `memory.write`s (so a call sees
+what you wrote before it). The Promise resolves at a later frame, even for a call made in a serial site's listener.
+Every register of the game's is as it was when the call returns. At most 16 calls a frame (`LimitError` past them).
+
+**Your call doesn't reach serial listeners.** The call is made while Longshot is running mods, so a [serial
+site](#your-own-hook-sites-sitestoml-and-longshothooks) that the function runs into is not told, to your mod or any other: the listener doesn't
+run, a filter changes nothing, and the function behaves as if nobody listened there. The log counts these ("the mods'
+serial sites were reached N times while a script ran"). A worker site is still told at the next frame, and data rules
+still apply. If your mod's filter must act on what you call, put its effect in your arguments instead.
+
+**What can go wrong.** Longshot checks that the function is one of the game's and that your arguments fit the row. It
+cannot check what the function does with them:
+
+- A wrong pointer, a wrong type or a function whose arguments you guessed **crashes the game**. `longshot_log.txt`
+  records each function the first time a mod calls it, which helps narrow a crash down (a later call of a function is
+  not logged again, so the last one named is not always the one that did it).
+- A call cannot be stopped: one that loops or waits for something that never comes **hangs the game**. It counts
+  against no callback budget.
+- The game's other threads keep running. A function the game only calls from its actors' update, on a job thread, or
+  while it holds a lock of its own, may not be safe to call from the main thread between frames. Check the state it
+  needs (in play, not loading) before you call.
+- Nothing is undone when your mod is turned off: what the function changed stays changed.
+
+The example: [call-function](examples/call-function).
+
 ### ExeFS patches and code modules
 
 The other unsafe code route is the one emulator mods already use, and it needs no API: **ExeFS patches** (`.ips`,
@@ -260,7 +351,9 @@ The other unsafe code route is the one emulator mods already use, and it needs n
 
 - **An emulator mod's** `exefs/` folder (no `mod.toml`) is read as emulators read it.
 - **A manifest mod's** `exefs/` folder is its code under the permission `exefs`: the build applies it only when its
-  `mod.toml` asks for `exefs` and the player accepted its warning for the mod's code as it is now. Its hash is then
+  `mod.toml` asks for `exefs` and the player accepted its warning for the mod's code as it is now. That yes grants
+  `exefs` too, kept in the trust file beside it: the mod's Permissions page shows it granted (a required permission has
+  no switch of its own), and a yes given before the Mods tab granted it is granted it at the next start. Its hash is then
   over every code file: its `sites.toml` (if any) and its patch files, each as its name from the mod's folder
   (`exefs/<file>`), a 0 byte, its size (8 bytes, little-endian) and its bytes, in the order of the names' bytes, all
   through one SHA-256. Without the permission its `exefs/` is not read. `exefs_patches.txt` lists its files under its id.
@@ -304,14 +397,20 @@ game.memory.map(0x84000000, 256, { kind: "data" });      // a part of memory: co
 game.memory.poke(0x84000000, [1, 2, 3]);                // what the game writes; peek(address, n) what is there
 game.romfs.add("UI/a.txt", "hello");                     // a file the game is served (a .zs one's decoded bytes);
                                                           // romfs.remove(path) takes it away
-game.sites.reach("letterStep", { anim: 0x85001000 });    // the game reaches your site: { answer, args } of a serial one
+game.sites.reach("letterStep", { anim: 0x85001000 });    // the game reaches your site: its rules run now and
+                                                          // give { answer, args }; its listeners hear it next frame
 game.sites.notBuilt("letterStep", "not found");          // the build did not take it (before the first frame)
 game.sites.define("items.pouchAdd", { thread: "worker", shape: "event", args: ["w3:i32:count"] });   // a game's site by
                                                           // name, where the fake game has no Longshot checkout to read
+await game.frames(1);
+game.sites.answer("textLength", { length: 2 });          // what a function of yours gives back (after the first frame)
+game.sites.calls("textLength");                           // the arguments of each call made so far
+// (an array in answer() fills the array the call gave for that argument, no further)
 ```
 
-The examples: [memory-viewer](examples/memory-viewer) (a window that shows memory as hex) and
-[site-event](examples/site-event) (a mod's own worker event site).
+The examples: [memory-viewer](examples/memory-viewer) (a window that shows memory as hex),
+[site-event](examples/site-event) (a mod's own worker event site) and [call-function](examples/call-function) (a call
+of one of the game's functions).
 
 ## For contributors
 
@@ -319,6 +418,7 @@ The examples: [memory-viewer](examples/memory-viewer) (a window that shows memor
 |---|---|
 | The schema | `game/modapi/schema/memory.toml`, `romfs.toml`, `hooks.toml`; the permissions and `MemoryError` in `api.toml`; the generator's `bytes` parameters and results (a frozen `ArrayBuffer` out, a `Uint8Array` or `ArrayBuffer` in) |
 | The services | `api::services::memory` (memory over the host's map, `longshot-game::hosts::Memory`: `host/hos_mem.c`'s `hos_mem_region` and the main module's image; the RomFS over the files the game is served, `longshot-game::hosts::Served` over `content::layers`), `api::services::hooks` (`mod_sites.txt`, the listeners, the handler) |
+| Calls of the game's functions | `sites::modsites` (the `[[function]]` rows, found and listed), `api::services::calls` (`hooks.call`: checked, queued with the memory writes), `host/game_call.c` (the call) |
 | The slots the lifted code reads | `game_sites::modsite` (`game/crates/game-sites/src/modsite.rs`): slot `k`'s `hos_site_on_modsite_s<k>`, `hos_site_fn_modsite_s<k>` (its trampoline into `hos_modsite_call`), `hos_modsite_value_<k>` |
 | The build | `build-driver`'s `modsites.rs` (which mods' sites are taken: `game_files::code_mods`, their permission, hash and acceptance), `sites::modsites` (the mods' rules, resolve, place each mod whole, `mod_sites.txt`), called by the lift (`lift::whole::mod_sites`, in its key); a manifest mod's `exefs/`: `game_files::code_mods::with_manifest_exefs`; the switches: `game_files::switches`, the functions their code changes lifted for each state (`lift::whole::switches`, `lift::switch`) |
 | The Mods tab | `api::loader` (a manifest mod's code, its `sites.toml` and with `exefs` its patch files, hashed (`code_hash`), accepted and held back until the build has it, or held with the build's reason); the switches set at the start: `api::loader::switch`, `longshot-game`'s `switches.rs` |

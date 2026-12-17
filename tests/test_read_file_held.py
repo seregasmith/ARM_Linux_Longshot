@@ -16,8 +16,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import block   # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent / "py"))   # (tests/py/support.py: python -I leaves this folder off the path)
+from support import block   # noqa: E402
 
 RUN_ALL_SKIP = {"windows": "the posix layer's ReadFile: Linux only"}
 

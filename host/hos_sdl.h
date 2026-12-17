@@ -70,23 +70,38 @@ typedef struct {
     float x, y;             /* (mouse motion, down and up: the cursor in the window, hos_sdl_window_size's units) */
     int button;             /* (mouse down and up: 1 left, 2 middle, 3 right, as SDL numbers them) */
     float wheel;            /* (mouse wheel: notches, up or away from the player positive) */
+    int at;                 /* (mouse wheel: x and y are the cursor's as it turned; SDL3, SDL2 2.26 and later; else 0) */
     char text[32];          /* (text: what was typed, UTF-8, cut at a character's end to fit; edit: the composition) */
     int edit_start;         /* (edit: the composition's caret, characters in; -1 not given) */
     uint32_t window;        /* (longshot: the window's id, hos_sdl_window_id, of a window's, key's, text's or mouse's event; 0 none) */
 } HosSdlEvent;
 /* (longshot, MkwVkHost version 94: the pop-out windows, host/posix/display_sdl.c) a plain window (no Vulkan), borderless,
-   hidden, of width x height window units at x, y (where the system lets it place one); NULL none */
+   resizable by the desktop (its edges by hos_sdl_window_hit_test, the window manager's Alt+drag; version 108), hidden, of
+   width x height window units at x, y (where the system lets it place one); NULL none */
 void *hos_sdl_popout_window(const char *title, int width, int height, int x, int y);
 void hos_sdl_destroy_window(void *window);
 uint32_t hos_sdl_window_id(void *window);
 void hos_sdl_set_window_size(void *window, int width, int height);
+/* the least the player can resize it to, window units (SDL_SetWindowMinimumSize; nothing on an SDL without it) */
+void hos_sdl_set_window_min_size(void *window, int width, int height);
 void hos_sdl_set_window_title(void *window, const char *utf8);
 void hos_sdl_window_position(void *window, int *x, int *y);
 /* its pixels per virtual px (SDL3: the display's scale; SDL2: its pixels per window unit) and per window unit */
 float hos_sdl_window_scale(void *window);
 float hos_sdl_window_density(void *window);
-/* a press at (x, y), window units, moves the window when drag says so (SDL_SetWindowHitTest): 1 set */
-int hos_sdl_window_drag(void *window, int (*drag)(void *window, int x, int y, void *data), void *data);
+/* what a press at (x, y), window units, does to the window, as hit says (SDL_SetWindowHitTest: HOS_SDL_HIT_*, SDL2's and
+   SDL3's SDL_HitTestResult alike): 1 set */
+enum {
+    HOS_SDL_HIT_NORMAL, HOS_SDL_HIT_DRAG, HOS_SDL_HIT_TOPLEFT, HOS_SDL_HIT_TOP, HOS_SDL_HIT_TOPRIGHT, HOS_SDL_HIT_RIGHT,
+    HOS_SDL_HIT_BOTTOMRIGHT, HOS_SDL_HIT_BOTTOM, HOS_SDL_HIT_BOTTOMLEFT, HOS_SDL_HIT_LEFT
+};
+int hos_sdl_window_hit_test(void *window, int (*hit)(void *window, int x, int y, void *data), void *data);
+/* SDL's video driver ("x11", "wayland", ...; "none" before SDL's video started) */
+const char *hos_sdl_video_driver(void);
+/* (a pop-out window's popOutOnTop) asked to stay above ordinary windows, or back among them (SDL_SetWindowAlwaysOnTop;
+   the window manager decides how it stacks with a full-screen window): 1 asked, 0 SDL refused (hos_sdl_error says why),
+   -1 no such ask here (an SDL older than 2.0.16, or native Wayland: nothing asked) */
+int hos_sdl_window_on_top(void *window, int on);
 /* bgra (w x h, stride bytes, premultiplied) over background (0xRRGGBB) on the window's surface, scaled to it: 1 shown */
 int hos_sdl_window_blit(void *window, const uint8_t *bgra, int w, int h, int stride, uint32_t background);
 int hos_sdl_wait_event(HosSdlEvent *e, int timeout_ms);   /* 1 when there was one */

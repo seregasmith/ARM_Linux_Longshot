@@ -120,22 +120,25 @@ a mod naming itself, a default outside its own setting's bounds, and the reserve
 |---|---|---|---|---|
 | `$schema` | string | no | none | The manifest's JSON Schema, for your editor (above). Longshot ignores it |
 | `id` | string | yes | | The mod's id, `owner/name` ([Ids](#ids)) |
-| `name` | string | yes | | The name players see: 1 to 128 bytes, no control characters. The Mods tab, its restart question, the permission prompt, your windows' title bars and the mod inspector show it; the id only where two mods have the same name, and beside the name on your mod's page |
-| `author` | string | no | none | Who made it, as the Mods tab shows it: 1 to 128 bytes, no control characters |
+| `name` | string | yes | | The name players see: one line of 1 to 128 bytes, no line break or other control character. The Mods tab, its restart question, the permission prompt, your windows' title bars and the mod inspector show it; the id only where two mods have the same name, and beside the name on your mod's page |
+| `author` | string | no | none | Who made it, as the Mods tab shows it: one line of 1 to 128 bytes, no line break or other control character |
 | `version` | string | yes | | This release's version, `major.minor.patch` ([Versions](#versions)) |
-| `license` | string | no | none | The licence, ideally an SPDX id (`MIT`, `GPL-3.0-or-later`). 1 to 128 bytes. The portal requires it |
+| `license` | string | no | none | The licence, ideally an SPDX id (`MIT`, `GPL-3.0-or-later`): one line of 1 to 128 bytes, no line break or other control character. The portal requires it |
 | `api` | string | with `runtime` or `sites` | none | The Modding API version the mod was written for, `major.minor` (`"0.3"`) |
-| `description` | string | no | none | What the mod does, a sentence or two (1 to 1024 bytes, no control characters): the launcher shows it when the mod is selected, and `mod publish` copies it into a repo's index. Longshot's built-in mods each have one |
-| `sourceCode` | string | no | none | Where the mod's source can be read: an `https://` web address (its folder in a repository, or its own repository), at most 1024 bytes, no spaces. The launcher links to it beside the licence, and `mod publish` copies it into a repo's index |
+| `description` | string | no | none | What the mod does, a sentence or two (1 to 1024 bytes; [line breaks](#line-breaks) start a new line, no other control character): the launcher shows it when the mod is selected, and a mods index copies it into its entry. Longshot's built-in mods each have one |
+| `sourceCode` | string | no | none | Where the mod's source can be read: an `https://` web address (its folder in a repository, or its own repository), at most 1024 bytes, no spaces. The launcher links to it beside the licence, and a mods index copies it into its entry |
+| `icon` | string | no | none | The mod's icon, a PNG or JPEG inside the mod (`"media/icon.png"`) ([the mod's listing](#the-mods-listing)) |
+| `images` | array of strings | no | `[]` | Pictures of the mod, at most 8, each a PNG or JPEG inside the mod; the first one is its cover ([the mod's listing](#the-mods-listing)) |
+| `longDescription` | string | no | none | A UTF-8 Markdown file inside the mod (`"DESCRIPTION.md"`), at most 64 KiB: the mod's page shows it in place of `description` ([the mod's listing](#the-mods-listing)) |
 | `runtime` | string | no | none: a content-only mod | `"js"` is the only runtime. Leave it out for a mod that runs no code |
 | `entry` | string | with `runtime`, unless `content` | | The script that starts the mod, a path inside the mod: a TypeScript module (`"src/main.ts"`, `.tsx`, `.mts`), which the game compiles as it loads it, or a JavaScript one (`"main.js"`) |
 | `content` | string | no | none | The mod's content module, a `.ts`, `.tsx`, `.mts`, `.js` or `.mjs` file inside the mod, run once while the game starts to declare what the mod adds ([Content](content.md)). Only with `runtime`, and with `content.add` in `permissions` (or `content.patch`, for a module of [typed patches](content.md#typed-patches) alone). A mod with `content` and no `entry` adds its content and runs no script |
-| `game` | object | no | `{"builds": ["*"]}` | `builds`: `["*"]` for every game build (the stable API), or a list of game build ids (8 to 64 lower-case hex digits) for an unsafe mod tied to them. `"*"` cannot be mixed with ids |
+| `game` | object | no | `{"builds": ["*"]}` | `builds`: `["*"]` for every game build (the stable API), or a list of game build ids (8 to 64 lower-case hex digits, matched by their start: `e0f3ccfa` is the build whose id starts with it) for an unsafe mod tied to them. `"*"` cannot be mixed with ids |
 | `permissions` | array of strings | no | `[]` | What the mod must be granted to be enabled ([Permissions](#permissions)) |
 | `optionalPermissions` | array of strings | no | `[]` | What it may ask for while running. None may also be in `permissions` |
 | `dependencies` | array of strings | no | `[]` | Other mods and the Longshot release ([Dependencies](#dependencies)) |
 | `requires` | array of strings | no | `[]` | API features the mod cannot run without (`"player.state.life"`, the names `has()` takes: [the reference](reference.md#features)): parts joined by `.`, each a lower-case letter followed by letters, digits and `_` (`maxLife`). A game without one keeps the mod off and says which; `Longshot.exe mod types` turns them into the mod's TypeScript types (`types/longshot-env.d.ts`) |
-| `exports` | array of strings | no | `[]` | The names of the entry module's functions other mods may call (`import { f } from "mod:<id>"`, [mods together](mods-together.md)): JavaScript names (letters, digits, `_`, `$`, not starting with a digit), not `default`, at most 256. Only with `runtime` |
+| `exports` | array of strings | no | `[]` | The names of the entry module's functions other mods may call (`import { f } from "mod:<id>"`, [mods together](mods-together.md)): JavaScript names (letters, digits, `_`, `$`, not starting with a digit), not `default`, at most 1024. Only with `runtime` |
 | `net` | array of strings | no | `[]` | The servers the mod may reach ([the network](net.md)): `"wss://host[:port]"`, `"https://host[:port]"` (lower case, no path), or `"*"` for any. Each is also the permission `net:<origin>` (`net:*`), required unless `optionalPermissions` lists it. At most 64. Only with `runtime` |
 | `reads` | array of strings | no | `[]` | Other mods' settings the mod reads, read only: `"<mod id>:<setting id>"`, at most 32 ([settings](settings.md#another-mods-setting-reads)). Needs the permission `settings.read`, which needs it; the prompt and the Mods tab name each one. Only with `runtime` |
 | `ipc` | array of strings | no | `[]` | (Longshot's own system mods only, for now) the local endpoints the mod may connect to ([local IPC](ipc.md)): 1 to 32 patterns, `"unix:<path>"` or `"pipe:<name>"`, with `{a-b}` ranges and `$XDG_RUNTIME_DIR`, `$TMPDIR`, `$HOME`. Needs the permission `ipc`, which needs it. A player's mod naming either is refused. Only with `runtime` |
@@ -143,7 +146,7 @@ a mod naming itself, a default outside its own setting's bounds, and the reserve
 | `multiplayer` | string | no | `"local"` | Who in a room needs the mod: `"local"` (each player's choice), `"all"` (everyone, the same version), `"host"` (only the host). A mod with `state.write`, `items.grant`, `content.add`, `actors.spawn` or `actors.remove`, in either permission list, cannot be `"local"` |
 | `order` | string | no | `"normal"` | `"last"` keeps the mod at the bottom of the mod list ([loading last](#loading-last-order)) |
 | `saves` | string | no | `"shared"` | `"shared"` or `"separate"`: whether the mod's saves are the game's own slots or a set of their own |
-| `settings` | array of objects | no | `[]` | Declared settings, at most 64: each an object with an `id`, a `type` (`toggle`, `choice`, `slider`, `number`, `text`, `keybind`, `color`), a `label` and its type's fields, checked as [the settings guide](settings.md#declaring-them) says. One that breaks a rule refuses the manifest, naming the setting |
+| `settings` | array of objects | no | `[]` | Declared settings, at most 512: each an object with an `id`, a `type` (`toggle`, `choice`, `slider`, `number`, `text`, `keybind`, `color`), a `label` and its type's fields, checked as [the settings guide](settings.md#declaring-them) says. One that breaks a rule refuses the manifest, naming the setting. The Mods tab shows a label, help and choices in the player's language from the mod's `strings/` ([In the player's language](settings.md#in-the-players-language)) |
 | `saveFlags` | array of objects | no | `[]` | The mod's own save flags, at most 256: each an `id` (1 to 64 of letters, digits, `.`, `_`, `-`), a `kind` (`switch` or `counter`), and for a counter `min` and `max` (whole numbers of 32 bits; 0 and 2147483647 when not given); `default` within them. Needs `storage`. Kept with the save slot in `storage.save` and read with `save.flags` ([storage.md](storage.md#save-flags)). One that breaks a rule refuses the manifest (field `saveFlags`) |
 | `defaultLanguage` | string | no | none | Which of the mod's languages fills in the others, a code like `"USen"` (two capitals, two lower-case letters) |
 | `gameLanguages` | array of objects | no | `[]` | Game languages the mod adds, at most 8: each an `id` (a language code none of the game's 16 is, `"sv"`, `"en-US-x-retold"`), a `name` (the Game language row's, 1 to 64 bytes) and a `base` (the game's language it is played in, `"en-US"`). Its texts are the mod's `languages/<id>/` ([game languages](i18n.md#game-languages)). Needs no permission and no `runtime` |
@@ -153,8 +156,84 @@ a mod naming itself, a default outside its own setting's bounds, and the reserve
 | `replaces` | string or array of strings | no | none | Ids this mod used to have (after a rename or a transfer), so settings and saves carry over. Not its own id |
 
 Every list (`permissions`, `optionalPermissions`, `requires`, `claims`, `replaces`, `game.builds`) is refused if it holds
-the same string twice. `entry` (and `content`) is a relative path with `/` between folders: no leading `/`, no `\`, no `:`, no empty,
-`.` or `..` part, no control characters.
+the same string twice. `entry` (and `content`, `icon`, each of `images` and `longDescription`) is a relative path with `/` between folders: no
+leading `/`, no `\`, no `:`, no empty, `.` or `..` part, no control characters.
+
+## The mod's listing
+
+What the launcher and the [mods index](submitting.md) show of a mod comes from its manifest, and from three files the mod
+carries itself:
+
+```toml
+description = "Shows Link's hearts on the HUD."   # always write one: cards show it
+icon = "media/icon.png"
+images = ["media/cover.png", "media/shot-1.jpg"]   # the first one is the cover
+longDescription = "DESCRIPTION.md"
+```
+
+- **Always write a `description`**: a sentence or two. Cards (the launcher's list, the index's search) show it, and
+  the mod's page shows it when the mod gives no `longDescription`.
+- `icon`: a PNG or JPEG. Square is best: 512×512, and 256×256 at least.
+- `images`: at most 8 PNG or JPEG pictures. **The first one is the mod's cover.** 16:9 is best: 1920×1080.
+- `longDescription`: a Markdown file, UTF-8, at most 64 KiB. The mod's page shows it in place of `description`, which
+  stays as it is for cards. `README.md` is not chosen for it on its own: to use it, name it (`longDescription =
+  "README.md"`).
+
+When you [publish on Longshot Mods](submitting.md#3-submit-it), the preview starts with these files.
+Check the shared name and icon before changing them. The short description, Markdown and ordered images
+belong to this version. The first screenshot can show a new feature without changing earlier galleries.
+
+Each picture is at most 4 MiB, each side 16 to 4096 pixels. The manifest is refused for a path that is not inside the
+mod, for a picture listed twice, or for more than 8 `images`; `Longshot.exe mod check` checks the files themselves
+(error `manifest.listing`, naming the key and the file): each is among the files a package ships (not under a folder
+starting with `.`, not a test), each picture a PNG or JPEG by its first bytes with its size read from its header, the
+Markdown UTF-8. These files ship with the mod like any other, so they count in its content hash. Put them where you like;
+a `media/` folder keeps them together. The builder gives them to the launcher as files on the PC
+([mod tools](tools.md#the-results-a-launcher-reads)), so the launcher shows them offline.
+
+## Line breaks
+
+Text that is shown as paragraphs may have line breaks: the `description`, and a setting's `help`, `hints` (an option
+table's `hint` too) and `lockedBy`'s `why` ([settings](settings.md)). Write one as `\n` in a `"..."` string, or break
+the line inside a `"""` (or `'''`) string; a blank line starts a new paragraph. A `\r\n` counts as one line break. In
+a `'...'` or `'''...'''` string a `\n` is not a line break: TOML keeps the backslash and the `n`, and the menu shows
+them.
+
+```toml
+description = """
+Draws Link's hearts in a corner of the screen.
+
+Hearts lost since the game started are shown in grey."""
+```
+
+Everything else is **one line**: the `name`, `author` and `license`, and a setting's `label`, its options and its
+headings. A line break in one of them refuses the manifest, saying which field is one line: the menu shows these on a
+single line and would cut the text after its first line. To keep any long text tidy in your file without a line
+break, end each line with a backslash inside a `"""` string (not a `'''` one): TOML joins the lines, so they become
+one.
+
+```toml
+help = """
+Changes how fast Link swims. \
+Higher is faster."""   # "Changes how fast Link swims. Higher is faster."
+```
+
+No text may have another ASCII control character: none of U+0000 to U+001F but the line break (a tab, an escape), nor
+U+007F. A mods index is stricter about a `description`: it refuses every Unicode control character, U+0080 to U+009F
+too.
+
+Longshot before this rule refuses any line break, so a mod that uses them does not load on an older build. Give it a
+[`longshot >=`](#dependencies) dependency on the first release that has the rule: where a mods index lists an older
+release of the mod too, an older Longshot installs that one instead (a nightly or a build of a checkout from before the
+rule counts as newer than every release, and still refuses it). A mod shared straight from its git repository has no
+such way back: an older builder reads the `mod.toml` of the default branch before its tags, and refuses the whole
+source. Keep line breaks off that branch until the players you share it with have a Longshot with the rule.
+
+For now the Longshot mods index refuses a release whose own `mod.toml` has a line break in its `description`, until a
+Longshot release reads line breaks there: keep that description on one line in a mod you submit to it, and put the
+line breaks in the `description` of its `[[release]]` table in your submission instead
+([LongshotMods #43](https://git.magicbean.dev/MagicBeanDev/LongshotMods/pulls/43)). The website shows them, and the
+signed index carries each as a space. Put longer text in the mod's [`longDescription`](#the-mods-listing).
 
 ## Ids
 
@@ -192,8 +271,9 @@ any id: that is how a mod you are making, or one you unpacked by hand, sits. A f
 ## Versions
 
 A mod's `version` is exactly three whole numbers, `major.minor.patch`, each from 0 to 65535, with no leading zeros:
-`1.2.0`, `0.10.3`. Not `1.2`, `01.2.0` or `1.2.0-beta`: there are no pre-release tags; a test build is a lower number
-or a separate id.
+`1.2.0`, `0.10.3`. Not `1.2`, `01.2.0` or `1.2.0-beta`: there are no pre-release tags. A test build is a release of
+its own number that the repository marks a beta ([betas](publishing.md#betas-and-what-a-release-needs)): players get it
+when they ask for the mod's betas. Never ship it as a second id.
 
 Versions compare number by number: `1.10.0` is newer than `1.9.0`, and `2.0.0` is newer than `1.99.99`.
 
@@ -231,7 +311,15 @@ Each entry of `dependencies` is one string, in Factorio's notation:
 Operators: `<`, `<=`, `=`, `>=`, `>`. Without an operator any version will do. Spaces around the prefix and the
 operator are optional: `? ana/minimap >= 1.1.0` and `?ana/minimap>=1.1` are the same.
 
-`longshot` (without an owner) names the Longshot release: `longshot >= 0.9.0`. It takes no prefix.
+`longshot` (without an owner) names the Longshot release: `longshot >= 0.9.0`. It takes no prefix. A Longshot that
+is no release (a nightly, a build of a checkout) counts as newer than every release, so `longshot >= x.y.z` loads on a
+nightly; a `<`, `<=` or `=` on `longshot` does not.
+
+**Prefer `requires` to `longshot >= ...`** when the mod needs an API feature: `requires` is checked against what the
+running build has, a nightly's included, while a release number only says when a feature was first shipped. Keep
+`longshot >= ...` for a fix or a behaviour that no feature names. Either way, an install or an update takes the newest
+release of the mod that loads on the player's Longshot ([betas and what a release
+needs](publishing.md#betas-and-what-a-release-needs)).
 
 Refused, with the field `dependencies`: an id that is not `owner/name`; the mod's own id; the same id twice;
 a version on `!`; a prefix on `longshot`; `==` or any other operator; an operator without a version; a version of four
@@ -268,22 +356,34 @@ permission table](permissions.md)); the game's manifest reader takes those and n
 | Permission | |
 |---|---|
 | `state.read`, `actors.read`, `items.read`, `input.read`, `content.read` | read what happens in the game |
-| `ui.hud`, `ui.window`, `ui.settings`, `gfx.world`, `gfx.textures`, `audio`, `storage`, `content.patch` | draw, play sounds, keep its own data, change game data in checked ways |
+| `ui.hud`, `ui.window`, `ui.settings`, `gfx.world`, `gfx.textures`, `audio`, `storage`, `content.patch` | draw, play sounds, keep its own data, change game data in checked ways (as a `patches/` file does) |
 | `discord.status` | put its own lines in your Discord status, which your friends see (through Longshot's Discord status, [system mods](system-mods.md#other-mods-and-the-discord-status)) |
 | `state.write`, `actors.write`, `actors.spawn`, `actors.remove`, `items.grant`, `input.write`, `camera.write`, `gfx.shader`, `content.add` | change the game |
 | `net:<scheme>://<host>[:<port>]` | talk to one server. Written for each origin of `net` (or listed here directly, which declares it too). Scheme `wss` or `https` only: `ws:` and `http:` are refused. A lower-case host; no path |
 | `romfs.read`, `save.flags` | read the game's files / change the save's format |
 | `net:*`, `net.lan` | any server / your home network |
-| `memory.read`, `memory.write`, `hooks.unsafe`, `exefs` | full access to the running game: **unsafe** |
+| `memory.read`, `memory.write`, `hooks.unsafe`, `hooks.call`, `exefs` | full access to the running game: **unsafe** |
 | `mods.inspect`, `mods.control`, `ipc` | [system mods only](system-mods.md#system-only-permissions): a manifest may name them, and the loader keeps every other mod that does off |
+
+**Ask for no more than the mod needs: a mod of low-risk permissions starts with no prompt.** When every permission in
+`permissions` is of the low risk ([the table](permissions.md)) and neither list names a way off the PC (`net` or a
+`net:` permission, `net.lan`, `ipc`, `discord.status`), the game grants them as the player turns the mod on, or as it
+starts, kept apart as given unasked ([the permission prompt](scripting.md#the-permission-prompt)). One medium
+permission, or one way off the PC (an optional one too: the player sees what the mod reads before it can send
+anything), and the player is asked for all it lacks, those it was given unasked before included. While it runs holding
+one, what it gives other mods through `longshot/mods` never reaches one with a way off the PC, nor does what those
+pass on, and it gains no way off the PC itself before its next start ([game data stays on the
+PC](mods-together.md#game-data-stays-on-the-pc)). A key of the mod's own is an [action](input.md#actions-keys-and-buttons-the-player-binds)
+of a keybind setting, which needs no permission at all; put a riskier permission the mod can do without in
+`optionalPermissions` and `request()` it when it is needed.
 
 An unknown permission refuses the manifest (`ui.windows` too: the `ui.` ones are the three above): a mod never silently
 runs without something it asked for, and never asks for one the player is not told of. `exefs` lets the build apply the mod's own `exefs/`
 patches (below) (`content.patch` is
 [`patch`](content.md#typed-patches)'s; `save.flags` is a content module's [saved flags](content.md#saved-flags)').
 
-Raw data stays on the PC (spec 12.5): `romfs.read`, `memory.read` (the game's own) or `stats.system` (the names of the
-PC's hardware, which identify it) cannot be held, in either list, together with a way
+Raw data stays on the PC (spec 12.5): `romfs.read`, `memory.read`, `hooks.call` (the game's own) or `stats.system`
+(the names of the PC's hardware, which identify it) cannot be held, in either list, together with a way
 off the PC (`net`'s origins, `net:...`, `net.lan`, `session`, `ipc`, `discord.status`); such a manifest is refused (field `permissions`). All the
 origins together (`net` and the `net:` permissions of both lists) are at most 64.
 
@@ -305,7 +405,7 @@ as an emulator mod's when the mod loads. A folder whose manifest cannot be read 
 A refused manifest keeps the mod off, and the reason names the field: `<field>: <what is wrong>`, for example
 
 ```
-version: "1.2" is not major.minor.patch
+version: "1.2" is not major.minor.patch: three whole numbers from 0 to 65535 such as 1.2.0, no leading zero, letter, - or + (a test build gets its own number and is marked a beta in the mod index)
 dependencies: "! old/heart-hud >= 1.0.0": an incompatible mod takes no version
 multiplayer: a mod with items.grant cannot be "local" (say "all" or "host")
 permissions: "teleport" is not a permission
@@ -425,6 +525,10 @@ numbers). Pinned to `1.0.0`: `1.0.0` loads. Pinned to `3.0.0`: off, `version-not
 | `incompatible` | It names a loading mod incompatible (`!`) | that mod |
 | `claim` | Another loading mod claims something it claims | that mod |
 | `cycle` | Its dependencies order it after itself | the next mod in the cycle |
+
+The mod's page in the Mods tab shows the reason. A player with such a mod on at the game's start, or one whose script
+fails at its start, is also told as they start playing, in one short notice that says how many
+([the Mods tab system mod](../dev/reference/settings-declarations.md#the-mods-tab-system-mod)).
 
 ## For the launcher
 

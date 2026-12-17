@@ -1,0 +1,149 @@
+# The mesh fallback's wiring (tests/README.md): text a source must have (or lack). Orders, counts and the rules inside one
+# function are the checks' own.
+
+[[rule]]
+file = "gpu/vk/vk_progcache.cpp"
+has = [
+  "#include \"fallback_lanes.h\"",
+  "p.stages[k].lane_free = fallback_lanes::spirv_lane_free(spirv[k].data(), spirv[k].size());",
+  "st.lane_free = fallback_lanes::spirv_lane_free(spirv.data(), spirv.size());",
+]
+why = "the program cache notes whether each stage is lane-free when it reads its SPIR-V"
+
+[[rule]]
+file = "gpu/vk/vk_shader.h"
+has = ["mutable bool lane_free = false;"]
+why = "a stage is not lane-free until its SPIR-V was read and found so"
+
+[[rule]]
+file = "gpu/vk/vk_main.cpp"
+has = ["dev.subgroup_min = sc.minSubgroupSize;"]
+why = "the device's smallest subgroup size is known to the lanes rule"
+
+[[rule]]
+file = "gpu/vk/vk_draw.cpp"
+has = [
+  "#include \"fallback_lanes.h\"",
+  "settings_start().mesh_fallback_lanes",
+  "fallback_lanes::parse_lanes(e)",
+  "fallback_lanes::wanted(mesa_intel, asked, dev.subgroup_min, dev.subgroup_max)",
+  "r.requiredSubgroupSize = lanes_wanted;",
+  "if (si.pNext && fallback_lanes::lanes_of(st.lane_free, lanes_wanted) != 32) si.pNext = &lanes_size;",
+]
+why = "fallback_compute_pipelines asks fallback_lanes for a stage's lanes (the mesh_fallback_lanes setting)"
+
+[[rule]]
+file = "gpu/vk/vk_progcache.cpp"
+has = [
+  "#include \"fallback_size_policy.h\"",
+  "p.stages[k].phis = fallback_size::spirv_phis(spirv[k].data(), spirv[k].size());",
+  "st.phis = fallback_size::spirv_phis(spirv.data(), spirv.size());",
+  "p.stages[k].calls = fallback_size::spirv_calls(spirv[k].data(), spirv[k].size());",
+  "st.calls = fallback_size::spirv_calls(spirv.data(), spirv.size());",
+]
+why = "the program cache notes each stage's phis and calls"
+
+[[rule]]
+file = "gpu/vk/vk_main.cpp"
+has = [
+  "dev.radv_gcn = drv.driverID == VK_DRIVER_ID_MESA_RADV && !f11.storageInputOutput16;",
+  "RADV on GCN 1-4: %s",
+  "dev.radv_gcn ? \"yes\" : \"no\"",
+]
+why = "RADV on GCN 1-4 is told apart, and logged"
+
+[[rule]]
+file = "gpu/vk/vk_draw.cpp"
+has = [
+  "#include \"fallback_size_policy.h\"",
+  "fallback_size::too_big(dev.radv_gcn || mesa_intel, st.phis, phi_limit)",
+  "RX_VK_FALLBACK_PHI_LIMIT",
+  "fallback_size::parse_limit(e, limit)",
+  "fallback_size::too_many_calls(dev.driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, st.calls, call_limit)",
+  "RX_VK_FALLBACK_CALL_LIMIT",
+]
+why = "fallback_compute_pipelines asks the size policy (RX_VK_FALLBACK_PHI_LIMIT, RX_VK_FALLBACK_CALL_LIMIT)"
+
+[[rule]]
+file = "gpu/vk/eden/shader_recompiler/backend/spirv/emit_spirv.h"
+has = [
+  "constexpr u32 MESH_FALLBACK_AREA_WORD = 10;",
+  "constexpr u32 MESH_FALLBACK_PUSH_END = MESH_FALLBACK_PUSH_OFFSET + 32;",
+]
+lacks = ["MESH_FALLBACK_FIT_SHIFT_PUSH_OFFSET"]
+why = "a draw's (or a batch slice's) area is its header's word, not a pushed shift; the push block keeps its end"
+
+[[rule]]
+file = "gpu/vk/eden/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
+has = ["mesh_fallback_records_member_index = member_index++;"]
+lacks = ["mesh_fallback_fit_shift_member_index"]
+why = "the stages declare no shift push member: their fit is the header's area over a record's words"
+
+[[rule]]
+file = "gpu/vk/eden/shader_recompiler/backend/spirv/emit_spirv_mesh.cpp"
+has = [
+  "LoadWord(ctx, BufferWord(ctx, ctx.mesh_fallback_records_member_index, ctx.Const(MESH_FALLBACK_AREA_WORD)))",
+  "ctx.OpIMul(ctx.U32[1], word, fit_now)",
+  "const Id fit_now{FallbackFit(ctx, words)};",
+  "const Id fit_now{FallbackFit(ctx, fit_words)};",
+  "const Id fit{FallbackFit(ctx, vertex_lines)};",
+  "const Id stride{lines ? FallbackFit(ctx, words) : Id{}};",
+]
+lacks = ["MeshFallbackFit(", "MeshFallbackFitPacked4("]
+why = "the epilogue's Soa lines and Packed4 columns, the allocator's check and the generated vertex stage's reads use the draw's fit: the header's area (grown past the first, or a batch slice's) over a record's words"
+
+[[rule]]
+file = "gpu/vk/vk_draw.cpp"
+has = [
+  "const bool fixed_area = Shader::Backend::SPIRV::MeshFallbackCounters();",
+  "return Shader::Backend::SPIRV::MeshFallbackCounters() || mesh_area_held.load(std::memory_order_relaxed) ? 0 : mesh_census().address;",
+  "mesh_area::words_within(fallback_records_most_bytes(), header, 4096 + warp_counters)",
+  "return grown ? grown_failed(\"its records\") : false;",
+  "return grown ? grown_failed(\"its address\") : false;",
+  "return grown ? grown_failed(\"its payload\") : false;",
+  "if (refused && frame >= refused_frame + kGrowRetryFrames) refused = 0;",
+  "if (!fixed_area && !shared) mesh_area_held.store(need > f.area_words, std::memory_order_relaxed);",
+  "if (r.bytes >= bytes) return false;",
+  "mesh_census_copy(cmd);   // (the census rows for the area's growth",
+  "mesh_census_copy(cmd);   // (a count draw's census rows too, after its last dispatch",
+  "if (k.ready_at && vk_timeline_completed() >= k.ready_at) {",
+  "Shader::Backend::SPIRV::mesh_fallback_global_attributes &&",
+]
+why = "the records area grows in every layout (only the pool and the counters stay on the fixed one), within the device's largest buffer; its need is read from a copy of the census once its recording completed, and kept with the census off too while it can grow; a grown pair not made whole falls back to the thread's largest, the growth asked again after a cooldown; outgrown batch members are retired; the pool is cleared only with the pool on"
+
+[[rule]]
+file = "gpu/vk/shaders/rt_scene_mesh.comp"
+has = ["fit = captured ? (32u << 20) / max(pc.words & 0xffffu, 1u) : r.w[10] / max(pc.words & 0xffffu, 1u);", "h + l * fit + k"]
+why = "the ray tracing scene reads the fallback's records with the draw's fit (header word 10), a transform feedback capture's with the first area's"
+
+[[rule]]
+file = "gpu/vk/shaders/rt_scene_omm.comp"
+has = ["fit = r.w[10] / max(pc.words & 0xffffu, 1u);", "h + l * fit + k"]
+why = "the cards' opacity reads the fallback's records with the draw's fit (header word 10)"
+
+[[rule]]
+file = "gpu/vk/shaders/rt_hit_uvhash.comp"
+has = ["fit = r.w[10] / max(pc.words & 0xffffu, 1u);", "h + l * fit + k"]
+why = "the cards' hash reads the fallback's records with the draw's fit (header word 10)"
+
+[[rule]]
+file = "gpu/vk/vk_draw.cpp"
+has = [
+  "#include \"fallback_overlap.h\"",
+  "vkCmdDrawIndirect(cmd, fallback_draw_records, fallback_draw_offset + (VkDeviceSize)i * sizeof(VkDrawIndirectCommand),",
+  "c.offset + (VkDeviceSize)Shader::Backend::SPIRV::MESH_FALLBACK_DISPATCH_WORD * 4",
+  "fallback_records_address = f->records_address + c.offset;",
+  "create_buffer(bytes + 4096, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT",
+  "capture_guard.cmd = rt_guard.cmd = history_guard.cmd = after_guard.cmd = each_guard.cmd = VK_NULL_HANDLE;",
+]
+why = "a batch's draws and stages look in its slice; a draw the batch took has its after-draw guards disarmed"
+
+[[rule]]
+file = "gpu/vk/vk_replay.cpp"
+has = [
+  "static const bool batches = fallback_batch_able();",
+  "if (batches && fallback_batch_pending() &&\n            !fallback_batch_goes_on(h.op, p + 8, h.size - 8, [] { return fallback_batch_room(false); }))\n            fallback_batch_flush(cmd);",
+  "if (batches && fallback_batch_pending()) fallback_batch_flush(cmd);   // (never past the stream's end)",
+  "if (fallback_batch_pending()) fallback_batch_flush(cmd);   // (RX_VK_FALLBACK_OVERLAP: its draws go out in this part)",
+]
+why = "the replay flushes a batch where it cannot go on, at the stream's end and at a part's end"

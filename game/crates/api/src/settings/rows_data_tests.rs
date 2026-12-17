@@ -100,6 +100,74 @@ const DLSS: u8 = 2;
 const FSR3: u8 = 3;
 const DLSS_PAUSED: u8 = 4;
 
+/// MFG Unlocker (a community mod, NVIDIA GPU only) loaded beside the game while DLSS FG can run and makes the frames: the
+/// Frame gen. multiplier's hint starts with the line naming the multipliers only it makes (facts.rs mfg_unlocker_line,
+/// which the menu shows first, under the row's name: `"^"`), from 2x on an RTX 20 or 30 (`LS_ROW_MFG_UNLOCKER_FROM_2X`),
+/// from 3x on an RTX 40 (`_FROM_3X`; the renderer's `mfg_unlocker_rules.h` `experimental_from`), up to the slider's top
+/// (the most frames DLSS FG makes here, its choiceTop), at every value; one multiplier alone when the top is the first,
+/// none when it is below or DLSS FG reports no top. None without the mod or on an RTX 50 (no bit), or with another
+/// maker, unless RX_VK_DLSS_FG=1 chooses DLSS FG for the run. The slider's values keep their own "N x".
+#[test]
+fn mfg_unlocker_heads_the_multipliers_help() {
+    use host_sys::settings_link::{ROW_MFG_UNLOCKER_FROM_2X, ROW_MFG_UNLOCKER_FROM_3X};
+    const RANGE: &str = "^! %dx-%dx EXPERIMENTAL - Enabled by MFG Unlocker";
+    const ONE: &str = "^! %dx EXPERIMENTAL - Enabled by MFG Unlocker";
+    let d = declared();
+    let mut a = At::new();
+    a.settings.insert("frame_generation_by", 0);
+    // (DLSS FG makes 5 frames at most here, an RTX 50's runtime: the slider's top 6x)
+    let most = |n: u8| Some(LsCapabilities { dlss_fg_most: n, ..LsCapabilities::default() });
+    a.caps = most(5);
+    // (the hint's first paragraph: the line before the rest, "%s\n\n%s")
+    let lead = |a: &At, v: i64| {
+        a.hint(&d, "frame_generation_multiplier", v)
+            .and_then(|h| (h["key"] == "%s\n\n%s").then(|| h["vars"][0].clone()))
+    };
+    let is_line = |l: &J| l["key"] == RANGE || l["key"] == ONE;
+    for v in 2..=8 {
+        assert!(!lead(&a, v).is_some_and(|l| is_line(&l)), "without the mod, or on an RTX 50: {v}x");
+    }
+    a.s.row_bits = ROW_MFG_UNLOCKER_FROM_2X;
+    for v in 2..=8 {
+        assert_eq!(lead(&a, v), Some(with(RANGE, vec![json!(2), json!(6)])), "an RTX 20 or 30, at {v}x");
+    }
+    a.s.row_bits = ROW_MFG_UNLOCKER_FROM_3X;
+    for v in 2..=8 {
+        assert_eq!(lead(&a, v), Some(with(RANGE, vec![json!(3), json!(6)])), "an RTX 40, at {v}x");
+    }
+    let rest = a.hint(&d, "frame_generation_multiplier", 3).unwrap();
+    assert_eq!(rest["vars"][1]["key"], "%s\n%s", "the multiplier's own lines after it");
+    // (the slider's top from the runtime: a runtime making 2 frames at most stops at 3x, one at 2x)
+    a.caps = most(2);
+    assert_eq!(lead(&a, 3), Some(with(ONE, vec![json!(3)])), "an RTX 40 whose runtime stops at 3x");
+    a.caps = most(1);
+    assert!(!lead(&a, 2).is_some_and(|l| is_line(&l)), "an RTX 40 whose runtime stops at 2x: none");
+    a.s.row_bits = ROW_MFG_UNLOCKER_FROM_2X;
+    assert_eq!(lead(&a, 2), Some(with(ONE, vec![json!(2)])), "an RTX 20 or 30 whose runtime stops at 2x");
+    // (no top from DLSS FG: no capabilities yet, or a runtime reporting none, as with a non-temporal upscaler; the
+    // slider's own 8x is not the mod's)
+    for bits in [ROW_MFG_UNLOCKER_FROM_2X, ROW_MFG_UNLOCKER_FROM_3X] {
+        a.s.row_bits = bits;
+        for (caps, why) in [(None, "no capabilities"), (most(0), "dlss_fg_most 0")] {
+            a.caps = caps;
+            for v in 2..=8 {
+                assert!(!lead(&a, v).is_some_and(|l| is_line(&l)), "{why} (bits {bits:#x}): none at {v}x");
+            }
+        }
+    }
+    a.s.row_bits = ROW_MFG_UNLOCKER_FROM_2X;
+    a.caps = most(5);
+    for by in [1, 2] {
+        a.settings.insert("frame_generation_by", by);
+        assert!(!lead(&a, 4).is_some_and(|l| is_line(&l)), "Built-in FG (1) or FSR 3.1 FG (2): {by}");
+        a.s.fg_unavailable = 0x80;
+        assert_eq!(lead(&a, 4), Some(with(RANGE, vec![json!(2), json!(6)])), "RX_VK_DLSS_FG=1 over {by}: DLSS FG");
+        a.s.fg_unavailable = 0;
+    }
+    assert!(d["frame_generation_multiplier"].text_when.is_empty(), "the slider's values keep their own text");
+    assert_eq!(a.note(&d, "frame_generation_by", 0), None, "Frame generation by's DLSS FG: no tag of its own");
+}
+
 #[test]
 fn streamline_names_dlss_fg_and_says_its_restarts_and_its_pacing() {
     let d = declared();
@@ -414,14 +482,15 @@ fn a_list_choices_line_compares_it() {
             Some(Val::Int(if k == "value" { self.0 } else { self.1 }))
         }
     }
-    let shape = |s: &str, own: bool| Rule::first(&d["ultrawide"].hint_when, &V(2, aspect_compare(s, own)));
+    // (the monitor's shape, the row's value 1)
+    let shape = |s: &str| Rule::first(&d["ultrawide"].hint_when, &V(1, aspect_compare(s)));
     assert_eq!(
-        shape("21:9", false),
+        shape("21:9"),
         Some(t("Wider than 16:9: the camera sees more at the sides. The HUD and menus keep the middle 16:9."))
     );
-    assert!(shape("4:3", false).unwrap()["key"].as_str().unwrap().starts_with("Narrower than 16:9"));
-    assert!(shape("32:9", true).unwrap()["key"].as_str().unwrap().starts_with("Your monitor's own shape"));
-    assert_eq!(shape("", false), None);
+    assert!(shape("4:3").unwrap()["key"].as_str().unwrap().starts_with("Narrower than 16:9"));
+    assert_eq!(shape(""), None, "not known: Monitor's shape's own hint");
+    assert_eq!(Rule::first(&d["ultrawide"].hint_when, &V(0, aspect_compare("21:9"))), None, "the game's 16:9: its own");
     let size = |z: &LsSize, n: Option<&LsSize>| Rule::first(&d["output_res"].hint_when, &V(1, output_compare(z, n)));
     let native = LsSize { w: 2560, h: 1440, native: 1, ..LsSize::default() };
     assert!(size(&native, Some(&native)).unwrap()["key"].as_str().unwrap().starts_with("Your screen's own size"));
@@ -496,7 +565,74 @@ fn dlss5s_rows_hide_lock_and_show_their_preset_from_the_data() {
     a.settings.insert("sim_turf_actor_fade_start", 43);
     let p = a.ctx(0, |c| c.get("simTurf.preset"));
     assert_eq!(p, Some(Val::Int(4)));
-    assert_eq!(a.ctx(4, |c| Rule::first(&d["sim_turf_actor_preset"].text_when, c)), Some(t("Max")));
+    assert_eq!(a.ctx(4, |c| Rule::first(&d["sim_turf_actor_preset"].text_when, c)), Some(t("Extreme")));
+}
+
+#[test]
+fn unavailable_turf_shows_the_original_fallback_and_locks_the_choice() {
+    let d = declared();
+    let row = &d["sim_turf_actor_renderer"];
+    let mut a = At::new();
+    a.caps = Some(LsCapabilities::default());
+    assert_eq!(a.ctx(2, |c| Rule::first(&row.text_when, c)), Some(t("Original")));
+    assert!(a.ctx(2, |c| Rule::first(&row.locked_when, c)).is_some());
+}
+
+/// The Aspect ratio is locked only where something else chooses the picture: the Handheld profile draws the game's
+/// 16:9. An Output resolution of any shape, on any monitor (a 16:9 one too), leaves the choice to the player: the two
+/// rows move each other (a third shape's size shows that shape, `settings::service`'s `options_value`).
+#[test]
+fn the_aspect_ratio_is_locked_only_where_something_else_chooses_the_picture() {
+    use crate::services::output::{Output, Screens, Start};
+    let d = declared();
+    let row = &d["ultrawide"];
+    let caps = |screen: (u32, u32)| {
+        let start = Start { ultrawide: true, size: (2560, 1440), ..Start::default() };
+        let modes = vec![(3440, 1440), (2560, 1080), (2560, 1440), (1920, 1080), (1024, 768), screen];
+        let o = Output::new(start, Screens { modes, window: Some(screen), main: Some(screen) });
+        let mut c = LsCapabilities::default();
+        o.capabilities(&mut c);
+        c
+    };
+    // (the Output resolution's value of a size: the game's own 0, then the list's)
+    let value_of = |c: &LsCapabilities, size: (u16, u16)| {
+        let at = c.sizes().iter().position(|z| (z.w, z.h) == size).expect("listed");
+        i64::try_from(at).expect("small") + 1
+    };
+    let mut a = At::new();
+    let locked = |a: &At| a.ctx(1, |c| Rule::first(&row.locked_when, c));
+    let shown = |a: &At| a.ctx(1, |c| Rule::first(&row.text_when, c));
+    let wide = caps((3440, 1440));
+    a.settings.insert("output_res", value_of(&wide, (2560, 1440)));
+    a.settings.insert("handheld_profile", 0);
+    a.caps = Some(wide);
+    assert_eq!((locked(&a), shown(&a)), (None, None), "21:9 monitor, 16:9 output: the player's choice");
+    // (the game's own 2048x1152, and a size of the monitor's shape: the rows move each other)
+    for size in [None, Some((2560, 1080)), Some((3440, 1440))] {
+        a.settings.insert("output_res", size.map_or(0, |z| value_of(a.caps.as_ref().expect("caps"), z)));
+        assert_eq!((locked(&a), shown(&a)), (None, None), "{size:?}: the player's choice");
+    }
+    // (a 16:9 size past the widening budget at the monitor's shape: the picture the host draws for it, 5120x2144)
+    a.settings.insert("output_res", value_of(a.caps.as_ref().expect("caps"), (5120, 2880)));
+    assert_eq!(locked(&a), None, "5120x2880 at 21:9 is drawn 5120x2144");
+    a.settings.insert("output_res", value_of(a.caps.as_ref().expect("caps"), (3840, 2160)));
+    assert_eq!(locked(&a), None, "3840x2160 at 21:9 is drawn 5120x2144");
+
+    a.settings.insert("handheld_profile", 1);
+    assert_eq!(locked(&a), Some(t("The Handheld profile uses the game's 16:9.")));
+    assert_eq!(shown(&a), Some(t("Game's 16:9")));
+    a.settings.insert("handheld_profile", 0);
+
+    // (a size of a third shape: the row shows it as its own value and moves the size back, never locked)
+    let four_three = value_of(a.caps.as_ref().expect("caps"), (1024, 768));
+    a.settings.insert("output_res", four_three);
+    assert_eq!((locked(&a), shown(&a)), (None, None), "a 4:3 Output resolution: the player's choice");
+
+    // (a 16:9 monitor: the other shapes are still the player's)
+    let sixteen_nine = caps((1920, 1080));
+    a.settings.insert("output_res", value_of(&sixteen_nine, (1920, 1080)));
+    a.caps = Some(sixteen_nine);
+    assert_eq!((locked(&a), shown(&a)), (None, None), "a 16:9 monitor: the player's choice");
 }
 
 /// Texts of the rows' data no strings file has yet (English until translated): every other sentence the data says is
@@ -532,7 +668,7 @@ fn every_sentence_still_has_its_translation() {
 }
 
 /// The Render resolution row's notes: each share's 3D size as the renderer gives it (`LsRendererStatus.render_size`,
-/// `gpu/vk/upscaler_rows.h` render_size, checked by `tests/test_upscaler_rows.cpp`), none at Auto.
+/// `gpu/vk/upscaler_rows.h` render_size, checked by `gpu/vk/tests/upscale/upscaler_rows.cpp`), none at Auto.
 #[test]
 fn render_resolution_says_each_shares_size() {
     let d = declared();
@@ -543,8 +679,48 @@ fn render_resolution_says_each_shares_size() {
     }
     assert_eq!(a.note(&d, "resolution", 4), Some(with("%dx%d", vec![json!(1920), json!(1080)])), "4K 16:9 at 50%");
     assert_eq!(a.note(&d, "resolution", 1), Some(with("%dx%d", vec![json!(3840), json!(2160)])), "100%");
+    a.s.render_size[0] = [3840, 2160]; // (the picture's whole size: not Auto's)
     assert_eq!(a.note(&d, "resolution", 0), None, "Auto: its size moves as it runs");
     assert_eq!(a.note(&d, "resolution", 10), None, "past the row");
+}
+
+/// Dynamic res. min.'s notes: each floor's 3D size, the Render resolution value of its share (33% to 75%).
+#[test]
+fn drs_min_says_each_floors_size() {
+    let d = declared();
+    let mut a = At::new();
+    for (v, p) in [(1, 12), (2, 9), (3, 8), (4, 6), (5, 7), (6, 4), (7, 5), (8, 10), (9, 11)] {
+        a.s.render_size[v] = [u16::try_from((3840 * p + 11) / 12).unwrap(), u16::try_from(2160 * p / 12).unwrap()];
+    }
+    a.s.render_size[0] = [3840, 2160]; // (the picture's whole size, as the renderer gives it at Auto)
+    a.settings.insert("dlss", 3); // (AMD FSR 3.1: every floor)
+    for (choice, w, h) in
+        [(0, 1280, 720), (1, 1600, 900), (2, 1920, 1080), (3, 2240, 1260), (4, 2560, 1440), (5, 2880, 1620)]
+    {
+        assert_eq!(
+            a.note(&d, "drs_min_scale", choice),
+            Some(with("%dx%d", vec![json!(w), json!(h)])),
+            "choice {choice}"
+        );
+    }
+    assert_eq!(a.note(&d, "drs_min_scale", 6), None, "past the row");
+    // (Game's own: the fixed ladder has no 58%, Dynamic resolution has; its floor is 50%)
+    a.settings.insert("dlss", 0);
+    for v in [5, 7, 8, 9] {
+        a.s.render_size[v] = a.s.render_size[if v == 5 { 4 } else { 1 }]; // (snapped as the fixed ladder snaps them)
+    }
+    for (choice, w, h) in [(0, 1920, 1080), (1, 1920, 1080), (3, 2240, 1260), (4, 2560, 1440)] {
+        assert_eq!(
+            a.note(&d, "drs_min_scale", choice),
+            Some(with("%dx%d", vec![json!(w), json!(h)])),
+            "Game's own {choice}"
+        );
+    }
+    // (DLSS skips 42%: 50%; its fixed 100% is 92% (3520x1980), and the floors are cut from the whole picture all the same)
+    a.settings.insert("dlss", 1);
+    a.s.render_size[1] = [3520, 1980];
+    assert_eq!(a.note(&d, "drs_min_scale", 3), Some(with("%dx%d", vec![json!(2240), json!(1260)])), "DLSS 58%");
+    assert_eq!(a.note(&d, "drs_min_scale", 1), Some(with("%dx%d", vec![json!(1920), json!(1080)])), "DLSS 42%");
 }
 
 /// Frame generation by shows only while Frame generation makes frames (its `shownIf`).

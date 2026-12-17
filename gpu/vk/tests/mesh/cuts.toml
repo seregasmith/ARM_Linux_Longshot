@@ -1,0 +1,198 @@
+# Pieces of the mesh draws' code its checks compile (tests/README.md, "Cuts"). Each is debt: a function a check needs
+# belongs in a small header it can include.
+
+# (RX_VK_MESH_CONV: the replay's list of the ops a scan steps over, and the conversion and fallback a draw records)
+[mesh_pass_ops]
+source = "gpu/vk/vk_replay.cpp"
+between = ["    static constexpr uint32_t pass_ops[] = {", "    thread_local std::vector<mesh_conv::Item> items;"]
+
+[mesh_conv_real]
+source = "gpu/vk/vk_draw.cpp"
+parts = [{block = "bool mesh_indirect_convert(VkCommandBuffer cmd, const DrawArgs& d) {"},
+         {block = "bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {"},
+         {block = "void fallback_batch_flush(VkCommandBuffer cmd) {"}]
+
+[[mesh_conv_real.mutant]]
+name = "task-to-mesh barrier omits uniform read"
+replace = [["VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |\n                      VK_ACCESS_2_UNIFORM_READ_BIT,\n                      \"barrier (fallback mesh)\"",
+            "VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,\n                      \"barrier (fallback mesh)\""]]
+
+[[mesh_conv_real.mutant]]
+name = "fallback batch ignores prior fragment shader write"
+replace = [["const bool clean_prev = narrow && !prev_other && !prev_shader_write && barrier_cmd_is(cmd);",
+            "const bool clean_prev = narrow && !prev_other && barrier_cmd_is(cmd);"]]
+
+# (draw()'s own step before its pass opens: the statistics tick, the buffers' admission, and the conversion, once a draw)
+[mesh_conv_needed]
+source = "gpu/vk/draw_overhead_lean.h"
+block = "inline bool mesh_indirect_convert_needed("
+
+[mesh_conv_at_draw]
+source = "gpu/vk/vk_draw.cpp"
+between = ["    static const bool kHasStatsDir = stats_dir() != nullptr;", "    VkPrimitiveTopology topo = kMeshDrawTopology;"]
+
+[[mesh_conv_at_draw.mutant]]
+name = "an indirect mesh draw converted before its buffers are admitted too"
+replace = [["    mesh_count(d);", "    mesh_indirect_convert(cmd, d);\n    mesh_count(d);"]]
+
+[[mesh_conv_at_draw.mutant]]
+name = "the command buffer an admission hands off is not taken"
+replace = [["cmd = replay_admit(cmd, &dm, 1);", "replay_admit(cmd, &dm, 1);"]]
+
+# (dynamic_state's topology and primitive restart, set only when they change and never for a mesh draw)
+[mesh_dyn_macro]
+source = "gpu/vk/vk_draw.cpp"
+between = ["#define DYN_CHANGED(", "\n"]
+
+[mesh_dyn_state]
+source = "gpu/vk/vk_draw.cpp"
+between = ["    d.topo = mesh ?", "\n    const bool depth = at.depth"]
+
+[mesh_dyn_commands]
+source = "gpu/vk/vk_draw.cpp"
+between = ["    if (!mesh) {\n        if (DYN_CHANGED(topo))", "\n    if (DYN_CHANGED(dt))"]
+
+[mesh_dyn_snapshot]
+source = "gpu/vk/vk_draw.cpp"
+between = ["    cb.dyn = d;", "\n    cb.dyn_fast.on"]
+
+# (the mesh draws' "log the first N" counters, out of their functions)
+[mesh_log_stages]
+source = "gpu/vk/vk_shader.cpp"
+between = ["    static int logged;   // (counted only while it logs", "    if (!mesh) return nullptr;"]
+replace = [["static int logged;", ""]]
+
+[mesh_log_args]
+source = "gpu/vk/vk_replay.cpp"
+between = ["            static int logged_mesh;", "            DrawArgs da;"]
+end_first = true
+replace = [["static int logged_mesh;", ""]]
+
+# (rdna2_mesh_only: AMD Windows RDNA 2's mesh-only draws through the compute fallback)
+[mesh_uses_fallback]
+source = "gpu/vk/vk_internal.h"
+block = "bool uses_mesh_fallback("
+
+[mesh_rdna2_setup]
+source = "gpu/vk/vk_main.cpp"
+between = ["bool task_mesh_fallback = false;", "if (dev.task_mesh_fallback)"]
+replace = [["#ifdef _WIN32", "#if TEST_WINDOWS"]]
+
+[[mesh_rdna2_setup.mutant]]
+name = "the task_mesh_fallback setting's On ignored"
+replace = [["v == 1 || v == 2) task_mesh_fallback = v == 2;", "v == 1 || v == 2) task_mesh_fallback = false;"]]
+
+[mesh_stamp]
+source = "gpu/vk/vk_shader.cpp"
+between = ["const uint32_t mesh =", ";"]
+
+# (batch 22) actor turf's private lists: their floor and growth, their group limits and the device's query of the mesh's
+[turf_private_types]
+source = "gpu/vk/vk_draw.cpp"
+parts = [{between = ["struct SimTurfPrivate {", "\nstruct SimTurfSample {"]}, {block = "struct SimTurfSample {"}]
+
+[turf_growth]
+source = "gpu/vk/vk_draw.cpp"
+parts = [{block = "bool sim_turf_resize("}, {block = "void sim_turf_grow_actor("}]
+
+[turf_group_limit]
+source = "gpu/vk/vk_draw.cpp"
+parts = [{block = "uint32_t sim_turf_group_limit(bool pool) {"}, {block = "uint32_t sim_turf_max_records(bool pool, uint64_t salign) {"}]
+
+[[turf_group_limit.mutant]]
+name = "the blade list sized by the storage range alone, past the dispatch's 65,535 groups"
+replace = [["pool ? UINT32_MAX : sim_turf_group_limit(false)", "UINT32_MAX"]]
+
+[turf_mesh_query]
+source = "gpu/vk/vk_main.cpp"
+between = ["VkPhysicalDeviceFloatControlsProperties fc{", "const bool pin = "]
+
+[sim_turf_pools]
+source = "gpu/vk/vk_shader.cpp"
+parts = [{block = "bool sim_turf_pools_available() {"}, {block = "bool sim_turf_pools_on() {"},
+         {block = "void sim_turf_pools(Shader::IR::Program& program, uint64_t code_key, bool actor_turf) {"}]
+
+# (batch 23-24: the turf population's fade and budget (the shader's functions as C++), the actor's snapshot per submission)
+[turf_constants]
+source = "gpu/vk/host_shaders/turf_population.comp"
+parts = [{between = ["const uint ring_capacity ", "\n"]}, {between = ["const uint dither_bins ", "\n"]},
+         {between = ["const uint footprint_bins ", "\n"]}]
+
+[turf_shader_fns]
+source = "gpu/vk/host_shaders/turf_population.comp"
+parts = [{block = "float density_at("}, {block = "uint blade_count("}, {block = "uint footprint_bin("}, {block = "float footprint_density("},
+         {block = "void assign_ring_offsets("}]
+
+# (the population's record loop: a tile's atlas records, and the one of a patch's two layouts the game keeps)
+[turf_record_loop]
+source = "gpu/vk/host_shaders/turf_population.comp"
+block = "    for (uint index = gl_LocalInvocationIndex;"
+
+[[turf_record_loop.mutant]]
+name = "both of a patch's layouts populated"
+replace = [["if ((layouts & ~shown) != 0u) continue;", ""]]
+
+[[turf_record_loop.mutant]]
+name = "the layout the game's flag picks swapped"
+replace = [["? 0x40000000u : 0x20000000u", "? 0x20000000u : 0x40000000u"]]
+
+# (and the word that picks it, read by the host from the pool producer's c3)
+[turf_layout_read]
+source = "gpu/vk/vk_draw.cpp"
+between = ["    controls.layout_word = ", ";"]
+
+[[turf_layout_read.mutant]]
+name = "the layout word read from the wrong offset of c3"
+replace = [["3, 0x60)", "3, 0x64)"]]
+
+[[turf_layout_read.mutant]]
+name = "the layout word left at zero"
+replace = [["stage_cbuf_word(s, stage, 3, 0x60)", "0u"]]
+
+[turf_actor_struct]
+source = "gpu/vk/vk_draw.h"
+block = "struct TurfActorSnapshot {"
+
+[turf_job]
+source = "gpu/vk/vk_replay.cpp"
+block = "struct Job {"
+
+[turf_submit]
+source = "gpu/vk/vk_replay.cpp"
+parts = [{block = "TurfActorSnapshot capture_turf_actor("}, {block = "void submit_q("}]
+
+[[turf_submit.mutant]]
+name = "a queued submission reads the actor when it is replayed, not when it was submitted"
+replace = [["j.turf_actor = capture_turf_actor()", "j.turf_actor = TurfActorSnapshot{}"]]
+
+[turf_writer]
+source = "gpu/vk/vk_draw.cpp"
+parts = [{block = "bool turf_select_blade_writer("}, {block = "TurfActorSnapshot turf_blade_writer("}, {block = "bool turf_mesh_uses_actor("},
+         {block = "void turf_note_pool_writer("}]
+
+# (mesh_primitive_header: a mesh stage's per-primitive output map, which its control section points at in its own area)
+[mesh_primitive_header_parse]
+source = "gpu/vk/vk_shader.cpp"
+between = ["    c.early_fragment_tests = st == 1 && ctl[0x5b] != 0;", "    using Shader::Ampere::Instruction;"]
+
+[mesh_primitive_header_given]
+source = "gpu/vk/vk_shader.cpp"
+between = ["        Env menv{s, mesh, Shader::Stage::Mesh};", "        auto mesh_t = translate(menv, true, true);"]
+
+[[mesh_primitive_header_given.mutant]]
+name = "the mesh stage's own per-primitive header not given to its translation"
+replace = [["prim ? prim->sph : mesh.has_primitive_header ? mesh.primitive_header : nullptr", "prim ? prim->sph : nullptr"]]
+
+[[mesh_primitive_header_parse.mutant]]
+name = "a per-primitive header whose declared size runs past the stage's area read"
+replace = [["area.size() - prim_at >= prim_size &&", "area.size() - prim_at >= sizeof c.primitive_header &&"]]
+output = "declared size runs past the stage's area"
+
+[[mesh_primitive_header_parse.mutant]]
+name = "any bytes where the control section points read as the per-primitive header"
+replace = [["(prim_word & 0x1f) == 1 && ((prim_word >> 10) & 0xf) == 4", "true"]]
+
+[[mesh_primitive_header_parse.mutant]]
+name = "a task stage's fields there read as a per-primitive header"
+replace = [["if (st == 7 && prim_size", "if (prim_size"]]
+output = "a task stage's and a compute stage's fields there are not a header"

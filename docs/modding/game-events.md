@@ -21,7 +21,7 @@ flagChanged.on((e) => log.info(`life ${e.previous} -> ${e.value}`), { flag: "Pla
 
 Each is seen at the frame's serial point after it happened, as the actors' and the items' events are, and they come
 last in the frame: after `update`, the other events, the frame's writes, `dev.reloading` and `stopping`
-(orders 20 to 24, and 28 for songPlayed, [the frame's order](api-schema.md#the-frames-order)). So:
+(orders 20 to 24, 29 for songPlayed and 33 for flagsChanged, [the frame's order](api-schema.md#the-frames-order)). So:
 
 - a write a listener makes (`flags.set`, `player.set`) is made at the next frame's writes, one frame later than one
   made in `update`;
@@ -51,6 +51,9 @@ save must be in `storage.save` before, at `update`. `saveWriting` is for telling
 after a save.
 
 ## paused
+
+For a single [pause page](pause-menu.md#when-a-page-becomes-active), use `page.isActive()`,
+`page.onEnter.on(listener)` and `page.onExit.on(listener)`. Changing tabs can leave `paused` unchanged.
 
 `paused` tells when the game is paused and when it runs again: `{ frame, paused, game, mod }`. `game` is the game's own
 pause (its pause menu and the screens inside it, or its game over screen), `mod` a mod's [`pause()`](camera.md) (this
@@ -88,8 +91,38 @@ for (const flag of ["PlayerStatus.Life", "PlayerStatus.CurrentRupee"])
   frames when the game's flags do not exist yet (before the title screen).
 - A name the game does not have is refused at `on()` with `UnknownNameError` once the game's flags exist (before then
   it is taken, and simply never told). A name is 1 to 256 bytes.
-- At most 256 flags are watched at once, all mods together: one more is a `LimitError`. The same flag named by two
-  listeners counts once.
+- At most 1,024 flags are watched at once, all mods together and `flagsChanged`'s lists with them: one more is a
+  `LimitError`. The same flag named by two listeners counts once.
+
+## flagsChanged
+
+`flagsChanged` is `flagChanged` for a mod that follows many flags (a tracker): one listener names a **list** of flags,
+`on(listener, { flags })`, and is called once in a frame where some of them changed, with each of those that did, in
+the list's order: `{ frame, changes: [{ flag, value, previous }, ...] }`, each change as `flagChanged` would carry it.
+It says the frame a flag changes, which reading the list with `flags.getMany` now and then does not.
+
+```ts
+import { flagsChanged } from "longshot/game";
+
+flagsChanged.on((e) => { for (const c of e.changes) log.info(`${c.flag}: ${c.previous} -> ${c.value}`); },
+  { flags: ["PlayerStatus.Life", "PlayerStatus.CurrentRupee", ":Seen"] });
+```
+
+- Its flags are read as `flagChanged`'s are, with the same rules: once a frame, the first read telling nothing, a name
+  the game does not have refused at `on()` (`UnknownNameError`), each name 1 to 256 bytes.
+- A list holds 1 to 1,024 names (`ArgumentError` otherwise); a name given twice is told once. Its flags count in the
+  1,024 the game watches, all mods and both events together (`LimitError` past that).
+- A content flag named by its id (`":Seen"`) is told by its game name, as `flagChanged` tells it.
+- **A prefix** (`{ prefix: "PlayerStatus." }`, with `flags` or in its place) stands for every name of Longshot's
+  [flag list](flag-names.md) beginning with it, as if listed (those this game does not have left out): 1 to 63
+  bytes, matching 1 to 1,024 names, which count as a list's do (an `ArgumentError` for one that begins none or too
+  many). A name that holds a number of the game's files is not in the list (a chest's
+  `IsTreasureBoxOpen.<its placement's id>`): list those in `flags`, from `content.read.placements`' ids, or follow
+  `items.checked`.
+- Each flag listed costs the frame one read of the game's flags, every frame, whether it changed or not, for as long as
+  the listener is on: list only the flags the mod needs. A mod that shows its flags a few times a second (a tracker's
+  window) costs less reading them with `flags.getMany` when it shows them, a part a frame, or following the
+  Progress catalogue's states (`longshot/progress`), which the game keeps for it.
 
 ## Songs
 
@@ -166,7 +199,7 @@ Ask `has()` first, as above.
 | A map changes with no load | `game.enterMap(map)` alone: both in one frame |
 | The title screen | `game.toTitle()`: the next load's `from` is `null` |
 | A save | `game.saveGame(slot)`: `saveWriting` at the next frame |
-| A flag changes | `game.setFlag(name, value)`: `flagChanged` at the next frame, for a listener that named it; set the flag before the mod starts, or `on()` refuses the name, as the game does |
+| A flag changes | `game.setFlag(name, value)`: `flagChanged` at the next frame, for a listener that named it, and `flagsChanged` for a listener whose list (or prefix) names it (the flags set in one frame in one call); set the flag before the mod starts, or `on()` refuses the name, as the game does |
 | A song | `game.playSong(song, { source })` (`source` `"buttons"`, the default, or `"microphone"`): the running mods' flags bound to `"ocarina.sung"` set at once (the fake game has a content flag once a test sets it: `game.setFlag(name, false, { kind: "bool" })`), `songPlayed` at the next frame |
 | The game's pause | `game.setGamePaused(true)` (and `false`): `paused` with `game: true` (`false`) at the next frame; `state().mode` is set apart, with `game.setState` |
 | A text shown | `game.allowTextShown()` before the first frame, then `game.showText(text, { file, label })` (the text with its tags, as the draft has it): the filters run at the next frame, and `game.texts` has `{ frame, file, label, text, shown }` |

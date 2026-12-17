@@ -1,7 +1,7 @@
 // The CRT filter's tests, on the fake game (Longshot.exe mod test game/mods/crt; cargo test -p modtool runs them too):
 // the output effect it makes for each filter and raster, what the Rust mod it replaced made (the same passes, formats,
 // inputs and params), its rows in the Insert menu and their lines in longshot_options.ini, and the hints while the
-// game presents its own HDR. The pixels are tests/test_output_fx_parity.py's (the same shaders on a Vulkan device).
+// game presents its own HDR.
 
 import type { FakeGame, Tests } from "longshot/testing";
 import { BYPASSED_HINTS, FILTERS, ORDER, RASTER_LINES, options, wanted } from "../src/crt.ts";
@@ -27,10 +27,10 @@ export default {
     const filter = game.menuRow("crt_filter");
     const lines = game.menuRow("crt_lines");
     assert.ok(filter && lines, "both rows in the Insert menu");
-    assert.deepEqual([filter!.tab, filter!.section, filter!.after, filter!.order], ["graphics", "screen",
-      "fullscreen_monitor", 30]);
-    assert.deepEqual([lines!.tab, lines!.section, lines!.after, lines!.order], ["graphics", "screen",
-      "fullscreen_monitor", 40]);
+    // (the Display tab's CRT filter section, 2026-12-07; before it, Graphics' Screen after the Fullscreen monitor)
+    assert.deepEqual([filter!.tab, filter!.section, filter!.order], ["display", "crt", 10]);
+    assert.deepEqual([lines!.tab, lines!.section, lines!.order], ["display", "crt", 20]);
+    assert.ok(!filter!.after && !lines!.after, "each at its section's place, after no row");
     assert.ok(filter!.presetExempt && lines!.presetExempt, "the quality presets leave them alone");
     assert.equal(lines!.shown, false, "CRT lines only with a filter on");
     assert.equal(filter!.hints.length, FILTERS.length);
@@ -60,12 +60,20 @@ export default {
         const [e] = all;
         assert.equal(e.hdr ?? false, false, "the SDR picture only: bypassed while the game presents its own HDR");
         assert.equal(e.order, ORDER);
-        const [raster, out] = e.passes ?? [];
+        const passes = e.passes ?? [];
+        const raster = passes[0], out = passes[passes.length - 1];
+        assert.equal(passes.length, filter <= 2 ? 3 : 2);
         assert.equal(raster.shader, "effects/downsample.glsl");
         assert.deepEqual(raster.size, { lines: RASTER_LINES[lines], maxScale: 0.5 }, "half the output's height at most");
         assert.equal(raster.format, "rgba8", "the raster kept as the renderer kept it");
         assert.deepEqual(raster.inputs, [{ from: "picture", filter: "linear", edge: "clamp" }]);
         assert.deepEqual(raster.fills, ["OutputSize"]);
+        if (filter <= 2) {
+          assert.equal(passes[1].shader, "effects/lottes_linear.glsl");
+          assert.deepEqual(passes[1].size, raster.size);
+          assert.equal(passes[1].format, "rgba32f");
+          assert.deepEqual(passes[1].inputs, [{ from: "previous", filter: "linear", edge: "clamp" }]);
+        }
         assert.equal(out.shader, shader);
         assert.equal(out.size, null, "the output's own");
         assert.deepEqual(out.inputs, [{ from: "previous", filter: sampled, edge: "black" }]);

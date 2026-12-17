@@ -4,6 +4,7 @@
 #include "settings/settings_apply.h"
 #include "vk_rt.h"   // (rt::scene_supported: whether the Ray tracing rows are offered)
 #include "rt_offered.h"
+#include "vk_reflex.h"   // (reflex_fg_holds_on: the NVIDIA Reflex row's hint)
 
 namespace mkwvk {
 
@@ -133,9 +134,15 @@ int fill_renderer_status(LsRendererStatus* out) {
         out->dlss_why = (uint8_t)dlss_why();
         out->hdr_sdr_why = (uint8_t)dev.hdr_sdr_why;
         // (the devices' bits, the NFC scan, the microphone test and the vibration are the game's: api services/devices.rs)
+        // (MFG Unlocker: only on an RTX 20, 30 or 40 where DLSS FG can run, so no other GPU's DLLs are ever looked at)
+        const int mfg_from = mfg_unlocker_experimental_from();
+        const bool mfg = mfg_from != 0 && dlss_fg_unavailable() == 0 && mfg_unlocker_loaded();
         out->row_bits = (filter_needed() ? 0u : LS_ROW_FILTER_UNNEEDED) |
-                        (ur::cnn_for_vram(ur::MODEL_K, device_vram_bytes()) ? LS_ROW_DLSS_SMALL_VRAM : 0u) |
-                        (auto_hw_handheld.load(std::memory_order_relaxed) ? LS_ROW_HANDHELD : 0u);
+                        (ur::cnn_for_vram(ur::MODEL_K, device_vram_bytes(), dlss_feature_quality()) ? LS_ROW_DLSS_SMALL_VRAM : 0u) |
+                        (auto_hw_handheld.load(std::memory_order_relaxed) ? LS_ROW_HANDHELD : 0u) |
+                        (reflex_fg_holds_on() ? LS_ROW_REFLEX_FG : 0u) |
+                        (mfg && mfg_from == 2 ? LS_ROW_MFG_UNLOCKER_FROM_2X : 0u) |
+                        (mfg && mfg_from == 3 ? LS_ROW_MFG_UNLOCKER_FROM_3X : 0u);
         if (const char* e = dlss_preset_env())
             out->dlss_env_preset = (uint8_t)ur::preset_letter(ur::dlss_preset(opts.dlss_model, e));
         // (NVIDIA Streamline and the Frame generation rows' restarts: settings/framegen.cpp framegen_status_bits)
@@ -149,7 +156,8 @@ int fill_renderer_status(LsRendererStatus* out) {
     static_assert(LS_RES_VALUES == upscaler_rows::kValues, "LsRendererStatus.render_size: one per Render resolution value");
     for (int v = 0; v < LS_RES_VALUES; v++) {   // (the Render resolution row's sizes, as the renderer draws them)
         uint32_t w = 0, h = 0;
-        render_size_of(v, w, h);
+        if (v == 0) game_size(1.0f, w, h);   // (Auto has no size of its own: the picture's whole size, Dynamic res. min.'s notes' base)
+        else render_size_of(v, w, h);
         out->render_size[v][0] = (uint16_t)std::min(w, 65535u), out->render_size[v][1] = (uint16_t)std::min(h, 65535u);
     }
     return 1;

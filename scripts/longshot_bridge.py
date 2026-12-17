@@ -37,6 +37,17 @@ GAME_EXE = "longshot-game.exe" if WINDOWS else "longshot-game"
 CLIENT_VERSION = "1"
 MANIFEST_VERSION = 1
 LOG_LIMIT = 1024 * 1024
+# (how often a waiting owner or client looks again at a manifest, a log or the game. LONGSHOT_BRIDGE_POLL, seconds:
+# the tests' shorter one, inherited by the run's owner; nothing else sets it)
+def _poll():
+    try:
+        v = float(os.environ.get("LONGSHOT_BRIDGE_POLL") or 0.05)
+    except ValueError:
+        return 0.05
+    return min(max(v, 0.001), 0.05) if math.isfinite(v) else 0.05   # (malformed, nan or inf: the default)
+
+
+POLL = _poll()
 
 
 class Failed(Exception):
@@ -122,7 +133,44 @@ def staged_at(path, name):
     return parts[-1] == name and len(parts) >= 3 and parts[-2] == "temp"
 
 
-def take_shot(stage, want):
+def staged_scene_at(path, staged, name):
+    """A clean companion belongs to the same staged request and directory."""
+    if not isinstance(path, str):
+        return False
+    leaf = os.path.basename(path)
+    prefix = "ls-scene-" + name[5:-4] + "-"
+    return (re.fullmatch(re.escape(prefix) + r"[0-9a-f]{32}\.png", leaf) is not None
+            and staged_at(path, leaf)
+            and os.path.normcase(os.path.dirname(path)) == os.path.normcase(os.path.dirname(staged)))
+
+
+def take_pair(staged, scene, want):
+    """Take both files through the same regular-file and size checks as one shot."""
+    private = None
+    taken = False
+    try:
+        folder = Path(want).parent
+        folder.mkdir(parents=True, exist_ok=True)
+        private = Path(tempfile.mkdtemp(prefix="scene-", dir=folder))
+        clean = private / "scene.png"
+        taken = take_shot(scene, str(clean)) and take_shot(staged, want, exclusive=True)
+        return str(clean) if taken else None
+    except OSError:
+        return None
+    finally:
+        if not taken:
+            for path in (staged, scene):
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+            if private is not None:
+                for name in ("scene.png", "scene.png.part"):
+                    with contextlib.suppress(OSError):
+                        (private / name).unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    private.rmdir()
+
+
+def take_shot(stage, want, *, exclusive=False):
     """The staged shot moved to `want`, the path the caller asked for: read through no link (the game can write the
     folder, so it could put one there), a plain file of at most SHOT_MAX bytes, written whole at `want` (.part, then a
     rename), the staged file removed either way. False when there was nothing to take. The builder's `mod shot`
@@ -151,13 +199,29 @@ def take_shot(stage, want):
         folder = os.path.dirname(os.path.abspath(want))
         if folder:
             os.makedirs(folder, exist_ok=True)
-        part = want + ".part"
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(part)   # (one a cut write left; a link there is taken away, never followed)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(part, flags, 0o644), "wb") as out:
-            out.write(data)
-        os.replace(part, want)
+        if exclusive:
+            # A second caller using the same local destination must never replace the annotated half of an earlier pair.
+            part = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=folder, prefix=".shot-", delete=False) as out:
+                    part = out.name
+                    out.write(data)
+                if WINDOWS:
+                    os.rename(part, want)
+                else:
+                    os.link(part, want)
+            finally:
+                if part:
+                    with contextlib.suppress(OSError):
+                        os.unlink(part)
+        else:
+            part = want + ".part"
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(part)   # (one a cut write left; a link there is taken away, never followed)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            with os.fdopen(os.open(part, flags, 0o644), "wb") as out:
+                out.write(data)
+            os.replace(part, want)
         return True
     finally:
         if fd is not None:
@@ -285,7 +349,15 @@ class Bridge:
                             self.shots += 1
                             want = os.path.join(shots_folder(self.path), "shot_%04d_f%06d.png" %
                                                 (self.shots, int(msg.get("present") or 0)))
-                        if not take_shot(staged, want):
+                        scene = msg.get("scene_path")
+                        if scene is not None:
+                            clean = take_pair(staged, scene, want) if staged_scene_at(scene, staged, stage) else None
+                            if clean is None:
+                                msg = {"id": rid, "ok": False, "frame": msg.get("frame"), "error": "shot_refused",
+                                       "message": "the staged screenshot pair could not be verified and taken"}
+                            else:
+                                msg = dict(msg, path=want, game_path=staged, scene_path=clean)
+                        elif not take_shot(staged, want):
                             msg = {"id": rid, "ok": False, "frame": msg.get("frame"), "error": "shot_missing",
                                    "message": "the game said the shot was written, but %s held no picture" % staged}
                         else:
@@ -376,6 +448,28 @@ def process_start(pid):
             return {"clock": "windows-filetime", "ticks": (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime}
         finally:
             k.CloseHandle(h)
+    if sys.platform == "darwin":
+        # (sysctl kern.proc.pid: struct kinfo_proc, 648 bytes on arm64 and x86_64, starts with the start time, a
+        # struct timeval set at fork and never adjusted, and has p_stat at 36 (5: a zombie) and p_pid at 40; a gone pid
+        # answers with no bytes. kern.bootsessionuuid is the boot's identity, as Linux's boot_id.)
+        import ctypes
+        import struct
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                                ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        libc.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                      ctypes.c_void_p, ctypes.c_size_t]
+        info, size = ctypes.create_string_buffer(648), ctypes.c_size_t(648)
+        mib = (ctypes.c_int * 4)(1, 14, 1, pid)   # (CTL_KERN, KERN_PROC, KERN_PROC_PID)
+        if libc.sysctl(mib, 4, info, ctypes.byref(size), None, 0) != 0 or size.value != 648:
+            return None
+        seconds, microseconds = struct.unpack_from("=qi", info.raw, 0)
+        if info.raw[36] == 5 or struct.unpack_from("=i", info.raw, 40)[0] != pid:
+            return None
+        boot, size = ctypes.create_string_buffer(64), ctypes.c_size_t(64)
+        if libc.sysctlbyname(b"kern.bootsessionuuid", boot, ctypes.byref(size), None, 0) != 0 or not boot.value:
+            return None
+        return {"clock": "darwin-start-us", "ticks": seconds * 1000000 + microseconds, "boot": boot.value.decode()}
     try:
         fields = Path("/proc/%d/stat" % pid).read_text().rsplit(")", 1)[1].split()
         if fields[0] in ("Z", "X"):
@@ -399,7 +493,7 @@ def wait_owners(session, timeout=15):
     while owners_alive(session.info()):
         if time.monotonic() >= deadline:
             raise Failed("game exited, but its owner or wrapper has not exited: %s" % session.folder, 3)
-        time.sleep(0.02)
+        time.sleep(min(0.02, POLL))
 
 
 def write_json(path, value):
@@ -514,7 +608,7 @@ class Session:
         if cmd != "shot":
             return
         # (Only metadata from the reply: an untrusted game must not make the client open an arbitrary file)
-        artifact = {k: reply.get(k) for k in ("path", "frame", "present", "width", "height")}
+        artifact = {k: reply.get(k) for k in ("path", "frame", "present", "width", "height", "scene_path")}
         artifact["kind"] = "shot"
         with run_lock(self.folder):
             value = self._read()
@@ -575,7 +669,7 @@ class Session:
                 raise Failed("run owner ended without an exit receipt; inspect the run and use finish", 2)
             if time.monotonic() >= deadline:
                 raise Failed("no stop receipt yet: %s (the run remains owned)" % self.folder, 3)
-            time.sleep(0.05)
+            time.sleep(POLL)
 
     @session_call
     def log(self, lines=100, since=None, limit=65536):
@@ -621,7 +715,7 @@ class Session:
             if time.monotonic() >= deadline:
                 raise Failed("log expect timed out after cursor %d: %s" % (since, text), 3)
             if not part["more"] or not advanced:
-                time.sleep(0.05)
+                time.sleep(POLL)
 
 
 # (a line that says the run is lost: a host FATAL, an unhandled exception; the start's wait ends on it at once instead of
@@ -708,7 +802,7 @@ def wait_ready(session, level, timeout, process, present_timeout=None, log_start
             presented = True
         if reply is not None and ready_status(reply, level):
             return reply
-        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        time.sleep(min(POLL, max(0, deadline - time.monotonic())))
 
 
 def stop_child(process, info, timeout, terminate):
@@ -758,6 +852,9 @@ def supervise(folder):
         if (session.folder / "cancel").exists():
             raise Failed("launch cancelled before admission", 3)
         env = dict(os.environ, **info["environment"])
+        # Only the pack validated before copying a save belongs to this run.
+        if not info["environment"].get("LONGSHOT_MODPACK"):
+            env.pop("LONGSHOT_MODPACK", None)
         # (decided here, inside the queue's job, whose mode the run's environment now says)
         headless = env.get("HOS_HEADLESS", "0") not in ("", "0")
         prefix, note = gamescope_plan(headless, info["command"], env)
@@ -805,7 +902,7 @@ def supervise(folder):
                                state="stopping" if result["process_exited"] else "running")
             if (session.folder / "cancel").exists():
                 method = "cancel-" + terminate_child(process)
-            time.sleep(0.05)
+            time.sleep(POLL)
     except BaseException as e:
         error, code = str(e), e.code if isinstance(e, Failed) else 2
         if process is not None:
@@ -842,7 +939,12 @@ def plain_tree(path, flag="--save"):
 
 def plain_save_dirs(root, flag="--save"):
     """The two entries the copier creates must be directories, not links; /home or a data root may itself be a link"""
-    for path in (Path(root) / "save", Path(root) / "save" / SAVE_USER):
+    plain_folders((Path(root) / "save", Path(root) / "save" / SAVE_USER), flag)
+
+
+def plain_folders(paths, flag):
+    """Each existing folder on the way to a save must be a plain directory."""
+    for path in paths:
         try:
             st = path.lstat()
         except FileNotFoundError:
@@ -972,15 +1074,21 @@ PROFILE_SETTINGS_TOP = "settings.ini"
 
 
 @session_call
-def make_profile(folder, name="run", options=None):
-    """A profile for one run at folder, the only place the game takes its settings, saves and start slot from
+def make_profile(folder, name="run", options=None, pack=None):
+    """A profile for one run at folder. An optional installed pack owns the saves and start slot. The profile
     (LONGSHOT_PROFILE): profile.json ({"v": 1, "name": name}) when it has none, the run's settings copied from options
     when given (a settings.toml as the profile's settings/settings.toml; a longshot_options.ini's lines as its top
     settings.ini, which the game moves to settings/settings.ini and reads once into settings.toml), and saves/. A folder of the caller's own keeps
     what it holds, but its settings are never written over. Returns the folder, whole"""
     import shutil
     folder = os.path.abspath(folder)
-    os.makedirs(os.path.join(folder, PROFILE_SAVES), exist_ok=True)
+    if pack:
+        p = Path(pack)
+        if (not p.is_absolute() or p.parent != Path(folder) / "modpacks" or p.name.startswith(".")
+                or not (p / "modpack.json").is_file() or not (p / PROFILE_FILE).is_file()):
+            raise Failed("LONGSHOT_MODPACK must be an installed pack under LONGSHOT_PROFILE/modpacks", 2)
+        plain_folders((p.parent, p, p / PROFILE_SAVES), "LONGSHOT_MODPACK")
+    os.makedirs(os.path.join(pack or folder, PROFILE_SAVES), exist_ok=True)
     if not os.path.exists(os.path.join(folder, PROFILE_FILE)):
         write_json(Path(folder) / PROFILE_FILE, {"v": 1, "name": name})
     if options:
@@ -1197,11 +1305,11 @@ def socket_listens(path):
 @session_call
 def start_session(game_dir, *, run=None, root=None, exe=None, image=None, romfs=None, user=None, cwd=None, data=None,
                   save=None, slot=None, profile="default", headless=False, sock=None, env=None, ready="bridge",
-                  timeout=600, wrapper=None, repo_save=None, repo=None, options=None):
+                  timeout=600, wrapper=None, repo_save=None, repo=None, options=None, agent=None, test_label=None):
     """Start a durable supervisor, optionally through an admission wrapper (argv, never a shell command). The game plays a
-    profile, the one place it takes its settings, saves and start slot from (LONGSHOT_PROFILE): the run folder's own
+    profile (LONGSHOT_PROFILE), optionally with an installed pack (LONGSHOT_MODPACK): the run folder's own
     (<run>/profile, made by make_profile: options its settings.ini, a save copied into its saves/), or the one env's
-    LONGSHOT_PROFILE names (a save copied in must find its saves empty)"""
+    LONGSHOT_PROFILE names. A save goes to the selected pack or profile, whose saves must be empty."""
     game = os.path.abspath(game_dir)
     executable = game_exe(game, exe)
     if not os.path.isfile(executable):
@@ -1216,11 +1324,22 @@ def start_session(game_dir, *, run=None, root=None, exe=None, image=None, romfs=
         raise Failed("unknown profile or ready level", 2)
     if not math.isfinite(timeout) or timeout <= 0:
         raise Failed("launch timeout must be positive seconds", 2)
+    if agent is not None or test_label is not None:
+        if not agent or not agent.strip() or not test_label or not test_label.strip():
+            raise Failed("--agent and --test-label are required together", 2)
+        if not re.fullmatch(r"[ -~]{1,32}", agent) or not re.fullmatch(r"[ -~]{1,80}", test_label):
+            raise Failed("use a public ASCII agent identifier (32 characters) and test label (80 characters)", 2)
+        if not (repo_save or (save and slot)):
+            raise Failed("an agent test needs --repo-save or --save with one --slot", 2)
+        profile, ready = "test", "play"
     if profile == "test" and (user or data):
         raise Failed("test profile owns its user folder; use --save or --repo-save for a copy, not --user or --data", 2)
     if cwd and not image:
         raise Failed("--cwd needs --image (otherwise the game changes back to its image folder)", 2)
     changes = test_run_env(env)
+    pack = changes.get("LONGSHOT_MODPACK")
+    if agent is not None and (changes.get("LONGSHOT_PROFILE") or pack):
+        raise Failed("an agent test uses its own disposable profile", 2)
     if any(not k or "=" in k or "\0" in k + v for k, v in changes.items()):
         raise Failed("--env NAME=VALUE", 2)
     if wrapper is not None and (not isinstance(wrapper, list) or not all(isinstance(s, str) and s for s in wrapper)):
@@ -1250,12 +1369,17 @@ def start_session(game_dir, *, run=None, root=None, exe=None, image=None, romfs=
     game_profile = changes.get("LONGSHOT_PROFILE") or str(folder / "profile")
     if not os.path.isabs(game_profile):
         raise Failed("LONGSHOT_PROFILE must be a whole path (the game refuses another)", 2)
-    changes["LONGSHOT_PROFILE"] = make_profile(game_profile, folder.name, options)
-    saves = os.path.join(changes["LONGSHOT_PROFILE"], PROFILE_SAVES)
+    changes["LONGSHOT_PROFILE"] = make_profile(game_profile, folder.name, options, pack)
+    saves = os.path.join(pack or changes["LONGSHOT_PROFILE"], PROFILE_SAVES)
     if save:
         copy_save(save, saves, slot)
     elif repo_save:
         copy_repo_save(repo_save, saves, repo=repo)
+    if agent is not None:
+        meta = Path(game_profile) / PROFILE_FILE
+        value = json.loads(meta.read_text(encoding="utf-8"))
+        value["start_slot"] = "slot_00" if repo_save else slot_name(slot)
+        write_json(meta, value)
     if user:
         Path(user).mkdir(parents=True, exist_ok=True)
     if data:
@@ -1281,7 +1405,10 @@ def start_session(game_dir, *, run=None, root=None, exe=None, image=None, romfs=
     if profile == "test":
         empty = folder / "empty-env.txt"
         empty.touch()
-        changes.update(HOS_HEADLESS="1", HOS_AUDIO="0", HOS_ENV_FILE=str(empty))
+        changes.update(HOS_HEADLESS="1" if agent is None or headless else "0", HOS_AUDIO="0",
+                       HOS_ENV_FILE=str(empty))
+    if agent is not None:
+        changes.update(RX_VK_TEST_AGENT=agent, LONGSHOT_BUILD_NAME=test_label)
     command = game_command(game, executable, environ=dict(os.environ, **changes))
     if image:
         command.append(os.path.abspath(image))
@@ -1331,7 +1458,7 @@ def start_session(game_dir, *, run=None, root=None, exe=None, image=None, romfs=
                 session.update(state="failed", error=error, error_code=2, process_exited=info["pid"] is None,
                                ended_at=utc_now())
                 raise Failed(error, 2)
-            time.sleep(0.05)
+            time.sleep(POLL)
     except BaseException:
         (folder / "cancel").touch()   # (also checked after a queued admission: no game may start later)
         raise

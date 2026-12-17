@@ -5,8 +5,8 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from srccut import block
+sys.path.insert(0, str(Path(__file__).resolve().parent / "py"))
+from support import block
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
@@ -96,7 +96,7 @@ def main():
     draw_source = (vk / "vk_draw.cpp").read_text()
     replay = (vk / "vk_replay.cpp").read_text()
     body = block(draw_source, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {")
-    steps = ("!prepared_fallback && !fallback_record(cmd, p, d)", "prepare_fallback_pair(cmd, p, s, at, types,",
+    steps = ("prepared_fallback || fallback_record(cmd, p, d)", "prepare_fallback_pair(cmd, p, s, at, types,",
              "fallback_draw_records = prepared_fallback->records;", "begin_pass(cmd, at,", "OccGuard occ(cmd, d);",
              "vkCmdDrawIndirect(cmd, fallback_draw_records,")
     offsets = [body.index(step) for step in steps]
@@ -104,7 +104,7 @@ def main():
     code = FIXTURE + "constexpr int kNvnStages = 8;\n"
     code += block(state, "struct NvnState {") + ";\nstruct FallbackPair;\n"
     code += "static uint64_t generations[8]; uint64_t* ubo_gen_for(const NvnState&) { return generations; }\n"
-    for marker in ("struct DrawArgs {", "struct FallbackPair {"):
+    for marker in ("struct DrawArgs {", "struct FallbackRotation {", "struct FallbackPair {"):
         code += block(draw, marker) + ";\n"
     for marker in ("void payload_short(", "template <class T>\nT payload(", "bool buf_unchanged(", "void replay_buffer_bind(",
                    "DrawArgs mesh_draw_args(", "bool find_next_fallback("):

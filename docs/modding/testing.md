@@ -89,20 +89,113 @@ controller, and wait for the game to answer.
 | `await game.record(frames)` | what the game read, as a replay | what the player holds (before any filter, so not the setup API's own presses): play a route once by hand, replay it in a test |
 | `await game.waitFor(event \| predicate, frames = 600, filter?)` | an event's next payload (`"actors.damaged"`, `"game.mapLoaded"`, `"game.textShown"`), or a predicate's first truthy value | the same, subscribed through the API |
 | `game.state()`, `game.player()`, `game.actors(query?)` | the fake game's state | `game.state()`, `player.state()`, `actors.list()` |
-| `game.give(item, count?)` | as `items.grant` would (your mod must hold `items.grant` there) | `items.grant` (the runner holds it) |
+| `game.give(item, count?)` | as `items.grant` would | `items.grant` (the runner holds it, so your mod need not) |
 | `game.setFlag(name, value)`, `game.flag(name)` | the fake game's flags (a name set is made) | `game.flags.set` / `get`: only a flag the game's list has (another name is `UnknownNameError`). A flag of your mod's own for a test to set is a [content flag](content.md#flags), named `":Seen"` by its id in both |
-| `game.setPlayer({ life, rupees, position })` | Link's fields | `player.set`, `player.setPosition` |
+| `game.setPlayer({ life, rupees, position, airPeakY })` | Link's fields (a position given puts his `airPeakY` at its y, as he stands; `airPeakY` after it, the top of a jump he is in) | `player.set`, `player.setPosition`; `airPeakY` (and `velocity`) throw `FakeOnlyError`: make a real jump or drop (`game.press`, `player.setPosition` up high) and reset it with `player.resetAirPeak()` |
 | `game.logs`, `game.faults` | your mod's log and faults | your mod's log and faults from its start (the test mode keeps the last 4000 lines) |
 | `await game.frames(n)`, `await game.start()` | steps the fake game | waits `n` frames; `start()` waits for play |
 
-The fake game alone also gives `game.scriptTime`: your mod's script time in each frame since it started, `{ frames: [ms,
+The fake game alone also gives `game.speedRate`: Link's speed rate as his next update takes it with his gait now (1:
+his own), the Cheats mod's Movement speed times the mods' rates on every path and their rates for his gait
+(`player.setSpeedRate`); in the real game, compare `player.state()`'s `position` over a walk instead.
+`game.setGait(gait)` (`"walk"`, `"run"`, `"sprint"` or `null`) makes Link move at that gait from then on, as the
+game's speed sites would class him: `player.state().gait` reads it (while a mod wants his gait: one requires
+`player.state.gait` or holds a rate for a gait, as in the game) and `game.speedRate` is the rate for it. In the real
+game, walk or run him (`game.press`, a replay's stick) and read `gait`. `game.setEquipment(slot, item, { worn })`
+makes him wear `item` in a slot (`"weapon"`, `"shield"`, `"tunic"`, `"accessory"`, `"boots"`; `item` the actor's
+name, `null` for nothing; `worn`, true when left out, whether the mask or the boots are on), as his `PlayerStatus`
+flags show it: `items.equipmentChanged` tells the change at the next frame. In the real game, `items.setEquipment`
+and `setEquipmentWorn` make the change. Both throw `FakeOnlyError` there. `game.lockOnBlocked`: whether Link's
+lock-on is blocked now (`player.blockLockOn`); in the real game, hold the target button and read `player.target()`.
+And `game.scriptTime`: your mod's script time in each frame since it started, `{ frames: [ms,
 ...], maxMs }`, as the runtime counts it for the [budgets](scripting.md) (its callbacks', its UI flushes' and its
 collector's), on the OS's CPU clock for the script's thread (the fake game's own clocks are the test's, and never run
 out a budget): CPU time, not the wall's, so a busy PC's wait for a core is not in it. A ceiling on it is multiplied by
 `game.cpuScale`, how much slower this PC runs a fixed piece of work now than the project's dev PC quiet (at least 1), so
 a busy PC moves the ceiling with the mod's time and a real 2x slowdown still fails. It is this PC's time, so a ceiling on it is a cost check with room to spare, not an exact budget: system/menu's test holds a frame
-of its open page under 1 ms and a tab or page switched to under 3 ms. `game.optimized` is false in a debug build of the fake game, whose script engine runs several times slower than the release's (cpuScale does not see that): hold a ceiling only when it is true, and log the numbers either way. `mod test --echo` prints what a test file logs
+of its open page under 1 ms and a tab or page switched to under 3 ms. `game.optimized` is false in a debug build of the fake game, whose script engine runs several times slower than the release's (cpuScale does not see that): hold a ceiling only when it is true, and log the numbers either way. `game.watched` says what the game reads every frame for the running mods, `{ flags, items }`: how many flags `flagChanged` and `flagsChanged` have it read (all mods together), and whether it compares the save's places (the items' watch, on while a running mod listens to `items.checked`, `checksReset` or `granted` and holds `items.read`, or holds `items.grant`): what a mod costs the game's frame while it only waits. `mod test --echo` prints what a test file logs
 too, as `[test info]` lines: a cost test's numbers.
+
+### Pause pages
+
+Use `game.menu` in a `fake: true` test. Let the mod register its pages on the first frame.
+This test runs against the [blank Test page](examples/pause-page/) with no other mod pages.
+
+```ts
+import type { Tests } from "longshot/testing";
+
+export default {
+  "Test sits between Equipment and Items and has only Back": {
+    fake: true,
+    run: async (game, assert) => {
+      game.enterMap("test-field");
+      await game.frames(1);
+      const menu = game.menu;
+      const tab = { owner: "local/pause-page-test", id: "test", label: "Test" };
+      assert.deepEqual(menu.pausePages, ["collection", "equipment", tab, "items", "system"]);
+      menu.openPause().selectPage({ id: "test" });
+      await game.frames(1);
+      assert.deepEqual(menu.activePage, tab);
+      assert.deepEqual(menu.pauseFooter, []);
+      menu.closePause();
+      await game.frames(1);
+      assert.equal(menu.activePage, null);
+    },
+  },
+} satisfies Tests;
+```
+
+| Member of `game.menu` | What it does |
+|---|---|
+| `pausePages` | Lists visible tabs in navigation order. Each `FakePausePage` is a lowercase stock name or `{ owner, id, label }`. |
+| `openPause(page?)` | Opens a fresh menu on Items by default. A `FakePauseTarget` can be a stock name or `{ id, owner? }`. The default owner is the mod under test. |
+| `selectPage(page)` | Jumps to a visible tab in the open menu. Pass a row from `pausePages` to target its exact owner. |
+| `activePage` | Returns the current tab, or `null` when closed. |
+| `pauseFooter` | Lists visible mod actions as `{ label, button, enabled }` starting next to Back. A missing shortcut gives `button: null`. Disabled actions stay in the list. Back itself is excluded. |
+| `pressFooter(index)` | Clicks the action at that zero-based index in `pauseFooter`. A valid click cancels a held row, closes a dropdown and finishes text editing. Disabled or missing actions do nothing. |
+| `pressFooterButton(button)` | Presses and releases `"a"`, `"x"`, `"y"`, `"zl"` or `"zr"`. Hidden and disabled actions ignore input. |
+| `closePause()` | Closes the menu and discards pending presses. |
+| `pauseButtons` | Lists the labels added by `pauseMenu.addButton()` on the stock System page. |
+
+Fake turns finish immediately, including Inspector jumps and returns to a stock tab when a page
+is hidden or released. Reading `activePage` only reports the selection. Advance a frame after each
+change whose events you want to observe.
+
+After `openPause` or `selectPage`, use `await game.frames(1)` to lay out the selected body,
+then use `game.ui.layout(node)` or `game.ui.click(node)`. Only the selected owner's body is
+drawn, even when two mods use the same local page id. Direct actions such as
+`game.ui.activate(node)` reject controls on inactive pages. The fake uses a fixed
+1920 × 1080 viewport. Check the native header, footer placement and transitions in the game.
+
+With a body dropdown open, `game.menu.pressFooterButton("a")` confirms its selection.
+Advance two frames to observe the change handler. A subsequent press can trigger the
+page's A shortcut once the dropdown closes.
+
+With a `ReorderList` row focused, `game.menu.pressFooterButton("y")` picks up or drops
+the row unless a visible, enabled footer action reserves Y.
+
+If a test registers its own page, pass its row from `pausePages` to `openPause` or `selectPage`.
+The runner can mount a body with `page.mount(...)` and test it through `game.ui` just like the
+mod's body. Advance a frame after clicking to deliver the event to the runner.
+
+The runner follows the mod's optional `ui.pausemenu` grant.
+Calling `game.revoke("ui.pausemenu")` cancels pending presses for both owners, even if you call
+`game.grant("ui.pausemenu")` before advancing a frame. Restoring access leaves the page unselected.
+Mounted bodies still receive pending `onLayout` and `onRange` notifications.
+The runner also loses inherited access on `game.turnOff()` and follows the mod's grants again
+on `game.turnOn()`. If a runner-owned list had a row grabbed, advance a frame after restoring
+access to receive one `onGrab(-1)`. The cancelled move stays discarded.
+A new game started with `game.fresh()` has no cached pause screen.
+
+To test a cached screen, open a page, then call `game.setGamePaused(false)` followed by
+`await game.frames(1)`. Repeat with `true` to reopen the same page. Expect one `onExit` and one
+`onEnter`. Pending input from the earlier visit expires even when the same body stays mounted.
+If a footer listener leaves and reopens its page, the remaining presses from that visit expire too.
+The [JSX tests](examples/pause-page/test/actions.test.tsx) mount `PauseMenu`, update actions and verify
+shortcut cleanup. Advance the fake game after a render before inspecting the footer.
+See the [complete tests](examples/pause-page/test/page.test.ts) for cancellation, release
+and reusing an id across mods. Check animations, sounds and hit targets
+[in the running game](pause-menu.md#checking-a-page-in-the-game).
 
 ### The fake game is strict: a fault fails `frames()`
 
@@ -123,6 +216,66 @@ and a half, then presses A. Or give the steps: `[{ at: 0, frames: 90, left: { x:
 What the real game refuses: the fake game's own helpers (`setActor`, `damage`, `enterMap`, `setState`, `showText`,
 `setHeld`, `game.ui`, `game.input`, `game.camera`, the storage and slot helpers, `addMod`, ...). They throw
 `FakeOnlyError: game.setActor: fake game only`, so a test that uses them by mistake fails at once and says why.
+
+### The player on your UI: `game.ui`, and the menus: `game.menu`
+
+`game.ui` acts as the player on your mod's UI, laid out and drawn as the game does: presses, clicks, drags, the
+pointer, the keys and the pad, read back as trees, boxes and pictures ([the full list](ui.md#testing-it-gameui)). The
+mouse wheel is `game.ui.wheel(target, notches)`: the pointer moved onto `target` (a node, its id or a text shown; `null`
+turns it where the last `hover`, `press`, `click` or `drag` left the pointer) and the wheel turned there. The UI gets
+it with the next frame, as the game's input comes, and scrolls the `Scroll` or `List` under that place. `notches` count
+down (1 when left out; up is negative). A whole number is a mouse's notches: each flings the list, which glides about
+100 virtual px over the frames after, so step a few frames before you read `game.ui.scroll(target)`. A fraction is the
+fake game's alone, since the game's renderer gives the UI whole notches today: it drives the UI's touchpad path, which
+moves the list 40 virtual px a unit at once and then glides on a little. Like `game.ui` itself, a test of the wheel
+runs in the fake game only (`fake: true`):
+
+```ts
+"the wheel scrolls the list": { fake: true, run: async (game, assert) => {
+  const list = game.ui.find({ kind: "List" });
+  game.ui.wheel(list, 3);         // three notches down
+  await game.frames(30);          // (the next frame, then the glide)
+  assert.ok(game.ui.scroll(list).offset > 250);
+  game.ui.wheel(null, -3);        // back up, where the pointer still is
+} },
+```
+
+`game.menu` sets the menus' languages (`setLang`, `setGameLang`) and reads the buttons mods put on the pause menu
+(`pauseButtons`), for any mod. The rest of it (`declare`, `systemSettings`, `setRow`, `status`, `open` and the others,
+each typed in `longshot-testing.d.ts`) is the Insert menu as the renderer hosts it, for the system mods that draw it
+(`settings.host`, [system mods](system-mods.md)); the Mods tab's is `game.modsTab`.
+
+### The map screens: `game.map`
+
+`game.map` is the game's two map screens for [`longshot/map`](map.md). A page's map space is the world's x and z (a
+point of the world is at `[x, z]` on any page); the pause map draws it from (640, 360) HUD pixels at one pixel a metre,
+the minimap from (1180, 140) at a quarter, unless `open` or `minimap` say otherwise (`origin`, `scale`). Each change of
+a screen is `map.changed` at the next frame.
+
+```ts
+"ticks a note when chosen": async (game, assert) => {
+  game.map.places({ "*": { page: "Field" } });               // what pageAt answers, for any map
+  game.map.page("Field", { icons: [{ kind: "chest", xz: [5, 5], placement: "00000000000000a1" }] });
+  game.map.open("Field");                                    // the pause map, on its area page
+  await game.frames(2);
+  assert.equal(game.map.markers.length, 1);                  // the mod's markers, as the game draws them
+  game.map.moveCursor({ x: 650, y: 340 });                   // focused at the next frame
+  game.map.choose();                                         // chosen at the next frame
+  await game.frames(1);
+},
+```
+
+- `open(page, { floor, view, origin, scale })` and `close()`: the pause map; `minimap(page, ...)` the minimap (`null`
+  hides it). A page opens on its first floor unless `floor` says.
+- `page(page, { floors, icons })`: a page's floors and the game's icons on it (`gameIcons`), each `{ kind, xz,
+  placement?, floor?, shown?, done? }`; `places({ map: { page, floor } })`: what `pageAt` answers for a map (`"*"`: any).
+- `markers`: every marker the mods' layers hand the game, as it draws them (`{ layer, order, id, page, xz, floor, icon,
+  done, state, pause, minimap, scale }`, a PNG's icon `{ texture }`), read after a frame; `overrides`: the overrides
+  of the game's icons (`{ kind | placement, show, done, screen }`, `screen` null for both) and the counters' totals.
+- `cursor` (`{ on, snap, at }`), `moveCursor({ x, y })` (it must be on and the pause map open; `focused` when what it
+  is on, within 24 pixels, changed) and `choose()` (`chosen`; false when the cursor is on nothing).
+- `naviLines(lines)` and `naviSaid`: Navi's lines (`hey`, `listen`, `look`, `watchOut` until set) and what she was asked
+  to say. `say` plays only in play: put Link in a map first (`enterMap`).
 
 ## In the game
 
@@ -164,7 +317,7 @@ than counting on the one before. They play the game for real: use a save you can
 ### What a test run grants
 
 A test run grants each mod it tests the permissions its manifest lists, with no prompt, but of the unsafe tier
-(`native`, `memory.read`, `memory.write`, `hooks.unsafe`, `exefs`) only those the player's trust file grants that mod: running
+(`native`, `memory.read`, `memory.write`, `hooks.unsafe`, `hooks.call`, `exefs`) only those the player's trust file grants that mod: running
 someone else's tests never gives their mod your PC. The trust file is the `trust.json` of the profile the game was started
 with (`LONGSHOT_PROFILE`); a test run reads it and never writes it. Without a profile there is none, and no unsafe
 permission is granted.
@@ -176,6 +329,15 @@ own permissions beside yours for its calls alone (`state.read`, `state.write`, `
 whatever your manifest lists; what it subscribes to (its pad filter, the events `waitFor` waits for) keeps reaching it.
 This keeps a test from passing on a permission its mod lacks; it is no sandbox against a test's own code, which can
 reach those permissions through the setup API.
+
+A grant your tests make (`items.grant`, `game.give`) is your mod's, as if the mod had made it: counted in
+`items.pending()`, its keys the mod's (a key the mod used settles your test's grant `known`; one only your tests used
+never stops the mod's own grant), given while the mod runs and holds `items.grant`. One `game.give` made is given while
+the mod runs and that test run goes on, though the mod lacks `items.grant`: `game.give` needs no `items.grant` in your
+manifest (your mod's other grants still do). Its Promise says what became of it, in the game too; `game.grants`, the
+queue's rows, is the fake game's alone. It lasts for the test run only: when the run ends its grants go, keys and all,
+so the next run in the same game starts without them, and the game keeps no record of them for a later start, so a
+test's grant never comes back in play.
 
 ## What a result says
 

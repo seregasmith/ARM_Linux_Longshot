@@ -65,6 +65,9 @@ Each profile has its own saves, settings and mods. Switch profiles from the head
 duplicate, rename or delete one (deleting backs up its folder first). Coming from launcher 1.x, your saves are copied
 into your first profile ([moving from launcher 1.x](#moving-from-launcher-1x)).
 
+The screenshots show ordinary saves in an earlier launcher. For a [mod pack](mod-packs.md), choose
+**Mod packs → Installed → your pack → Saves**. Select **None** on Home to play your ordinary saves.
+
 <figure class="guide-screenshot">
 <a href="images/guide/launcher-manage-saves.png">
 
@@ -228,4 +231,6 @@ Longshot can also run without the launcher, from a folder holding a release's `L
 - **Always start `Longshot.exe`**: the game it builds in `builds/default/` can't start by itself.
 - **Your profile** (saves in `saves/save/`, settings) is `profile/` beside the program, or the folder given with
   `--profile <folder>` ([command line](advanced.md#the-builder-from-the-command-line)). RecompLauncher uses
-  `%APPDATA%\Longshot` (`~/.config/Longshot` on Linux). Older saves found there are copied in on first start.
+  the same `profile/` in the install folder. Saves its earlier releases kept in `%APPDATA%\Longshot`
+  (`~/.config/Longshot` on Linux), with their settings, are copied in on the first start of a profile that has no saves
+  yet, and left where they were. A profile that has saves keeps them.

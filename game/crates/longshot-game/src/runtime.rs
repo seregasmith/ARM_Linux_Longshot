@@ -19,7 +19,7 @@ use api::services::host::Hosts;
 use api::services::{Services, ServicesConfig};
 use api::storage::FlushHandle;
 use game_sites::{MainThread, Phase};
-use host_sys::paths::{self, Dir};
+use host_sys::paths::{self, Dir, switch_on};
 use script::QuickJsHost;
 
 /// The acquire phase's order of the mod runtime: after the engine's own steps (the retired tables' reclaim is 20) and
@@ -83,14 +83,36 @@ static START: Mutex<Option<Start>> = Mutex::new(None);
 /// written; with none, the player's own saves, untouched.
 #[must_use]
 pub fn choose_saves(loader: &Loader) -> profiles::Run {
-    let mods: Vec<profiles::ProfileMod> = loader
-        .rows()
-        .iter()
-        .filter(|r| !r.system && loader.loads(&r.id))
-        .filter_map(|r| loader.manifest(&r.id))
-        .map(|m| profiles::ProfileMod::of(&m))
-        .collect();
-    let run = saves_in(&mods, paths::dir(Dir::Saves), &api::disk::OsDisk);
+    let base = paths::dir(Dir::Saves);
+    // (a benchmark run, armed here from the builder's switches: a new game in a profile of its own, emptied first,
+    // whatever the player's mods are: api::benchmark)
+    let benchmark = api::benchmark::arm(paths::switch, base.as_deref()).is_some() && {
+        log_benchmark_settings();
+        // (one that cannot be emptied stops the run: it would go on in the last run's saves; the start plays in the
+        // player's own saves as any other until the stop ends it)
+        match base.as_deref().map(|b| api::benchmark::fresh_profile(&profiles::profiles_dir(b))) {
+            Some(Err(why)) => {
+                api::benchmark::stop_at_start(&why);
+                false
+            }
+            _ => true,
+        }
+    };
+    let mods: Vec<profiles::ProfileMod> = if benchmark {
+        vec![benchmark_profile_mod(loader)]
+    } else {
+        loader
+            .rows()
+            .iter()
+            .filter(|r| !r.system && loader.loads(&r.id))
+            .filter_map(|r| loader.manifest(&r.id))
+            .map(|m| profiles::ProfileMod::of(&m))
+            .collect()
+    };
+    let run = saves_in(&mods, base, &api::disk::OsDisk);
+    if !benchmark && paths::modpack().is_some() {
+        remember_pack_saves(&run, &api::disk::OsDisk);
+    }
     *CHOSEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(run.clone());
     if let (Some(folder), Some(base)) = (run.profile.folder.as_deref(), run.base.as_deref()) {
         // (the store's root as the services take it: <saves>/modstore, the user folder's when the saves are there)
@@ -109,23 +131,112 @@ pub fn choose_saves(loader: &Loader) -> profiles::Run {
     run
 }
 
+/// The benchmark run's effective settings, in one log line at its start (the start's snapshot: the file's lines with
+/// the run's own over them): the preset, the pacing (cap, V-Sync), the output and render sizes, the upscaler and frame
+/// generation, and a launch option the host reads over them.
+fn log_benchmark_settings() {
+    let Some(run) = api::benchmark::run() else { return };
+    let doc = crate::settings_now::open();
+    let fps_max = paths::switch("HOS_FPS_MAX");
+    host_sys::log::info(&benchmark_settings_line(
+        run.preset.as_deref(),
+        host_sys::features::output_size(),
+        fps_max.as_deref(),
+        |key| doc.run_line(key),
+    ));
+}
+
+/// [`log_benchmark_settings`]'s line: `line`, a system/graphics key's options-file line in the run; a choice shown by
+/// its option's label.
+fn benchmark_settings_line(
+    preset: Option<&str>,
+    (w, h): (u32, u32),
+    fps_max: Option<&str>,
+    line: impl Fn(&str) -> Option<String>,
+) -> String {
+    let shown = |key: &str| line(key).map_or_else(|| "default".to_owned(), |v| graphics_choice_label(key, &v));
+    let fps_max = fps_max.map_or(String::new(), |v| format!(" (HOS_FPS_MAX={v} over it)"));
+    format!(
+        "benchmark: run settings: preset {}; frame_rate_cap={}{fps_max}, vsync={}; output {w}x{h} (output_res={}); \
+         resolution={}; upscaler (dlss)={}; window scaling filter (upscaling)={}; frame_generation={} ({}); \
+         handheld_profile={}",
+        preset.unwrap_or("none (the player's own)"),
+        shown("frame_rate_cap"),
+        shown("vsync"),
+        shown("output_res"),
+        shown("resolution"),
+        shown("dlss"),
+        shown("upscaling"),
+        shown("frame_generation"),
+        shown("frame_generation_multiplier"),
+        shown("handheld_profile"),
+    )
+}
+
+/// System/graphics's `key`'s options-file `value` as its row shows it: a choice's option label, else the value.
+fn graphics_choice_label(key: &str, value: &str) -> String {
+    use api::settings::decl::SettingKind;
+    let decl = crate::registry::NATIVE_MODS
+        .iter()
+        .filter(|m| m.manifest().id.as_ref() as &str == "system/graphics")
+        .flat_map(|m| m.manifest().settings.iter())
+        .find(|d| d.key.as_ref() as &str == key);
+    let label = decl.and_then(|d| match &d.kind {
+        SettingKind::Choice { choices, .. } => {
+            let n = value.trim().parse::<i64>().ok()?;
+            let i = usize::try_from(d.native.read(n)).ok()?;
+            choices.get(i).map(|c| (*c).to_owned())
+        }
+        _ => None,
+    });
+    label.unwrap_or_else(|| value.to_owned())
+}
+
+/// The benchmark's profile as a mod of its own would make it (`system~benchmark`, api::benchmark::PROFILE): the system
+/// mod's version when it loads.
+fn benchmark_profile_mod(loader: &Loader) -> profiles::ProfileMod {
+    const ID: &str = "system/benchmark";
+    profiles::ProfileMod {
+        id: ID.to_owned(),
+        version: loader.manifest(ID).map(|m| m.version).unwrap_or_default(),
+        separate: true,
+        save_flags: false,
+    }
+}
+
 /// The title skip (`api::title_skip`), armed at `game_init` before the game reads its title: when a loading system
 /// mod's `system.titleSkip` toggle is on for this start (the run's own value, else its options line, else its
 /// default). The launcher's slot alone arms nothing.
 pub fn arm_title_skip(loader: &Loader) {
     let options: Arc<dyn api::settings::OptionsFile> = crate::options::early_doc();
-    let on = loader.rows().iter().filter(|r| r.system && loader.loads(&r.id)).any(|r| {
-        let Some(m) = loader.manifest(&r.id) else { return false };
-        let Some(key) = m.system.as_ref().and_then(|s| s.title_skip.clone()) else { return false };
-        let text = crate::mod_tests::setting_switch(&r.id, &key)
-            .or_else(|| crate::run_set::get(&r.id, &key))
-            .or_else(|| options.line(&key));
-        match text.as_deref().map(str::trim) {
-            Some(t) => matches!(t, "1" | "true" | "on"),
-            None => m.settings.iter().any(|s| s.id == key && s.default == serde_json::Value::Bool(true)),
-        }
-    });
+    // (none in a benchmark run: it starts a new game from the title)
+    let on = api::benchmark::run().is_none()
+        && loader.rows().iter().filter(|r| r.system && loader.loads(&r.id)).any(|r| {
+            let Some(m) = loader.manifest(&r.id) else { return false };
+            let Some(key) = m.system.as_ref().and_then(|s| s.title_skip.clone()) else { return false };
+            let text = crate::mod_tests::setting_switch(&r.id, &key)
+                .or_else(|| crate::run_set::get(&r.id, &key))
+                .or_else(|| options.line(&key));
+            match text.as_deref().map(str::trim) {
+                Some(t) => matches!(t, "1" | "true" | "on"),
+                None => m.settings.iter().any(|s| s.id == key && s.default == serde_json::Value::Bool(true)),
+            }
+        });
     api::title_skip::arm(on);
+}
+
+// The launcher cannot infer which mods actually loaded. Record the last run's choice,
+// including the default after a separate-save mod has been switched off.
+fn remember_pack_saves(run: &profiles::Run, disk: &dyn api::disk::Disk) {
+    if let Some(base) = &run.base
+        && (!disk.make_dirs(&base.join("modstore"))
+            || !disk.write_atomic(
+                &base.join("modstore/active-profile.txt"),
+                run.profile.folder.as_deref().unwrap_or("").as_bytes(),
+            ))
+    {
+        host_sys::log::warn("saves: could not record the pack's active save profile");
+    }
 }
 
 fn saves_in(mods: &[profiles::ProfileMod], base: Option<PathBuf>, disk: &dyn api::disk::Disk) -> profiles::Run {
@@ -179,7 +290,12 @@ pub fn dev_mode() -> bool {
     let on = DEV_MODE.load(Ordering::Relaxed);
     #[cfg(test)]
     let on = DEV_MODE.with(|d| d.load(Ordering::Relaxed));
-    on || paths::switch("HOS_MOD_TESTS").is_some_and(|v| !v.is_empty() && v != "0")
+    on || mod_tests()
+}
+
+/// Whether `HOS_MOD_TESTS` names a folder of mod tests: set, not empty, not `0` (a folder may be named `off`).
+fn mod_tests() -> bool {
+    paths::switch("HOS_MOD_TESTS").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// What the runtime will be made with, given once by `game_init`.
@@ -211,11 +327,6 @@ pub fn with<R>(main: &MainThread, f: impl FnOnce(&MainThread, &mut Runtime) -> R
     g.0.as_mut().map(|rt| f(main, rt))
 }
 
-/// An environment switch read as on (set, not empty, not `0`).
-fn switch_on(name: &str) -> bool {
-    paths::switch(name).is_some_and(|v| !v.is_empty() && v != "0")
-}
-
 /// This Longshot's release from the host's version text (`"<release> (source <fingerprint>)"`, a `v` dropped).
 #[must_use]
 pub fn release_of(version: &str) -> Option<Version> {
@@ -239,7 +350,7 @@ fn confined() -> bool {
 }
 
 /// What the loader is given, at `game_init` (on the host's main thread, before the services are made): the folders,
-/// the profile (`LONGSHOT_PROFILE`: its list, manual mods and trust file) and the development mods
+/// the active pack or profile (its list, manual mods and trust file) and the development mods
 /// (`LONGSHOT_DEV_MODS`), this Longshot's release and API, the game's build and features, the system mods, the
 /// switches.
 #[must_use]
@@ -252,7 +363,7 @@ pub fn loader_config(game_dir: &Path, hosts: &Hosts) -> LoaderConfig {
         disk: disk(),
         packages: Arc::new(api::loader::ArchivePackages),
         game_dir: game_dir.to_path_buf(),
-        profile: profile_dir(),
+        profile: paths::mod_profile(),
         dev_mods: api::loader::dev_mods(paths::switch(api::loader::DEV_MODS_SWITCH).as_deref()),
         cache_dir: game_dir.join("modcache"),
         longshot: release_of(&release),
@@ -261,8 +372,9 @@ pub fn loader_config(game_dir: &Path, hosts: &Hosts) -> LoaderConfig {
         features: api::services::features::present(groups, crate::hosts::drawn()),
         system_table: api::system::table(),
         native: &crate::registry::NATIVE_MODS,
-        // (the switch, or the Mods tab's Safe start asked for this start: taken, so the next start has its mods)
-        safe_start: crate::safe_start::take(no_mods) || no_mods,
+        // (the switch, or the Mods tab's Safe start asked for this start: taken, so the next start has its mods; a
+        // benchmark preset's run too: no player mod in its numbers, their list untouched, the start after it has them)
+        safe_start: crate::safe_start::take(no_mods) || no_mods || benchmark_without_mods(paths::switch),
         switch: paths::switch,
         confined,
         held_why: crate::host::held_why,
@@ -272,6 +384,18 @@ pub fn loader_config(game_dir: &Path, hosts: &Hosts) -> LoaderConfig {
     }
 }
 
+/// Whether this start is a benchmark preset's run (`read`: a switch's value), which loads no player mod: the loader's
+/// safe start (system mods alone, the player's list neither read for this start nor written), said in the log.
+fn benchmark_without_mods(read: impl Fn(&str) -> Option<String>) -> bool {
+    let preset = api::benchmark::run_of(read).is_some_and(|r| r.preset.is_some());
+    if preset {
+        host_sys::log::info(
+            "benchmark: a preset's run: no player mods this start (as a safe start); the next has them",
+        );
+    }
+    preset
+}
+
 /// The built-in mods an older build's options turned off: `discord_status=0` (the Discord status, before it was the
 /// mod `system/discord`), so a player who opted out is not published again.
 fn systems_off(discord_status: Option<&str>) -> Vec<String> {
@@ -279,11 +403,6 @@ fn systems_off(discord_status: Option<&str>) -> Vec<String> {
         Some("0") => vec!["system/discord".to_owned()],
         _ => Vec::new(),
     }
-}
-
-/// The profile the run plays (`LONGSHOT_PROFILE`, as the builder gave it), `None` without one.
-fn profile_dir() -> Option<PathBuf> {
-    paths::switch(profile_mods::SWITCH).filter(|p| !p.is_empty()).map(PathBuf::from)
 }
 
 /// The save profile the run chose ([`choose_saves`]), once it did.
@@ -297,14 +416,30 @@ fn chosen() -> Option<profiles::Run> {
 /// started the game names it (`LONGSHOT_MOD_STORE`: a profile's mods from sources, read through their records,
 /// `api::store_disk`), and the script system mods embedded in the program over `<game>/system_mods`
 /// (`api::system_disk`).
+///
+/// One for the whole run, made at its first use: the loader, the services, the workers' services and the script
+/// runtime's reads of a mod's files (`script::files::use_disk`) all read a store mod through the same records.
 fn disk() -> Arc<dyn api::disk::Disk> {
-    let os: Arc<dyn api::disk::Disk> = Arc::new(api::disk::OsDisk);
-    let under: Arc<dyn api::disk::Disk> = match paths::switch(api::store_disk::SWITCH).filter(|s| !s.is_empty()) {
-        Some(store) => Arc::new(api::store_disk::StoreDisk::new(os, Path::new(&store))),
-        None => os,
-    };
-    let game = paths::dir(Dir::Game).unwrap_or_else(|| PathBuf::from("."));
-    Arc::new(api::system_disk::SystemDisk::new(under, &api::system::embedded_dir(&game), api::system_disk::built()))
+    static DISK: OnceLock<Arc<dyn api::disk::Disk>> = OnceLock::new();
+    Arc::clone(DISK.get_or_init(|| {
+        let os: Arc<dyn api::disk::Disk> = Arc::new(api::disk::OsDisk);
+        let store = paths::switch(api::store_disk::SWITCH).filter(|s| !s.is_empty()).map(PathBuf::from);
+        let under: Arc<dyn api::disk::Disk> = match &store {
+            Some(store) => Arc::new(api::store_disk::StoreDisk::new(os, store)),
+            None => os,
+        };
+        let game = paths::dir(Dir::Game).unwrap_or_else(|| PathBuf::from("."));
+        let disk: Arc<dyn api::disk::Disk> = Arc::new(api::system_disk::SystemDisk::new(
+            under,
+            &api::system::embedded_dir(&game),
+            api::system_disk::built(),
+        ));
+        // (the script runtime reads a store mod's modules and JSON through it too: its pin's folder is in no disk)
+        if let Some(store) = &store {
+            script::files::use_disk(Arc::clone(&disk), store);
+        }
+        disk
+    }))
 }
 
 /// The one per-save store's root when the run keeps its saves in a launcher profile's `saves/` (`LONGSHOT_PROFILE`, the
@@ -324,15 +459,26 @@ fn save_storage_root_of(run: Option<profiles::Run>) -> Option<PathBuf> {
 /// The services over the game's places: the mods' stores, the options file, the settings' switches. The runtime's,
 /// and the content stage's own.
 fn services_config() -> ServicesConfig {
+    services_with_options(crate::options::early_doc())
+}
+
+fn services_with_options(options: Arc<dyn api::settings::OptionsFile>) -> ServicesConfig {
     let user = paths::dir(Dir::User).unwrap_or_else(|| PathBuf::from("user"));
+    let pack = paths::modpack();
+    let profile = paths::mod_profile();
     ServicesConfig {
         disk: disk(),
-        storage_root: user.join("modstore"),
+        storage_root: pack.as_ref().unwrap_or(&user).join("modstore"),
         save_storage_root: save_storage_root(),
         save_profile: chosen().and_then(|r| r.profile.folder),
-        mods_list: profile_dir().map(|p| p.join(profile_mods::FILE).to_string_lossy().into_owned()),
+        launcher_profile: profile.is_some(),
+        // A pack has only one list. Its own root already keeps the data separate. Use a stable profile key
+        // so copying or moving the pack cannot strand its stored settings under a hash of the old path.
+        mods_list: profile
+            .filter(|_| pack.is_none())
+            .map(|p| p.join(profile_mods::FILE).to_string_lossy().into_owned()),
         save_user: Box::new(crate::host::save_user),
-        options: crate::options::early_doc(),
+        options,
         setting_switch: Box::new(|id, setting| {
             crate::mod_tests::setting_switch(id, setting).or_else(|| crate::run_set::get(id, setting))
         }),
@@ -341,15 +487,15 @@ fn services_config() -> ServicesConfig {
 
 /// The content stage, at `game_init` (the host's main thread, before the guest's first instruction): each loading
 /// mod's content module run in a runtime of its own, on services of the stage's own (`Loader::content_stage`). The
-/// declarations reach the runtime's services through the loader at its start. Nothing is made when no mod has a
-/// content module.
-pub fn content_stage(loader: &mut Loader, rom: &dyn content::merge::Rom, saves: &profiles::Run) {
+/// declarations reach the runtime's services through the loader at its start. The modules' sync reads read the game
+/// through `rom` (`game_init`'s, which the layers are then made from). Nothing is made when no mod has a content module.
+pub fn content_stage(loader: &mut Loader, saves: &profiles::Run, rom: &Arc<content::merge::HostRom>) {
     if !loader.has_content_modules() {
         return;
     }
     let mut services = stage_services(saves);
     let mut runner = script::ContentModules::new(script::NATIVES);
-    let n = loader.content_stage(&mut services, &mut runner, rom);
+    let n = loader.content_stage(&mut services, &mut runner, Arc::clone(rom) as Arc<dyn content::merge::Rom>);
     host_sys::log::info(&format!("game: the content stage ran ({n} mods' content added)"));
 }
 
@@ -371,8 +517,8 @@ fn stage_services(saves: &profiles::Run) -> Services {
 /// its RomFS and size table, and a mod's content stage run again on services of the stage's own.
 #[derive(Debug)]
 pub struct HotLayers {
-    /// The player's game and the host's files, as `game_init` read them.
-    pub rom: content::merge::HostRom,
+    /// The player's game and the host's files, as `game_init` read them (the content stage's too).
+    pub rom: Arc<content::merge::HostRom>,
     /// The run's save profile, as `game_init` chose it.
     pub saves: profiles::Run,
 }
@@ -382,7 +528,10 @@ impl api::loader::LayersHost for HotLayers {
         &content::layers::LAYERS
     }
     fn rom(&self) -> &dyn content::merge::Rom {
-        &self.rom
+        self.rom.as_ref()
+    }
+    fn stage_rom(&self) -> Arc<dyn content::merge::Rom> {
+        Arc::clone(&self.rom) as Arc<dyn content::merge::Rom>
     }
     fn sizes(&self) -> Option<&dyn content::restbl::SizeHost> {
         Some(&content::restbl::HostSizes)
@@ -393,7 +542,7 @@ impl api::loader::LayersHost for HotLayers {
     fn stage(&self, loader: &mut Loader, id: &str) -> bool {
         let mut services = stage_services(&self.saves);
         let mut runner = script::ContentModules::new(script::NATIVES);
-        loader.content_stage_one(&mut services, &mut runner, &self.rom, id)
+        loader.content_stage_one(&mut services, &mut runner, Arc::clone(&self.rom) as Arc<dyn content::merge::Rom>, id)
     }
 }
 
@@ -415,27 +564,35 @@ fn make(main: &MainThread, start: Start) -> Option<Runtime> {
     crate::save_notes::set(services.storage.borrow().notes());
     let loader = start.loader;
     // (the mods' last lines: one set of rings, fed by the main thread's log, the workers' and the engine's faults)
-    let rings = api::services::inspect::LogRings::new(switch_on("HOS_MOD_TESTS"));
+    let rings = api::services::inspect::LogRings::new(mod_tests());
     let mut services = services;
     services.set_log_rings(rings.clone());
     let worker_rings = rings.clone();
-    let worker_root = user.join("modstore");
-    let worker_services: script::worker::WorkerServices = Arc::new(move || {
-        // (a worker reaches longshot/log and longshot/files only: services of its own over the same places)
+    let worker_root = paths::modpack().unwrap_or(user).join("modstore");
+    // (the workers' content.read: one reader of the RomFS the game is served, for every worker)
+    let worker_reader: Arc<dyn api::services::host::ContentReader> = Arc::new(crate::reader::RomfsReader::default());
+    // (and the mods' own items by id, as their mods' services name them)
+    let worker_share = services.worker_share();
+    let worker_services: script::worker::WorkerServices = Arc::new(move |id, root, grants| {
+        // (a worker reaches longshot/log, longshot/files and content.read only: services of its own over the same
+        // places, its mod's folder read through the game's disk, a store mod's too)
         let mut s = Services::new(ServicesConfig {
-            disk: Arc::new(api::disk::OsDisk),
+            disk: disk(),
             storage_root: worker_root.clone(),
             save_storage_root: None,
             save_profile: None,
+            launcher_profile: false,
             mods_list: None,
             save_user: Box::new(|| None),
             options: Arc::new(api::settings::options::MemOptions::default()),
             setting_switch: Box::new(|_, _| None),
         });
+        s.set_mod_root(id, Some(root.to_path_buf()));
         s.set_log_rings(worker_rings.clone());
+        s.for_worker(id, Some(Arc::clone(&worker_reader)), worker_share.clone(), grants);
         Box::new(s) as Box<dyn api::bindings::ApiServices>
     });
-    let scripts = QuickJsHost::new(script::NATIVES, Box::new(script::ServiceHooks), worker_services);
+    let scripts = QuickJsHost::new(script::NATIVES, worker_services);
     scripts.set_inspect_log(Box::new(move |id, level, line| {
         let level = match level {
             host_sys::log::Level::Error => api::services::LogLevel::Error,
@@ -505,6 +662,11 @@ pub fn frame(main: &MainThread, frame: u64) {
         if fog_moved {
             rt.services.refresh_menu_settings();
         }
+        // (the maps' places are in the UI's target pixels, `ui.screen()`'s: before the services read the maps)
+        if let Some([w, h]) = game_ui::core::picture() {
+            #[allow(clippy::cast_precision_loss)]
+            game_core::map::set_hud_size([w as f32, h as f32]);
+        }
         // (the workers' messages are delivered at the services' together step)
         game_sites::cost_step!("services", rt.services.frame(main, Phase::Acquire, frame, dt, &mut rt.scripts));
         // (the Insert menu's fallback, engine code: shown only while the menu's system mods do not run)
@@ -572,11 +734,14 @@ fn log_files(at: &str) {
     }
 }
 
-/// The game's close: the mods' stores written (any thread; the mods themselves are not told: no main thread here).
+/// The game's close: the mods' stores written, and the trust file's changes still being made finished or said not
+/// kept (any thread; the mods themselves are not told: no main thread here).
 pub fn shutdown() {
     if let Some(f) = FLUSH.get() {
         f.flush(FLUSH_NS, None);
     }
+    // (a change waiting for the profile's edit lock waits no more; one being written is finished, never cut short)
+    api::loader::trust_flush(std::time::Duration::from_secs(3));
 }
 
 /// The test runner's hooks over the travel bridge: teleports and ages for a live run's setup.
@@ -617,6 +782,52 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_switch_set_to_an_off_word_is_off() {
+        host_sys::fake::reset();
+        assert!(!switch_on("HOS_NO_MODS"), "unset");
+        for off in ["", "0", "off", "OFF", "false", "No", " 0 "] {
+            host_sys::fake::set_switch("HOS_NO_MODS", off);
+            assert!(!switch_on("HOS_NO_MODS"), "HOS_NO_MODS={off:?}");
+        }
+        for on in ["1", "on", "yes", "2"] {
+            host_sys::fake::set_switch("HOS_NO_MODS", on);
+            assert!(switch_on("HOS_NO_MODS"), "HOS_NO_MODS={on:?}");
+        }
+    }
+
+    #[test]
+    fn mod_tests_takes_a_folder_named_off() {
+        host_sys::fake::reset();
+        assert!(!dev_mode());
+        host_sys::fake::set_switch("HOS_MOD_TESTS", "off");
+        assert!(dev_mode(), "a folder's name, not an off word");
+    }
+
+    #[test]
+    fn the_benchmark_settings_line_says_each_setting_by_its_label() {
+        let lines = |key: &str| {
+            match key {
+                "frame_rate_cap" => Some("6"), // (its line: index 8 Uncapped, first -2)
+                "vsync" => Some("2"),
+                "output_res" => Some("1920x1080"),
+                "resolution" => Some("1"),
+                "dlss" => Some("6"),
+                "upscaling" => Some("0"),
+                "frame_generation" => Some("0"),
+                _ => None,
+            }
+            .map(str::to_owned)
+        };
+        let got = benchmark_settings_line(Some("1080p"), (1920, 1080), Some("60"), lines);
+        assert_eq!(
+            got,
+            "benchmark: run settings: preset 1080p; frame_rate_cap=Uncapped (HOS_FPS_MAX=60 over it), vsync=Off; \
+             output 1920x1080 (output_res=1920x1080); resolution=100%; upscaler (dlss)=Off (no upscaling); \
+             window scaling filter (upscaling)=Off; frame_generation=Off (default); handheld_profile=default"
+        );
+    }
+
     /// `p` as a whole path here: as it is on Unix, under a drive on Windows, where `/u` is only rooted and the
     /// profile's folder, made whole (`std::path::absolute`), takes the current drive.
     fn whole(p: &str) -> PathBuf {
@@ -629,6 +840,23 @@ mod tests {
         assert_eq!(release_of("v1.2.0 (source x)"), Version::parse("1.2.0", false));
         assert_eq!(api_of("0.3"), (0, 3));
         assert_eq!(api_of("bad"), (0, 0));
+    }
+
+    #[test]
+    fn a_pack_has_private_mods_and_private_storage_in_every_scope() {
+        host_sys::fake::reset();
+        host_sys::fake::set_dir(Dir::User, std::path::Path::new("/u"));
+        host_sys::fake::set_switch("LONGSHOT_PROFILE", "/parent");
+        assert_eq!(paths::mod_profile(), Some(PathBuf::from("/parent")));
+        let pack = PathBuf::from("/parent/modpacks/local.test");
+        host_sys::fake::set_switch("LONGSHOT_MODPACK", pack.to_str().unwrap());
+        host_sys::fake::set_dir(Dir::Saves, &pack.join("saves"));
+        assert_eq!(paths::mod_profile(), Some(pack.clone()));
+        let cfg = services_with_options(Arc::new(api::settings::options::MemOptions::default()));
+        assert_eq!(cfg.storage_root, pack.join("modstore"));
+        assert_eq!(cfg.save_storage_root, Some(pack.join("saves/modstore")));
+        assert_eq!(cfg.mods_list, None, "no absolute path in the pack's profile key");
+        host_sys::fake::reset();
     }
 
     #[test]
@@ -663,6 +891,14 @@ mod tests {
         assert!(disk.make_dirs(&user.join("save/.profiles")));
         assert!(disk.write_atomic(&user.join("save/.profiles/names.json"), profiles::names_text(&names).as_bytes()));
         let run = saves_in(&[shared.clone(), rando], Some(user.into()), &disk);
+        remember_pack_saves(&run, &disk);
+        let marker = user.join("modstore/active-profile.txt");
+        assert_eq!(disk.read(&marker, 128).unwrap(), b"a~rando@seed-3");
+        remember_pack_saves(
+            &profiles::Run { base: Some(user.into()), profile: profiles::Profile::default_profile() },
+            &disk,
+        );
+        assert!(disk.read(&marker, 128).unwrap().is_empty());
         let dir = user.join("save/.profiles/a~rando@seed-3");
         assert_eq!(run.profile.id(), "a~rando@seed-3");
         assert_eq!(run.base.as_deref(), Some(user), "the names stay with the player's saves folder");
@@ -701,5 +937,25 @@ mod tests {
         assert!(!run.profile.vanilla_compatible, "a save.flags mod's profile");
         assert_eq!(save_storage_root(), Some(dir.join("modstore")));
         assert!(disk.read(&dir.join("profile.json"), 1 << 16).is_ok(), "its record, in the launcher's folder");
+    }
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::benchmark_without_mods;
+
+    #[test]
+    fn a_benchmark_presets_run_loads_no_player_mods() {
+        let vars = |from: &'static str, preset: &'static str| {
+            move |k: &str| match k {
+                api::benchmark::FROM_VAR => Some(from.to_owned()),
+                api::benchmark::PRESET_VAR => Some(preset.to_owned()),
+                _ => None,
+            }
+        };
+        assert!(benchmark_without_mods(vars("menu", "1080p")));
+        assert!(benchmark_without_mods(vars("cli", "4k")));
+        assert!(!benchmark_without_mods(vars("menu", "")), "the player's own settings: their mods too");
+        assert!(!benchmark_without_mods(vars("", "1080p")), "no benchmark: the player's list");
     }
 }

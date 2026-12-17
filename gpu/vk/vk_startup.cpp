@@ -1,5 +1,6 @@
 // The start-up screen while the shaders are prepared: the view vk_main.cpp keeps, handed to the game side, which draws it
 // (longshot-game screens/startup.rs); the upscalers asked in the background meanwhile.
+#include "thread_stack.h"   // (macOS: a thread with the renderer's stack, not the 512 KiB default)
 #include "settings/internal.h"
 
 namespace mkwvk {
@@ -23,13 +24,14 @@ void startup_fade_to(float f) { startup_fade.store(f, std::memory_order_relaxed)
 // (fsr4_probe), Intel's XeSS context made once (xess_probe), FSR 3.1's GPU check. Asked at the menu's first open, on the
 // frame's thread, NGX's start alone holds that frame about 3 s: the game stands still and its sound runs on, out of
 // step with a cutscene. So they are asked once on a thread of their own while the start-up screen shows, where nobody waits on
-// them; each is locked and asked once (ngx_init, fsr4's load, fsr3::supported's static), so the menu's own calls at its
+// them (and by the start-up's worker, vk_main.cpp prepare_with_screen: a start the launcher shows never sets this screen);
+// each is locked and asked once (ngx_init, fsr4's load, fsr3::supported's static), so the menu's own calls at its
 // open return at once, or wait for the rest of the one under way.
 static void probe_upscalers_soon() {
     static std::once_flag once;
     std::call_once(once, [] {
         if (!dev.device) return;
-        std::thread([] {
+        thread_stack::thread([] {
             const auto t0 = std::chrono::steady_clock::now();
             dlss_probe();
             dlss_fg_probe();   // (after DLSS's own answer: whether the Frame generation by row offers DLSS FG)
@@ -52,7 +54,7 @@ int fill_startup_view(LsStartupView* out) {
     *out = LsStartupView{};
     out->size = sizeof(LsStartupView);
     out->layout = LS_CAPS_LAYOUT;
-    static const std::string run_name = getenv("LONGSHOT_BUILD_NAME") ? getenv("LONGSHOT_BUILD_NAME") : "";
+    const std::string& run_name = test_run_name();
     static const std::string version = version_text(LONGSHOT_VERSION);
     const auto put = [](char* to, size_t cap, const std::string& t) {
         // (cut at a character, never inside one: UTF-8)

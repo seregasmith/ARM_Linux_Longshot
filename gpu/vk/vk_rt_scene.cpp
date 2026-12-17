@@ -54,7 +54,7 @@
 // What is NOT in the structure is listed in docs/dev/reference/ray-tracing.md, and counted by reason in the status line.
 //
 // RX_VK_RT_DEBUG=tlas | tlasn | tlasd | tlasi | tlasf: shaders/rt_scene_debug.comp over the scene's colour (after the world's
-// fog composite, 1a7482c0ec9991ea), primary rays against the top level compared with the scene's depth; the shares of pixels
+// lighting composite), primary rays against the top level compared with the scene's depth; the shares of pixels
 // that agree are logged every 120 presents; "build" builds the top level with no picture. RX_VK_RT_LOG=1 logs, once, at the
 // 200th frame with a scene, every candidate draw with its vertex layout and object block.
 // Nothing here runs unless ray tracing is on (RX_VK_RT, or the Graphics tab's Ray tracing rows). The device is made with the
@@ -62,8 +62,10 @@
 // none), and the game's memory pools get the build-input usage then (scene_buffer_usage, probed in scene_device_made).
 #include "vk_builtin_spv.h"
 #include "vk_rt.h"
+#include "vk_program_hooks.h"   // (program_is_world_composite: the game side tells which program)
 #include "settings/settings.h"   // (settings_start().rt_*: the Graphics tab's Ray tracing rows, rt::mode)
 
+#include <climits>
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -87,12 +89,14 @@
 #include "vk_jobs.h"
 #include "settings/options.h"   // (scene_rgba16f: the scene buffer's format, rt::scene_format)
 #include "rt_budget.h"
+#include "rt_fetch_rule.h"
 #include "rt_refit.h"
 #include "rt_remember.h"
 #include "vk_rt_emitters.h"
 #include "vk_rt_hit.h"
 #include "vk_rt_omm.h"
 #include "vk_shader.h"
+#include "vk_temporal.h"   // (longshot, #1449: temporal_capture_program, the motion capture's programs kept at their translation)
 #include "vk_texture.h"
 
 #include "shaders/rt_scene_debug_comp_spv.h"
@@ -740,6 +744,8 @@ struct State {
         uint8_t asked = 0;         // (the scans that did not find it in the program cache: kXfbAsks, then it is given up)
         bool done = false;         // (settled: its module, or null for good, the stage being missing or not patchable)
         uint64_t used = 0;         // (the last frame a capture asked for it: prune_caches)
+        uint64_t base = 0;         // (longshot, #1449: its program's id, mix(key, variant), when the entry's id is another)
+        uint8_t extra = 0;         // (xfb_patch's extra: what else the stage captures)
     };
     std::unordered_map<uint64_t, XfbModule> xfb_modules;   // (by program key and variant: its vertex stage with the position captured)
     std::mutex xfb_mu;
@@ -943,7 +949,7 @@ VkAccelerationStructureGeometryKHR geometry_of(const Geo& g, uint64_t vertices, 
 /// (VUID-vkCmdBuildMicromapsEXT-pInfos-07515). Every micromap's layout comes from these: its data (the states, `words` 32-bit
 /// words a triangle) at a 256-aligned start, then its triangle array (8 bytes a triangle) at the next multiple of 256. The
 /// pooled static mesh draws' reservation in shaders/rt_scene_mesh.comp and their array in shaders/rt_scene_omm.comp do the
-/// same sums (tests/test_rt_omm_layout.py holds the three together). No field of MeshDraw carries any of it: a field put in
+/// same sums (gpu/vk/tests/rt/rt_scene_rules.cpp holds the three together). No field of MeshDraw carries any of it: a field put in
 /// its middle took a brace list's next value as an address, and the device was lost
 constexpr uint64_t kOmmAlign = 256;
 constexpr uint64_t omm_align(uint64_t x) { return (x + kOmmAlign - 1) & ~(kOmmAlign - 1); }
@@ -1991,12 +1997,12 @@ void capture_static_mesh(State& S, VkCommandBuffer cmd, const Program& p) {
     if (S.pool_reset) vkCmdFillBuffer(cmd, S.pool, 0, 16, 16), S.pool_reset = false;   // (the bytes used: after this word and its row)
     full_barrier(cmd, "barrier (rt scene: before a static mesh draw's records are read)");
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, S.mesh);
-    mp.header = 8 | 0x40000000u | 0x20000000u, mp.cap = e.cards ? omm_words * 4 + 8 : 0;   // (the reservation)
+    mp.header = hit::kMeshRecordsHeader | 0x40000000u | 0x20000000u, mp.cap = e.cards ? omm_words * 4 + 8 : 0;   // (the reservation)
     vkCmdPushConstants(cmd, S.mesh_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof mp, &mp);
     checkpoint_mark(cmd, p.key, 'M');   // (RX_VK_CHECKPOINTS: the static shadow map's draw, by its program)
     vkCmdDispatch(cmd, 1, 1, 1);
     full_barrier(cmd, "barrier (rt scene: a static mesh draw's place taken)");
-    mp.header = 8 | 0x40000000u, mp.cap = kStaticCorners;
+    mp.header = hit::kMeshRecordsHeader | 0x40000000u, mp.cap = kStaticCorners;
     vkCmdPushConstants(cmd, S.mesh_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof mp, &mp);
     rt_mark(cmd, "rt scene: a static mesh draw's triangles");
     vkCmdDispatch(cmd, (kStaticCorners + 63) / 64, 1, 1);
@@ -2005,7 +2011,7 @@ void capture_static_mesh(State& S, VkCommandBuffer cmd, const Program& p) {
         constexpr float threshold = kOmmAlpha;
         OmmPush op{};
         op.records = records, op.data = S.pool_address, op.triangles = slot;
-        op.words = record_words(p), op.count = kStaticCorners / 3, op.uv = S.mesh_uv, op.header = 8 | 0x8000u | mesh_omm_level() << 16;
+        op.words = record_words(p), op.count = kStaticCorners / 3, op.uv = S.mesh_uv, op.header = hit::kMeshRecordsHeader | 0x8000u | mesh_omm_level() << 16;
         op.lod = 0.0f, op.threshold = shape ? S.mesh_threshold : threshold;
         if (shape) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, S.omm_shape);
@@ -2147,7 +2153,7 @@ void capture_mesh(State& S, VkCommandBuffer cmd, const Program& p) {
     e.alpha = {};   // (made again below with this capture's triangles)
     e.alpha_why = cards ? hit::Why::kNotBaked : S.mesh_uv ? hit::Why::kNoTexture : hit::Why::kSolidMesh;
     mp.records = records, mp.result = S.mesh_arena_address + S.mesh_arena_used, mp.count = S.mesh_counts_address + (uint64_t)e.slot * kMeshSlotWords * 4;
-    mp.words = record_words(p), mp.cap = e.cap, mp.header = 8;
+    mp.words = record_words(p), mp.cap = e.cap, mp.header = hit::kMeshRecordsHeader;
     mp.pos = 1;   // (the lines are in attribute order, the position's first: after the validity word)
     // (called from scene_fallback_recorded: outside any pass, right after the barrier that follows the fallback's stages, so
     // the records are written and visible. No barrier after: what this writes (its range of the mesh arena, its count slot, the
@@ -2183,7 +2189,7 @@ void capture_mesh(State& S, VkCommandBuffer cmd, const Program& p) {
         constexpr float threshold = kOmmAlpha;
         OmmPush op{};
         op.records = records, op.data = S.omm_arena_address + ostart, op.triangles = omm_triangles_at(op.data, (uint64_t)e.cap / 3, omm_words);
-        op.words = record_words(p), op.count = e.cap / 3, op.uv = S.mesh_uv, op.header = 8 | mesh_omm_level() << 16, op.lod = 0.0f;
+        op.words = record_words(p), op.count = e.cap / 3, op.uv = S.mesh_uv, op.header = hit::kMeshRecordsHeader | mesh_omm_level() << 16, op.lod = 0.0f;
         op.threshold = shape ? S.mesh_threshold : threshold;
         if (shape) {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, S.omm_shape);
@@ -2209,12 +2215,18 @@ void capture_mesh(State& S, VkCommandBuffer cmd, const Program& p) {
 
 // ---- draws captured by transform feedback ------------------------------------------------------------------------------
 /// A vertex stage's SPIR-V with its position captured: the TransformFeedback capability, the Xfb execution mode, and the
-/// position (a variable or a block's member decorated BuiltIn Position) at offset 0 of buffer 0, 16 bytes a vertex
-bool xfb_patch(std::vector<uint32_t>& w) {
+/// position (a variable or a block's member decorated BuiltIn Position) at offset 0 of buffer 0, 16 bytes a vertex.
+/// (longshot, #1449) extra 1: also the stage's vec4 outputs at Locations 6, 8 and 10 (a flow-map water's three UVs, the
+/// temporal chain's motion capture: vk_temporal.h CaptureFlow) at offsets 16, 32 and 48, 64 bytes a vertex; extra 2: its output at
+/// Location 6 (a fragment-stage scroll's UV: vk_temporal.h CaptureScroll) at offset 16, 32 bytes a vertex; false if one is
+/// missing
+bool xfb_patch(std::vector<uint32_t>& w, int extra) {
     if (w.size() < 6 || w[0] != 0x07230203) return false;
     size_t caps_end = 5, modes_at = 0, pos_at = 0;
     uint32_t entry = 0, pos_id = 0, pos_member = 0;
     bool has_cap = false, member = false;
+    std::unordered_map<uint32_t, uint32_t> location_of;   // (id -> its Location decoration)
+    std::unordered_set<uint32_t> outputs;                 // (the Output variables)
     for (size_t i = 5; i < w.size();) {
         const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
         if (!n || i + n > w.size()) return false;
@@ -2230,18 +2242,37 @@ bool xfb_patch(std::vector<uint32_t>& w) {
             pos_at = i + n, pos_id = w[i + 1], member = false;
         } else if (op == 72 && n >= 5 && w[i + 3] == 11 && w[i + 4] == 0) {   // (OpMemberDecorate type member BuiltIn Position)
             pos_at = i + n, pos_id = w[i + 1], pos_member = w[i + 2], member = true;
+        } else if (op == 71 && n >= 4 && w[i + 2] == 30) {   // (OpDecorate id Location n)
+            location_of[w[i + 1]] = w[i + 3];
+        } else if (op == 59 && n >= 4 && w[i + 3] == 3) {   // (OpVariable type id Output)
+            outputs.insert(w[i + 2]);
         } else if (op == 54) {   // (OpFunction: the declarations are over)
             break;
         }
         i += n;
     }
     if (!entry || !pos_at || !modes_at || pos_at < modes_at) return false;
+    std::vector<uint32_t> also;   // (extra 1: the Output variables at Locations 6, 8 and 10, in that order; extra 2: at Location 6)
+    const std::vector<uint32_t> wanted = extra == 1 ? std::vector<uint32_t>{6u, 8u, 10u} : extra == 2 ? std::vector<uint32_t>{6u}
+                                                                                                      : std::vector<uint32_t>{};
+    if (extra && wanted.empty()) return false;
+    for (const uint32_t want : wanted) {
+        uint32_t found = 0;
+        for (const auto& [id, loc] : location_of)
+            if (loc == want && outputs.count(id)) found = id;
+        if (!found) return false;
+        also.push_back(found);
+    }
+    const uint32_t stride = 16u * (uint32_t)(1 + also.size());
     std::vector<uint32_t> dec;
-    for (const uint32_t d : {35u, 36u, 37u}) {   // (Offset 0, XfbBuffer 0, XfbStride 16)
-        const uint32_t value = d == 37 ? 16u : 0u;
+    for (const uint32_t d : {35u, 36u, 37u}) {   // (Offset 0, XfbBuffer 0, XfbStride)
+        const uint32_t value = d == 37 ? stride : 0u;
         if (member) dec.insert(dec.end(), {(5u << 16) | 72u, pos_id, pos_member, d, value});
         else dec.insert(dec.end(), {(4u << 16) | 71u, pos_id, d, value});
     }
+    for (size_t k = 0; k < also.size(); k++)   // (Offset 16 x (k + 1), XfbBuffer 0, XfbStride)
+        for (const uint32_t d : {35u, 36u, 37u})
+            dec.insert(dec.end(), {(4u << 16) | 71u, also[k], d, d == 35 ? 16u * (uint32_t)(k + 1) : d == 37 ? stride : 0u});
     w.insert(w.begin() + (ptrdiff_t)pos_at, dec.begin(), dec.end());   // (from the back: the places before stay)
     const uint32_t mode[3] = {(3u << 16) | 16u, entry, 11u};         // (OpExecutionMode entry Xfb)
     w.insert(w.begin() + (ptrdiff_t)modes_at, mode, mode + 3);
@@ -2264,50 +2295,60 @@ int xfb_mode() {
 }
 void xfb_scan(State& S) {
     jobs_push_late([&S] {
-        std::unordered_set<uint64_t> want;
+        // (by the program's id, mix(key, variant): the entries that want its vertex stage, each with xfb_patch's extra.
+        // (longshot, #1449) an entry of the motion capture's flow class has an id of its own: its base is the program's)
+        std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, uint8_t>>> want;
+        size_t wanted = 0;
         {
             std::lock_guard lk(S.xfb_mu);
             for (const auto& [k, m] : S.xfb_modules)
-                if (!m.done && !m.retry) want.insert(k);   // (one waiting for its next ask is not counted asked again)
+                if (!m.done && !m.retry)   // (one waiting for its next ask is not counted asked again)
+                    want[m.base ? m.base : k].push_back({k, m.extra}), wanted++;
         }
         std::unordered_map<uint64_t, VkShaderModule> made;
         std::unordered_map<uint64_t, const char*> why;   // (a wanted stage found and not made: what stopped it)
         std::mutex mu;
         program_cache_each([&](const KeptProgram& k) {
-            const uint64_t id = mix(k.key, k.variant);
-            if (!want.count(id)) return;
-            const auto stopped = [&](const char* what) {
-                std::lock_guard lk(mu);
-                why[id] = what;
-            };
-            bool vertex = false;
-            for (const auto& st : k.stages) {
-                if (st.first != VK_SHADER_STAGE_VERTEX_BIT) continue;
-                vertex = true;
-                std::vector<uint32_t> spv = st.second;
-                if (!xfb_patch(spv)) {
-                    stopped("its vertex stage's position was not found in the SPIR-V");
+            const auto wa = want.find(mix(k.key, k.variant));
+            if (wa == want.end()) return;
+            for (const auto& [id, extra] : wa->second) {
+                const auto stopped = [&, id = id](const char* what) {
+                    std::lock_guard lk(mu);
+                    why[id] = what;
+                };
+                bool vertex = false;
+                for (const auto& st : k.stages) {
+                    if (st.first != VK_SHADER_STAGE_VERTEX_BIT) continue;
+                    vertex = true;
+                    std::vector<uint32_t> spv = st.second;
+                    if (!xfb_patch(spv, extra)) {
+                        stopped(extra ? "its vertex stage's position or captured outputs were not found in the SPIR-V"
+                                      : "its vertex stage's position was not found in the SPIR-V");
+                        break;
+                    }
+                    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                    mi.codeSize = spv.size() * 4, mi.pCode = spv.data();
+                    VkShaderModule m{};
+                    if (vkCreateShaderModule(dev.device, &mi, nullptr, &m) != VK_SUCCESS) {
+                        stopped("the patched module was refused");
+                        break;
+                    }
+                    std::lock_guard lk(mu);
+                    VkShaderModule& slot = made[id];
+                    if (slot) vkDestroyShaderModule(dev.device, slot, nullptr);   // (two records of one variant: the later one)
+                    slot = m;
                     break;
                 }
-                VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-                mi.codeSize = spv.size() * 4, mi.pCode = spv.data();
-                VkShaderModule m{};
-                if (vkCreateShaderModule(dev.device, &mi, nullptr, &m) != VK_SUCCESS) {
-                    stopped("the patched module was refused");
-                    break;
-                }
-                std::lock_guard lk(mu);
-                VkShaderModule& slot = made[id];
-                if (slot) vkDestroyShaderModule(dev.device, slot, nullptr);   // (two records of one variant: the later one)
-                slot = m;
-                break;
+                if (!vertex) stopped("the kept program has no vertex stage");
             }
-            if (!vertex) stopped("the kept program has no vertex stage");
         });
         const uint64_t frame = texture_frame_no();
         size_t got = 0;
         std::lock_guard lk(S.xfb_mu);
-        for (const uint64_t id : want) {
+        std::vector<uint64_t> ids;
+        for (const auto& [base, list] : want)
+            for (const auto& [id, extra] : list) ids.push_back(id);
+        for (const uint64_t id : ids) {
             State::XfbModule& m = S.xfb_modules[id];
             m.used = frame;
             const auto it = made.find(id);
@@ -2326,7 +2367,7 @@ void xfb_scan(State& S) {
                      w != why.end() ? "" : give_up ? ", given up" : ", asked again later");
         }
         S.xfb_scanning = false;
-        logf("vk: rt scene: %zu of %zu vertex stages made to capture their positions (transform feedback)", got, want.size());
+        logf("vk: rt scene: %zu of %zu vertex stages made to capture their positions (transform feedback)", got, wanted);
     });
 }
 
@@ -2784,6 +2825,17 @@ void debug_counters_log(State& S) {
 
 // ---- vk_main.cpp's hooks ------------------------------------------------------------------------------------------------
 void scene_device_extensions(std::vector<const char*>& want, const std::vector<VkExtensionProperties>& all) {
+    // (transform feedback first, apart from ray tracing: the cascades' capture, RX_VK_RT_XFB, and the falling leaves',
+    // leaf_program, want it with ray tracing, and (longshot, #1449) the temporal chain's motion capture wants it on a
+    // device with no ray tracing and with RX_VK_RT=0 as well: vk_temporal.h temporal_capture_take)
+    for (const auto& e : all)
+        if (!strcmp(e.extensionName, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) {
+            bool listed = false;
+            for (const char* w : want) listed |= !strcmp(w, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+            if (!listed) want.push_back(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+            xfb_asked = true;
+            break;
+        }
     // (asked whenever the device has them and RX_VK_RT does not say 0: the rows change while the game runs, and the extensions
     // are chosen once, with the device)
     if (const char* e = getenv("RX_VK_RT"); e && atoi(e) == 0) return;
@@ -2810,15 +2862,6 @@ void scene_device_extensions(std::vector<const char*>& want, const std::vector<V
                 omm_asked = true;
                 break;
             }
-    // (asked for the cascades' capture, RX_VK_RT_XFB, and for the falling leaves', leaf_program)
-    for (const auto& e : all)
-        if (!strcmp(e.extensionName, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) {
-            bool listed = false;
-            for (const char* w : want) listed |= !strcmp(w, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
-            if (!listed) want.push_back(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
-            xfb_asked = true;
-            break;
-        }
     if (env_int("RX_VK_RT_FETCH", 1) != 0)
         for (const auto& e : all)
             if (!strcmp(e.extensionName, VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME)) {
@@ -2829,15 +2872,16 @@ void scene_device_extensions(std::vector<const char*>& want, const std::vector<V
 }
 
 void scene_device_features(void**& tail) {
+    if (xfb_asked) *tail = &f_xfb, tail = (void**)&f_xfb.pNext;   // (apart from ray tracing: scene_device_extensions)
     if (!asked) return;
     *tail = &f_as, tail = &f_as.pNext;
     *tail = &f_rq, tail = &f_rq.pNext;
     if (omm_asked) *tail = &f_omm, tail = (void**)&f_omm.pNext;
     if (fetch_asked) *tail = &f_fetch, tail = (void**)&f_fetch.pNext;
-    if (xfb_asked) *tail = &f_xfb, tail = (void**)&f_xfb.pNext;
 }
 
 void scene_device_features_checked() {
+    f_xfb.geometryStreams = VK_FALSE;   // (apart from ray tracing; only the one stream is used)
     if (!asked) return;
     // (only the builds on the device and the queries are used)
     f_as.accelerationStructureCaptureReplay = VK_FALSE;
@@ -2845,12 +2889,19 @@ void scene_device_features_checked() {
     f_as.accelerationStructureHostCommands = VK_FALSE;
     f_as.descriptorBindingAccelerationStructureUpdateAfterBind = VK_FALSE;
     f_omm.micromapCaptureReplay = VK_FALSE, f_omm.micromapHostCommands = VK_FALSE;
-    f_xfb.geometryStreams = VK_FALSE;
 }
 
 void scene_device_made() {
-    if (!asked) return;
 #define RT_LOAD(var, name) var = (PFN_##name)vkGetDeviceProcAddr(dev.device, #name)
+    // (transform feedback apart from ray tracing: scene_device_extensions. The captures are read by their buffer's
+    // address, so it is counted as there only with bufferDeviceAddress)
+    if (xfb_asked && f_xfb.transformFeedback && dev.vk12.bufferDeviceAddress) {
+        RT_LOAD(xfb_bind, vkCmdBindTransformFeedbackBuffersEXT);
+        RT_LOAD(xfb_begin, vkCmdBeginTransformFeedbackEXT);
+        RT_LOAD(xfb_end, vkCmdEndTransformFeedbackEXT);
+        xfb_ok = xfb_bind && xfb_begin && xfb_end;
+    }
+    if (!asked) return;
     RT_LOAD(as_create, vkCreateAccelerationStructureKHR);
     RT_LOAD(as_destroy, vkDestroyAccelerationStructureKHR);
     RT_LOAD(as_sizes, vkGetAccelerationStructureBuildSizesKHR);
@@ -2863,12 +2914,18 @@ void scene_device_made() {
         RT_LOAD(mm_sizes, vkGetMicromapBuildSizesEXT);
         omm_ok = mm_create && mm_destroy && mm_build && mm_sizes;
     }
-    fetch_ok = fetch_asked && f_fetch.rayTracingPositionFetch;
-    if (xfb_asked && f_xfb.transformFeedback) {
-        RT_LOAD(xfb_bind, vkCmdBindTransformFeedbackBuffersEXT);
-        RT_LOAD(xfb_begin, vkCmdBeginTransformFeedbackEXT);
-        RT_LOAD(xfb_end, vkCmdEndTransformFeedbackEXT);
-        xfb_ok = xfb_bind && xfb_begin && xfb_end;
+    {
+        // (#3625: AMD's Windows driver with the proprietary shader compiler loses the device in the fetch shaders: off by
+        // default there, in the device policy; RX_VK_RT_FETCH=1 forces it)
+        // (read through env_int, as the extension request is: one parse, so a value is on or off the same in both)
+        const int env = env_int("RX_VK_RT_FETCH", INT_MIN);
+        const bool env_set = env != INT_MIN;
+        fetch_ok = rt_fetch_rule::wanted(fetch_asked && f_fetch.rayTracingPositionFetch, env_set, env_set ? env : 0,
+                                         dev.policy.rt_fetch_default_off);
+        if (fetch_asked && f_fetch.rayTracingPositionFetch && !env_set && !fetch_ok)
+            logf("vk: rt: position fetch off by default on this driver (%s). RX_VK_RT_FETCH=1 forces it", dev.facts.driver_info);
+        else if (fetch_asked && f_fetch.rayTracingPositionFetch && env_set && fetch_ok && dev.policy.rt_fetch_default_off)
+            logf("vk: rt: position fetch forced on by RX_VK_RT_FETCH=%d over the default for this driver (%s)", env, dev.facts.driver_info);
     }
 #undef RT_LOAD
     VkPhysicalDeviceAccelerationStructurePropertiesKHR ap{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
@@ -4798,11 +4855,20 @@ bool scene_xfb_wanted(const Program& p) {
 }
 
 void scene_program_translated(const Program& p, const std::vector<std::vector<uint32_t>>& spirv) {
+    // (longshot, #1449: a mesh program the mesh capture lists keeps its task and mesh stages: vk_temporal.h)
+    if (p.mesh && !p.fallback && spirv.size() == p.stages.size()) temporal_meshcap_translated(p.key, p.variant, spirv);
     if (!xfb_ok || p.mesh || p.fallback || p.compute || spirv.size() != p.stages.size()) return;
+    // (called for every translated program, with ray tracing off too: then only the motion capture's programs are kept)
+    const bool tracing = on(), listed = temporal_capture_program(p.key);
+    if (!tracing && !listed) return;
     for (size_t k = 0; k < p.stages.size(); k++) {
         const Stage& stage = p.stages[k];
-        // (the family xfb_note takes: a vertex stage with the particles' camera block)
-        if (stage.nvn_stage != 0 || !(stage.info.constant_buffer_mask & (1u << 13)) || stage.info.constant_buffer_used_sizes[13] < 192) continue;
+        // (the family xfb_note takes: a vertex stage with the particles' camera block; and (longshot, #1449) the programs the
+        // temporal chain's motion capture lists: a program translated in this run is not in the program cache's file, so
+        // without its stage kept here its capture never had a module)
+        if (stage.nvn_stage != 0) continue;
+        const bool particles = tracing && (stage.info.constant_buffer_mask & (1u << 13)) && stage.info.constant_buffer_used_sizes[13] >= 192;
+        if (!particles && !listed) continue;
         constexpr size_t kXfbFresh = 512;
         State& S = st();
         std::lock_guard lk(S.xfb_mu);
@@ -4813,17 +4879,22 @@ void scene_program_translated(const Program& p, const std::vector<std::vector<ui
     }
 }
 
-VkShaderModule scene_xfb_module(const Program& p) {
+VkShaderModule scene_xfb_module(const Program& p) { return scene_xfb_module_of(p.key, p.variant); }
+
+VkShaderModule scene_xfb_module_of(uint64_t key, uint64_t variant, int extra) {
     State& S = st();
-    const uint64_t id = mix(p.key, p.variant), frame = texture_frame_no();
+    // (longshot, #1449: an extra capture of the program has an entry of its own, its base the program's id)
+    const uint64_t base = mix(key, variant), id = extra ? mix(base, 0xf10f0000ull + (uint64_t)extra) : base;
+    const uint64_t frame = texture_frame_no();
     std::lock_guard lk(S.xfb_mu);
     State::XfbModule& m = S.xfb_modules[id];
     m.used = frame;
+    if (extra) m.base = base, m.extra = (uint8_t)extra;
     if (m.done) return m.module;
-    if (const auto fresh = S.xfb_fresh.find(id); fresh != S.xfb_fresh.end()) {   // (translated in this run: made here, at once)
-        std::vector<uint32_t> spv = std::move(fresh->second);
-        S.xfb_fresh.erase(fresh);
-        if (xfb_patch(spv)) {
+    if (const auto fresh = S.xfb_fresh.find(base); fresh != S.xfb_fresh.end()) {   // (translated in this run: made here, at once)
+        // (copied, not taken: the program's other captures may ask for the same stage. The fresh list's bound lets it go)
+        std::vector<uint32_t> spv = fresh->second;
+        if (xfb_patch(spv, extra)) {
             VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             mi.codeSize = spv.size() * 4, mi.pCode = spv.data();
             if (vkCreateShaderModule(dev.device, &mi, nullptr, &m.module) == VK_SUCCESS) {
@@ -4866,9 +4937,24 @@ bool scene_xfb_begin(VkCommandBuffer cmd) {
     // the device was lost in the Market, VUID-vkCmdBeginTransformFeedbackEXT-None-04128 and -renderpass)
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
     xfb_bind(cmd, 0, 1, &M.xfb, &offset, &size);
-    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (nothing queued since: a no-op; tests/test_recorder_sync.py wants it at each call)
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (nothing queued since: a no-op; gpu/vk/tests/recorder/recorder_sync.cpp wants it at each call)
     xfb_begin(cmd, 0, 0, nullptr, nullptr);
     return true;
+}
+
+// (longshot, #1449) the temporal chain's motion capture: the same calls into its own buffer, the pass left open
+bool xfb_available() { return xfb_ok; }
+
+void xfb_capture_begin(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size) {
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (as scene_xfb_begin: the pass, the pipeline and the draw before first)
+    xfb_bind(cmd, 0, 1, &buffer, &offset, &size);
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
+    xfb_begin(cmd, 0, 0, nullptr, nullptr);
+}
+
+void xfb_capture_end(VkCommandBuffer cmd) {
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (the captured draw, a packet, reaches cmd before the capture ends)
+    xfb_end(cmd, 0, 0, nullptr, nullptr);
 }
 
 void scene_xfb_end(VkCommandBuffer cmd) {
@@ -4975,7 +5061,7 @@ void scene_after_draw(VkCommandBuffer cmd, const NvnState&, const Program& p, co
         M.mesh_pending = false;
     }
     const int dm = debug_mode();
-    if (!dm || p.key != 0x1a7482c0ec9991eaull || !scene_supported()) return;   // (the world's lighting composite: the opaque scene is whole)
+    if (!dm || !program_is_world_composite(p.key) || !scene_supported()) return;   // (the world's lighting composite: the opaque scene is whole)
     State& S = st();
     std::lock_guard lk(S.mu);
     Texture* color = at.n > 0 ? at.color[0] : nullptr;

@@ -263,7 +263,7 @@ mod tests {
     use api::services::Services;
     use game_sites::MainThread;
 
-    use crate::{QuickJsHost, ServiceHooks};
+    use crate::QuickJsHost;
 
     fn write(dir: &std::path::Path, rel: &str, text: &str) {
         let p = dir.join(rel);
@@ -316,9 +316,10 @@ mod tests {
         s.mod_starting(&main, &lib_id, &lib, &Grants::default(), false);
         s.mod_starting(&main, &app_id, &app, &Grants::default(), false);
         s.set_resolved(vec![(lib_id.clone(), lib), (app_id.clone(), app)]);
-        let workers: crate::worker::WorkerServices =
-            Arc::new(|| Box::new(Services::for_tests(Arc::new(MemDisk::new()))) as Box<dyn api::bindings::ApiServices>);
-        let mut host = QuickJsHost::new(crate::NATIVES, Box::new(ServiceHooks), workers);
+        let workers: crate::worker::WorkerServices = Arc::new(|_, _, _| {
+            Box::new(Services::for_tests(Arc::new(MemDisk::new()))) as Box<dyn api::bindings::ApiServices>
+        });
+        let mut host = QuickJsHost::new(crate::NATIVES, workers);
         for (id, folder) in [(&lib_id, "lib"), (&app_id, "app")] {
             let m = ScriptMod { id: id.clone(), root: dir.join(folder), entry: "main.js".into(), system: false };
             host.start(&main, &mut s, &m).expect("started");

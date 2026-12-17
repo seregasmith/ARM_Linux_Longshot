@@ -7,7 +7,9 @@
 //! path several layers have is served the last layer's copy whole: "last layer wins", the mod lowest in the list. Every
 //! layer's copy of a path is kept, in the layers' order, for the steps that make one file of several (the merged
 //! archives). A file made in `modcache/` is served in the copies' place ([`Builder::made`]): an archive of several
-//! mods' copies. A path can also be served a host file whatever the layers have ([`Builder::serve`]): the resource size
+//! mods' copies. A mod's asset patch (`crate::binpatch`) applied is that mod's copy of the path, made in `modcache/`
+//! ([`Builder::add_made`]); an emulator mod's `romfs_ext/<path>.stub` takes a path out ([`Builder::remove`]: served a
+//! host path that never exists). A path can also be served a host file whatever the layers have ([`Builder::serve`]): the resource size
 //! table, fitted to the files the layers serve ([`Builder::fit_sizes`], `crate::restbl`) and written to the cache.
 //!
 //! **Publishing.** The layers are a [`Table`], built by a [`Builder`] and then published whole: the readers (the game's
@@ -33,7 +35,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use crate::restbl::{self, Fit, FitError, SizeHost};
 use crate::texts::Texts;
@@ -63,9 +65,42 @@ pub fn key(rel: &str) -> String {
     out
 }
 
+/// Whether `key` is the folder `dir` (a key) or a path under it.
+fn under_or_at(key: &str, dir: &str) -> bool {
+    key.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
+/// [`Layers::fingerprint`] of one table: FNV-1a 64 over what it serves.
+fn table_print(table: &Table) -> u64 {
+    let mut h = crate::fnv::SEED;
+    let mut eat = |bytes: &[u8]| h = crate::fnv::mix(crate::fnv::mix(h, bytes), &[0xff]);
+    for (key, e) in table.iter() {
+        eat(key.as_bytes());
+        eat(&[u8::from(e.is_dir)]);
+        for c in e.copies() {
+            eat(&(c.layer as u64).to_le_bytes());
+            eat(c.host.as_os_str().as_encoded_bytes());
+            eat(&c.size.to_le_bytes());
+            eat(&c.mtime.to_le_bytes());
+            eat(&[u8::from(c.made)]);
+        }
+        if let Some(m) = e.made() {
+            eat(m.as_os_str().as_encoded_bytes());
+            let meta = std::fs::metadata(m).ok();
+            eat(&meta.as_ref().map_or(0, std::fs::Metadata::len).to_le_bytes());
+            let at = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            eat(&at.to_le_bytes());
+        }
+    }
+    h
+}
+
 /// FNV-1a 64 of a key: the opened paths' hash.
 fn key_hash(s: &str) -> u64 {
-    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, c| (h ^ u64::from(c)).wrapping_mul(0x100_0000_01b3))
+    crate::fnv::hash(s.as_bytes())
 }
 
 /// One layer's copy of a path.
@@ -79,6 +114,10 @@ pub struct LayerCopy {
     pub size: u64,
     /// Last written, in 100 ns ticks (the listing's; 0 not known).
     pub mtime: u64,
+    /// Made in `modcache/` of a file of the mod's that is not this path (an asset patch, `crate::binpatch`): the
+    /// mod's copy as much as a file it ships whole, but gone with the made files when a rebuild cannot read the mods
+    /// again ([`Builder::drop_gone`]).
+    pub made: bool,
 }
 
 /// A path the layers have.
@@ -172,6 +211,9 @@ pub struct Table {
     /// The mods' files a made file may hold something of that no path's copies name: member files, patch files and
     /// pack specs ([`Builder::made_from`]).
     inputs: Vec<PathBuf>,
+    /// The folders an emulator mod's `romfs_ext/<folder>.stub` removes ([`Builder::remove`]), by key, each with the
+    /// host path served for every path under it (one that never exists).
+    removed_dirs: Vec<(String, PathBuf)>,
 }
 
 /// An entry of a folder the layers have and the game's own folder does not ([`Layers::dir_extras`]).
@@ -198,6 +240,9 @@ pub struct Change {
     pub now: Option<PathBuf>,
     /// Whether it is a folder now.
     pub is_dir: bool,
+    /// A folder an emulator mod's stub takes out or gives back: every path under it is served otherwise, opened or
+    /// not, so a reload counts it as a path the game has loaded (the restart note is offered).
+    pub whole_folder: bool,
 }
 
 /// Why a rebuild could not begin.
@@ -209,17 +254,6 @@ pub enum LayersError {
     /// Another rebuild is under way.
     #[error("a rebuild of the layers is under way")]
     RebuildUnderWay,
-}
-
-impl LayersError {
-    /// A stable code for the kind of error, which never changes meaning.
-    #[must_use]
-    pub fn code(&self) -> &'static str {
-        match self {
-            LayersError::RebuildsOff => "layers.rebuilds_off",
-            LayersError::RebuildUnderWay => "layers.rebuild_under_way",
-        }
-    }
 }
 
 impl Table {
@@ -326,10 +360,43 @@ impl Builder<'_> {
                 taken = Some(top.layer);
             }
         }
-        p.copies.push(LayerCopy { layer, host: host.to_owned(), size, mtime });
+        p.copies.push(LayerCopy { layer, host: host.to_owned(), size, mtime, made: false });
         p.is_dir = is_dir;
         rel.clone_into(&mut p.rel);
         taken
+    }
+
+    /// `key` taken out of the RomFS (an emulator mod's `romfs_ext/<path>.stub`): every layer's copy of it, and the game's
+    /// own, unserved. A file is served `absent`, a host path that never exists (under a file: the stub's own path and
+    /// a name after it), so the game's open of it finds nothing, as on the emulators; a folder (`is_dir`) the same for
+    /// every path under it. The game's folder listing still names a removed game file.
+    pub fn remove(&mut self, key: &str, rel: &str, absent: &Path, is_dir: bool) {
+        if is_dir {
+            let prefix = format!("{key}/");
+            self.table.paths.retain(|k, _| k != key && !k.starts_with(&prefix));
+            self.table.removed_dirs.push((key.to_owned(), absent.to_owned()));
+            return;
+        }
+        let p = self.table.paths.entry(key.to_owned()).or_insert_with(|| Entry::new(rel));
+        p.copies.clear();
+        p.is_dir = false;
+        p.made = Some(absent.to_owned());
+    }
+
+    /// Layer `layer`'s copy of a file made in `modcache/` for it (an asset patch applied, `crate::merge`), put in
+    /// its place in the layers' order. A copy the layer has already (a file it ships whole) is kept: `false`. Called
+    /// after every file is added, so the copies of the layers above it stay above it.
+    pub fn add_made(&mut self, key: &str, rel: &str, layer: usize, host: &Path, size: u64, mtime: u64) -> bool {
+        let p = self.table.paths.entry(key.to_owned()).or_insert_with(|| Entry::new(rel));
+        if p.is_dir || p.copies.iter().any(|c| c.layer == layer) {
+            return false;
+        }
+        let at = p.copies.iter().position(|c| c.layer > layer).unwrap_or(p.copies.len());
+        p.copies.insert(at, LayerCopy { layer, host: host.to_owned(), size, mtime, made: true });
+        if at + 1 == p.copies.len() {
+            rel.clone_into(&mut p.rel);
+        }
+        true
     }
 
     /// The path of a key in the table being built.
@@ -442,7 +509,34 @@ impl Builder<'_> {
                 was: a.host.map(Path::to_owned),
                 now: b.host.map(Path::to_owned),
                 is_dir: b.is_dir,
+                whole_folder: false,
             });
+        }
+        // (a folder a stub takes out, or gives back: every path under it is served otherwise, the game's own files too)
+        for (dir, absent) in &self.table.removed_dirs {
+            if !base.removed_dirs.iter().any(|(d, a)| d == dir && a == absent) {
+                let was = base.find(dir).and_then(Entry::served).map(Path::to_owned);
+                out.push(Change {
+                    key: dir.clone(),
+                    rel: dir.clone(),
+                    was,
+                    now: Some(absent.clone()),
+                    is_dir: true,
+                    whole_folder: true,
+                });
+            }
+        }
+        for (dir, absent) in &base.removed_dirs {
+            if !self.table.removed_dirs.iter().any(|(d, _)| d == dir) {
+                out.push(Change {
+                    key: dir.clone(),
+                    rel: dir.clone(),
+                    was: Some(absent.clone()),
+                    now: None,
+                    is_dir: true,
+                    whole_folder: true,
+                });
+            }
         }
         for (key, p) in &base.paths {
             if self.table.paths.contains_key(key) {
@@ -455,6 +549,7 @@ impl Builder<'_> {
                     was: Some(was.to_owned()),
                     now: None,
                     is_dir: false,
+                    whole_folder: false,
                 });
             }
         }
@@ -502,10 +597,12 @@ impl Builder<'_> {
         let Some(base) = &self.base else { return Vec::new() };
         self.table = Table::clone(base);
         self.table.served.retain(|s| !gone(&s.host));
+        // (a folder's stub gone: the folder is served again; its absent path is under the stub's own)
+        self.table.removed_dirs.retain(|(_, absent)| !absent.parent().is_some_and(&gone));
         let made_lost = self.table.inputs.iter().any(|p| gone(p))
             || self.table.paths.values().any(|p| p.made.is_some() && p.copies.iter().any(|c| gone(&c.host)));
         for p in self.table.paths.values_mut() {
-            if (made_lost && p.made.is_some())
+            if (made_lost && (p.made.is_some() || p.copies.iter().any(|c| c.made)))
                 || p.made.as_deref().or(p.copies.last().map(|c| c.host.as_path())).is_some_and(&gone)
             {
                 p.copies.clear();
@@ -519,7 +616,9 @@ impl Builder<'_> {
     /// The new table live in the old one's place. The old one is freed once the last open holding it is done.
     pub fn publish(mut self) {
         let table = Arc::new(std::mem::take(&mut self.table));
-        *self.layers.live.write().unwrap_or_else(PoisonError::into_inner) = Some(table);
+        let mut live = self.layers.live.write().unwrap_or_else(PoisonError::into_inner);
+        *live = Some(table);
+        self.layers.published.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -601,6 +700,8 @@ impl Opens {
 pub struct Layers {
     /// The live table (`None`: no mod has any file yet, every open the game's own).
     live: RwLock<Option<Arc<Table>>>,
+    /// Tables made live so far ([`Layers::published`]): changed with `live` under its write lock.
+    published: AtomicU64,
     /// Rebuilds are allowed (dev mode), and opens are noted for the restart note.
     rebuilds: AtomicBool,
     /// A rebuild's [`Builder`] is out.
@@ -609,6 +710,9 @@ pub struct Layers {
     logged: AtomicU32,
     opens: Opens,
     texts: OnceLock<Texts>,
+    /// The live table's [`Layers::fingerprint`], made once a table (its table held weakly: a freed table's
+    /// allocation is never another's while it is held).
+    print: Mutex<Option<(std::sync::Weak<Table>, u64)>>,
 }
 
 impl std::fmt::Debug for Layers {
@@ -653,12 +757,41 @@ impl Layers {
     pub const fn new() -> Layers {
         Layers {
             live: RwLock::new(None),
+            published: AtomicU64::new(0),
             rebuilds: AtomicBool::new(false),
             rebuilding: AtomicBool::new(false),
             logged: AtomicU32::new(0),
             opens: Opens::new(),
             texts: OnceLock::new(),
+            print: Mutex::new(None),
         }
+    }
+
+    /// What the live table serves, as one number: each path's key and, for each layer's copy, its mod's number, its
+    /// file, size and last write, and a made file's (its size and last write read once). It changes when a mod's
+    /// file, a made file (content, an asset patch) or the mods' order changes what is served; made once a table (a
+    /// rebuild's table is another). 0 with no table.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        let table = self.live();
+        let mut g = self.print.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((weak, print)) = g.as_ref()
+            && std::sync::Weak::ptr_eq(weak, &Arc::downgrade(&table))
+        {
+            return *print;
+        }
+        let print = table_print(&table);
+        *g = Some((Arc::downgrade(&table), print));
+        print
+    }
+
+    /// How many tables were made live so far (a publish, a swap of layers): read under the live table's lock, so it
+    /// changes with the table, never before or after it. Unlike [`Layers::fingerprint`] it never comes back to an
+    /// earlier value: a reader that finds it the same before and after a read read one table.
+    #[must_use]
+    pub fn published(&self) -> u64 {
+        let _live = self.live.read().unwrap_or_else(PoisonError::into_inner);
+        self.published.load(Ordering::Relaxed)
     }
 
     /// The start's builder: an empty table, published with [`Builder::publish`] before the game's first open.
@@ -693,7 +826,8 @@ impl Layers {
             return Err(LayersError::RebuildUnderWay);
         }
         let base = self.live();
-        let table = Table { paths: BTreeMap::new(), served: base.served.clone(), inputs: Vec::new() };
+        let table =
+            Table { paths: BTreeMap::new(), served: base.served.clone(), inputs: Vec::new(), removed_dirs: Vec::new() };
         Ok(Builder { layers: self, table, base: Some(base) })
     }
 
@@ -714,7 +848,9 @@ impl Layers {
     pub fn swap_layers(&self, a: usize, b: usize) {
         let mut table = (*self.live()).clone();
         table.swap_layers(a, b);
-        *self.live.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(table));
+        let mut live = self.live.write().unwrap_or_else(PoisonError::into_inner);
+        *live = Some(Arc::new(table));
+        self.published.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The texts reworded for the PC, read from the host once.
@@ -725,7 +861,8 @@ impl Layers {
     /// The host file for a RomFS path ("UI/x.zs", no mount, no leading slash), `None` for the game's own: what the
     /// game's opens ask. While rebuilds are on, the open is noted for the restart note.
     ///
-    /// In order: a path served whatever the layers have (as it is, or with the button prompts' entries merged in);
+    /// In order: a resource held by the startup Guide; a path served whatever the layers have (as it is, or with the
+    /// button prompts' entries merged in);
     /// else a mod's file of the path (made of the copies, or the last layer's), the button prompts' entries merged
     /// into it when it is the size table; else, for a path no mod has, the button prompts' own files and the texts
     /// reworded for the PC. Each mod file's first open is logged, [`OPEN_LINES`] at most in all.
@@ -739,6 +876,12 @@ impl Layers {
         let key = key(rel);
         if note {
             self.opens.note(&key);
+        }
+        if let Some(startup) = host_sys::prompts::startup_file(&key) {
+            return Some(startup);
+        }
+        if let Some((_, absent)) = t.removed_dirs.iter().find(|(d, _)| under_or_at(&key, d)) {
+            return Some(absent.clone());
         }
         if let Some(s) = t.served_at(&key) {
             if s.whole {
@@ -787,6 +930,15 @@ impl Layers {
         t.find(&key).and_then(Entry::served).map(Path::to_owned)
     }
 
+    /// Whether any of these files is replaced, as seen in one published layer table.
+    pub fn replaces_any<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> bool {
+        let layers = self.live();
+        paths.into_iter().any(|rel| {
+            let key = key(rel);
+            layers.served_at(&key).is_some() || layers.find(&key).and_then(Entry::served).is_some()
+        })
+    }
+
     /// Listing a RomFS folder: each entry directly in it that the layers have and the game's own folder (`base_dir`, a
     /// host folder; `None` when there is none) does not, by the name its mod spells it. A game file a made file is
     /// served for is not one: the game's folder lists it. In key order.
@@ -811,9 +963,8 @@ impl Layers {
             if name.is_empty() || name.contains('/') {
                 continue;
             }
-            // (the name as the mod spells it: the host file's last part)
-            let host = top.host.to_string_lossy();
-            let real = host.rsplit(['\\', '/']).next().unwrap_or(&host).to_owned();
+            // (the name as the mod spells it: the path's last part, never a made file's name in modcache/)
+            let real = p.rel.rsplit('/').next().unwrap_or(&p.rel).to_owned();
             if base_dir.is_some_and(|d| d.join(&real).exists()) {
                 continue;
             }
@@ -846,6 +997,15 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_and_the_fingerprint_hash_stay_fnv_1a() {
+        assert_eq!(key_hash("pack/actor/a.pack.zs"), 0x7e11_4e4b_a603_abb6);
+        let layers = Layers::new();
+        let mut b = layers.builder();
+        add(&mut b, "x", "/m/x", 1);
+        assert_eq!(table_print(b.table()), 0x9de1_79f4_b6e6_12f1);
+    }
+
+    #[test]
     fn keys_are_lower_case_with_slashes() {
         assert_eq!(key("UI\\Tex/A.ZS"), "ui/tex/a.zs");
     }
@@ -865,6 +1025,47 @@ mod tests {
         assert_eq!(layers.resolve("pack/A.pack"), Some(PathBuf::from("/m1/A.PACK")));
         assert_eq!(layers.resolve("Pack/B.pack"), None, "the game's own");
         assert_eq!(layers.file("Pack/A.pack"), Some(PathBuf::from("/m1/A.PACK")));
+    }
+
+    #[test]
+    fn the_fingerprint_is_kept_for_a_table_and_changes_with_what_it_serves() {
+        host_sys::fake::reset();
+        let layers = Box::new(Layers::new());
+        let none = layers.fingerprint();
+        let mut b = layers.builder();
+        add(&mut b, "Pack/A.pack", "/m0/A.pack", 0);
+        b.publish();
+        let one = layers.fingerprint();
+        assert_ne!(one, none);
+        assert_eq!(layers.fingerprint(), one, "the same table");
+        let mut b = layers.builder();
+        add(&mut b, "Pack/A.pack", "/m1/A.pack", 0);
+        b.publish();
+        assert_ne!(layers.fingerprint(), one, "another mod's file served");
+    }
+
+    /// A reader that compares what it read under by the fingerprint can take a table that came and went during its
+    /// read for the one before (A, B, then A again: the same print). The publish count grows with every table made
+    /// live, the same files or not, so a count the same before and after a read is one table read.
+    #[test]
+    fn the_publish_count_grows_with_every_table_made_live() {
+        host_sys::fake::reset();
+        let layers = Box::new(Layers::new());
+        let none = layers.published();
+        let mut b = layers.builder();
+        add(&mut b, "Pack/A.pack", "/m0/A.pack", 0);
+        b.publish();
+        let (one, print) = (layers.published(), layers.fingerprint());
+        assert_ne!(one, none);
+        assert_eq!(layers.published(), one, "the same table");
+        let mut b = layers.builder();
+        add(&mut b, "Pack/A.pack", "/m0/A.pack", 0);
+        b.publish();
+        assert_eq!(layers.fingerprint(), print, "the same files served");
+        assert_ne!(layers.published(), one, "another table");
+        let two = layers.published();
+        layers.swap_layers(0, 0);
+        assert_ne!(layers.published(), two, "a swap's table");
     }
 
     #[test]
@@ -1013,6 +1214,17 @@ mod tests {
         let t = layers.live();
         assert_eq!(t.find("a").unwrap().top().unwrap().layer, 1);
         assert_eq!(t.find("b").unwrap().top().unwrap().layer, 0);
+    }
+
+    #[test]
+    fn finds_replaced_resources_without_copying_the_host_path() {
+        let layers = Box::new(Layers::new());
+        let mut b = layers.builder();
+        let deep = format!("/mods/{}/révision/UI/layout.blarc", "part/".repeat(70));
+        add(&mut b, "ui/layout.blarc", &deep, 0);
+        b.publish();
+        assert!(layers.replaces_any(["Mals/USen.sarc.zs", "UI/Layout.blarc"]));
+        assert!(!layers.replaces_any(["Mals/USen.sarc.zs", "UI/Another.blarc"]));
     }
 
     #[test]

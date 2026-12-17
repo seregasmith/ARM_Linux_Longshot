@@ -37,6 +37,11 @@ is left rolled on every configuration. They are built into a pipeline cache of t
 (`own_cache` in `vk_fsr4.cpp`), apart from the translator's, whose files a new translator drops: an update keeps it.
 `RX_VK_PCACHE_LOAD=0` neither reads nor saves it.
 
+XeSS's context initializations build their pipelines into a cache of their own too, `cache/longshot_xess_pipelines.bin`
+(`own_cache` in `vk_xess.cpp`): read once, written by the window's close (`xess_close`). With the cache's fetch lock on
+(Intel's Windows driver) that save waits for a build under way 10 s a fetch at most (`kFetchQueueMs`), then leaves the file
+as it was. `RX_VK_PCACHE_LOAD=0` neither reads nor saves it either.
+
 DLSS, FSR 4, XeSS, FSR 3.1 and GSR 2 are engines of one **temporal chain** (`vk_temporal.h`). The chain finds the scene, makes
 the inputs, keeps the history and writes the result into the network's output. An engine only turns the inputs into a
 picture (`TemporalEngine`: `start`, `prepare`, `evaluate`, `release`, `memory`, `hdr`). With `RX_VK_FSR3_CHAIN=0`, FSR 3.1
@@ -152,7 +157,7 @@ is this frame's scene). It checks the scene's camera, depth, formats and size, t
 |---|---|
 | `color` | RGBA16F at the render size. Tone-mapped and square-root encoded (LDR), or linear light past 1 when the engine's `hdr()` says it takes native HDR |
 | `depth` | R32F, 0..1. Reversed (`1 - d`) for an engine with `fsr_depth` (FSR 3.1) when the projection puts the near plane at 0; `depth_reversed` says so. Anything else reading this depth must check that flag |
-| `motion` | RG16F in render pixels, towards the previous frame, jitter removed. Camera reprojection, with skinned draws drawn again with their previous bones (actor motion) |
+| `motion` | RG16F in render pixels, towards the previous frame, jitter removed. Camera reprojection, with skinned draws drawn again with their previous bones (actor motion), and the simulated turf's blades drawn again with the direction each had the frame before, a blade found again by its root, within 20 units of the camera (`gpu/vk/dlss_turf.h`; `RX_VK_DLSS_TURF=0` leaves them the camera's motion, `=all` takes every blade), and the decorative short blades' corners of a patched copy of their mesh program drawn with this frame's and the frame before's constants (`gpu/vk/dlss_meshcap.h`; `RX_VK_DLSS_MESHCAP=0`) |
 | `output` | RGBA16F at the output size (at the render size for DLAA and the native AA modes, scaled afterwards) |
 | `jitter`, `jitter_phases` | This frame's sub-pixel offset in render pixels, and the sequence length (`dlss_jitter_phases`: 8 to 64 by scale) |
 | `projection`, `near_z`, `far_z`, `fov_y` | The scene's projection without the jitter |
@@ -175,12 +180,12 @@ Quality's range holds Balanced's and Performance's sizes, so a fixed Render reso
 
 ### DLSS models
 
-The DLSS model row (`dlss_model=`; `upscaler_rows.h` `model_preset`) asks NGX for one preset in every mode. A change
-applies at once: the feature is made again.
+The DLSS model row (`dlss_model=`; `upscaler_rows.h` `model_preset`) sets the preset NGX is asked for. A model change
+that alters the active preset makes the feature again once the row settles.
 
 | Row (saved value) | Preset |
 |---|---|
-| Transformer (K) (0, default) | K; E on a card with less than 7 GB of video memory (`cnn_for_vram`), the row then saying why |
+| Transformer (K) (0, default) | E below 7 GiB of VRAM in every mode, and below 9 GiB when NGX uses Quality (mode 2, including at Auto). Otherwise K. The row follows the active mode. |
 | Transformer 2 (M) (1) | M |
 | Transformer 2 (L) (2) | L |
 | NVIDIA default (3) | `0`: the runtime picks per mode, so a runtime update can change it |
@@ -239,6 +244,20 @@ areas can pass the driver's allowance and stutter; Quality or Balanced is safer 
 frames) shows the video memory in use against the allowance, with DLSS's images, jitter and actor motion appended while
 it draws, and `vk: over the driver's video-memory allowance` says when the game passed it.
 
+For a controlled K/E comparison on an 8 GiB RTX card, use the same runtime and options file for both sides. Set its
+Upscaler to DLSS and Render resolution to 67% (Quality), and set the Output resolution for each pair of runs. Leave
+`RX_VK_TEST_VRAM_MB` unset so the card's real memory is measured. Pin program loading to Start on both sides so the
+slow-load marker cannot change the mode between runs:
+
+```sh
+python -I scripts/dev.py ab --scene hyrule-field --options dlss-quality.ini \
+  --a RX_VK_DLSS_PRESET=K --b RX_VK_DLSS_PRESET=E --separate --allow dlss_model --set RX_VK_LOAD=start
+```
+
+Check each run's `vk: programs are loaded` and `vk: NVIDIA DLSS: feature ... made` lines in the write-up. The DLSS
+`vk: status:` lines report NGX allocations as `its own ... MB` when NGX reports a value. Use the same measured windows
+to compare texture evictions, stalls and frame times.
+
 ### The RGBA16F scene
 
 While the scene buffer is RGBA16F (a mod asks for it with Native HDR: the hdr system mod with its PsychoV35 tone mapper;
@@ -255,8 +274,8 @@ the scene's format, nothing else.)
   RGBA16F pair on their own paths, without the switch.
 - The log names the route: `vk: RGBA16F scene <engine>: RGBA16F linear route; scene format ..., network input 97, output 97`.
 
-The RGBA16F output shader header is generated:
-`python -I -B tests/test_rgba16f_scene_dlss.py --write --glslang glslang --cxx clang++`.
+The RGBA16F output shader header is generated by `mise run shaders`; `gpu/vk/tests/upscale/rgba16f_scene.cpp`
+checks it.
 
 ## Sharpness
 
@@ -786,16 +805,16 @@ All switches are in [`switches.def`](../../../gpu/vk/switches.def) and [switches
 |---|---|
 | `builder/crates/gen-shaders` | Compiles FSR 3.1's upscaler and interpolation passes into `gpu/vk/shaders` (at every build: nothing compiled is checked in) |
 | `scripts/fetch.py dlss\|fsr\|xess\|streamline` | Fetch NVIDIA's, AMD's and Intel's SDK files for a local build ([setup](../setup.md#upscaler-sdks-optional)) |
-| `tests/test_dlssg.py` | Streamline's seams in the renderer, the stubs of a build without it, Reflex's frame limit, the exit with a stand-in SDK |
-| `tests/test_dlssg_pace.py` | The start rules, the hold, the grid and the law reader on made-up presents; the switches' defaults |
-| `tests/test_sl_sdk.py` | The Streamline fetch and its file tables, the headers in `third_party/streamline` (that release's, the include closure), and the builder's runtime pin |
-| `tests/test_temporal_history.py` | Reprojection, reset rules and every engine's reset assignment |
-| `tests/test_temporal_jitter.py` | Jitter publication, freshness and the host's per-frame cache |
-| `tests/test_dlss_feature_size.py` | DLSS creation size, input range and reuse |
-| `tests/test_rgba16f_scene_*.py` | The RGBA16F scene's route per engine |
-| `tests/test_fsr_image_retirement.py`, `tests/test_fsr_uniform_ownership.py` | FSR image retirement and constant ownership |
-| `tests/test_framegen_resources.py` | Frame generation setup failures and resize |
-| `tests/test_fsr3fi_hud_*.py`, `tests/test_fsr3fi_hudless_colour.py` | The HUD copy, mark and HUD-less source |
+| `gpu/vk/tests/dlssg/dlssg_source.cpp` | Streamline's seams in the renderer, the stubs of a build without it, Reflex's frame limit, the exit with a stand-in SDK |
+| `gpu/vk/tests/dlssg/dlssg_pace.cpp` | The start rules, the hold, the grid and the law reader on made-up presents; the switches' defaults |
+| `tests/py/test_sl_sdk.py` | The Streamline fetch and its file tables, the headers in `third_party/streamline` (that release's, the include closure), and the builder's runtime pin |
+| `gpu/vk/tests/upscale/temporal_history.cpp` | Reprojection, reset rules and every engine's reset assignment |
+| `gpu/vk/tests/upscale/temporal_jitter.cpp` | Jitter publication, freshness and the host's per-frame cache |
+| `gpu/vk/tests/dlss/feature_size.cpp` | DLSS creation size, input range and reuse |
+| `gpu/vk/tests/upscale/rgba16f_scene.cpp` | The RGBA16F scene's route per engine |
+| `gpu/vk/tests/upscale/fsr_image_retirement.cpp`, `gpu/vk/tests/upscale/fsr_uniform_ownership.cpp` | FSR image retirement and constant ownership |
+| `gpu/vk/tests/framegen/framegen_resources.cpp` | Frame generation setup failures and resize |
+| `gpu/vk/tests/framegen/fsr3fi_hud_layer.cpp`, `gpu/vk/tests/framegen/fsr3fi_hudless_colour.cpp` | The HUD copy, mark and HUD-less source |
 
 These checks run without a GPU or game. They do not prove image quality or GPU behaviour; test those in the game (see
 [developing](../developing.md#run-the-game-for-a-test)).

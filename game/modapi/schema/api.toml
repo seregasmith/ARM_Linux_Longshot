@@ -14,12 +14,13 @@ version = "0.1"
 # The namespaces, in the order the outputs list them. Each is the file <name>.toml beside this one. A namespace lives
 # in a module (below): its own `module` key, or by default the module of its top-level name ("longshot" is the module
 # "longshot", "game" and "game.flags" are "longshot/game"). A nested namespace is a member of its parent's object.
-namespaces = ["longshot", "log", "game", "game.flags", "game.pauseMenu", "player", "storage", "storage.global", "storage.profile",
+namespaces = ["longshot", "log", "game", "game.flags", "game.pauseMenu", "game.titleMenu", "player", "storage", "storage.global", "storage.profile",
               "storage.save", "storage.save.flags", "storage.saves", "items", "settings", "permissions", "dev", "i18n", "time", "input", "input.pad",
               "input.pointer", "camera", "rules", "rules.damageTaken", "rules.damageDealt", "rules.rewards", "rules.skips",
               "rules.actorLife", "rules.prices", "rules.heals", "rules.falls", "rules.rupees", "rules.bottles", "actors",
               "world", "nav", "gfx", "gfx.world", "gfx.programs", "memory", "romfs", "hooks", "content", "content.read", "audio",
-              "files", "settingsHost", "modsHost", "stats"]
+              "files", "settingsHost", "modsHost", "stats", "progress", "benchmark", "map", "map.cursor",
+              "navi"]
 
 # ---- modules: what a script imports ----
 # The API is reached only by import: there is no global. Each module has named exports and a default export, its
@@ -53,10 +54,13 @@ name = "longshot/ui"
 js = "modapi/ui/runtime.js"
 types = "modapi/ui/longshot-ui.d.ts"
 guide = "ui.md"
-doc = """Custom UI (spec 11): components and hooks over the game's primitives (Box, Text, Pressable, List, Slider, \
-Window, World, Slot ...), interned styles with state blocks and the player's theme tokens, and mount() for the HUD, \
-windows, labels in the world, the settings and debug pages and other mods' slots; laid out, shaped and drawn by the \
-game in Rust. Longshot's own reconciler, in JavaScript, run in the mod's own runtime."""
+features = ["ui.surface.map", "ui.surface.minimap", "ui.hud.lockOn"]
+doc = """Custom UI (spec 11) includes components and hooks over the game's primitives (Box, Text, Pressable, List, \
+Slider, Window, World, Slot ...), interned styles with state blocks and the player's theme tokens. Use \
+`createPausePage(options, placement?)` to register a tab, then `page.mount(element)` for its body. Declare actions \
+beside Back with the kit's `PauseMenu` component or call `page.addFooterButton(options)`. Use `mount()` for the HUD, map overlays, windows, labels in the world, \
+settings and debug pages and other mods' slots. The game lays out, shapes and draws the UI in Rust. \
+Longshot's JavaScript reconciler runs in the mod's own runtime."""
 
 [[module]]
 name = "longshot/ui/jsx-runtime"
@@ -71,7 +75,7 @@ js = "modapi/ui/kit.tsx"
 types = "modapi/ui/longshot-ui.d.ts"
 guide = "ui.md"
 doc = """The kit, where a mod takes its controls from: Button, Checkbox, Choice, Slider, Keybind, TextInput, Tabs, \
-Row, Column, Card, Section, Badge, Progress, SettingRow and the rest, TypeScript Longshot ships over `longshot/ui`'s primitives and styles, compiled by the game at its first import."""
+Row, Column, Card, Section, Badge, Progress, SettingRow, PauseMenu and the rest, TypeScript Longshot ships over `longshot/ui`'s primitives and styles, compiled by the game at its first import."""
 
 [[module]]
 name = "longshot/storage"
@@ -179,7 +183,9 @@ features = ["mods"]
 permissions = ["mods.inspect", "mods.control"]
 doc = """Other mods (spec 9.8): their exports (`import ... from "mod:owner/name"`, or `load()` for an optional one), \
 their events, registries several mods add to, and claims. Calls between mods are asynchronous and copy their values. \
-For Longshot's own system mods only, `inspect()` and the switches of other mods (docs/modding/system-mods.md)."""
+Longshot's system mods can also use `inspect()` and the switches of other mods. In developer mode, \
+`inspectPause()` lists stock and mod tabs and `selectPausePage(key)` requests a jump in the open pause menu \
+(docs/modding/system-mods.md)."""
 
 [[module]]
 name = "longshot/net"
@@ -242,8 +248,25 @@ doc = """The Mods tab's data and edits: for Longshot's own Mods tab, a system mo
 cannot hold)."""
 
 [[module]]
+name = "longshot/benchmark"
+doc = """The built-in benchmark's run: for Longshot's own benchmark, a system mod (`benchmark`, which a player's mod cannot \
+hold)."""
+
+[[module]]
 name = "longshot/stats"
 doc = "The renderer's frame statistics, read only (`stats.read`): the frame rate, the frame time, the graph's columns, where the time goes, the renderer's counters; and what this PC renders with (`stats.system`)."
+
+[[module]]
+name = "longshot/progress"
+doc = "The Progress catalogue (what there is to do in the game, each line by a named id) and each line's state in the save being played, evaluated by the game for every mod."
+
+[[module]]
+name = "longshot/map"
+doc = "The game's map screens (the pause map and the minimap): what they show, the mod's own marker layers on them, the game's own icons, where things are on screen, and the map cursor."
+
+[[module]]
+name = "longshot/navi"
+doc = "Navi's voice: the lines this game has, and one played at the mod's ask."
 
 # ---- where script runs ----
 
@@ -312,12 +335,13 @@ fields = [
 
 [[error]]
 name = "ClaimError"
-doc = """Another mod holds the exclusive claim this call needs (spec 9.8: `camera`, `input.pad`, `items.rewards`, `items.prices`, `audio.groups`), or names it in its \
-manifest's `claims`. Nothing was taken. A claim is held from the call that takes it until its handle is released or \
+doc = """Another mod holds the exclusive claim this call needs (spec 9.8: `camera`, `input.pad`, `items.rewards`, `items.prices`, `audio.groups`, `map.game-icons`), or names it in its \
+manifest's `claims`; or the call needs a claim the mod's own manifest must name, and it does not (`map.game-icons`: \
+`holder` is then empty). Nothing was taken. A claim is held from the call that takes it until its handle is released or \
 the mod stops."""
 fields = [
-  { name = "claim", type = "string", doc = "The claim, as a manifest names it: `camera`, `input.pad`, `items.rewards`, `items.prices` or `audio.groups`." },
-  { name = "holder", type = "string", doc = "The id of the mod that holds it, or names it in its `claims`." },
+  { name = "claim", type = "string", doc = "The claim, as a manifest names it: `camera`, `input.pad`, `items.rewards`, `items.prices`, `audio.groups` or `map.game-icons`." },
+  { name = "holder", type = "string", doc = "The id of the mod that holds it, or names it in its `claims`; empty when the mod's own manifest does not name a claim it must declare." },
 ]
 
 [[error]]
@@ -430,6 +454,12 @@ order (whole-number keys first)."""
 # ---- permissions ----
 # Only the permissions something in the schema needs. The rest of the spec's table (12.4) arrives with the namespaces
 # that use them. "none" is not a permission: it is what a member that needs no grant says.
+# A risk is more than the prompt's label (#4048): a mod whose required permissions are all "low", and whose manifest
+# names no way off the PC (off_pc), is never asked (api::perms::quiet). So "low" is for what is harmless without the
+# player's yes: reading the game, drawing over it, its own sounds and data, the look of the picture; nothing that
+# changes how the game plays, costs the PC without a cap, or fills its disk. One exception, by parity:
+# content.patch changes the game's data, but only as a mod's patches/ folder does, which needs no permission at all,
+# so asking for it would protect nothing. The rest is "medium" or above.
 
 [[permission]]
 name = "state.read"
@@ -528,8 +558,9 @@ name = "input.read"
 risk = "low"
 told = "Can see the buttons you press on your controller"
 since = "0.1"
-# (spec 12.4.) Never the keyboard: a mod sees its own actions, the game's buttons and sticks, and the mouse only while
-# its own window has it (docs/modding/input.md).
+# (spec 12.4.) Never the keyboard as a whole: the game's buttons and sticks as the player's bindings make them (keys
+# bound to the game's controls included), and the mouse only while its own window has it. A mod's own keybind
+# settings' actions need no permission (docs/modding/input.md).
 
 [[permission]]
 name = "input.write"
@@ -539,11 +570,13 @@ since = "0.1"
 
 [[permission]]
 name = "camera.write"
-risk = "low"
+risk = "medium"
 told = "Can move the camera, pause the game and hide its HUD"
 since = "0.1"
 # (spec 12.4's camera.control, named for what it changes as state.write is.) game.pause and longshot/ui's hideGameHud
-# need it too: they are what a photo mode asks for beside the camera (docs/modding/camera.md).
+# need it too: they are what a photo mode asks for beside the camera (docs/modding/camera.md). Medium (#4048: a low one
+# is granted without asking): it changes how the game plays, not only what is drawn over it, as input.write does: the
+# view taken from the player, the world held still, the HUD hidden, for as long as the mod likes.
 
 [[permission]]
 name = "content.add"
@@ -610,7 +643,13 @@ host = "longshot/ui's mount() on the HUD (api::services::ui)"
 [[permission]]
 name = "ui.pausemenu"
 risk = "low"
-told = "Can add a button to the game's pause menu"
+told = "Can add pages and buttons to the game's pause menu"
+since = "0.1"
+
+[[permission]]
+name = "ui.titlemenu"
+risk = "medium"
+told = "Can replace the title screen's Continue and choose which of your saves it loads"
 since = "0.1"
 
 [[permission]]
@@ -648,11 +687,13 @@ since = "0.1"
 
 [[permission]]
 name = "gfx.capture"
-risk = "low"
+risk = "medium"
 told = "Can save screenshots of the game to your screenshots folder"
 since = "0.1"
-# (gfx.screenshot.) Low: the picture is written to the player's own folder and nothing of it is handed back to the
-# script (only the file's path), so the mod cannot send it anywhere by this permission alone.
+# (gfx.screenshot.) The picture is written to the player's own folder and nothing of it is handed back to the script
+# (only the file's path), so the mod cannot send it anywhere by this permission alone. Medium (#4048: a low one is
+# granted without asking): the files are the screen's size, as many as it asks for (4 waiting at once, a new name each
+# time), outside storage's quota, so a mod could fill the player's disk.
 
 [[permission]]
 name = "gfx.seen"
@@ -689,11 +730,13 @@ since = "0.1"
 
 [[permission]]
 name = "gfx.constants"
-risk = "low"
+risk = "medium"
 told = "Can change numbers the game's graphics programs read (draw distances)"
 since = "0.1"
-# (gfx.programs.scaleConstant.) Low: one float word of a program's uniform buffer scaled, in the copy the GPU reads,
-# where it is positive, by a checked factor; never the game's memory.
+# (gfx.programs.scaleConstant.) One float word of a program's uniform buffer scaled, in the copy the GPU reads, where it
+# is positive, by a checked factor; never the game's memory. Medium (#4048: a low one is granted without asking), as
+# gfx.shader: a distance, a radius or a count scaled by up to 1024 can multiply the GPU's work, and unlike a mod's own
+# effect that time is neither measured nor capped.
 
 [[permission]]
 name = "net:<origin>"
@@ -814,7 +857,8 @@ risk = "low"
 told = "Can change the game's data in checked ways"
 since = "0.1"
 # (spec 6.2, 12.4.) Typed patches registered from the mod's content module: content.patch, a patches/ file's JSON as a
-# call (docs/modding/content.md#typed-patches). A mod's patches/ folder needs no permission.
+# call (docs/modding/content.md#typed-patches). A mod's patches/ folder needs no permission: that is why this one is
+# low (#4048: granted without asking) though it changes the game's data, the exception the rule above names.
 
 [[permission]]
 name = "save.flags"
@@ -889,3 +933,48 @@ raw = true
 # (#2434: the FPS counter's footer, stats.system(). After stats.read, so no permission's number moved. Medium, and raw: the
 # hardware's names with Longshot's version are a fingerprint of the PC, so a mod that holds it never holds a way off the
 # PC, as romfs.read and memory.read.)
+
+[[permission]]
+name = "benchmark"
+risk = "high"
+told = "Can restart the game into Longshot's benchmark and end the benchmark's run"
+since = "0.1"
+system = true
+# (#2501: the built-in benchmark, game/mods/benchmark. System only, as mods.host: the loader refuses it for a player's mod.
+# Added last, so no permission's number moved.)
+
+[[permission]]
+name = "hooks.call"
+risk = "unsafe"
+told = "Can run the game's own functions with values it chooses, which can run any code on your PC, as you, with full access to your files: only for mods whose source you trust"
+since = "0.1"
+raw = true
+# (A call of a function a mod's sites.toml names, api::services::calls. As much as memory.write: the game's code follows
+# the pointers it is given unchecked. Raw: what a function gives back can be any of the game's data. Not part of the
+# hooks tiers: hooks.unsafe does not hold it. Added last, so no permission's number moved.)
+
+[[permission]]
+name = "map.draw"
+risk = "low"
+told = "Can draw its own markers on the map and the minimap, show or hide the game's own map icons, and move the map's cursor and floor"
+since = "0.1"
+# (longshot/map: marker layers, overrides of the game's icons (with the claim map.game-icons), the map cursor and the
+# floor shown. Reading the map screens, their coordinates and the game's icons is state.read. Added last with navi, so
+# no permission's number moved.)
+
+[[permission]]
+name = "navi"
+risk = "low"
+told = "Can make Navi say one of her lines"
+since = "0.1"
+# (longshot/navi's say: one of the game's own voice lines, rate limited. Added last, so no permission's number moved.)
+
+[[permission]]
+name = "actors.sound"
+risk = "low"
+told = "Can make the game's characters and objects play their own sounds"
+since = "0.1"
+# (longshot/actors' playSound: one of an actor's own sound events, by the key its table names, played by the game's own
+# play by name from the actor's update; no sound of the mod's reaches the game. Low (#4048: a low one is granted without
+# asking), as navi: only what the actor would play itself, held to 8 a second a mod; it changes nothing of how the game
+# plays and writes nothing to the disk. Added last, so no permission's number moved.)

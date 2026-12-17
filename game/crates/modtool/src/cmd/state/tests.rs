@@ -21,7 +21,8 @@ fn fixture(name: &str) -> (Scratch, FakeBuilder) {
                "defaultText": "3 (normal)", "place": {"tab": "gameplay", "order": 5}, "presetExempt": true},
               {"id": "zoom", "type": "toggle", "label": "Zoom", "store": "options"},
               {"id": "lap", "type": "toggle", "label": "Lap", "scope": "save"},
-              {"id": "mode", "type": "choice", "label": "Mode", "options": ["Calm", "Wild"]}]}"#,
+              {"id": "mode", "type": "choice", "label": "Mode", "options": ["Calm", "Wild"]},
+              {"id": "dash", "type": "toggle", "label": "Dash", "store": "run"}]}"#,
         ),
     );
     s.write(
@@ -280,6 +281,108 @@ fn settings_are_shown_and_changed_as_the_mods_tab_does() {
     assert_eq!((r["settings"][3]["value"].as_u64(), r["settings"][3]["text"].as_str()), (Some(1), Some("Wild")));
     let (e, _) = b.run(&["settings", "me/good", "--user", &user, "--set", "mode=Wild"]);
     assert!(e.is_err(), "an option's label is not its value");
+
+    // (--reset with no key: every setting it changes back, a save's and a run's left to the game, not a refusal)
+    let r = result(&b, &["settings", "me/good", "--user", &user, "--reset"]);
+    assert_eq!(r["settings"][1]["value"], false, "{r}");
+    assert_eq!(r["settings"][3]["value"], 0, "{r}");
+    let changed = r["changed"].as_array().unwrap();
+    assert!(
+        changed.contains(&json!("zoom")) && !changed.contains(&json!("lap")) && !changed.contains(&json!("dash")),
+        "{r}"
+    );
+}
+
+#[test]
+fn making_a_pack_from_a_profile_takes_member_settings_without_their_other_data() {
+    let (s, b) = fixture("state-pack-copy");
+    let user = s.path().join("user");
+    let p = s.path().join("profile");
+    let stage = s.path().join("stage");
+    let user_path = user.to_str().unwrap();
+    result(&b, &["settings", "me/good", "--user", user_path, "--set", "speed=7"]);
+    s.write("user/modstore/global/me~good+settings.json", "global");
+    s.write("user/modstore/global/me~good.json", "private");
+    s.write("user/modstore/global/me~other+settings.json", "other");
+    super::pack_settings::copy_from(&user, &p, &stage, ["me/good".to_owned()].into_iter()).unwrap();
+    assert!(stage.join("modstore/profile/default/me~good+settings.json").exists());
+    assert!(stage.join("modstore/global/me~good+settings.json").exists());
+    assert!(!stage.join("modstore/global/me~good.json").exists());
+    assert!(!stage.join("modstore/global/me~other+settings.json").exists());
+}
+
+#[test]
+fn pack_settings_keep_overrides_private_and_reset_to_the_current_release() {
+    let (s, mut b) = fixture("state-pack");
+    let pack = s.path().join("profile/modpacks/local.test");
+    s.write("profile/modpacks/local.test/modpack.json", r#"{"v":1}"#);
+    std::fs::rename(s.path().join("profile/mods"), pack.join("mods")).unwrap();
+    std::fs::copy(s.path().join("profile/profile.json"), pack.join("profile.json")).unwrap();
+    b.profile_dir = Some(pack.clone());
+    let parent = "[\"me/good\"]\nzoom = false\n";
+    s.write("profile/settings/settings.toml", parent);
+    let release = "profile/modpacks/local.test/release/settings.toml";
+    s.write(release, "[\"me/good\"]\nspeed=6\nzoom=true\nmode=\"Wild\"\n[lines]\nzoom=false\n");
+    let user = s.path().join("user").to_string_lossy().into_owned();
+    let settings = |args: &[&str]| {
+        let mut all = vec!["settings", "me/good", "--user", user.as_str()];
+        all.extend_from_slice(args);
+        result(&b, &all)["settings"].clone()
+    };
+    let rows = settings(&[]);
+    assert_eq!(rows[0]["value"], 6);
+    assert_eq!(rows[1]["value"], true);
+    assert_eq!(rows[3]["value"], 1);
+    assert!(!pack.join("settings/settings.toml").exists(), "a preset is not a saved override");
+    settings(&["--set", "speed=7", "--set", "zoom=false"]);
+    let private = pack.join("settings/settings.toml");
+    let file: toml::Table = std::fs::read_to_string(&private).unwrap().parse().unwrap();
+    assert_eq!(file["me/good"]["zoom"].as_bool(), Some(false));
+    assert!(pack.join("modstore/profile/default/me~good+settings.json").exists());
+    let m = api::manifest::parse_toml(
+        &std::fs::read(pack.join("mods/good/mod.toml")).unwrap(),
+        api::manifest::Reader::Player,
+    )
+    .unwrap();
+    let export = super::pack_presets(&pack, &[m], file).unwrap();
+    assert_eq!(export["me/good"]["speed"].as_integer(), Some(7), "explicit export includes scoped settings");
+    assert!(export["me/good"].get("zoom").is_none(), "export omits defaults");
+    s.write(release, "[\"me/good\"]\nspeed=8\nzoom=true\nmode=12\n");
+    let rows = settings(&[]);
+    assert_eq!(rows[0]["value"], 7);
+    assert_eq!(rows[1]["value"], false);
+    assert_eq!(rows[3]["value"], 0, "an invalid preset falls through to the mod default");
+    let rows = settings(&["--reset", "speed", "zoom"]);
+    assert_eq!(rows[0]["value"], 8);
+    assert_eq!(rows[1]["value"], true);
+    assert!(!std::fs::read_to_string(private).unwrap().contains("zoom"));
+    assert_eq!(std::fs::read_to_string(s.path().join("profile/settings/settings.toml")).unwrap(), parent);
+    assert!(!s.path().join("user/modstore").exists());
+}
+
+/// A launcher shows a slider's value as the game's row does, so the settings give its `displayScale` beside its
+/// unscaled `min`, `max` and `step`, and its `text` shows the value scaled.
+#[test]
+fn settings_give_a_slider_s_display_scale() {
+    let (s, b) = fixture("state-settings-scaled");
+    s.write(
+        "profile/mods/scaled/mod.toml",
+        crate::testing::toml_of(
+            r#"{"id": "me/scaled", "name": "Scaled", "version": "1.0.0",
+            "settings": [{"id": "rate", "type": "slider", "label": "Rate", "min": 5, "max": 40, "default": 15,
+                          "unit": "x", "displayScale": 0.1}]}"#,
+        ),
+    );
+    let user = s.path().join("user").to_string_lossy().into_owned();
+    let r = result(&b, &["settings", "me/scaled", "--user", &user]);
+    let rate = &r["settings"][0];
+    assert_eq!(rate["displayScale"].as_f64(), Some(0.1));
+    assert_eq!((rate["min"].as_f64(), rate["max"].as_f64(), rate["step"].as_f64()), (Some(5.0), Some(40.0), Some(1.0)));
+    assert_eq!((rate["value"].as_f64(), rate["text"].as_str()), (Some(15.0), Some("1.5x")));
+    let r = result(&b, &["settings", "me/scaled", "--user", &user, "--set", "rate=20"]);
+    assert_eq!((r["settings"][0]["value"].as_f64(), r["settings"][0]["text"].as_str()), (Some(20.0), Some("2.0x")));
+    let r = result(&b, &["settings", "me/good", "--user", &user]);
+    assert_eq!(r["settings"][0].get("displayScale"), Some(&Value::Null), "a slider with none: null");
 }
 
 #[test]
@@ -307,10 +410,10 @@ fn settings_refuse_while_the_game_runs_for_the_profile() {
     let (s, b) = fixture("state-settings-running");
     let user = s.path().join("user").to_string_lossy().into_owned();
     let profile = s.path().join("profile");
-    let _held = build_core::lock::ProfileLock::take(&profile).unwrap().expect("held");
+    let _held = build_base::lock::ProfileLock::take(&profile).unwrap().expect("held");
     // (a lock this process holds reads as held to a second open of it on Linux and Windows alike: flock is per file
     // description)
-    if build_core::lock::ProfileLock::held(&profile) {
+    if build_base::lock::ProfileLock::held(&profile) {
         let (r, text) = b.run(&["settings", "me/good", "--user", &user, "--set", "speed=5"]);
         assert!(r.is_err(), "{text}");
         assert!(text.contains("game_running"), "{text}");
@@ -483,6 +586,11 @@ fn languages_lists_the_games_then_those_the_mods_on_add() {
     );
     assert_eq!(r["chosen"], "en-US-x-retold");
     assert!(r["left_out"].as_array().unwrap().is_empty());
+    s.write("profile/modpacks/local.test/modpack.json", r#"{"v":1}"#);
+    s.write("profile/modpacks/local.test/profile.json", r#"{"v":1,"mods":[]}"#);
+    s.write("profile/modpacks/local.test/settings/settings.toml", "[\"system/interface\"]\ngame_language=\"it\"\n");
+    b.profile_dir = Some(s.path().join("profile/modpacks/local.test"));
+    assert_eq!(result(&b, &["languages"])["chosen"], "en-US-x-retold", "the parent's language");
 }
 
 #[test]
@@ -529,4 +637,50 @@ fn a_game_language_a_mod_adds_is_read_and_set_by_the_settings_command() {
     assert_eq!(line().as_deref(), Some("en-US-x-retold"));
     let r = result(&b, &[&cmd[..], &["--reset", "game_language"]].concat());
     assert_eq!(row(&r), (0, "Auto".to_owned()));
+}
+
+/// A local mod's listing (icon, images, long description) comes as absolute paths of the files in its folder, each
+/// judged as `mod check` judges it: a file it lacks, a picture that is not one, and (on Unix) a file reached through a
+/// link are left out; a mod with none says `null` and `[]`.
+#[test]
+fn installed_gives_a_mods_listing_as_its_files() {
+    let (s, b) = fixture("state-listing");
+    s.write(
+        "profile/mods/lib/mod.toml",
+        crate::testing::toml_of(
+            r#"{"id": "me/lib", "name": "Lib", "version": "1.0.0", "icon": "media/icon.png",
+                "images": ["media/gone.png", "media/cover.png", "media/text.png", "media/linked.png"],
+                "longDescription": "DESCRIPTION.md"}"#,
+        ),
+    );
+    let icon = png(256, 256);
+    let cover = png(1920, 1080);
+    s.write("profile/mods/lib/media/icon.png", &icon);
+    s.write("profile/mods/lib/media/cover.png", &cover);
+    s.write("profile/mods/lib/media/text.png", "not a picture");
+    s.write("profile/mods/lib/DESCRIPTION.md", "# Lib\n");
+    #[cfg(unix)]
+    {
+        let outside = s.write("outside.png", png(64, 64));
+        std::os::unix::fs::symlink(outside, s.path().join("profile/mods/lib/media/linked.png")).unwrap();
+    }
+    let r = result(&b, &["installed"]);
+    let lib = by_id(&r, "me/lib");
+    let path = |v: &Value| std::path::PathBuf::from(v.as_str().unwrap_or_else(|| panic!("a path: {lib}")));
+    assert!(path(&lib["icon"]).is_absolute());
+    assert_eq!(std::fs::read(path(&lib["icon"])).unwrap(), icon);
+    assert_eq!(lib["images"].as_array().map(Vec::len), Some(1), "{lib}");
+    assert_eq!(std::fs::read(path(&lib["images"][0])).unwrap(), cover);
+    assert_eq!(std::fs::read_to_string(path(&lib["long_description"])).unwrap(), "# Lib\n");
+    let good = by_id(&r, "me/good");
+    assert_eq!((&good["icon"], &good["images"], &good["long_description"]), (&Value::Null, &json!([]), &Value::Null));
+}
+
+/// A PNG's whole header, of this size: what a listing's picture is judged by.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    b.extend_from_slice(&w.to_be_bytes());
+    b.extend_from_slice(&h.to_be_bytes());
+    b.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    b
 }

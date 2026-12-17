@@ -10,7 +10,7 @@
 //! list, never a URL or a source of its own, and an `install` or `update` only of a release (id, source, version,
 //! sha256) a `search` or `details` answer listed.
 //!
-//! Every message is a JSON text in `BUILDER_JSON` frames (build_core::frame's format, [`frame`]): one datagram each on
+//! Every message is a JSON text in `BUILDER_JSON` frames (wire::frame's format, [`frame`]): one datagram each on
 //! Linux's SOCK_SEQPACKET socket, a header then its payload on Windows' pipes, a run of them past 16 KiB. Without a channel ([`link`] is `None`: the game was not started by a
 //! builder) nothing can be installed, and the Mods tab writes the profile itself, as before.
 
@@ -28,10 +28,8 @@ pub const LINE_MAX: usize = frame::MESSAGE_MAX;
 
 /// (Windows) The confined game's files through the builder.
 pub mod files;
-/// The channel's frames: build-core's own module, the same file (it is plain std), so both ends frame alike.
-#[allow(dead_code)]
-#[path = "../../../../builder/crates/build-core/src/frame.rs"]
-pub(crate) mod frame;
+/// The channel's frames: the builder's own codec (the wire crate), so both ends frame alike.
+pub(crate) use wire::frame;
 /// The confined game's controllers through the builder.
 pub mod pads;
 /// The builder's connections beside the channel: the pads' and the files'.
@@ -602,7 +600,7 @@ impl Read for PassReader {
             m.msg_iovlen = 1;
             m.msg_control = ctl.as_mut_ptr().cast();
             m.msg_controllen = std::mem::size_of_val(&ctl) as _;
-            let n = libc::recvmsg(self.0.as_raw_fd(), &raw mut m, libc::MSG_CMSG_CLOEXEC);
+            let n = libc::recvmsg(self.0.as_raw_fd(), &raw mut m, CMSG_CLOEXEC);
             if n < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -612,7 +610,10 @@ impl Read for PassReader {
                     let data = libc::CMSG_DATA(c).cast::<libc::c_int>();
                     let k = ((*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<libc::c_int>();
                     for i in 0..k {
-                        let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i)));
+                        let raw_fd = std::ptr::read_unaligned(data.add(i));
+                        #[cfg(target_os = "macos")]
+                        libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                        let fd = OwnedFd::from_raw_fd(raw_fd);
                         let mut q = PASSED_FDS.lock().unwrap_or_else(PoisonError::into_inner);
                         if q.len() < 8 {
                             q.push_back(fd);
@@ -707,8 +708,13 @@ pub fn check(op: &str, args: &Value, releases: &HashSet<Release>) -> Result<(), 
         "open" if a.len() != 1 || !a.get("what").is_some_and(Value::is_string) => {
             return refused("open takes what alone, a link or a path".into());
         }
-        "trust" if a.len() != 3 || ["id", "key", "value"].iter().any(|k| !a.get(*k).is_some_and(Value::is_string)) => {
-            return refused("trust takes id, key and value alone, three strings".into());
+        "trust"
+            if a.len() != 3 + usize::from(a.contains_key("from")) + usize::from(a.contains_key("until"))
+                || ["id", "key", "value"].iter().any(|k| !a.get(*k).is_some_and(Value::is_string))
+                || a.get("from").is_some_and(|f| !f.is_string())
+                || a.get("until").is_some_and(|u| !u.is_u64()) =>
+        {
+            return refused("trust takes id, key, value and from alone, strings, and until, Unix ms".into());
         }
         "mods_watch" if !a.is_empty() => return refused("mods_watch takes nothing".into()),
         "net_channel" if !a.is_empty() => return refused("net_channel takes nothing".into()),
@@ -729,12 +735,12 @@ pub fn check(op: &str, args: &Value, releases: &HashSet<Release>) -> Result<(), 
             return refused("bug_report takes version, gpu, options (and on Windows handle) alone".into());
         }
         "settings_write"
-            if a.len() != 1
+            if a.len() != 1 + usize::from(a.get("pack").and_then(Value::as_bool) == Some(true))
                 || !(a.get("text").and_then(Value::as_str).is_some_and(|t| t.len() <= SETTINGS_MAX)
                     || a.get("keep").and_then(Value::as_str) == Some("unreadable")) =>
         {
             return refused(format!(
-                "settings_write takes text alone, at most {SETTINGS_MAX} bytes, or keep: unreadable"
+                "settings_write takes text (at most {SETTINGS_MAX} bytes) or keep: unreadable, and optionally pack: true"
             ));
         }
         "message_box"
@@ -828,17 +834,21 @@ pub extern "C" fn game_builder_clip_cursor(on: core::ffi::c_int) -> core::ffi::c
 }
 
 /// The builder's `trust` (build_driver::game_ops: kept only when it narrows the profile's `trust.json`, a grant taken
-/// back): 1 kept, 0 not, -1 when the game has no channel to a builder. `host/game_host.h` `hos_trust_set`, any thread
-/// but a frame's (it waits for the answer).
+/// back, in the entry of the copy `from`, the one the game loaded): 1 kept, 0 not (refused, failed, or no copy of the
+/// mod in the profile at all), 2 not made because the builder finds another copy of the mod in the profile (replaced
+/// since), -1 when the game has no channel to a builder. `from` null: the request names no copy, and the builder binds
+/// it to its own (an older game's). `host/game_host.h` `hos_trust_set`, any thread but a frame's (it waits for the
+/// answer).
 ///
 /// # Safety
 ///
-/// `id`, `key` and `value` are each null or a NUL-terminated string.
+/// `id`, `key`, `value` and `from` are each null or a NUL-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn game_builder_trust(
     id: *const core::ffi::c_char,
     key: *const core::ffi::c_char,
     value: *const core::ffi::c_char,
+    from: *const core::ffi::c_char,
 ) -> core::ffi::c_int {
     let Some(l) = link() else { return -1 };
     // SAFETY: the caller's contract.
@@ -846,9 +856,51 @@ pub unsafe extern "C" fn game_builder_trust(
         (!p.is_null()).then(|| unsafe { core::ffi::CStr::from_ptr(p) }.to_str().ok()).flatten()
     };
     let (Some(id), Some(key), Some(value)) = (text(id), text(key), text(value)) else { return 0 };
-    match l.call("trust", json!({ "id": id, "key": key, "value": value })) {
+    let from = match from.is_null() {
+        true => None,
+        false => match text(from) {
+            Some(f) => Some(f),
+            None => return 0,
+        },
+    };
+    trust_call(l, id, key, value, from)
+}
+
+/// How long a `trust` request waits for the builder's answer ([`trust_call`]), as host-sys's `trust_set` says: the
+/// builder's own wait for the profile's edit lock is 2 s (build_driver::game_ops). The request waits on the trust
+/// file's own thread (`api::loader`'s writer), every later change of the file queued behind it, so not the channel's
+/// [`CALL_WAIT`]. (The game's close does not wait for it past its own deadline: only a write of the game's own is
+/// waited for, `api::loader::trust_flush`.)
+const TRUST_CALL_WAIT: Duration = Duration::from_secs(5);
+
+/// The deadline to start the change's write (the request's `until`), from the request: the last second of
+/// [`TRUST_CALL_WAIT`] is for the write to end and the builder's reply. The change is said kept only when the game has
+/// that reply as the wait ends: [`Link::wait_for`] takes a reply already queued before it looks at the clock, so one
+/// queued just past the 5 s, before the waiting thread wakes, may count (a true answer: the builder made the change).
+/// A reply that comes later, even for a write that ended in time, is said not kept while the file holds the change:
+/// the grant taken back, the player's own change.
+const TRUST_MAKE_WAIT: Duration = Duration::from_secs(4);
+
+/// [`game_builder_trust`]'s request on the channel `l` and what its answer is to the C, waited for about
+/// [`TRUST_CALL_WAIT`] from when it is sent: [`Link::wait_for`] takes a reply already queued when it wakes, even one
+/// queued just past it. The request carries the deadline to start the write (`until`, Unix ms, [`TRUST_MAKE_WAIT`] from
+/// now): the builder starts no write of the change after it.
+fn trust_call(l: &Link, id: &str, key: &str, value: &str, from: Option<&str>) -> core::ffi::c_int {
+    let mut args = json!({ "id": id, "key": key, "value": value });
+    if let Some(from) = from {
+        args["from"] = json!(from);
+    }
+    let until = std::time::SystemTime::now() + TRUST_MAKE_WAIT;
+    if let Ok(ms) = until.duration_since(std::time::UNIX_EPOCH) {
+        args["until"] = json!(u64::try_from(ms.as_millis()).unwrap_or(u64::MAX));
+    }
+    match l.call_for("trust", args, TRUST_CALL_WAIT) {
         Ok(_) => 1,
         Err(r) if r.code == "mod_tooling_missing" => -1,
+        Err(r) if r.code == "stale" => {
+            host_sys::log::info(&format!("trust: {id}: {key} not made: {}", r.text));
+            2
+        }
         Err(r) => {
             host_sys::log::info(&format!("trust: {id}: {key} not kept ({}: {})", r.code, r.text));
             0
@@ -924,7 +976,23 @@ fn send_beside(msg: &str, fd: i32) -> std::io::Result<()> {
         std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<libc::c_int>(), fd);
         libc::sendmsg(sock, &raw const m, libc::MSG_NOSIGNAL)
     };
-    if w == frame.len() as isize { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    if w < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // (macOS's stream may take part of it: the rest written after, the fd gone with the first part)
+    let mut rest = &frame[w as usize..];
+    while !rest.is_empty() && frame::STREAM && w > 0 {
+        // SAFETY: a plain send of bytes that outlive the call.
+        let k = unsafe { libc::send(sock, rest.as_ptr().cast(), rest.len(), libc::MSG_NOSIGNAL) };
+        if k < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if k <= 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        rest = &rest[k as usize..];
+    }
+    if rest.is_empty() { Ok(()) } else { Err(std::io::ErrorKind::WriteZero.into()) }
 }
 #[cfg(not(unix))]
 fn send_beside(_msg: &str, _fd: i32) -> std::io::Result<()> {
@@ -1066,14 +1134,43 @@ pub unsafe extern "C" fn game_builder_bug_report(
     }
 }
 
-/// The download's bytes in a file of the game's own: Linux a memory file; Windows a temporary file that goes when its
+/// recvmsg's flag for close-on-exec descriptors: MSG_CMSG_CLOEXEC; macOS has none (each fd received is set after).
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) const CMSG_CLOEXEC: libc::c_int = libc::MSG_CMSG_CLOEXEC;
+#[cfg(target_os = "macos")]
+pub(crate) const CMSG_CLOEXEC: libc::c_int = 0;
+
+/// (macOS) A private regular file, its name unlinked at once: what memfd gives on Linux. XNU's POSIX shared memory has no
+/// read, write or pwrite, and a pid-named one collides within a process; mkstemp's name is unique.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn anonymous_file(stem: &str) -> libc::c_int {
+    use std::os::unix::ffi::OsStrExt;
+    let mut template = std::env::temp_dir().join(format!("{stem}-XXXXXX")).as_os_str().as_bytes().to_vec();
+    template.push(0);
+    // SAFETY: a NUL-terminated, writable template that mkstemp fills in; the name is unlinked once open.
+    unsafe {
+        let fd = libc::mkstemp(template.as_mut_ptr().cast());
+        if fd >= 0 {
+            libc::unlink(template.as_ptr().cast());
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        fd
+    }
+}
+
+/// The download's bytes in a file of the game's own: Linux a memory file; macOS a private unlinked file; Windows a temporary file that goes when its
 /// last handle closes (the builder's copy included).
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn download_file(bytes: &[u8]) -> Option<std::fs::File> {
     use std::os::fd::FromRawFd;
     // SAFETY: a plain call with a NUL-terminated name; the descriptor is owned by the File below.
+    #[cfg(not(target_os = "macos"))]
     let fd = unsafe { libc::memfd_create(c"longshot-download".as_ptr(), libc::MFD_CLOEXEC) };
+    // (macOS: no memfd; a private file unlinked at once, which write_all and the builder's read take: anonymous_file)
+    #[cfg(target_os = "macos")]
+    let fd = anonymous_file("longshot-download");
     if fd < 0 {
         return None;
     }
@@ -1248,7 +1345,7 @@ fn said_path(l: &Link) -> Option<std::path::PathBuf> {
 /// The most bytes of the settings file the builder writes (`settings_write`, build_driver::channel).
 pub const SETTINGS_MAX: usize = 512 << 10;
 
-/// The settings file's `text` written by the builder (its `settings_write`: the profile's `settings/settings.toml`,
+/// The settings file's `text` written by the builder (its `settings_write`: the profile or pack's settings file,
 /// whole and durably), when the game's file is that one and the builder serves it: `None` when the game writes it
 /// itself (no builder, or another file: `--options`, a game folder's own), else whether it was written.
 #[must_use]
@@ -1258,10 +1355,14 @@ pub fn settings_write(path: &std::path::Path, text: &str) -> Option<std::io::Res
     let same = |a: &std::path::Path, b: &std::path::Path| {
         a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
     };
-    if !same(path, &theirs) {
+    // Only this start's two fixed destinations. Never send the game-supplied path to the builder.
+    let mut args = json!({ "text": text });
+    if host_sys::paths::modpack().is_some_and(|p| p.join("settings/settings.toml") == path) {
+        args["pack"] = true.into();
+    } else if !same(path, &theirs) {
         return None;
     }
-    Some(l.call("settings_write", json!({ "text": text })).map(|_| ()).map_err(|r| std::io::Error::other(r.text)))
+    Some(l.call("settings_write", args).map(|_| ()).map_err(|r| std::io::Error::other(r.text)))
 }
 
 /// The settings file the game cannot read kept beside itself as `settings.toml.unreadable` by the builder (its

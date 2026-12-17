@@ -7,9 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# (a run's own settings read as the game reads them, without its runtime)
+api = { workspace = true, default-features = false }
 a64.workspace = true
 build-assets.workspace = true
 build-compile.workspace = true
+build-base.workspace = true
 build-core.workspace = true
 build-tools = { workspace = true, features = ["install"] }
 # (from-source: the source's own shaders)
@@ -28,6 +31,8 @@ lzma-rs.workspace = true
 mir.workspace = true
 passes.workspace = true
 profile.workspace = true
+# (dev facts and dev disasm: the reverse-engineering index's facts, which `mod re` reads too)
+re-index.workspace = true
 release.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +41,7 @@ sites.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ui.workspace = true
+wire.workspace = true
 
 # (build.rs: the Windows program's version resource)
 [build-dependencies]

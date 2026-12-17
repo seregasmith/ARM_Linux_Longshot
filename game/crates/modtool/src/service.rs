@@ -10,14 +10,17 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use mod_store::ModFiles as _;
+use mod_store::{ModFiles as _, RecordFiles};
 use serde_json::{Value, json};
 
+use crate::compat;
 use crate::cx::BuilderCx;
+use crate::download::{DOWNLOAD_MAX, ScratchDir};
 use crate::net::{Net, Watch};
 use crate::ops::{
-    Caller, DetailsArgs, Event, GcArgs, IdArgs, InstalledArgs, Op, OpError, OrderArgs, PathArgs, Pick, PinArgs,
-    RefreshArgs, RemoveArgs, SearchArgs, Sort, SourceAdd, SourceOrder, SourceUrl, SourcesArgs, TagsArgs,
+    BetaArgs, Caller, DetailsArgs, Event, GcArgs, IdArgs, InstalledArgs, Op, OpError, OrderArgs, PathArgs, Pick,
+    PinArgs, RefreshArgs, RemoveArgs, Replace, SearchArgs, Sort, SourceAdd, SourceOrder, SourceUrl, SourcesArgs,
+    TagsArgs,
 };
 use crate::profile::{self, Pin, Profile};
 use crate::repo::{self, Release, RepoMod};
@@ -62,9 +65,14 @@ impl Env<'_, '_> {
 
     /// A fetch's tools, its progress reported as `text`.
     fn with_fetcher<T>(&self, text: &str, f: impl FnOnce(&Fetcher<'_>) -> T) -> T {
+        self.with_fetcher_in(text, self.place().scratch(), f)
+    }
+
+    /// [`Self::with_fetcher`] with the scratch folder given.
+    fn with_fetcher_in<T>(&self, text: &str, scratch: PathBuf, f: impl FnOnce(&Fetcher<'_>) -> T) -> T {
         let progress = |done, total| self.progress(text, done, total);
         let watch = Watch { cancelled: self.cancelled, progress: &progress };
-        let fetcher = Fetcher { net: &*self.net, scratch: self.place().scratch(), watch: &watch };
+        let fetcher = Fetcher { net: &*self.net, scratch, watch: &watch };
         f(&fetcher)
     }
 }
@@ -147,6 +155,10 @@ pub fn perform(caller: Caller, op: Op, env: &Env<'_, '_>) -> Result<Value, OpErr
             not_game("unpin a mod")?;
             unpin(&a, env)
         }
+        Op::Beta(a) => {
+            not_game("choose a mod's betas")?;
+            beta(&a, env)
+        }
         Op::Remove(a) => {
             if a.all_profiles {
                 not_game("remove a mod from other profiles")?;
@@ -164,6 +176,38 @@ pub fn perform(caller: Caller, op: Op, env: &Env<'_, '_>) -> Result<Value, OpErr
         Op::StoreGc(a) => {
             not_game("collect the store")?;
             store_gc(&a, env)
+        }
+        Op::SaveProgress(a) => {
+            not_game("read a save slot's progress (its own window reads the game)")?;
+            crate::progress_ops::save_progress(&env.profile_dir()?, &crate::progress_ops::catalogue(env.cx)?, &a)
+        }
+        Op::SaveProgressMark(a) => {
+            not_game("write a save")?;
+            crate::progress_ops::save_progress_mark(&env.profile_dir()?, &crate::progress_ops::catalogue(env.cx)?, &a)
+        }
+        Op::Gamebanana(a) => {
+            not_game("turn GameBanana on or off")?;
+            gamebanana::switch(&a, env)
+        }
+        Op::GamebananaSearch(a) => {
+            not_game("browse GameBanana")?;
+            gamebanana::search(&a, env)
+        }
+        Op::GamebananaDetails(a) => {
+            not_game("browse GameBanana")?;
+            gamebanana::details(&a, env)
+        }
+        Op::GamebananaInstall(a) => {
+            not_game("install from GameBanana")?;
+            gamebanana::install(&a, env)
+        }
+        Op::GamebananaUpdates(_) => {
+            not_game("look for GameBanana's updates")?;
+            gamebanana::updates(env)
+        }
+        Op::GamebananaAdopt(a) => {
+            not_game("record where a mod came from")?;
+            gamebanana::adopt(&a, env)
         }
         Op::SetMods(_) | Op::RequestTrust(_) | Op::Resolve(_) => {
             Err(OpError::new("mod_tooling_missing", "the profile layer's op"))
@@ -184,8 +228,10 @@ impl Source {
 
 /// The configured source a request names, or `refused`: a URL that is not one is never fetched.
 fn configured<'s>(list: &'s [Source], spec: &str) -> Result<&'s Source, OpError> {
+    // (a default repo's former URL, a mod installed from it before it moved, is the repo at its URL now)
+    let now = sources::moved(spec.trim_end_matches('/'), None);
     list.iter()
-        .find(|s| s.spec() == spec || (s.path.is_none() && s.url == spec.trim_end_matches('/')))
+        .find(|s| s.spec() == spec || (s.path.is_none() && s.url == now))
         .ok_or_else(|| OpError::refused(format!("{spec}: not a configured source (`mod source add` adds one)")))
 }
 
@@ -204,7 +250,7 @@ fn sources_list(env: &Env<'_, '_>) -> Result<Value, OpError> {
 
 /// Fetches one source again: its listing replaced; a failure kept in its `error` (the listing before it stays).
 /// A note when an `.lsmod`'s content changed.
-fn refresh_one(s: &mut Source, env: &Env<'_, '_>) -> Result<Option<String>, OpError> {
+pub(crate) fn refresh_one(s: &mut Source, env: &Env<'_, '_>) -> Result<Option<String>, OpError> {
     let place = env.place();
     let before = place.listing(s);
     let origin = sources::origin(&s.url, s.path.as_deref())?;
@@ -226,7 +272,12 @@ fn refresh_one(s: &mut Source, env: &Env<'_, '_>) -> Result<Option<String>, OpEr
                 (Some(a), Some(b)) if a != b => Some(format!("{}: its content changed (a new release)", s.spec())),
                 _ => None,
             };
-            place.write_listing(s, &found.listing)?;
+            // (a listing that can't be written is this source's failure, as a fetch's: kept in its error, and a search
+            // that fetched it in passing goes on with the others)
+            if let Err(e) = place.write_listing(s, &found.listing) {
+                s.error = Some(format!("{}: {}", e.code, e.text));
+                return Ok(None);
+            }
             s.name = found.name;
             s.fetched = Some(sources::now());
             s.error = None;
@@ -235,12 +286,15 @@ fn refresh_one(s: &mut Source, env: &Env<'_, '_>) -> Result<Option<String>, OpEr
         Err(e) if e.code == "cancelled" => Err(e),
         Err(e) => {
             s.error = Some(format!("{}: {}", e.code, e.text));
+            // (one with no listing gets the one it showed (empty), and is not fetched again at every command; never
+            // over one another builder wrote meanwhile)
+            place.write_listing_if_none(s, &before);
             Ok(None)
         }
     }
 }
 
-fn refresh_all(env: &Env<'_, '_>) -> Result<Vec<String>, OpError> {
+pub(crate) fn refresh_all(env: &Env<'_, '_>) -> Result<Vec<String>, OpError> {
     let place = env.place();
     let mut list = place.read()?;
     let mut notes = Vec::new();
@@ -254,13 +308,16 @@ fn refresh_all(env: &Env<'_, '_>) -> Result<Vec<String>, OpError> {
 
 /// Fetches the sources never fetched (a default repo, added without a fetch), once: a failure is kept in its
 /// `error`, as a refresh's.
-fn fetch_new(env: &Env<'_, '_>) -> Result<(), OpError> {
+pub(crate) fn fetch_new(env: &Env<'_, '_>) -> Result<(), OpError> {
     let place = env.place();
     let mut list = place.read()?;
-    if !list.sources.iter().any(|s| s.fetched.is_none() && s.error.is_none()) {
+    // (never fetched, or its listing not there: one from before this builder's format, or one removed, whatever
+    // failed before; a fetch that fails leaves an empty listing, so it is tried once, not at every command)
+    let new = |s: &Source| (s.fetched.is_none() && s.error.is_none()) || !place.has_listing(s);
+    if !list.sources.iter().any(new) {
         return Ok(());
     }
-    for s in list.sources.iter_mut().filter(|s| s.fetched.is_none() && s.error.is_none()) {
+    for s in list.sources.iter_mut().filter(|s| new(s)) {
         env.check()?;
         refresh_one(s, env)?;
     }
@@ -277,11 +334,17 @@ fn sources_op(a: &SourcesArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
 }
 
 fn source_add(a: &SourceAdd, env: &Env<'_, '_>) -> Result<Value, OpError> {
-    let origin = sources::origin(&a.url, a.path.as_deref())?;
+    let mut origin = sources::origin(&a.url, a.path.as_deref())?;
     let (url, path) = match &origin {
         Origin::Git { url, path } => (url.clone(), path.clone()),
         Origin::RepoFile(u) | Origin::Package(u) => (u.clone(), None),
     };
+    // (a default repo's former URL adds the repo at its URL now)
+    let now = sources::moved(&url, path.as_deref());
+    if now != url {
+        origin = sources::origin(&now, None)?;
+    }
+    let url = now;
     if let Some(k) = &a.accept_key
         && !repo::key_ok(k)
     {
@@ -333,6 +396,8 @@ fn source_add(a: &SourceAdd, env: &Env<'_, '_>) -> Result<Value, OpError> {
     } else {
         list.sources.push(source.clone());
     }
+    // (cancelled while the source was read: nothing of it is kept)
+    env.check()?;
     place.write_listing(&source, &found.listing)?;
     place.write(&list)?;
     out["added"] = Value::Bool(true);
@@ -462,23 +527,32 @@ fn search(a: &SearchArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
     let place = env.place();
     let list = place.read()?;
     let only = a.source.as_deref().map(|s| configured(&list.sources, s).map(Source::spec)).transpose()?;
-    let mut hits: Vec<(u32, sources::Offered)> = sources::offered(&place, &list.sources)
+    let (here, betas) = (compat::Here::of(env.cx), compat::Betas::read(&place));
+    // (the text first, then one pick for each mod it matched, kept for the filters and the page)
+    let mut hits: Vec<Hit> = sources::offered(&place, &list.sources)
         .into_iter()
         .filter(|o| only.as_deref().is_none_or(|u| o.source.spec() == u))
         .filter(|o| a.tags.iter().all(|t| o.m.tags.iter().any(|x| x.eq_ignore_ascii_case(t))))
-        .filter(|o| a.include_unsafe || !sources::newest(&o.m, &o.source).is_some_and(crate::tier::is_unsafe))
-        .filter(|o| !a.fits || sources::newest(&o.m, &o.source).and_then(repo::fits) == Some(true))
         .filter_map(|o| {
             let r = if a.text.trim().is_empty() { 1 } else { relevance(&o.m, &a.text) };
             (r > 0).then_some((r, o))
         })
+        .map(|(r, o)| {
+            let beta = betas.of(&o.m.id);
+            let p = compat::pick(&o.m, &o.source, &here, beta);
+            let (latest, held) = (p.release.cloned(), p.held.map(|(r, h)| (r.clone(), h)));
+            Hit { r, o, beta, latest, held }
+        })
+        .filter(|h| a.include_unsafe || !h.shown().is_some_and(crate::tier::is_unsafe))
+        // (what fits: a release that loads here, and whose API this game can tell)
+        .filter(|h| !a.fits || h.latest.as_ref().and_then(repo::fits) == Some(true))
         .collect();
-    let name = |o: &sources::Offered| o.m.name.clone().unwrap_or_else(|| o.m.id.clone()).to_lowercase();
+    let name = |h: &Hit| h.o.m.name.clone().unwrap_or_else(|| h.o.m.id.clone()).to_lowercase();
     match a.sort {
-        Sort::Relevance => hits.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| name(&x.1).cmp(&name(&y.1)))),
-        Sort::Name => hits.sort_by_key(|(_, o)| name(o)),
+        Sort::Relevance => hits.sort_by(|x, y| y.r.cmp(&x.r).then_with(|| name(x).cmp(&name(y)))),
+        Sort::Name => hits.sort_by_key(name),
         Sort::Updated => {
-            hits.sort_by(|x, y| y.1.m.updated.cmp(&x.1.m.updated).then_with(|| name(&x.1).cmp(&name(&y.1))));
+            hits.sort_by(|x, y| y.o.m.updated.cmp(&x.o.m.updated).then_with(|| name(x).cmp(&name(y))));
         }
     }
     let per = match a.per_page {
@@ -487,30 +561,58 @@ fn search(a: &SearchArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
     } as usize;
     let total = hits.len();
     let entries = entries_or_none(env);
+    let store = env.store();
     let page: Vec<Value> = hits
         .iter()
         .skip((a.page as usize).saturating_mul(per))
         .take(per)
-        .map(|(_, o)| {
-            let latest = sources::newest(&o.m, &o.source);
+        .map(|h| {
+            let (o, beta, latest) = (&h.o, h.beta, h.latest.as_ref());
+            // (the tier, fit and licence of the release shown: the one an install takes, else the one held back)
+            let shown = h.shown();
             let have = entries.iter().find(|e| e.id() == o.m.id).map(|e| match e.pin() {
                 Some(Pin::Source { version, .. }) => Value::String(version),
                 _ => Value::String("manual".into()),
             });
+            // (the index's icon, else the installed copy's own: the version and content hash the profile pins)
+            let icon = Some(media(env, o.m.icon.as_deref())).filter(|i| !i.is_null()).or_else(|| {
+                let (v, hash) = pinned(&entries, &o.m.id)?;
+                let copy = stored_copy(&store, &o.m.id, &v, &hash)?;
+                let man = copy_file(&copy, api::manifest::file::NAME).and_then(|b| api::manifest::file::to_value(&b).ok())?;
+                Some(listing_paths(&man, stored_listing_file(&copy))["icon"].clone()).filter(|i| !i.is_null())
+            });
             json!({
                 "id": o.m.id, "name": o.m.name.as_deref().unwrap_or(&o.m.id), "summary": o.m.summary,
-                "description": o.m.description, "source_code": o.m.source_code, "tags": o.m.tags, "icon": media(env, o.m.icon.as_deref()), "source": o.source.spec(),
+                "description": o.m.description, "source_code": o.m.source_code, "tags": o.m.tags, "icon": icon, "source": o.source.spec(),
                 "from_repo": o.source.kind == Kind::Repo,
-                "latest": latest.map(|r| json!({"version": r.version, "api": r.api, "sha256": r.sha256})),
-                "risk": latest.map(|r| crate::tier::of(r).0), "unsafe": latest.is_some_and(crate::tier::is_unsafe),
-                "replaces_game_files": latest.is_some_and(|r| r.replaces_game_files),
-                "fits": latest.and_then(repo::fits),
-                "licence": latest.and_then(|r| r.licence.clone()), "categories": o.m.categories,
+                "latest": latest.map(|r| json!({"version": r.version, "api": r.api, "sha256": r.sha256, "size": r.size,
+                                                "prerelease": r.prerelease})),
+                "held": held_json(h.held.as_ref().map(|(r, w)| (r, w))), "beta": beta,
+                "risk": shown.map(|r| crate::tier::of(r).0), "unsafe": shown.is_some_and(crate::tier::is_unsafe),
+                "replaces_game_files": shown.is_some_and(|r| r.replaces_game_files),
+                "fits": shown.and_then(repo::fits),
+                "licence": shown.and_then(|r| r.licence.clone()), "categories": o.m.categories,
                 "installed": have, "clash": o.clash,
             })
         })
         .collect();
     Ok(json!({"total": total, "page": a.page, "mods": page}))
+}
+
+/// A mod `search` matched: its relevance, its offer, and its pick (picked once, for the filters and the page).
+struct Hit {
+    r: u32,
+    o: sources::Offered,
+    beta: bool,
+    latest: Option<Release>,
+    held: Option<(Release, compat::Held)>,
+}
+
+impl Hit {
+    /// The release shown: the one an install takes, else the newest held back.
+    fn shown(&self) -> Option<&Release> {
+        self.latest.as_ref().or(self.held.as_ref().map(|(r, _)| r))
+    }
 }
 
 /// The mod `id` from the source named (configured) or the first by the player's order, with the other sources
@@ -560,22 +662,75 @@ fn stored_file(store: &mod_store::Store, id: &str, version: &str, rel: &str, max
     files.read(rel, max).ok()
 }
 
+/// A stored version's files, as the loader opens a pin (`Store::check_pin`): when the store holds `version` of `id`
+/// whole, with the content hash `hash` (a pin's, or the release's the index gives), never another copy of the same
+/// version. Its record is read once, and every file of the answer is read through it.
+pub(crate) fn stored_copy(store: &mod_store::Store, id: &str, version: &str, hash: &str) -> Option<RecordFiles> {
+    match store.check_pin(id, version, hash).ok()? {
+        mod_store::PinState::Ready(record) => RecordFiles::new(record, store.blobs().clone()).ok(),
+        _ => None,
+    }
+}
+
+/// A file of a stored copy, of at most 1 MiB (the manifest, the readme, the vendor file).
+fn copy_file(files: &RecordFiles, rel: &str) -> Option<Vec<u8>> {
+    files.has(rel).then(|| files.read(rel, 1 << 20).ok()).flatten()
+}
+
+/// A stored copy's listing files for [`listing_paths`]: a file's blob and its first bytes.
+pub(crate) fn stored_listing_file(files: &RecordFiles) -> impl Fn(&str, u64) -> Option<(PathBuf, Vec<u8>)> + '_ {
+    move |rel, limit| {
+        if !files.has(rel) {
+            return None;
+        }
+        Some((files.disk_path(rel).ok()?, files.read(rel, limit).ok()?))
+    }
+}
+
+/// A copy's listing (docs/modding/manifest.md#the-mods-listing) as absolute paths of its files: `{"icon", "images",
+/// "long_description"}`, `null` (`[]`) for what it does not have. `manifest` is its `mod.toml` as JSON; `file` gives a
+/// file's path and its bytes, read up to a limit (`None`: not there, or not one to hand out). Each file is judged as
+/// `mod check` judges it ([`api::manifest::listing`]) whether or not the mod was checked: one that fails is left out.
+pub(crate) fn listing_paths(manifest: &Value, file: impl Fn(&str, u64) -> Option<(PathBuf, Vec<u8>)>) -> Value {
+    use api::manifest::listing as l;
+    // (one byte over the limit read: a file longer than it fails its check)
+    let judged = |rel: &str, limit: u64, ok: &dyn Fn(&[u8]) -> bool| {
+        let (path, bytes) = file(rel, limit + 1)?;
+        ok(&bytes).then(|| std::path::absolute(&path).ok()).flatten().map(|p| p.to_string_lossy().into_owned())
+    };
+    let picture = |rel: &str| judged(rel, l::IMAGE_BYTES_MAX, &|b| l::check_picture(b).is_ok());
+    let images: Vec<String> = manifest
+        .get("images")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).filter_map(picture).collect())
+        .unwrap_or_default();
+    json!({
+        "icon": manifest.get("icon").and_then(Value::as_str).and_then(picture),
+        "images": images,
+        "long_description": manifest.get("longDescription").and_then(Value::as_str)
+            .and_then(|rel| judged(rel, l::LONG_DESCRIPTION_MAX, &|b| l::check_long_description(b).is_ok())),
+    })
+}
+
 fn details(a: &DetailsArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
+    // (a source with no listing yet, one from before this builder's format: fetched, as search and install do)
+    fetch_new(env)?;
     let o = find(env, &a.id, a.source.as_deref())?;
     let store = env.store();
-    // (what is known of its files: the version the profile pins, else the newest one the store holds)
-    let have = pinned(&entries_or_none(env), &a.id)
-        .map(|(v, _)| v)
-        .into_iter()
-        .chain(o.m.releases.iter().map(|r| r.version.clone()))
-        .find(|v| store.record(&a.id, v).ok().flatten().is_some());
-    let file = |rel: &str| have.as_deref().and_then(|v| stored_file(&store, &a.id, v, rel, 1 << 20));
+    // (what is known of its files: the copy the profile pins, else the newest release the store holds, each by its
+    // content hash too: a store record of the same version with other files is not it)
+    let copy = pinned(&entries_or_none(env), &a.id)
+        .and_then(|(v, hash)| stored_copy(&store, &a.id, &v, &hash))
+        .or_else(|| o.m.releases.iter().find_map(|r| stored_copy(&store, &a.id, &r.version, &r.sha256)));
+    let file = |rel: &str| copy.as_ref().and_then(|f| copy_file(f, rel));
     let manifest: Value =
         file(api::manifest::file::NAME).and_then(|b| api::manifest::file::to_value(&b).ok()).unwrap_or(Value::Null);
     let readme = file("README.md").map(|b| String::from_utf8_lossy(&b).into_owned());
     let vendored = vendored(file("vendor/longshot-vendor.json"));
     let mut licences: Vec<Value> = manifest.get("license").cloned().into_iter().collect();
-    if let Some(l) = sources::newest(&o.m, &o.source).and_then(|r| r.licence.clone()).map(Value::String)
+    let (here, beta) = (compat::Here::of(env.cx), compat::Betas::read(&env.place()).of(&a.id));
+    let picked = compat::pick(&o.m, &o.source, &here, beta);
+    if let Some(l) = picked.release.and_then(|r| r.licence.clone()).map(Value::String)
         && !licences.contains(&l)
     {
         licences.push(l);
@@ -589,9 +744,12 @@ fn details(a: &DetailsArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
         o.m.releases
             .iter()
             .map(|r| {
+                let held = here.check(r).err();
                 json!({"version": r.version, "api": r.api, "sha256": r.sha256, "size": r.size,
                    "permissions": r.permissions, "git": r.git, "files": r.files, "prerelease": r.prerelease,
                    "dependencies": r.dependencies, "api_minor": r.api_minor, "fits": repo::fits(r),
+                   "requires": r.requires, "game_builds": r.game_builds,
+                   "loads": held.is_none(), "why": held.map(|h| h.text),
                    "licence": r.licence, "withdrawn": r.withdrawn,
                    "risk": crate::tier::of(r).0, "unsafe": crate::tier::is_unsafe(r),
                    "replaces_game_files": r.replaces_game_files})
@@ -599,25 +757,55 @@ fn details(a: &DetailsArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
             .collect();
     let screenshots: Vec<Value> =
         o.m.screenshots.iter().map(|u| media(env, Some(u))).filter(|v| !v.is_null()).collect();
-    let newest = sources::newest(&o.m, &o.source);
+    let newest = picked.release;
+    // (the tier and fit of the release shown: the one an install takes, else the one held back)
+    let shown = newest.or(picked.held.as_ref().map(|(r, _)| *r));
+    let own = copy
+        .as_ref()
+        .map_or_else(|| listing_paths(&Value::Null, |_, _| None), |f| listing_paths(&manifest, stored_listing_file(f)));
+    // (the index's icon first: a submission can override the mod's own)
+    let icon = Some(media(env, o.m.icon.as_deref())).filter(|i| !i.is_null()).unwrap_or_else(|| own["icon"].clone());
     Ok(json!({
         "id": o.m.id, "name": o.m.name.as_deref().unwrap_or(&o.m.id), "summary": o.m.summary,
-        "description": o.m.description, "source_code": o.m.source_code, "manifest": manifest, "readme": readme, "icon": media(env, o.m.icon.as_deref()), "screenshots": screenshots,
+        "description": o.m.description, "source_code": o.m.source_code, "manifest": manifest, "readme": readme, "icon": icon, "screenshots": screenshots,
+        "images": own["images"], "long_description": own["long_description"],
         "source": o.source.spec(), "from_repo": o.source.kind == Kind::Repo, "licences": licences,
         "vendored": vendored, "versions": versions, "clash": o.clash,
-        "risk": newest.map(|r| crate::tier::of(r).0), "unsafe": newest.is_some_and(crate::tier::is_unsafe),
-        "replaces_game_files": newest.is_some_and(|r| r.replaces_game_files),
-        "fits": newest.and_then(repo::fits),
+        "risk": shown.map(|r| crate::tier::of(r).0), "unsafe": shown.is_some_and(crate::tier::is_unsafe),
+        "replaces_game_files": shown.is_some_and(|r| r.replaces_game_files),
+        "fits": shown.and_then(repo::fits),
+        "latest": newest.map(|r| json!({"version": r.version, "sha256": r.sha256, "size": r.size,
+                                        "prerelease": r.prerelease})),
+        "held": held_json(picked.held.as_ref().map(|(r, h)| (*r, h))), "beta": beta,
         "game_api": api::bindings::API_VERSION,
         "categories": o.m.categories,
     }))
 }
 
 /// Whether `to` is another release than the installed `version` (`hash`) worth offering: a newer version, the same
-/// version with other content (a single `.lsmod` whose content changed), or a followed branch's other commit.
-fn is_update(version: &str, hash: &str, to: &Release) -> bool {
+/// version with other content (a single `.lsmod` whose content changed), or a followed branch's other commit
+/// (`follow`: the source follows its branch).
+fn is_update(version: &str, hash: &str, to: &Release, follow: bool) -> bool {
     let v = |s: &str| api::manifest::Version::parse(s.split('-').next().unwrap_or(s), false);
-    to.sha256 != hash && (to.prerelease || to.version == version || v(&to.version) > v(version))
+    to.sha256 != hash && ((follow && to.prerelease) || to.version == version || v(&to.version) > v(version))
+}
+
+/// A pick's release held back, as the ops give it: `{version, prerelease, code, why}` (`code` the loader's reason:
+/// `api`, `longshot`, `game-build`, `feature`), or null.
+fn held_json(held: Option<(&Release, &compat::Held)>) -> Value {
+    held.map_or(
+        Value::Null,
+        |(r, h)| json!({"version": r.version, "prerelease": r.prerelease, "code": h.reason.code(), "why": h.text}),
+    )
+}
+
+/// `beta`: the player's choice to get mod `id`'s betas, kept by the builder for every profile.
+fn beta(a: &BetaArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
+    if !api::manifest::id_valid(&a.id) {
+        return Err(OpError::new("bad_args", format!("{}: not a mod's id (owner/name)", a.id)));
+    }
+    let changed = compat::Betas::set(&env.place(), &a.id, a.on)?;
+    Ok(json!({"id": a.id, "beta": a.on, "changed": changed}))
 }
 
 /// The version a mod is pinned at in the profile, when the player pinned it.
@@ -785,7 +973,8 @@ fn emulator_folder(dir: &Path, e: &profile::Entry) -> bool {
         _ => return false,
     };
     let at = dir.join(rel);
-    !at.join(api::manifest::file::NAME).exists() && ["romfs", "exefs", "cheats"].iter().any(|p| at.join(p).is_dir())
+    !at.join(api::manifest::file::NAME).exists()
+        && ["romfs", "romfslite", "romfs_ext", "exefs", "cheats"].iter().any(|p| at.join(p).is_dir())
 }
 
 /// A mod's switch set in profile.json, in place under its edit lock. Whether it changes code: a code mod's
@@ -832,6 +1021,7 @@ fn installed_list(env: &Env<'_, '_>, dir: &Path) -> Result<Vec<Value>, OpError> 
     let place = env.place();
     let list = place.read()?;
     let store = env.store();
+    let (here, betas) = (compat::Here::of(env.cx), compat::Betas::read(&place));
     let mut out = Vec::new();
     for e in p.mods() {
         let (id, on) = (e.id(), e.on());
@@ -840,20 +1030,30 @@ fn installed_list(env: &Env<'_, '_>, dir: &Path) -> Result<Vec<Value>, OpError> 
                 let source = store.record(&id, &version).ok().flatten().map(|r| r.source.url);
                 let src = source.as_deref().and_then(|s| configured(&list.sources, s).ok());
                 let listed = src.and_then(|s| place.listing(s).mods.into_iter().find(|m| m.id == id).map(|m| (s, m)));
-                let update =
-                    listed.as_ref().and_then(|(s, m)| sources::newest(m, s)).filter(|r| is_update(&version, &hash, r));
+                let beta = betas.of(&id);
+                let picked = listed.as_ref().map(|(s, m)| (s.follow_branch, compat::pick(m, s, &here, beta)));
+                let update = picked
+                    .as_ref()
+                    .and_then(|(follow, p)| p.release.filter(|r| is_update(&version, &hash, r, *follow)));
+                // (a newer release held back: said only when it is newer than the one installed)
+                let held = picked
+                    .as_ref()
+                    .filter(|(follow, p)| p.held.as_ref().is_some_and(|(r, _)| is_update(&version, &hash, r, *follow)))
+                    .map_or(Value::Null, |(_, p)| held_json(p.held.as_ref().map(|(r, h)| (*r, h))));
                 let name = listed.as_ref().and_then(|(_, m)| m.name.clone()).unwrap_or_else(|| id.clone());
                 let pinned = e.pinned().then(|| version.clone());
                 let update = update.filter(|_| pinned.is_none());
                 out.push(json!({
                     "id": id, "name": name, "version": version, "sha256": hash, "on": on, "source": source,
                     "pinned": pinned,
-                    "update": update.map(|r| json!({"version": r.version, "sha256": r.sha256})),
+                    "update": update.map(|r| json!({"version": r.version, "sha256": r.sha256, "size": r.size,
+                                                    "prerelease": r.prerelease})),
+                    "held": held, "beta": beta,
                 }));
             }
             Some(Pin::Manual { path }) => out.push(json!({
                 "id": id, "name": id, "version": null, "sha256": null, "on": on, "source": null, "path": path,
-                "update": null,
+                "update": null, "gamebanana": crate::gamebanana::Origin::of_entry(e),
             })),
             None => out.push(json!({
                 "id": id, "name": id, "version": null, "sha256": null, "on": on, "source": null, "update": null,
@@ -877,6 +1077,9 @@ fn installed(a: &InstalledArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
 fn check_updates(a: &SourcesArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
     if a.refresh {
         refresh_all(env)?;
+    } else {
+        // (a source never fetched, a default repo just moved to its new address, read first)
+        fetch_new(env)?;
     }
     let list = installed_list(env, &env.profile_dir()?)?;
     Ok(Value::Array(
@@ -887,23 +1090,57 @@ fn check_updates(a: &SourcesArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
     ))
 }
 
-/// A release's files fetched from wherever it has them (git first, then each package URL in turn), their content
-/// hash checked against the release's before anything is kept. `hash_mismatch` when files were found but none had
-/// the release's hash.
-fn fetch_release(env: &Env<'_, '_>, id: &str, r: &Release) -> Result<ModBundle, OpError> {
+/// A release's files fetched from wherever it has them (a git release from its host's archive of the commit, else with
+/// git; then each package URL in turn), their content hash checked against the release's before anything is kept.
+/// `hash_mismatch` when files were found but none had the release's hash. Each try downloads (at most
+/// [`DOWNLOAD_MAX`]) and unpacks into a folder of `scratch`, removed when it fails; the bundle's files are in the one
+/// that did, which `scratch`'s owner removes once they are put.
+fn fetch_release(env: &Env<'_, '_>, id: &str, r: &Release, scratch: &Path) -> Result<ModBundle, OpError> {
     let mut last: Option<OpError> = None;
     let mut mismatch = None;
     let text = format!("downloading {id} {}", r.version);
-    if let Some(g) = &r.git {
-        let got = env.with_fetcher(&text, |f| -> Result<ModBundle, OpError> {
-            let dir = f.scratch.join("git");
-            let res =
-                f.net.git_fetch(&g.url, &g.commit, &dir, f.watch).map_err(sources::net_error).and_then(|_| {
-                    sources::read_folder(&g.path.as_deref().map_or_else(|| dir.clone(), |p| dir.join(p)))
-                });
-            let _ = std::fs::remove_dir_all(&f.scratch);
-            res
+    // (an archive whose files have another hash: kept, so a listing gone stale is refreshed even when git can't run)
+    let mut archive_mismatch = None;
+    if let Some(g) = &r.git
+        && let Some(url) = crate::archive::url(&g.url, &g.commit)
+    {
+        // (the host's archive of the commit first: no git needed; one that is not the commit's files, or none, and git
+        // fetches it below)
+        let dir = scratch.join("archive");
+        let got = env.with_fetcher_in(&text, dir.clone(), |f| -> Result<ModBundle, OpError> {
+            let into = f.scratch.join("mod");
+            let file = f.net.download(&url, DOWNLOAD_MAX, &f.scratch, f.watch).map_err(sources::net_error)?;
+            let src = std::fs::File::open(&file.path)
+                .map_err(|e| OpError::new("failed", format!("{}: {e}", file.path.display())))?;
+            let files =
+                crate::archive::read(std::io::BufReader::new(src), g.path.as_deref(), &into, f.watch.cancelled)?;
+            let files = files.into_iter().map(|(rel, p)| (rel, mod_store::Data::File(p))).collect();
+            ModBundle::of_watched(files, f.watch.cancelled)
         });
+        drop_unless_wanted(&got, &r.sha256, &dir);
+        match got {
+            Ok(m) if m.sha256 == r.sha256 => return Ok(m),
+            Ok(m) => archive_mismatch = Some(format!("{url} has the content hash {}", m.sha256)),
+            Err(e) if e.code == "cancelled" => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if let Some(g) = &r.git {
+        let dir = scratch.join("git");
+        let got = env.with_fetcher_in(&text, dir.clone(), |f| -> Result<ModBundle, OpError> {
+            let dir = &f.scratch;
+            f.net.git_fetch(&g.url, &g.commit, dir, f.watch).map_err(sources::net_error).and_then(|_| {
+                sources::read_folder(
+                    &g.path.as_deref().map_or_else(|| dir.clone(), |p| dir.join(p)),
+                    Some(DOWNLOAD_MAX),
+                    f.watch.cancelled,
+                )
+            })
+        });
+        if !got.as_ref().is_ok_and(|m| m.sha256 == r.sha256) {
+            writable(&dir);
+        }
+        drop_unless_wanted(&got, &r.sha256, &dir);
         match got {
             Ok(m) if m.sha256 == r.sha256 => return Ok(m),
             Ok(m) => mismatch = Some(format!("{} at {} has the content hash {}", g.url, g.commit, m.sha256)),
@@ -911,16 +1148,34 @@ fn fetch_release(env: &Env<'_, '_>, id: &str, r: &Release) -> Result<ModBundle, 
             Err(e) => last = Some(e),
         }
     }
-    for file in &r.files {
+    for (n, file) in r.files.iter().enumerate() {
         env.check()?;
-        let got = env.with_fetcher(&text, |f| f.net.get(&file.url, sources::MOD_MAX, f.watch));
-        match got.map_err(sources::net_error).and_then(|b| sources::read_package(&b)) {
+        let dir = scratch.join(format!("file{n}"));
+        let got = env.with_fetcher_in(&text, dir.clone(), |f| -> Result<ModBundle, OpError> {
+            let got = f.net.download(&file.url, DOWNLOAD_MAX, &f.scratch, f.watch).map_err(sources::net_error)?;
+            sources::read_package_file(
+                &got.path,
+                &f.scratch,
+                &sources::download_limits(),
+                Some(DOWNLOAD_MAX),
+                f.watch.cancelled,
+            )
+        });
+        drop_unless_wanted(&got, &r.sha256, &dir);
+        match got {
             Ok(m) if m.sha256 == r.sha256 => return Ok(m),
             Ok(m) => mismatch = Some(format!("{} has the content hash {}", file.url, m.sha256)),
             Err(e) if e.code == "cancelled" => return Err(e),
             Err(e) => last = Some(e),
         }
     }
+    // (the archive's mismatch only when nothing else was found: what failed after it, such as no git, said beside it)
+    let mismatch = mismatch.or_else(|| {
+        archive_mismatch.map(|a| match &last {
+            Some(e) => format!("{a} (then: {})", e.text),
+            None => a,
+        })
+    });
     match (mismatch, last) {
         (Some(m), _) => Err(OpError::new(
             "hash_mismatch",
@@ -931,6 +1186,14 @@ fn fetch_release(env: &Env<'_, '_>, id: &str, r: &Release) -> Result<ModBundle, 
     }
 }
 
+/// A try's folder of the scratch removed unless it holds the files wanted (`sha256`'s): a try that failed, or found
+/// other files, takes no room from the next one.
+fn drop_unless_wanted(got: &Result<ModBundle, OpError>, sha256: &str, dir: &Path) {
+    if !got.as_ref().is_ok_and(|m| m.sha256 == sha256) {
+        let _ = build_base::fsx::remove_tree(dir);
+    }
+}
+
 /// A store error as an op's.
 fn store_error(e: &mod_store::Error) -> OpError {
     OpError::new(e.code(), e.to_string())
@@ -938,7 +1201,7 @@ fn store_error(e: &mod_store::Error) -> OpError {
 
 /// The release's files in the store: nothing fetched when the store has them whole with its hash; else fetched,
 /// checked and put. Whether the mod changes code.
-fn into_store(env: &Env<'_, '_>, id: &str, source: &Source, r: &Release) -> Result<bool, OpError> {
+pub(crate) fn into_store(env: &Env<'_, '_>, id: &str, source: &Source, r: &Release) -> Result<bool, OpError> {
     let store = env.store();
     if let Ok(mod_store::PinState::Ready(_)) = store.check_pin(id, &r.version, &r.sha256) {
         let manifest = stored_file(&store, id, &r.version, api::manifest::file::NAME, 1 << 20)
@@ -949,7 +1212,8 @@ fn into_store(env: &Env<'_, '_>, id: &str, source: &Source, r: &Release) -> Resu
         let _ = store.touch(id, &r.version, SystemTime::now());
         return Ok(manifest.is_some_and(|m| m.sites > 0) || exefs);
     }
-    let m = fetch_release(env, id, r)?;
+    let scratch = ScratchDir::new(env.place().scratch())?;
+    let m = fetch_release(env, id, r, scratch.path())?;
     if m.id != id {
         return Err(OpError::new("failed", format!("{id}: its files are the mod {}", m.id)));
     }
@@ -974,8 +1238,10 @@ fn into_store(env: &Env<'_, '_>, id: &str, source: &Source, r: &Release) -> Resu
         },
         expected: Some(r.sha256.clone()),
     };
-    let inputs = m.files.into_iter().map(|(path, b)| mod_store::Input { path, data: mod_store::Data::Bytes(b) });
+    let inputs = m.files.into_iter().map(|(path, data)| mod_store::Input { path, data });
     store.put(&meta, inputs.collect(), SystemTime::now()).map_err(|e| store_error(&e))?;
+    // (the downloads and what was unpacked from them go now, the store holding the files)
+    drop(scratch);
     Ok(m.code)
 }
 
@@ -988,21 +1254,30 @@ struct Step {
     needed_by: Option<String>,
 }
 
+/// The manifest's version a listed or pinned version stands for: a followed commit's release is listed as
+/// `1.2.0-<commit>` when a tag has `1.2.0` already, and a range is checked against `1.2.0`.
+fn manifest_version(listed: &str) -> Option<api::manifest::Version> {
+    api::manifest::Version::parse(listed.split('-').next().unwrap_or(listed), false)
+}
+
 /// The mods an install of `first` fetches: it, then every required dependency (and theirs) that the profile does
-/// not have at a version it takes, each the newest release its source lists that the dependency takes, in the order
-/// they are installed (each after what it needs). What cannot be had is in the second list:
-/// `{id, needs, range}`, the mod that needs it and the dependency as written.
+/// not have, each the newest release its source lists that the dependency takes and that loads here
+/// ([`compat::Here::check`]; never a beta), in the order they are installed (each after what it needs). What cannot be
+/// had is in the second list: `{id, needs, range, why}`, the mod that needs it and the dependency as written; a
+/// dependency the profile has at a version it does not take is one (an update moves it, keeping what the player
+/// granted it).
 fn plan(env: &Env<'_, '_>, first: Step) -> (Vec<Step>, Vec<Value>) {
-    use api::manifest::{Dep, Version};
+    use api::manifest::Dep;
     // (a mod of mods/ only written down, off, meets no need)
     let entries: Vec<_> = entries_or_none(env).into_iter().filter(|e| !e.copied()).collect();
     let has = |id: &str, d: &Dep| {
         entries.iter().find(|e| e.id() == id).is_some_and(|e| match e.pin() {
-            Some(Pin::Source { version, .. }) => Version::parse(&version, false).is_some_and(|v| d.takes(v)),
+            Some(Pin::Source { version, .. }) => manifest_version(&version).is_some_and(|v| d.takes(v)),
             // (a mod of the profile's own folder: its version is the player's business)
             _ => true,
         })
     };
+    let here = compat::Here::of(env.cx);
     let mut order: Vec<Step> = Vec::new();
     let mut missing = Vec::new();
     let mut todo = vec![first];
@@ -1015,27 +1290,59 @@ fn plan(env: &Env<'_, '_>, first: Step) -> (Vec<Step>, Vec<Value>) {
             if d.is_longshot() || !d.kind.needs() || has(&d.id, &d) {
                 continue;
             }
+            // (the newest release that the dependency takes listed by `source`, else a configured source)
+            let taking = |source: Option<&str>, advice: bool| {
+                find(env, &d.id, source).ok().and_then(|o| {
+                    let release =
+                        o.m.releases
+                            .iter()
+                            // (advice for an installed one: a branch release too, of a source that follows the
+                            // branch, as an update or a pin to its version takes it)
+                            .filter(|r| !r.withdrawn && (!r.prerelease || (advice && o.source.follow_branch)))
+                            .filter(|r| here.check(r).is_ok())
+                            .filter(|r| manifest_version(&r.version).is_some_and(|v| d.takes(v)))
+                            .max_by_key(|r| manifest_version(&r.version))
+                            .cloned()?;
+                    Some((o.source, release))
+                })
+            };
+            // (in the profile at a version it does not take: an update's to move, to a release it takes from the
+            // source it came from (as an update keeps to it), not an install over it)
+            if let Some(e) = entries.iter().find(|e| e.id() == d.id)
+                && let Some(Pin::Source { version, .. }) = e.pin()
+            {
+                let id = &d.id;
+                let came = env.store().record(id, &version).ok().flatten().map(|r| r.source.url);
+                let why = match taking(came.as_deref(), true) {
+                    // (pinned: `mod pin` moves it and keeps it pinned)
+                    Some((_, r)) if e.pinned() => {
+                        format!("{id} {version} is installed, pinned: `mod pin {id} {}` first", r.version)
+                    }
+                    Some((_, r)) => {
+                        format!("{id} {version} is installed: `mod update {id} --version {}` first", r.version)
+                    }
+                    None => format!("{id} {version} is installed, and its source has no release it takes"),
+                };
+                missing.push(json!({"id": d.id, "needs": step.id, "range": text, "why": why}));
+                continue;
+            }
             if let Some(s) = order.iter().chain(&todo).find(|s| s.id == d.id) {
-                if !Version::parse(&s.release.version, false).is_some_and(|v| d.takes(v)) {
+                if !manifest_version(&s.release.version).is_some_and(|v| d.takes(v)) {
                     missing.push(json!({"id": d.id, "needs": step.id, "range": text,
                                         "why": format!("{} {} is planned already", s.id, s.release.version)}));
                 }
                 continue;
             }
-            let found = find(env, &d.id, None).ok().and_then(|o| {
-                let release =
-                    o.m.releases
-                        .iter()
-                        .filter(|r| !r.prerelease && !r.withdrawn)
-                        .filter(|r| Version::parse(&r.version, false).is_some_and(|v| d.takes(v)))
-                        .max_by_key(|r| Version::parse(&r.version, false))
-                        .cloned()?;
-                Some(Step { id: d.id.clone(), source: o.source, release, needed_by: Some(step.id.clone()) })
+            let found = taking(None, false).map(|(source, release)| Step {
+                id: d.id.clone(),
+                source,
+                release,
+                needed_by: Some(step.id.clone()),
             });
             match found {
                 Some(s) => todo.push(s),
                 None => missing.push(json!({"id": d.id, "needs": step.id, "range": text,
-                                            "why": "no configured source has a release it takes"})),
+                                            "why": "no configured source has a release it takes that loads here"})),
             }
         }
         order.push(step);
@@ -1082,6 +1389,11 @@ fn install(caller: Caller, p: &Pick, env: &Env<'_, '_>, update: bool) -> Result<
     if caller == Caller::Game && (p.source.is_none() || p.version.is_none() || p.sha256.is_none()) {
         return Err(OpError::refused("the game names the mod's source, version and sha256, as the source lists them"));
     }
+    if caller != Caller::Game {
+        // (a source never fetched, a default repo just moved to its new address, read first: an install or an update
+        // may be the first command after the builder was updated)
+        fetch_new(env)?;
+    }
     let dir = env.profile_dir()?;
     // (a mod of mods/ only written down is not one installed: an install takes its place)
     let before = Profile::read(&dir)?.entry(&p.id).filter(|e| !e.copied()).map(profile::Entry::pin);
@@ -1100,13 +1412,18 @@ fn install(caller: Caller, p: &Pick, env: &Env<'_, '_>, update: bool) -> Result<
     let stored_source =
         from.as_ref().and_then(|(v, _)| env.store().record(&p.id, v).ok().flatten()).map(|r| r.source.url);
     let o = find(env, &p.id, p.source.as_deref().or(stored_source.as_deref()))?;
+    let picked = compat::pick(&o.m, &o.source, &compat::Here::of(env.cx), compat::Betas::read(&env.place()).of(&p.id));
     let release = match &p.version {
         Some(v) => o.m.releases.iter().find(|r| &r.version == v),
-        None => sources::newest(&o.m, &o.source),
+        None => picked.release,
     }
-    .ok_or_else(|| {
-        let v = p.version.as_deref().unwrap_or("at all");
-        OpError::new("not_found", format!("{}: {} has no release {v}", p.id, o.source.spec()))
+    .ok_or_else(|| match (&p.version, &picked.held) {
+        // (none loads here: the newest said, and why)
+        (None, Some((_, h))) => OpError::new("not_found", format!("{}: no release loads here ({})", p.id, h.text)),
+        _ => {
+            let v = p.version.as_deref().unwrap_or("at all");
+            OpError::new("not_found", format!("{}: {} has no release {v}", p.id, o.source.spec()))
+        }
     })?;
     if let Some(h) = &p.sha256
         && *h != release.sha256
@@ -1118,10 +1435,12 @@ fn install(caller: Caller, p: &Pick, env: &Env<'_, '_>, update: bool) -> Result<
             o.source.spec()
         )));
     }
+    // (a versionless update moves only to what the listing offers as one: never back, from a beta the player no
+    // longer gets betas of to an older stable, as `installed` offers no update then)
     if let Some((v, h)) = &from
-        && *h == release.sha256
+        && (*h == release.sha256 || (p.version.is_none() && !is_update(v, h, release, o.source.follow_branch)))
     {
-        return Ok(json!({"id": p.id, "from": v, "to": release.version, "code": false}));
+        return Ok(json!({"id": p.id, "from": v, "to": v, "code": false}));
     }
     // (an install brings what it needs: the plan, the dependencies first; an update moves one pin)
     if !update {
@@ -1194,9 +1513,13 @@ pub fn ensure(env: &Env<'_, '_>, id: &str, version: &str, hash: &str) -> Result<
         }
         _ => None,
     };
+    // (a source never fetched, a default repo just moved, read first: a repair may be the first thing after an update)
+    fetch_new(env)?;
     let o = find(env, id, source.as_deref())?;
     let Some(r) = o.m.releases.iter().find(|r| r.version == version && r.sha256 == hash) else {
-        let newest = sources::newest(&o.m, &o.source).map_or_else(|| "none".to_owned(), |r| r.version.clone());
+        let newest = compat::pick(&o.m, &o.source, &compat::Here::of(env.cx), false)
+            .release
+            .map_or_else(|| "none".to_owned(), |r| r.version.clone());
         return Err(OpError::new(
             "not_found",
             format!("{id} {version}: {} no longer has it (its newest is {newest}: mod update {id})", o.source.spec()),
@@ -1360,61 +1683,208 @@ fn delete_own(dir: &Path, rel: &str) -> Result<(), OpError> {
     if meta.is_symlink() || !meta.is_dir() {
         return std::fs::remove_file(&at).map_err(fail);
     }
-    fn writable(p: &Path) {
-        let Ok(m) = std::fs::symlink_metadata(p) else { return };
-        if m.is_symlink() {
-            return;
-        }
-        let mut perm = m.permissions();
-        if perm.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            perm.set_readonly(false);
-            let _ = std::fs::set_permissions(p, perm);
-        }
-        if m.is_dir() {
-            for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
-                writable(&e.path());
-            }
-        }
-    }
     writable(&at);
     std::fs::remove_dir_all(&at).map_err(fail)
 }
 
+/// `p` and everything under it made removable (never through a link): on Windows the read-only attribute cleared (a
+/// read-only file stops its folder's removal); on Unix only the owner's write bit added to folders (what removing
+/// their files needs), a file's own mode left as it is (a hard link to it outside the mod keeps its permissions).
+pub(crate) fn writable(p: &Path) {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return };
+    if m.is_symlink() {
+        return;
+    }
+    let mut perm = m.permissions();
+    #[cfg(windows)]
+    if perm.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        let _ = std::fs::set_permissions(p, perm);
+    }
+    #[cfg(unix)]
+    if m.is_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if perm.mode() & 0o200 == 0 {
+            perm.set_mode(perm.mode() | 0o200);
+            let _ = std::fs::set_permissions(p, perm);
+        }
+    }
+    if m.is_dir() {
+        for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+            writable(&e.path());
+        }
+    }
+}
+
 /// The name a mod's id has as a folder or file of the profile's `mods/`: `owner~name`.
-fn folder_name(id: &str) -> String {
+pub(crate) fn folder_name(id: &str) -> String {
     id.replace('/', "~")
 }
 
-fn write_files(files: &[(String, Vec<u8>)], to: &Path) -> Result<(), OpError> {
+/// A mod's files written as the folder `to`, each copied in parts from its file: into a folder beside it first, read
+/// back there as the profile reads a manual mod's folder (its content hash must be `sha256`: a folder the profile can't
+/// open, or reads as other files, is refused, `to` left as it was), which then takes `to`'s place ([`swap_in`]: what
+/// was there kept until the new folder is in, and put back if it fails). A mod added again from its own folder in the
+/// profile is read whole before that folder moves. Nothing is left of the new folder on an error.
+pub(crate) fn write_files(files: &[(String, mod_store::Data)], to: &Path, sha256: &str) -> Result<(), OpError> {
+    stage_files(files, to, sha256)?.put()
+}
+
+/// [`write_files`]' folder beside `to`, written and checked, not yet in place.
+pub(crate) fn stage_files(files: &[(String, mod_store::Data)], to: &Path, sha256: &str) -> Result<Staged, OpError> {
     let fail = |p: &Path, e: &dyn std::fmt::Display| OpError::new("failed", format!("{}: {e}", p.display()));
-    if to.exists() {
-        build_core::fsx::remove_tree(to).map_err(|e| fail(to, &e))?;
-    }
-    for (rel, bytes) in files {
-        let p = to.join(rel);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| fail(parent, &e))?;
+    let tmp = build_base::fsx::temporary(to);
+    let staged = Staged::new(tmp.clone(), to);
+    (|| -> Result<(), OpError> {
+        for (rel, data) in files {
+            let p = tmp.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| fail(parent, &e))?;
+            }
+            match data {
+                mod_store::Data::Bytes(b) => std::fs::write(&p, b).map_err(|e| fail(&p, &e))?,
+                mod_store::Data::File(from) => {
+                    let mut src = std::fs::File::open(from).map_err(|e| fail(from, &e))?;
+                    let mut out = std::fs::File::create(&p).map_err(|e| fail(&p, &e))?;
+                    std::io::copy(&mut src, &mut out).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::StorageFull {
+                            OpError::new("no_space", format!("{}: {e}", p.display()))
+                        } else {
+                            fail(&p, &e)
+                        }
+                    })?;
+                }
+            }
         }
-        std::fs::write(&p, bytes).map_err(|e| fail(&p, &e))?;
+        std::fs::create_dir_all(&tmp).map_err(|e| fail(&tmp, &e))?;
+        // (the folder as the profile will open it: the same reader, the same files, the same hash)
+        let back = mod_store::FolderFiles::open_with(&tmp, crate::files::ships).map_err(|e| {
+            OpError::new("failed", format!("{}: the profile can't read the mod's folder: {e}", to.display()))
+        })?;
+        if mod_store::ModFiles::hash(&back) != sha256 {
+            return Err(OpError::new(
+                "failed",
+                format!(
+                    "{}: the folder written reads as other files ({}, not {sha256})",
+                    to.display(),
+                    mod_store::ModFiles::hash(&back)
+                ),
+            ));
+        }
+        drop(back);
+        Ok(())
+    })()?;
+    Ok(staged)
+}
+
+/// A mod's new files written beside their place `to` (its folder, or its package's file) and checked, not yet there:
+/// [`Staged::put`] puts them in ([`swap_in`]); dropped first, they are removed.
+pub(crate) struct Staged {
+    tmp: Option<PathBuf>,
+    to: PathBuf,
+}
+
+impl Staged {
+    /// The files at `tmp` (removed when this is dropped unless put) for `to`.
+    pub(crate) fn new(tmp: PathBuf, to: &Path) -> Self {
+        Self { tmp: Some(tmp), to: to.to_path_buf() }
+    }
+
+    /// The files put in their place: what was there moved aside, then removed once they are in.
+    pub(crate) fn put(mut self) -> Result<(), OpError> {
+        let Some(tmp) = self.tmp.take() else { return Ok(()) };
+        let r = swap_in(&tmp, &self.to, &|a, b| build_base::fsx::rename(a, b));
+        if r.is_err() {
+            remove_staged(&tmp);
+        }
+        r
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(tmp) = self.tmp.take() {
+            remove_staged(&tmp);
+        }
+    }
+}
+
+fn remove_staged(p: &Path) {
+    writable(p);
+    let _ = build_base::fsx::remove_tree(p);
+    let _ = std::fs::remove_file(p);
+}
+
+/// The folder `new` put at `to`: what was at `to` moved aside first (never removed before the new one is in), `new`
+/// renamed into its place, then the old one removed. When the second rename fails the old one is moved back, and the
+/// error said: the profile keeps the mod it had. `rename` is the renaming (a test's, to fail it).
+fn swap_in(new: &Path, to: &Path, rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), OpError> {
+    let fail = |p: &Path, e: &dyn std::fmt::Display| OpError::new("failed", format!("{}: {e}", p.display()));
+    let aside = std::fs::symlink_metadata(to).is_ok().then(|| build_base::fsx::temporary(to));
+    if let Some(old) = &aside {
+        rename(to, old).map_err(|e| fail(to, &e))?;
+    }
+    if let Err(e) = rename(new, to) {
+        if let Some(old) = &aside
+            && let Err(back) = rename(old, to)
+        {
+            return Err(fail(to, &format!("{e}; the mod that was there is at {} ({back})", old.display())));
+        }
+        return Err(fail(to, &e));
+    }
+    if let Some(old) = &aside {
+        writable(old);
+        let _ = build_base::fsx::remove_tree(old);
+        let _ = std::fs::remove_file(old);
     }
     Ok(())
 }
 
+/// Refused (`no_space`) when `dir`'s disk has not room for `size` more bytes.
+fn room_for(dir: &Path, size: u64) -> Result<(), OpError> {
+    match game_files::disk::free_bytes(dir).filter(|&f| f < size) {
+        Some(free) => {
+            Err(OpError::new("no_space", format!("{}: {size} bytes to write, {free} free on its disk", dir.display())))
+        }
+        None => Ok(()),
+    }
+}
+
 /// A manual mod into the profile: added, or its path changed when the profile has it. Added (no entry of that id),
 /// the trust file's grants left of an earlier mod of that id go first: the new one asks again.
-fn add_manual(dir: &Path, id: &str, rel: &str) -> Result<(), OpError> {
+/// The manual mod `id` at `rel` written into the profile (the edit lock `held` already), with its GameBanana origin
+/// `origin` in the same write (`None`: none, a mod from the player's own disk).
+fn add_manual(
+    dir: &Path,
+    held: &profile::EditGuard,
+    id: &str,
+    rel: &str,
+    origin: Option<&Value>,
+) -> Result<(), OpError> {
     if Profile::read(dir)?.entry(id).is_none_or(profile::Entry::copied) {
-        forget_trust(dir, id)?;
+        forget_trust_held(dir, held, id)?;
     }
     let pin = Pin::Manual { path: rel.to_owned() };
-    Ok(profile::edit(dir, |p| {
-        let Some(e) = p.entry(id) else { return p.add(id, &pin, true) };
+    Ok(profile::edit_held(dir, held, |p| {
+        if p.entry(id).is_none() {
+            p.add(id, &pin, true)?;
+            if let Some(e) = p.entry_mut(id) {
+                e.set_value(crate::gamebanana::KEY, origin);
+            }
+            return Ok(());
+        }
+        let Some(e) = p.entry(id) else { return Ok(()) };
         // (one only written down as copied in: installing it is asking for it)
         let copied = e.copied();
         p.move_pin(id, &pin)?;
-        if let Some(e) = p.entry_mut(id).filter(|_| copied) {
-            e.set_on(true);
+        if let Some(e) = p.entry_mut(id) {
+            // (a mod added from the player's own disk is no longer the one GameBanana gave; one from GameBanana gets
+            // its origin in this same write)
+            e.set_value(crate::gamebanana::KEY, origin);
+            if copied {
+                e.set_on(true);
+            }
         }
         Ok(())
     })?)
@@ -1433,105 +1903,290 @@ fn present_hash(env: &Env<'_, '_>, dir: &Path, id: &str) -> Option<Option<String
 }
 
 fn add_file(a: &PathArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
-    let path = Path::new(&a.path);
     let dir = env.profile_dir()?;
-    let mods = dir.join("mods");
-    let package = if path.is_dir() {
-        None
-    } else {
-        let len =
-            std::fs::metadata(path).map_err(|e| OpError::new("failed", format!("{}: {e}", path.display())))?.len();
-        if len > sources::MOD_MAX {
-            return Err(OpError::new("failed", format!("{}: larger than {} bytes", path.display(), sources::MOD_MAX)));
-        }
-        Some(std::fs::read(path).map_err(|e| OpError::new("failed", format!("{}: {e}", path.display())))?)
-    };
-    let m = match &package {
-        None => sources::read_folder(path)?,
-        Some(bytes) => sources::read_package(bytes)?,
-    };
+    let scratch = ScratchDir::new(env.place().scratch())?;
+    let (m, keep) = read_add(Path::new(&a.path), env, scratch.path())?;
     // (one only written down is not in the profile to the player: added with no --replace)
-    let copied = Profile::read(&dir)?.entry(&m.id).is_some_and(profile::Entry::copied);
-    let present = present_hash(env, &dir, &m.id).filter(|_| !copied);
-    let replaces = present.is_some();
-    let same = present.as_ref().is_some_and(|h| h.as_deref() == Some(m.sha256.as_str()));
+    let checked = replaced_by(env, &dir, &m.id, None)?;
     if a.plan {
-        return Ok(json!({"id": m.id, "version": m.version, "sha256": m.sha256, "replaces": replaces,
+        let same = checked.as_ref().is_some_and(|h| h.as_deref() == Some(m.sha256.as_str()));
+        return Ok(json!({"id": m.id, "version": m.version, "sha256": m.sha256, "replaces": checked.is_some(),
                          "same_content": same, "code": m.code, "permissions": m.permissions}));
     }
-    if replaces && !a.replace {
-        return Err(OpError::refused(format!(
-            "{} is in the profile already: add it with --replace (its grants go unless its files are the same)",
-            m.id
-        )));
-    }
+    refuse_replacing(&[(m.id.as_str(), checked.is_some())], &a.replace, false, "add")?;
+    let p = prepare_add(env, &dir, m, keep.as_deref(), checked, None)?;
+    drop(scratch);
+    let (mut out, _) = commit(env, &dir, vec![p])?;
+    Ok(out.remove(0))
+}
+
+/// The Longshot mod a file or folder `path` given to `mod add` holds, read (`scratch`: the op's own folder, which
+/// holds what it reads until it is written), and the package to keep as the profile's when it is kept as one.
+fn read_add(path: &Path, env: &Env<'_, '_>, scratch: &Path) -> Result<(ModBundle, Option<PathBuf>), OpError> {
     // (a .zip is unpacked into a folder of the profile's: its files may sit in a top folder, which a package may not)
     let zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    let rel = match &package {
-        _ if zip => {
-            let name = folder_name(&m.id);
-            write_files(&m.files, &mods.join(&name))?;
-            format!("mods/{name}")
+    // (the player's own disk: no limit of bytes but its room. A package is copied into the op's scratch folder once,
+    // and that copy is what is read, checked and kept: the file given may change meanwhile, a download or a build
+    // writing it again. Kept as a package only when the game's own reader takes it (its limits: entries, bytes
+    // unpacked); one past them is unpacked into a folder of the profile, as a .zip is)
+    // (a RAR or a 7z: unpacked into the scratch folder, and its mod's folder (its root, or its one top folder) added as
+    // a folder is)
+    let other = path.is_file()
+        && matches!(crate::unpack::Format::of(path), Some(crate::unpack::Format::Rar | crate::unpack::Format::SevenZ));
+    if other {
+        let dir = crate::unpack::unpack(path, &scratch.join("unpacked"), env.cancelled)?;
+        let root = mod_root(&dir).ok_or_else(|| {
+            OpError::new("not_found", format!("{}: no mod.toml at its root or in its one top folder", path.display()))
+        })?;
+        return Ok((sources::read_folder(&root, None, env.cancelled)?, None));
+    }
+    if path.is_dir() {
+        return Ok((sources::read_folder(path, None, env.cancelled)?, None));
+    }
+    let staged = scratch.join("package");
+    copy_package(path, &staged)?;
+    let m = sources::read_package_file(
+        &staged,
+        &scratch.join("files"),
+        // (a package's own files: no package in it, as the game's reader takes none)
+        &content::archive::Limits { packages: false, ..crate::unpack::zip_limits() },
+        None,
+        env.cancelled,
+    )?;
+    let keep = (!zip && kept_as_package(&staged, &m)).then_some(staged);
+    Ok((m, keep))
+}
+
+/// Whether the package `path`, read as the mod `m`, is kept as the profile's package: when the profile's own reader
+/// of a package reads it as this mod, its content hash the same. A package in a top folder, or with files a mod never
+/// ships (tests, dot files), reads otherwise there, and one past the game's limits not at all: those are added as the
+/// folder, checked as it is written.
+fn kept_as_package(path: &Path, m: &ModBundle) -> bool {
+    mod_store::PackageFiles::open(path, None).is_ok_and(|p| mod_store::ModFiles::hash(&p) == m.sha256.as_str())
+}
+
+/// [`commit`]'s results, and the first mod that failed after some were put in (its id and why).
+type Committed = (Vec<Value>, Option<(String, OpError)>);
+
+/// One mod of an add, an import or a GameBanana install, its files written beside their place in the profile's
+/// `mods/` and checked, before the profile's edit lock is taken: [`commit`] puts it in under the lock.
+pub(crate) struct Prepared {
+    id: String,
+    /// Its place in the profile: `mods/<folder>` or `mods/<folder>.lsmod`.
+    rel: String,
+    staged: Staged,
+    sha256: String,
+    /// What it replaces as checked before its files were written ([`replaced_by`]): checked again under the lock.
+    checked: Option<Option<String>>,
+    /// The folder an import reads (`None`: a Longshot mod's).
+    src: Option<PathBuf>,
+    code: bool,
+    origin: Option<crate::gamebanana::Origin>,
+    /// Its result: `replaced`, `grants_dropped` and `gamebanana` are added when it is put in.
+    row: Value,
+}
+
+/// The Longshot mod `m` prepared ([`Prepared`]): its package `keep` copied as the profile's, else its files written
+/// as a folder. `checked`: what it replaces; `origin`: its GameBanana origin.
+fn prepare_add(
+    env: &Env<'_, '_>,
+    dir: &Path,
+    m: ModBundle,
+    keep: Option<&Path>,
+    checked: Option<Option<String>>,
+    origin: Option<crate::gamebanana::Origin>,
+) -> Result<Prepared, OpError> {
+    env.check()?;
+    let mods = dir.join("mods");
+    let (rel, staged) = match keep {
+        Some(package) => {
+            let name = format!("{}.lsmod", folder_name(&m.id));
+            (format!("mods/{name}"), stage_package(package, &mods.join(&name))?)
         }
         None => {
             let name = folder_name(&m.id);
-            write_files(&m.files, &mods.join(&name))?;
-            format!("mods/{name}")
-        }
-        Some(bytes) => {
-            let name = format!("{}.lsmod", folder_name(&m.id));
-            build_core::fsx::write_atomic(&mods.join(&name), bytes)
-                .map_err(|e| OpError::new("failed", e.to_string()))?;
-            format!("mods/{name}")
+            room_for(&mods, m.size)?;
+            (format!("mods/{name}"), stage_files(&m.files, &mods.join(&name), &m.sha256)?)
         }
     };
-    add_manual(&dir, &m.id, &rel)?;
-    // (a replace with other files: what the player granted the old mod is not the new one's)
-    let forgot = replaces && !same;
-    if forgot {
-        forget_grants(&dir, &m.id)?;
+    let row = json!({"id": m.id, "version": m.version, "sha256": m.sha256, "code": m.code, "restart": m.code});
+    Ok(Prepared { id: m.id, rel, staged, sha256: m.sha256, checked, src: None, code: m.code, origin, row })
+}
+
+/// The emulator mod `src` (one of `found`, named `name`) prepared ([`Prepared`]): converted into a folder.
+fn prepare_import(
+    env: &Env<'_, '_>,
+    dir: &Path,
+    (src, name): (&Path, Option<&str>),
+    found: &[PathBuf],
+    checked: Option<Option<String>>,
+    origin: Option<crate::gamebanana::Origin>,
+) -> Result<Prepared, OpError> {
+    env.check()?;
+    let mut made = crate::import::convert(src, name)?;
+    // (a patch set found in this mod's folder is a mod of its own: its files are not this one's left out)
+    made.left_out.retain(|l| !found.iter().any(|f| f != src && f.starts_with(src) && src.join(l).starts_with(f)));
+    let (staged, sha256) = made.stage(&dir.join("mods").join(&made.folder))?;
+    // (code: ExeFS patches, which the next start builds in; restart: the game running must restart for it)
+    let row = json!({"id": made.id, "sha256": sha256, "left_out": made.left_out, "code": made.exefs,
+                     "restart": made.exefs});
+    Ok(Prepared {
+        rel: format!("mods/{}", made.folder),
+        id: made.id,
+        staged,
+        sha256,
+        checked,
+        src: Some(src.to_path_buf()),
+        code: made.exefs,
+        origin,
+        row,
+    })
+}
+
+/// The mods `items` put in place under the profile's edit lock, taken here: what each replaces checked again first
+/// (another program's change since: `busy`, nothing written), then each one's files swapped in and its entry (with its
+/// origin) written, its grants dropped when it replaced other files. The results, and the first that failed after
+/// some were put in (those stay; the rest are not put in). One failing first is the error.
+fn commit(env: &Env<'_, '_>, dir: &Path, items: Vec<Prepared>) -> Result<Committed, OpError> {
+    let held = profile::edit_lock(dir)?;
+    let mut off = Vec::with_capacity(items.len());
+    for it in &items {
+        if replaced_by(env, dir, &it.id, it.src.as_deref())? != it.checked {
+            return Err(OpError::new(
+                "busy",
+                format!("{}: the profile's mod of that id changed while this was written: nothing was written", it.id),
+            ));
+        }
+        // (an import of a mod of the profile's own that the player switched off stays off)
+        off.push(match &it.src {
+            Some(src) => switched_off(dir, src)?,
+            None => false,
+        });
     }
-    (env.events)(Event::ProfileChanged { code_changed: m.code });
-    Ok(json!({"id": m.id, "version": m.version, "sha256": m.sha256, "replaced": replaces, "grants_dropped": forgot,
-              "code": m.code, "restart": m.code}))
+    let mut out = Vec::with_capacity(items.len());
+    let mut code = false;
+    let mut failed = None;
+    for (it, off) in items.into_iter().zip(off) {
+        let (id, c) = (it.id.clone(), it.code);
+        match commit_one(dir, &held, it, off) {
+            Ok(r) => {
+                code |= c;
+                out.push(r);
+            }
+            Err(e) if out.is_empty() => return Err(e),
+            Err(e) => {
+                failed = Some((id, e));
+                break;
+            }
+        }
+    }
+    (env.events)(Event::ProfileChanged { code_changed: code });
+    Ok((out, failed))
+}
+
+fn commit_one(dir: &Path, held: &profile::EditGuard, it: Prepared, off: bool) -> Result<Value, OpError> {
+    let Prepared { id, rel, staged, sha256, checked, origin, mut row, .. } = it;
+    staged.put()?;
+    // (its GameBanana origin, when it has one, written with its entry: never a mod installed without it)
+    let origin = origin.map(|o| {
+        serde_json::to_value(crate::gamebanana::Origin { sha256: sha256.clone(), ..o }).unwrap_or(Value::Null)
+    });
+    add_manual(dir, held, &id, &rel, origin.as_ref())?;
+    if off {
+        profile::edit_held(dir, held, |p| {
+            if let Some(e) = p.entry_mut(&id) {
+                e.set_on(false);
+            }
+            Ok(())
+        })?;
+    }
+    // (put over a mod of that id with other files: what the player granted the old mod is not the new one's)
+    let forgot = checked.as_ref().is_some_and(|h| h.as_deref() != Some(sha256.as_str()));
+    if forgot {
+        forget_grants(dir, held, &id)?;
+    }
+    row["replaced"] = json!(checked.is_some());
+    row["grants_dropped"] = json!(forgot);
+    if let Some(o) = origin {
+        row["gamebanana"] = o;
+    }
+    Ok(row)
+}
+
+/// The folder of the mod an unpacked archive holds: the archive's root when it has `mod.toml`, else its one top folder
+/// when that has it (files beside it that a file manager adds are left out of the archive already).
+pub(crate) fn mod_root(dir: &Path) -> Option<PathBuf> {
+    let manifest = api::manifest::file::NAME;
+    if dir.join(manifest).is_file() {
+        return Some(dir.to_path_buf());
+    }
+    let mut it = std::fs::read_dir(dir).ok()?.flatten();
+    let (Some(one), None) = (it.next(), it.next()) else { return None };
+    let p = one.path();
+    (one.file_type().is_ok_and(|t| t.is_dir()) && p.join(manifest).is_file()).then_some(p)
+}
+
+/// The package `from` copied to `to` in parts: to a file beside it, then put over it (refused first when its disk
+/// has no room; the copy removed when it fails).
+fn copy_package(from: &Path, to: &Path) -> Result<(), OpError> {
+    stage_package(from, to)?.put()
+}
+
+/// [`copy_package`]'s file beside `to`, copied, not yet in place.
+fn stage_package(from: &Path, to: &Path) -> Result<Staged, OpError> {
+    let fail = |p: &Path, e: &dyn std::fmt::Display| OpError::new("failed", format!("{}: {e}", p.display()));
+    let dir = to.parent().ok_or_else(|| fail(to, &"no folder above it"))?;
+    std::fs::create_dir_all(dir).map_err(|e| fail(dir, &e))?;
+    let len = std::fs::metadata(from).map_err(|e| fail(from, &e))?.len();
+    room_for(dir, len)?;
+    let tmp = build_base::fsx::temporary(to);
+    let staged = Staged::new(tmp.clone(), to);
+    (|| -> std::io::Result<()> {
+        let mut src = std::fs::File::open(from)?;
+        let mut out = std::fs::File::create_new(&tmp)?;
+        std::io::copy(&mut src, &mut out)?;
+        out.sync_all()
+    })()
+    .map_err(|e| fail(to, &e))?;
+    Ok(staged)
 }
 
 /// The trust file's acceptance, unsafe grants and confirmed origins of `id` dropped (its profile entry is gone or new).
 fn forget_trust(dir: &Path, id: &str) -> Result<(), OpError> {
-    let _lock = profile::edit_lock(dir)?;
+    let lock = profile::edit_lock(dir)?;
+    forget_trust_held(dir, &lock, id)
+}
+
+/// [`forget_trust`] under the edit lock `_held` the caller holds.
+fn forget_trust_held(dir: &Path, _held: &profile::EditGuard, id: &str) -> Result<(), OpError> {
     let mut t = profile::Trust::read(dir)?;
-    t.forget(id);
+    t.forget(id)?;
     t.write()?;
     Ok(())
 }
 
 /// A mod's grants dropped: its entry's `granted`, and its trust file's acceptance and unsafe grants.
-fn forget_grants(dir: &Path, id: &str) -> Result<(), OpError> {
-    let _lock = profile::edit_lock(dir)?;
+/// Under the edit lock `_held` the caller holds.
+fn forget_grants(dir: &Path, _held: &profile::EditGuard, id: &str) -> Result<(), OpError> {
+    // (the trust file's change made first, in memory: its one refusal comes before anything is written)
+    let mut t = profile::Trust::read(dir)?;
+    t.forget(id)?;
     let mut p = Profile::read(dir)?;
     if let Some(e) = p.entry_mut(id) {
         e.set_granted(&[]);
     }
     p.write()?;
-    let mut t = profile::Trust::read(dir)?;
-    t.forget(id);
     t.write()?;
     Ok(())
 }
 
-/// A `.zip` unpacked with the game's archive reader and its rules (no path out of its folder, no link, the size
-/// caps) into a scratch folder of the cache: the folder.
-fn unpack_zip(env: &Env<'_, '_>, path: &Path) -> Result<PathBuf, OpError> {
-    let bad = |e: &dyn std::fmt::Display| OpError::new("failed", format!("{}: {e}", path.display()));
-    let archive = content::archive::Archive::open(path, None).map_err(|e| bad(&e))?;
-    let scratch = env.place().scratch();
-    std::fs::create_dir_all(&scratch).map_err(|e| bad(&e))?;
-    archive.unpack(&scratch).map_err(|e| bad(&e))
-}
-
 fn import(a: &PathArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
     let given = Path::new(&a.path);
-    let unpacked = if given.is_file() { Some(unpack_zip(env, given)?) } else { None };
+    // (a .zip, a RAR or a 7z unpacked into a scratch folder of the cache with the archive rules, crate::unpack: this
+    // import's own folder, removed when it is done)
+    let scratch = ScratchDir::new(env.place().scratch())?;
+    let unpacked =
+        if given.is_file() { Some(crate::unpack::unpack(given, scratch.path(), env.cancelled)?) } else { None };
     let root = unpacked.as_deref().unwrap_or(given);
     // (a zip's own folder has no name of the player's: the zip's)
     let stem = given.file_stem().map(|s| s.to_string_lossy().into_owned());
@@ -1546,11 +2201,10 @@ fn import(a: &PathArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
             return Err(OpError::new("bad_args", format!("{n:?} is not a mod's name")));
         }
         let zip_name = |d: &Path| (unpacked.is_some() && d == root).then(|| stem.clone()).flatten();
-        import_found(env, &found, |d| a.name.clone().or_else(|| zip_name(d)))
+        let name_of = |d: &Path| a.name.clone().or_else(|| zip_name(d));
+        if a.plan { plan_found(env, &found, name_of) } else { import_found(env, &found, name_of, &a.replace, |_| None) }
     });
-    if let Some(u) = &unpacked {
-        let _ = std::fs::remove_dir_all(u.parent().unwrap_or(u));
-    }
+    drop(scratch);
     result
 }
 
@@ -1565,14 +2219,8 @@ fn switched_off(dir: &Path, src: &Path) -> Result<bool, OpError> {
     Ok(Profile::read(dir)?.entry(&id).is_some_and(|e| !e.on() && !e.copied()))
 }
 
-fn import_found(
-    env: &Env<'_, '_>,
-    found: &[PathBuf],
-    name_of: impl Fn(&Path) -> Option<String>,
-) -> Result<Value, OpError> {
-    let dir = env.profile_dir()?;
-    let mods = dir.join("mods");
-    // (every id before anything is written: two mods of one id would leave the last alone, both reported imported)
+/// The ids the emulator mods `found` would be imported as, refused when two would be one (nothing imported then).
+fn import_ids(found: &[PathBuf], name_of: &impl Fn(&Path) -> Option<String>) -> Result<Vec<String>, OpError> {
     let ids: Vec<String> = found.iter().map(|src| crate::import::id_of(src, name_of(src).as_deref())).collect();
     for (k, id) in ids.iter().enumerate() {
         if let Some(j) = ids[..k].iter().position(|o| o == id) {
@@ -1584,40 +2232,105 @@ fn import_found(
             )));
         }
     }
+    Ok(ids)
+}
+
+/// Refused, naming each, when any of the mods `ids` (each with whether it would replace one of the profile's) would
+/// replace one that `replace` does not let it (`unset`: what not saying means for the op), before anything is written
+/// (`verb`: the command the error tells the player to run again).
+fn refuse_replacing(ids: &[(&str, bool)], replace: &Replace, unset: bool, verb: &str) -> Result<(), OpError> {
+    let taken: Vec<&str> = ids.iter().filter(|(id, r)| *r && !replace.allows(id, unset)).map(|(id, _)| *id).collect();
+    if taken.is_empty() {
+        return Ok(());
+    }
+    let again: Vec<String> = taken.iter().map(|id| format!("--replace {id}")).collect();
+    Err(OpError::refused(format!(
+        "{} in the profile already and not named to be replaced: {verb} with {} (its grants go unless its files are the \
+         same); nothing was written",
+        taken.join(", "),
+        again.join(" ")
+    )))
+}
+
+/// The profile's mod `id` that a mod of that id would replace: its content hash as [`present_hash`] says it, or
+/// `None` when there is none to replace. One only written down as copied in is none; for an import from `src`, nor
+/// is the folder `src` itself ([`import_replaces`]).
+fn replaced_by(env: &Env<'_, '_>, dir: &Path, id: &str, src: Option<&Path>) -> Result<Option<Option<String>>, OpError> {
+    if let Some(src) = src {
+        return import_replaces(env, dir, id, src);
+    }
+    let copied = Profile::read(dir)?.entry(id).is_some_and(profile::Entry::copied);
+    Ok(present_hash(env, dir, id).filter(|_| !copied))
+}
+
+/// The profile's mod `id` that an import from `src` would replace: its content hash as [`present_hash`] says it, or
+/// `None` when there is none to replace. One only written down as copied in is none, as for `add_file`; nor is the
+/// folder `src` itself (a folder of the profile's own `mods/` converted in its place).
+/// A profile that can't be read is an error, never taken as one without the mod: nothing is written over it then.
+fn import_replaces(env: &Env<'_, '_>, dir: &Path, id: &str, src: &Path) -> Result<Option<Option<String>>, OpError> {
+    let p = Profile::read(dir)?;
+    let Some(e) = p.entry(id) else { return Ok(None) };
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    let itself = matches!(e.pin(), Some(Pin::Manual { ref path }) if canon(&dir.join(path)).is_some_and(|p| Some(p) == canon(src)));
+    if e.copied() || itself {
+        return Ok(None);
+    }
+    Ok(present_hash(env, dir, id))
+}
+
+/// What importing the emulator mods `found` would do, nothing written: for each, `{id, kind: "import", sha256,
+/// replaces, same_content, code, permissions, left_out}` (`sha256`: the content hash the import gives it).
+fn plan_found(
+    env: &Env<'_, '_>,
+    found: &[PathBuf],
+    name_of: impl Fn(&Path) -> Option<String>,
+) -> Result<Value, OpError> {
+    let dir = env.profile_dir()?;
+    import_ids(found, &name_of)?;
     let mut out = Vec::new();
-    let mut code = false;
     for src in found {
         env.check()?;
         let mut made = crate::import::convert(src, name_of(src).as_deref())?;
-        // (a patch set found in this mod's folder is a mod of its own: its files are not this one's left out)
         made.left_out.retain(|l| !found.iter().any(|f| f != src && f.starts_with(src) && src.join(l).starts_with(f)));
-        let to = mods.join(&made.folder);
-        let before = present_hash(env, &dir, &made.id);
-        let replaced = before.is_some();
-        let off = switched_off(&dir, src)?;
-        write_files(&made.files, &to)?;
-        let sha256 = crate::hash::of_dir(&to).map_err(|e| OpError::new("failed", e.to_string()))?;
-        add_manual(&dir, &made.id, &format!("mods/{}", made.folder))?;
-        if off {
-            profile::edit(&dir, |p| {
-                if let Some(e) = p.entry_mut(&made.id) {
-                    e.set_on(false);
-                }
-                Ok(())
-            })?;
-        }
-        // (imported over a mod of that id with other files: what was granted it is not the new one's)
-        if before.is_some_and(|h| h.as_deref() != Some(sha256.as_str())) {
-            forget_grants(&dir, &made.id)?;
-        }
-        code |= made.exefs;
-        // (code: ExeFS patches, which the next start builds in; restart: the game running must restart for it;
-        // replaced: it took the place of the profile's mod of its id, an earlier import or the folder itself)
-        out.push(json!({"id": made.id, "sha256": sha256, "left_out": made.left_out, "code": made.exefs,
-                        "restart": made.exefs, "replaced": replaced}));
+        let sha256 = made.hash()?;
+        let present = import_replaces(env, &dir, &made.id, src)?;
+        let same = present.as_ref().is_some_and(|h| h.as_deref() == Some(sha256.as_str()));
+        let permissions: &[&str] = if made.exefs { &["exefs"] } else { &[] };
+        out.push(json!({"id": made.id, "kind": "import", "sha256": sha256, "replaces": present.is_some(),
+                        "same_content": same, "code": made.exefs, "permissions": permissions,
+                        "left_out": made.left_out}));
     }
-    (env.events)(Event::ProfileChanged { code_changed: code });
     Ok(Value::Array(out))
+}
+
+/// The emulator mods `found` imported into the profile's own `mods/`: refused, nothing written, when one would replace
+/// a mod of the profile ([`import_replaces`]) that `replace` does not let it (not saying lets it, as `import` always
+/// did). Each is converted beside its place first; then all are put in together ([`commit`]).
+fn import_found(
+    env: &Env<'_, '_>,
+    found: &[PathBuf],
+    name_of: impl Fn(&Path) -> Option<String>,
+    replace: &Replace,
+    origin_of: impl Fn(&Path) -> Option<crate::gamebanana::Origin>,
+) -> Result<Value, OpError> {
+    let dir = env.profile_dir()?;
+    // (every id before anything is written: two mods of one id would leave the last alone, both reported imported)
+    let ids = import_ids(found, &name_of)?;
+    // (a profile that can't be read stops the import here)
+    let checked =
+        ids.iter().zip(found).map(|(id, src)| replaced_by(env, &dir, id, Some(src))).collect::<Result<Vec<_>, _>>()?;
+    let pairs: Vec<(&str, bool)> = ids.iter().map(String::as_str).zip(checked.iter().map(Option::is_some)).collect();
+    refuse_replacing(&pairs, replace, true, "import")?;
+    let mut items = Vec::with_capacity(found.len());
+    for (src, checked) in found.iter().zip(checked) {
+        let name = name_of(src);
+        items.push(prepare_import(env, &dir, (src, name.as_deref()), found, checked, origin_of(src))?);
+    }
+    let (out, failed) = commit(env, &dir, items)?;
+    match failed {
+        Some((_, e)) => Err(e),
+        None => Ok(Value::Array(out)),
+    }
 }
 
 /// What every known profile pins of the store: the `<cache>/mods` kind's "in use" (its collect step keeps these,
@@ -1635,9 +2348,15 @@ pub fn collect(cx: &BuilderCx<'_>, pins: &[mod_store::Ref], dry_run: bool) -> Re
 
 fn store_gc(a: &GcArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
     let report = collect(env.cx, &store_pins(env.cx)?, a.dry_run)?;
+    // (GameBanana downloads a plan kept past their time: the next download reads none of them)
+    if !a.dry_run {
+        gamebanana::sweep_kept(env, gamebanana::KEPT_FOR);
+    }
     let removed: Vec<&str> = report.removed.iter().map(|r| r.hash.as_str()).collect();
     Ok(json!({"removed": removed, "freed": report.freed, "dry_run": a.dry_run}))
 }
+
+pub(crate) mod gamebanana;
 
 #[cfg(test)]
 mod tests;

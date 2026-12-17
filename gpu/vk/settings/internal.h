@@ -37,7 +37,6 @@
 #include "vk_dlss.h"
 #include "vk_framegen.h"   // (Frame generation by: who makes the frames now, framegen_maker)
 #include "vk_bug_report.h"   // (the Gameplay tab's Bug report: what it writes, and how)
-#include "../../host/hos_wide_size.h"   // (the widescreen picture's size, as host/hos_main.c works it out)
 #include "../../host/fullscreen_style.h"   // (the Fullscreen row: how the framed fullscreen window is told from a window)
 #include "vk_fsr3.h"      // (the Upscaler row: whether AMD FSR 3.1 runs on this GPU)
 #include "vk_fsr3fi.h"    // (the Frame generation row: whether FSR 3.1 makes the frame)
@@ -92,9 +91,14 @@ int display_refresh_mhz();   // (vk_main.cpp: the window's display, asked once a
 HWND app_window();
 extern std::atomic<bool> present_native_pq;   // (vk_replay.cpp: the presented picture is Native HDR)
 const char* framegen_maker_name();   // (vk_stats.cpp)
+bool mfg_unlocker_loaded();          // (vk_stats.cpp, Windows: MFG Unlocker beside the game's program; asked once)
+int mfg_unlocker_experimental_from();   // (vk_stats.cpp: the first multiplier only MFG Unlocker makes here; 0 none)
 int fps_cap_now();                   // (vk_stats.cpp: the frame rate cap in effect)
 double fps_target_ms();              // (vk_stats.cpp: the frame time the game runs to, 0 none)
 void stats_tick();                   // (vk_stats.cpp: settings/tick.cpp's, each present)
+std::string hardware_cpu_name(std::string name);
+std::string hardware_gpu_name(std::string name);
+const std::string& test_run_name();
 extern std::atomic<bool> startup_on; // (vk_startup.cpp: the start-up screen is up)
 bool filter_needed();                // (settings/caps.cpp: the window is not the picture's size)
 void probe_upscalers_first();        // (settings/caps.cpp: the upscalers asked before an answer that says what runs)

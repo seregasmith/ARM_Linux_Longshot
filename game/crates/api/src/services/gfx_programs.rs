@@ -3,7 +3,7 @@
 //! a program's draws (`afterDraw`: `gfx.afterdraw` and `gfx.shader`; an [`Effect`](super::gfx) of the gfx service's,
 //! at [`EffectPoint::AfterDraw`]), a depth bias (`overridePipeline`: `gfx.pipeline`), a curve in place of a tone map
 //! fit's in the programs of its shape (`patchCurve`: `gfx.curve`; matched by content, not by key) and a uniform-buffer
-//! word scaled (`scaleConstant`: `gfx.constants`).
+//! word scaled (`scaleConstant`: `gfx.constants`). Native system mods can also skip a program's graphics draws.
 //!
 //! The hooks are kept here and published whole to the renderer through [`ProgramSink`] (`longshot-game::programs`)
 //! at the frame's end when any changed; the renderer reports the watched programs back once a present. The renderer
@@ -25,9 +25,9 @@ use super::host::{PipelineMatch, ProgramHook, ProgramHookKind, TargetShape};
 use super::slots::Slots;
 
 /// Hooks a mod has at once.
-pub const HOOKS_PER_MOD: usize = 64;
+pub const HOOKS_PER_MOD: usize = 256;
 /// Every mod's together.
-pub const HOOKS_MAX: usize = 256;
+pub const HOOKS_MAX: usize = 1024;
 /// A constant hook's factor, at most this far from 1 either way (`gpu/vk/program_hooks.h`'s `kFactorMax`).
 pub const FACTOR_MAX: f64 = 1024.0;
 /// `seen`'s presents, at most.
@@ -276,6 +276,7 @@ impl Services {
         kind: ProgramHookKind,
         what: String,
     ) -> ApiResult<Handle> {
+        let live = self.live_key();
         let h = {
             let mut g = self.programs.borrow_mut();
             let mine = g.hooks.count_of(id);
@@ -284,18 +285,15 @@ impl Services {
             }
             let h = g
                 .hooks
-                .insert(id, Hook { kind, live: LiveKey::default() })
+                .insert(id, Hook { kind, live })
                 .ok_or_else(|| ApiError::limit("the mods' program hooks are full"))?;
             g.dirty = true;
             h
         };
         let owner = id.clone();
-        let live = self.live_add(main, id, what, move |s, _| {
+        self.live_hold(main, id, live, what, move |s, _| {
             s.program_hook_drop(&owner, h);
         });
-        if let Some(k) = self.programs.borrow_mut().hooks.get_mut(id, h) {
-            k.live = live;
-        }
         Ok(h)
     }
 
@@ -308,9 +306,7 @@ impl Services {
 
     /// `ProgramHook.release()`.
     pub fn program_hook_release(&self, id: &ModId, h: Handle) {
-        if let Some(k) = self.program_hook_drop(id, h) {
-            self.live_end(k);
-        }
+        self.live_end(self.program_hook_drop(id, h));
     }
 
     fn sink_ok(&self) -> ApiResult<()> {
@@ -332,6 +328,43 @@ impl Services {
         )
     }
 
+    /// Omit the programs' graphics draws as a batch for as long as a native system mod holds the hooks.
+    pub(crate) fn program_skip_draws(&self, main: &MainThread, id: &ModId, programs: &[u64]) -> ApiResult<Vec<Handle>> {
+        self.sink_ok()?;
+        if programs.contains(&0) {
+            return Err(ApiError::argument("a draw skip needs a nonzero program key"));
+        }
+        {
+            // Check the whole batch before registering anything. A retry while the table is full does no journal work.
+            let g = self.programs.borrow();
+            if programs.len() > HOOKS_MAX - g.hooks.len() {
+                return Err(ApiError::limit("the mods' program hooks have too few free slots"));
+            }
+            if programs.len() > HOOKS_PER_MOD - g.hooks.count_of(id) {
+                return Err(ApiError::limit("the mod has too few free program hooks"));
+            }
+        }
+        let mut hooks = Vec::with_capacity(programs.len());
+        for &program in programs {
+            let hook = self.program_hook_add(
+                main,
+                id,
+                ProgramHookKind::SkipDraws { program },
+                format!("draws of program {program:016x} skipped"),
+            );
+            match hook {
+                Ok(hook) => hooks.push(hook),
+                Err(e) => {
+                    for hook in hooks {
+                        self.program_hook_release(id, hook);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(hooks)
+    }
+
     /// `gfx.programs.seen`.
     pub fn program_seen(&self, id: &ModId, program: &str, presents: i64) -> ApiResult<bool> {
         let program = program_key(program)?;
@@ -347,7 +380,7 @@ impl Services {
         if !watched {
             return Err(ApiError::argument(format!("the mod does not watch program {program:016x}: watch it first")));
         }
-        let ago = self.hosts().programs.and_then(|p| p.seen(program));
+        let ago = self.hosts().programs.as_ref().and_then(|p| p.seen(program));
         Ok(ago.is_some_and(|a| a < presents.unsigned_abs()))
     }
 

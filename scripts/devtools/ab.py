@@ -16,7 +16,8 @@ What it does:
   - each game run is one job of the PC's queue in timing mode (the control bridge's supervisor started through
     `dev.py queue run --mode timing`), started once, from a save in a user folder of the run's own, the title skipped by
     the game's Skip title screen row, the scene reached with the Debug tab's teleport and age switch, then a warm-up
-    until no frame waits for a pipeline or a shader, then --seconds measured from the frame trace (RX_VK_FRAME_TRACE);
+    until no frame waits for a pipeline or a shader, then --seconds measured from the frame trace (RX_VK_FRAME_TRACE).
+    If the warm-up times out, the run fails and there is no comparison verdict;
   - --route ROUTE (assets/routes/, scripts/devtools/routes.py): the route's repository save instead of a scene, and after
     the warm-up the route played over the control bridge (its `play`, put back at every --sync-th update, 1 by default):
     the measured stretch is the route, the same moving input on both sides; a run whose replay diverged (Link past 1 m
@@ -28,11 +29,12 @@ What it does:
     or not) in anything but the compared thing (a compared switch's own menu row, as
     gpu/vk/switches.def names its options-file key, counts as the compared thing; --allow KEY names another);
   - a switch whose reader takes HOS_AB (host/hos_ab.c: a hos_ab_value("NAME", ...) call in host/ or gpu/) and whose
-    values are whole numbers is flipped within each run instead (scripts/perf.py ab's reader), unless --separate;
+    values are whole numbers is flipped within each run instead (scripts/perf.py ab's reader), unless --separate, two
+    runtimes (--a-runtime), a route, or a renderer switch set other than to 0 against unset (in_run);
   - --threads is temporarily unavailable until CPU samples can be matched safely to the measured frames;
-  - writes plan.json, results.json and measurements.md (Verdict, Setup, the table, the Spread line, the log lines) to
-    the development folder's runs/ab/<time>-<what>/, and prints where the job's time went (each run's phases are in
-    results.json), then the section. Exit status: 0, 1 a run failed, 3 the sides differed.
+  - writes plan.json and results.json to the development folder's runs/ab/<time>-<what>/. Results include failures
+    and each run's timing, and the command prints where the job's time went. When the comparison has a verdict,
+    prints the Measurements section and saves it as measurements.md. Exit status: 0, 1 a run failed, 3 the sides differed.
 """
 import argparse
 import csv
@@ -58,6 +60,8 @@ SCENES = {
     "market": ("kokiri-start", "Market", "child", None, "Market, child (crowded)"),
     "kakariko": ("kokiri-start", "Kakariko Village", "child", None, "Kakariko Village, child"),
     "lost-woods": ("kokiri-start", "Lost Woods", "child", None, "Lost Woods, child (the heaviest cloth: #2036's scene)"),
+    "zora-river": ("kokiri-start", "Zora's River", "child", None, "Zora's River, child (the plants: many small mesh draws)"),
+    "zora-river-adult": ("kokiri-start", "Zora's River", "adult", None, "Zora's River, adult"),
     "lake-hylia": ("kokiri-start", "Lake Hylia", "adult", None, "Lake Hylia, adult (water)"),
     "deku-tree": ("kokiri-start", "Inside the Deku Tree", "child", None, "Inside the Deku Tree, child (a dungeon)"),
     "fire-temple": ("kokiri-start", "Fire Temple", "adult", None, "Fire Temple, adult (heat haze)"),
@@ -82,9 +86,16 @@ COLD = {"pipe_waits": 0, "pipelines_ms": 1.0, "translate_ms": 1.0}
 QUIET_S, WARM_MAX_S = 5, 120
 AB_PERIOD_S = 3
 NAME = re.compile(r"[A-Z][A-Z0-9_]*")
-# (a reader's hos_ab_value("NAME", ...) in C or C++, host_sys's ab_value(c"NAME", ...) in the game side's Rust)
-WIRED = re.compile(r'(?:\bhos_ab_value\(|\bab_value\(c)"([A-Z0-9_]+)"')
+# (a reader's hos_ab_value("NAME", ...) in C or C++, the renderer's host->ab_value("NAME", ...) through MkwVkHost (as
+# host/tests/ab/hos_ab. counts them), host_sys's ab_value(c"NAME", ...) in the game side's Rust)
+WIRED = re.compile(r'(?:\bhos_ab_value\(|->ab_value\(|\bab_value\(c)"([A-Z0-9_]+)"')
 INT = re.compile(r"-?\d+")
+AB_MAX = 1000000000   # (host/hos_ab.c ab_parse: a value of at most 23 characters, from -1e9 to 1e9)
+# (the renderer's readers, host->ab_value("NAME", ...): each passes the value it parsed from its own environment as the
+# normal one and takes HOS_AB's number as it is on the flipped side, so a number means what its environment's text means
+# only where the two agree. 0 does for every one (off); RX_VK_PIPE_FAST=3 is mode 1 from the environment and mode 2 from
+# HOS_AB)
+RENDERER = re.compile(r'->ab_value\("([A-Z0-9_]+)"')
 AB_LINE = re.compile(r"\bab: ")   # (host/hos_ab.c's lines)
 SLOW_MS = 50.0   # (a frame this long or longer is a hitch a player sees)
 SWITCHES_LINE = re.compile(r"vk: switches set(?: \(\d+\))?: (.*)$")
@@ -144,27 +155,56 @@ def differing(a, b):
 
 def wired_switches(root=common.ROOT):
     """The switches HOS_AB can flip within a run: those whose reader calls hos_ab_value("NAME", ...) (host/hos_ab.c), in
-    host/, gpu/ or the game's code (game/: its Rust through host_sys's ab_value(c"NAME", ...))"""
+    host/, gpu/ (the renderer's through the host's table, host->ab_value("NAME", ...)) or the game's code (game/: its Rust
+    through host_sys's ab_value(c"NAME", ...))"""
     names = set()
     for top in ("host", "game", "gpu"):
         for d, _, files in os.walk(os.path.join(root, top)):
             for f in files:
                 if f.endswith((".c", ".cpp", ".h", ".rs")):
                     with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
-                        names.update(WIRED.findall(fh.read()))
+                        text = fh.read()
+                    if "ab_value(" in text:   # (in every match: the regex only on the files that can hold one)
+                        names.update(WIRED.findall(text))
     return names
 
 
-def in_run(a, b, wired):
-    """(True, name) when HOS_AB can measure the two sides within one run, else (False, why)"""
+def renderer_switches(root=common.ROOT):
+    """The switches the renderer reads through the host's table, host->ab_value("NAME", ...) (gpu/)"""
+    names = set()
+    for d, _, files in os.walk(os.path.join(root, "gpu")):
+        for f in files:
+            if f.endswith((".c", ".cpp", ".h")):
+                with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                if "->ab_value(" in text:   # (in every match: as wired_switches)
+                    names.update(RENDERER.findall(text))
+    return names
+
+
+def whole(v):
+    """Whether HOS_AB takes v as its value (host/hos_ab.c ab_parse)"""
+    return bool(INT.fullmatch(v)) and len(v) < 24 and abs(int(v)) <= AB_MAX
+
+
+def in_run(a, b, wired, renderer=frozenset(), two_runtimes=False, route=False):
+    """(True, name) when HOS_AB can measure the two sides within one run, else (False, why). renderer: the wired switches
+    the renderer reads (renderer_switches); two_runtimes: each side its own runtime (--a-runtime); route: a route plays"""
+    if two_runtimes:
+        return False, "each side its own runtime (--a-runtime): separate runs"
+    if route:
+        return False, "a route plays: each side the whole replay, separate runs"
     names = differing(a, b)
     if len(names) != 1:
         return False, "%d switches differ (HOS_AB flips one)" % len(names)
     n = names[0]
     if n not in wired:
         return False, "%s is read once, not through hos_ab_value: separate runs" % n
-    if n not in b or not INT.fullmatch(b[n]) or (n in a and not INT.fullmatch(a[n])):
-        return False, "HOS_AB takes whole numbers: separate runs"
+    if n not in b or not whole(b[n]) or (n in a and not whole(a[n])):
+        return False, "HOS_AB takes whole numbers from -%d to %d: separate runs" % (AB_MAX, AB_MAX)
+    if n in renderer and (n in a or b[n] != "0"):
+        return False, ("%s is the renderer's: HOS_AB gives it the bare number, which means what its environment's text "
+                       "does only for 0 against unset: separate runs" % n)
     return True, n
 
 
@@ -319,7 +359,7 @@ def in_run_stats(rows, name):
 # ---- what ran ----
 
 def log_facts(text):
-    """From a game log: the version and GPU (profiling/folder.py build_of), the switches set, the HOS_AB lines"""
+    """Read the build, switches, HOS_AB lines, run metadata and whole-run DLSS status samples."""
     from profiling import folder
     lines = text.splitlines()
     version, gpu = folder.build_of(lines[:50])
@@ -332,8 +372,13 @@ def log_facts(text):
                 k, _, v = part.partition("=")
                 switches[k.strip()] = v.rsplit(" (", 1)[0]
             break
+    metadata = [l.strip() for l in lines if "vk: programs are loaded " in l
+                or ("vk: NVIDIA DLSS: feature " in l and " made (" in l)]
+    status = [l.strip() for l in lines if "vk: status: " in l and ", its own " in l
+              and ("; NVIDIA DLSS: " in l or "; NVIDIA DLAA: " in l)]
     return {"version": version, "gpu": gpu, "switches": switches, "switches_line": line,
-            "ab_lines": [l.strip() for l in lines if AB_LINE.search(l)]}
+            "ab_lines": [l.strip() for l in lines if AB_LINE.search(l)], "run_metadata_lines": metadata,
+            "whole_run_status_lines": status}
 
 
 def what_ran(status, options, facts, skip=()):
@@ -523,6 +568,13 @@ def measurements(plan, results):
     out += [r["line"] for r in results["runs"]]
     out += sorted({l for r in results["runs"] for l in r.get("log_lines", [])})
     out.append("```")
+    for key, heading in (
+        ("run_metadata_lines", "**Run metadata**"),
+        ("whole_run_status_lines", "**Whole-run DLSS and DLAA status** (samples can include frames outside the FPS and p99 window)"),
+    ):
+        lines = ["%s%d: %s" % (r["side"], r["k"], l) for r in results["runs"] for l in r.get(key, [])]
+        if lines:
+            out += ["", heading, "", "```", *lines, "```"]
     return "\n".join(out) + "\n"
 
 
@@ -550,14 +602,13 @@ def run_line(r):
         return "%s%d: FAILED: %s" % (r["side"], r["k"], r["error"])
     if r.get("ab"):
         d = r["ab"].get("diff") or {}
-        return "%s%d: %d frames, side 0 %.1f fps, side 1 %.1f fps, %+.2f%%%s" % (
+        return "%s%d: %d frames, side 0 %.1f fps, side 1 %.1f fps, %+.2f%%" % (
             r["side"], r["k"], sum(s.get("frames", 0) for s in r["ab"]["sides"].values()),
-            r["ab"]["sides"]["0"].get("fps", 0), r["ab"]["sides"]["1"].get("fps", 0), d.get("fps_pct", 0),
-            "" if r["warm"] else " (the warm-up never settled)") + noisy_suffix(r)
+            r["ab"]["sides"]["0"].get("fps", 0), r["ab"]["sides"]["1"].get("fps", 0), d.get("fps_pct", 0)) + noisy_suffix(r)
     s = r["stats"]
-    return "%s%d: %d frames in %d s, %.1f fps, median %.2f ms, p99 %.2f ms, 1%% low %.1f fps, %d cold frames%s" % (
-        r["side"], r["k"], s["frames"], r["seconds"], s["fps"], s["median_ms"], s["p99_ms"], s["low1_fps"], r["cold"],
-        "" if r["warm"] else " (the warm-up never settled)") + noisy_suffix(r)
+    return "%s%d: %d frames in %d s, %.1f fps, median %.2f ms, p99 %.2f ms, 1%% low %.1f fps, %d cold frames" % (
+        r["side"], r["k"], s["frames"], r["seconds"], s["fps"], s["median_ms"], s["p99_ms"], s["low1_fps"],
+        r["cold"]) + noisy_suffix(r)
 
 
 def noisy_suffix(r):
@@ -676,6 +727,7 @@ def run_one(plan, side, k, pinned):
     r = {"side": side, "k": k, "folder": d, "seconds": plan["seconds"], "warm": False,
          "headless": env.get("HOS_HEADLESS", "").strip(" \t\r\n").lower() not in ("", "0", "false", "off", "no")}
     session = None
+    warmup_timed_out = False
     clock = new_clock()   # (where the run's time goes: results.json, and the line after the runs)
     phase = "start"
     try:
@@ -707,11 +759,21 @@ def run_one(plan, side, k, pinned):
         lap(clock, "teleport")
         phase = "warm-up"
         t0 = time.monotonic()
-        while time.monotonic() - t0 < WARM_MAX_S:
+        deadline = t0 + WARM_MAX_S
+        while time.monotonic() < deadline:
             time.sleep(1)
-            if time.monotonic() - t0 >= plan["warmup"] and settled(read_trace(trace)):
+            now = time.monotonic()
+            if (now < deadline and now - t0 >= plan["warmup"] and settled(read_trace(trace))
+                    and time.monotonic() <= deadline):
                 r["warm"] = True
                 break
+        else:
+            warmup_timed_out = True
+            raise drive.Failed("warm-up did not settle within %d s: need %d s of frame trace without cold frames" %
+                               (WARM_MAX_S, QUIET_S))
+        if scene["hour"] is not None:   # (the clock ran through the warm-up, whose length differs run to run: set it again)
+            g.cheat(route.TIME_ACTION + scene["hour"])
+            time.sleep(2)
         status = g.must("status")
         options = g.must("option_get", timeout=30).get("options") or []
         # (the measured stretch starts at the menu's read, on the trace's own clock: at_ns is hos_now_ns, the host's
@@ -775,7 +837,8 @@ def run_one(plan, side, k, pinned):
         r["noise"] = measured_noise(noise_file, measured_from, measured_to)
         r["noisy"] = jobqueue.noise_reasons(r["noise"]) if r["noise"] else []
         r.update(ran=dict(what_ran(status, options, facts, skip), version=facts["version"]), gpu=facts["gpu"],
-                 cold=sum(1 for x in rows if cold(x)), log_lines=[l for l in [facts["switches_line"]] + facts["ab_lines"] if l])
+                 cold=sum(1 for x in rows if cold(x)), log_lines=[l for l in [facts["switches_line"]] + facts["ab_lines"] if l],
+                 run_metadata_lines=facts["run_metadata_lines"], whole_run_status_lines=facts["whole_run_status_lines"])
         if side == "AB":
             r["ab"], r["periods"], r["dropped"], r["left_out"] = in_run_stats(rows, "%s%d" % (side, k))
             if any("was never read during the A/B" in l for l in facts["ab_lines"]):
@@ -793,6 +856,11 @@ def run_one(plan, side, k, pinned):
                 session.stop(timeout=15, terminate=True)
             except longshot_bridge.Failed:
                 pass
+        if warmup_timed_out:
+            try:
+                shutil.copyfile(trace, os.path.join(d, "frames.csv"))
+            except OSError:
+                pass  # (the diagnostic trace may be missing or unreadable)
         lap(clock, "cleanup")
     r["timing"] = lap(clock, None)
     r["line"] = run_line(r)
@@ -817,6 +885,11 @@ def summarise(plan, runs):
         periods = [p for r in ok for p in r["periods"]]
         res["pooled"] = abtrace.summary("all runs", periods, sum(r["dropped"] for r in ok),
                                         [sum(r["left_out"][i] for r in ok) for i in (0, 1)], 2000, 1)
+        empty = [s for s in ("0", "1") if not res["pooled"]["sides"][s]["frames"]]
+        if empty:   # (HOS_AB refused its value, or never flipped: nothing of a side was measured)
+            res["problems"].append("in-run: no measured frames of side %s (did the game log refuse HOS_AB?)" % " and ".join(empty))
+            res["verdict"] = None
+            return res
         res["verdict"] = verdict_in_run(res["pooled"])
     else:
         res["verdict"] = verdict([r["stats"]["fps"] for r in ok if r["side"] == "A"],
@@ -828,6 +901,8 @@ def summarise(plan, runs):
 
 def cmd_ab(a):
     called = time.monotonic()
+    if not 0 <= a.warmup < WARM_MAX_S:
+        die("--warmup must be from 0 through %d seconds" % (WARM_MAX_S - 1))
     if a.scenes:
         for n, (save, to, age, hour, about) in SCENES.items():
             print("%-20s %s%s" % (n, about, "  (default)" if n == DEFAULT_SCENE else ""))
@@ -867,7 +942,8 @@ def cmd_ab(a):
         common_env["HOS_HEADLESS"] = "1"
     how, why = "separate", ""
     if not change:
-        ok, why = in_run(a_env, b_env, wired_switches())
+        ok, why = in_run(a_env, b_env, wired_switches(), renderer_switches(), two_runtimes=bool(a.a_runtime),
+                         route=bool(scene.get("route")))
         how = "in-run" if ok and not a.separate else "separate"
         why = "" if ok and not a.separate else why if not ok else "--separate"
     if a.threads:
@@ -959,8 +1035,8 @@ def add_commands(sub):
                                                        "(0 never; default %(default)s)")
     p.add_argument("--seconds", type=int, default=60, help="measured a run (default %(default)s)")
     p.add_argument("--runs", type=int, default=3, help="pairs of runs, or HOS_AB runs (default %(default)s)")
-    p.add_argument("--warmup", type=int, default=10, help="seconds of warm-up at least, then until no frame waits for a "
-                                                            "pipeline (at most %d)" % WARM_MAX_S)
+    p.add_argument("--warmup", type=int, default=10, help="minimum warm-up in integer seconds (0 through %d), then until "
+                   "no frame waits for a pipeline or shader (fail the run after %d s)" % (WARM_MAX_S - 1, WARM_MAX_S))
     p.add_argument("--options", metavar="FILE", help="the options file to pin (default: none, every row at its default)")
     p.add_argument("--dynamic", action="store_true", help="keep the Render resolution at Auto, the game's dynamic resolution "
                                                           "(default: 67%% where the options file leaves it at Auto, so the "

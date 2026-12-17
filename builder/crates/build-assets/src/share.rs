@@ -11,7 +11,7 @@
 //! The game's Insert menu does the same (`game/crates/longshot-game/src/pipeline_share.rs`); this is the builders'.
 
 use crate::pipelines;
-use build_core::{Error, IoContext, Result, fsx};
+use build_base::{Error, IoContext, Result, fsx};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -130,7 +130,12 @@ fn choice_number(key: &str, name: &str) -> Option<i64> {
             }
             let first = s.get("first").and_then(toml::Value::as_integer).unwrap_or(0);
             let options = s.get("options").and_then(toml::Value::as_array)?;
-            let i = options.iter().position(|o| o.as_str().is_some_and(|o| name_of(o) == name))?;
+            // (an option is a label, or a table: its label, and the value it stands for when it gives one)
+            let label = |o: &toml::Value| o.as_str().or_else(|| o.get("label")?.as_str()).map(str::to_owned);
+            let i = options.iter().position(|o| label(o).is_some_and(|o| name_of(&o) == name))?;
+            if let Some(v) = options[i].get("value").and_then(toml::Value::as_integer) {
+                return Some(v);
+            }
             return Some(first + i64::try_from(i).ok()?);
         }
     }

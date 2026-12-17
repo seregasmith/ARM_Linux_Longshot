@@ -20,7 +20,7 @@ own data on this PC", low risk). The members are listed in [the reference](refer
 
 | Scope | Lives | For | Quota |
 |---|---|---|---|
-| `global` | With the mod, for all play on this PC | Caches, records, totals across every save | 16 MB |
+| `global` | With the mod, across ordinary profiles or within one pack | Caches, records, totals across every save | 16 MB |
 | `profile` | With the mod list the game was started with | Settings-like state for one set of mods | 4 MB |
 | `save` | With the save slot | Anything that is part of a playthrough | 4 MB a slot |
 
@@ -53,6 +53,10 @@ starts, so `storage.global.get(k)` reads the same in Lua as in JavaScript (faili
 A **profile** is the launcher's: each launcher profile has its own list of mods (its `profile.json`), so `profile`
 data is one profile's. A game started without a profile (no `LONGSHOT_PROFILE`) shares the profile "default".
 
+A [mod pack](mod-packs.md) keeps **all three scopes** to itself. Even `global` is shared only between
+playthroughs of the same installed pack. The same mod in the parent profile or a second pack starts with
+its own data. An update changes the release while leaving the player's stores in place.
+
 Every call answers at once: reads come from memory, and writes go to the disk in the background. `global` and `profile`
 are written about a second after their last change, and when the game closes; `save` is written when the game saves
 (below).
@@ -73,7 +77,7 @@ Store a `Map` as `Object.fromEntries(map)` or `[...map]`, a `Date` as `date.getT
 - A key is 1 to 256 bytes of UTF-8 text. A value is at most 262,144 bytes as JSON text, and at most 64 lists and
   objects deep.
 
-Reading and writing a value costs its size in time, inside your callback's 5 ms: keep values that change every frame
+Reading and writing a value costs its size in time, inside your callback's 50 ms: keep values that change every frame
 small, and split big data over several keys.
 
 ## Quotas
@@ -107,6 +111,12 @@ follows it:
   `slot: null`, and a new game starts empty. The title screen is the one `game.state()` reports as its `mode`
   (`"title"`).
 - **A new game** has no slot until its first save: `slot()` is `null`, and the data is kept until then.
+- **A save into a new slot** the game makes with no request of its own (the pause menu's Save) while a playthrough is
+  open, the title screen already seen, carries the playthrough's data to that slot, as a copy. Before any title screen
+  was seen since the storage started, or after a frame where the game could not report its state, the game making a
+  slot different from the current one with no save asked for is a new game: `save` starts empty. When `slot()` is
+  `null` the creation keeps the working data, so the first save writes what was set before the playthrough had a slot.
+  The game's autosave into a new slot keeps the data too.
 - **A slot deleted** takes its mod data along, and **a slot copied** by the launcher too ([For the
   launcher](#for-the-launcher)). A copy the game makes by reading one slot and saving it as another carries the data
   as a load and a save do.
@@ -277,8 +287,7 @@ The fake game keeps storage the way the game does, and a test drives the game's 
 
 ## On the disk
 
-Under the user folder, beside the game's `save` folder and never inside it (`save/` is under the saves' folder, a launcher
-profile's `saves/` when there is one, else the user folder):
+Without a launcher profile, all three scopes live under the user folder, beside the game's `save/` folder.
 
 ```
 <user folder>/modstore/
@@ -288,6 +297,19 @@ profile's `saves/` when there is one, else the user folder):
   save/<user id>/slot_NN/.profiles/<profile>/<owner>~<name>.json
                                                      save, of slot NN of a save profile (below)
 ```
+
+A launcher profile keeps the `save` scope under `<profile>/saves/modstore/`. An installed pack has two
+roots of its own. Here `<pack>` stands for `<profile>/modpacks/<folder>`.
+
+| Scope | Directory in a pack |
+|---|---|
+| `global` | `<pack>/modstore/global/` |
+| `profile` | `<pack>/modstore/profile/default/` |
+| `save` | `<pack>/saves/modstore/save/<user id>/slot_NN/` |
+
+Each pack has one list, so its profile directory is always `default`. Moving the pack leaves its stored data
+reachable. When backing up a pack, keep both `modstore/` and `saves/` with it. Copying just the game's
+`saves/save/` omits the mods' per-slot data.
 
 The user folder is the one the game keeps its saves in (`~/.local/share/longshot` on Linux, `%APPDATA%\Longshot`
 with the launcher on Windows: [where Longshot keeps saves](../user/updates-and-saves.md#where-longshot-keeps-them)). Each file is
@@ -351,16 +373,24 @@ never overwritten, and the folders emptied are removed. The profile's game saves
 Written and tested without the game. These rest on the game's own save code and need a run in the game:
 
 - **Which file calls are a load and a save.** The game's slot moments are seen where it reads and writes
-  `slot_NN/progress.sav`: an open for reading is a load, a write that ends (or a rename onto it) a save, a slot folder
-  or `progress.sav` made anew while another slot is loaded a new game, and a deletion a deletion. If the file select
+  `slot_NN/progress.sav`: an open for reading is a load, and a write that closes and is committed is a save. Making
+  a slot folder during a pending save request keeps the current playthrough. With no save pending, making a slot
+  folder while another slot is loaded starts a new game. Deleting a slot folder removes its mod data. If the file select
   reads every slot's `progress.sav` to show it (rather than `caption.sav`), or the game loads a slot it read earlier
   without reading it again, `slot()` would name the wrong slot, and `save.loaded` would fire for a slot that was only shown.
 - **Going back after a game over.** The data goes back exactly when the game reads its save file again. If the game
   restores from a copy in memory instead, the mod's data would not go back with it.
-- **Copies in the game.** If the game copies a slot by making the other slot's files anew while one is loaded, the
-  copy is taken for a new game there and starts empty.
+- **Copies in the game.** Saving the loaded playthrough into another slot carries its data there, including when
+  autosave or Save as New makes the destination folder after asking for the save. `save.loaded` does not fire for
+  that save. If the game makes a different slot folder without asking for a save, its data starts empty.
 - **The save request.** The data is taken at the save request site (the one Transition autosave uses), at the next
-  frame; requests the game makes elsewhere fall back to the data as it is when the save is written.
+  frame; requests the game makes elsewhere fall back to the data as it is when the save is written. The save manager
+  holds back the requests made shortly after a load or a save, and never writes them: a request's snapshot waits 10
+  seconds for its save, then is let go, and a later save the game makes without a request, such as the pause menu's
+  Save, keeps the data as it is then. The cutoff is when the save's `progress.sav` closes, not when the game commits
+  it: a file closed within those 10 seconds takes the request's snapshot, even if its commit comes later; one closed
+  after them takes the data as it is then. (A game that reports no close, such as modtool's test game, is judged at
+  the commit.)
 - **The title screen.** It is seen through `game.state()`'s `mode` (`"title"`). If that mode is late or missed at the
   title, a new game started after playing another slot, without a restart and in a slot the game does not make anew,
   begins with that slot's data.

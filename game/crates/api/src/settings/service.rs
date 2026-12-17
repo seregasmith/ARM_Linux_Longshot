@@ -76,7 +76,8 @@ pub fn options_line(key: &str) -> Option<String> {
     OPTIONS_NOW.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()?.line(key)
 }
 
-/// Changes waiting at once; more are dropped (logged): a mod hears of them as its next change.
+/// Changes told in one frame, at most; more wait for the next frames (none is dropped: a setting waits once, so the
+/// queue is never longer than the settings declared).
 pub const CHANGES: usize = 256;
 /// The Sound volume row's key.
 pub const SOUND_VOLUME: &str = "$soundVolume";
@@ -108,6 +109,13 @@ impl Source {
             Source::Save => "save",
         }
     }
+}
+
+/// The rows of the host's own a mod's page may have, Sound volume and Open debug page, as they are declared: their
+/// words are English here, and the Mods tab gives them in the menu's language from its own strings.
+#[must_use]
+pub fn host_rows() -> [SettingSpec; 2] {
+    [sound_volume(), debug_key()]
 }
 
 fn sound_volume() -> SettingSpec {
@@ -260,6 +268,10 @@ pub fn to_json(v: &SettingValue) -> J {
 pub fn from_json(s: &SettingSpec, v: &J) -> SettingValue {
     match &s.kind {
         SettingType::Toggle | SettingType::Binding { .. } => SettingValue::Bool(v.as_bool().unwrap_or(false)),
+        // (a slider of a step that is not whole is a number, as its declaration's kind: decl::decl_of)
+        SettingType::Slider { min, max, step, .. } if !decl::whole_slider(*min, *max, *step) => {
+            SettingValue::Number(v.as_f64().unwrap_or(0.0))
+        }
         SettingType::Choice { .. } | SettingType::Slider { .. } => SettingValue::Int(v.as_f64().unwrap_or(0.0) as i64),
         SettingType::Number { .. } => SettingValue::Number(v.as_f64().unwrap_or(0.0)),
         SettingType::Text { .. } | SettingType::Color => SettingValue::Text(v.as_str().unwrap_or("").to_owned()),
@@ -276,8 +288,10 @@ pub fn from_json(s: &SettingSpec, v: &J) -> SettingValue {
 pub fn options_text(s: &SettingSpec, v: &J) -> String {
     match &s.kind {
         SettingType::Toggle | SettingType::Binding { .. } => if v.as_bool() == Some(true) { "1" } else { "0" }.into(),
+        // (a number that is not whole in its shortest form, `0.3`, which reads back the same)
         SettingType::Choice { .. } | SettingType::Slider { .. } | SettingType::Number { .. } => {
-            json::number(v.as_f64().unwrap_or(0.0))
+            let n = v.as_f64().unwrap_or(0.0);
+            if n.fract() == 0.0 { json::number(n) } else { n.to_string() }
         }
         SettingType::Text { .. } | SettingType::Color => v.as_str().unwrap_or("").to_owned(),
         SettingType::Keybind => {
@@ -307,7 +321,7 @@ pub fn line_value(s: &SettingSpec, text: &str) -> Option<J> {
         }
         SettingType::Text { .. } | SettingType::Color => J::String(text.to_owned()),
         SettingType::Keybind => {
-            let (k, p) = text.split_once('+').map_or((text, None), |(k, p)| (k, Some(p)));
+            let (k, p) = key_names::split_keybind(text);
             setting::keybind((!k.is_empty()).then_some(k), p.filter(|p| !p.is_empty()))
         }
         SettingType::Button => return None,
@@ -385,7 +399,27 @@ fn options_value(options: &dyn OptionsFile, s: &SettingSpec) -> Option<J> {
             let text = crate::reshade::canonical(&options.line(&s.id)?);
             J::from(crate::reshade::installed().value_of(&text)?)
         }
-        Codec::Int | Codec::Aspect | Codec::Mic | Codec::Gpu if choice => {
+        // (the Aspect ratio: 0 the game's 16:9, 1 the monitor's shape, as saved; a line past 1 (a shape chosen, or one
+        // of the list #2822 offered) is the monitor's shape, as the host and the widescreen mod read it
+        // (`ultrawide != 0`). An Output resolution of a shape of its own shows that shape, 2 on, whatever the line
+        // says: the picture is that size's (services::output::Output::aspect_value; before the run's Output is made,
+        // as in the fake game, by the capabilities' shapes: caps_aspect_value)
+        Codec::Aspect if choice => {
+            use crate::services::{devices, output};
+            let size = options.line("output_res").map(|t| output::line_size(&t));
+            let shown = size.and_then(|z| {
+                if devices::output_made() {
+                    devices::aspect_value(z)
+                } else {
+                    output::caps_aspect_value(&host_sys::settings_link::capabilities()?, z)
+                }
+            });
+            match shown {
+                Some(shape) => J::from(shape),
+                None => J::from(leading_int(&options.line(&s.id)?)?.checked_sub(n.first)?.min(1)),
+            }
+        }
+        Codec::Int | Codec::Mic | Codec::Gpu if choice => {
             J::from(leading_int(&options.line(&s.id)?)?.checked_sub(n.first)?)
         }
         // (the game's language by its code, its place in the row's list: 0, Auto, none chosen or one no mod on adds)
@@ -402,7 +436,13 @@ fn options_value(options: &dyn OptionsFile, s: &SettingSpec) -> Option<J> {
         // (a script mod's line under its id, else under an id it had before, `renamedFrom`: the engine's own are
         // read so by the settings file, game/crates/longshot-game/src/settings_file.rs)
         _ => {
-            let line = options.line(&s.id).or_else(|| s.renamed_from.iter().find_map(|old| options.line(old)))?;
+            let line = options.line(&s.id).or_else(|| s.renamed_from.iter().find_map(|old| options.line(old)));
+            let Some(line) = line else {
+                // (a slider that was a choice: its option's number, from the choice's old line)
+                let (old, was) = n.legacy_choice.as_ref()?;
+                let at = usize::try_from(leading_int(&options.line(old)?)?).ok()?;
+                return Some(J::from(was.get(at)?.1)).filter(|v| setting::value_ok(s, v).is_ok());
+            };
             return line_value(s, &line);
         }
     };
@@ -411,7 +451,7 @@ fn options_value(options: &dyn OptionsFile, s: &SettingSpec) -> Option<J> {
 
 /// Custom output size's text as `output_res`'s line, as its field took it: empty the game's own (`0x0`); else the
 /// width, an x and the height, each rounded down to a multiple of 8, a size the game can draw (at least 640x360, at
-/// most 7680x2160's pixels, from 5:4 to 48:9 in shape: `host/hos_wide_size.h` `hos_output_size_valid`).
+/// most 7680x2160's pixels, from 5:4 to 48:9 in shape: `wide_size::output_size_valid`, the host's check).
 pub fn output_text_line(text: &str) -> Result<String, String> {
     let t = text.trim();
     if t.is_empty() {
@@ -422,10 +462,7 @@ pub fn output_text_line(text: &str) -> Result<String, String> {
         .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
     let Some((w, h)) = parsed else { return Err("Type the width, an x, then the height: 3440x1440.".into()) };
     let (w, h) = (w & !7, h & !7);
-    let pixels = u64::from(w) * u64::from(h);
-    // (5:4 <= w/h <= 48:9, in whole numbers: 4w >= 5h... w*4 >= h*5 and w*9 <= h*48)
-    let shaped = u64::from(w) * 4 >= u64::from(h) * 5 && u64::from(w) * 9 <= u64::from(h) * 48;
-    if w < 640 || h < 360 || pixels > 7680 * 2160 || !shaped {
+    if !wide_size::output_size_valid((w, h)) {
         return Err(
             "Not a size the game can draw: at least 640x360, at most 7680x2160's pixels, from 5:4 to 48:9 in shape."
                 .into(),
@@ -455,6 +492,9 @@ fn options_lines(
                     .ok()
                     .and_then(|i| caps.sizes().get(i).copied())
                     .ok_or("not one of this PC's output sizes")?;
+                if z.w == 0 {
+                    return Err("Custom has no size yet: type one in Custom output size".into());
+                }
                 format!("{}x{}", z.w, z.h)
             };
             vec![(s.id.clone(), text)]
@@ -492,7 +532,18 @@ fn options_lines(
             let text = crate::reshade::installed().text_of(index()).ok_or("not one of the presets installed")?;
             vec![(s.id.clone(), text)]
         }
-        Codec::Int | Codec::Aspect | Codec::Mic | Codec::Gpu if choice => {
+        // (the Aspect ratio's value as it is: past 1 a shape (the capabilities' `aspects` past the monitor's), which
+        // moves the Output resolution to a size of it (settings::service pair_follows) and reads as the monitor's
+        // shape to the host, the picture that size's own shape whatever this line says)
+        Codec::Aspect if choice => {
+            let caps = sampled.cloned().or_else(host_sys::settings_link::capabilities);
+            let shapes = caps.map_or(0, |c| c.aspects().iter().filter(|(_, own)| !own).count());
+            if !(0..=i64::try_from(shapes).unwrap_or(0) + 1).contains(&index()) {
+                return Err("not one of the Aspect ratio's shapes".into());
+            }
+            vec![(s.id.clone(), index().saturating_add(n.first).to_string())]
+        }
+        Codec::Int | Codec::Mic | Codec::Gpu if choice => {
             let mut out = vec![(s.id.clone(), index().saturating_add(n.first).to_string())];
             // (a card or a microphone kept by its id too, so it is found again wherever this PC lists it: gpu_choice.h)
             let caps = || sampled.cloned().or_else(host_sys::settings_link::capabilities);
@@ -625,8 +676,25 @@ pub struct SettingRow {
     pub value: String,
     /// Nothing valid is stored: its default.
     pub is_default: bool,
-    /// The player may change it now (a save's only while a playthrough is open and its mod runs).
+    /// The player may change it now (a save's only while a playthrough is open and its mod runs; never while locked).
     pub editable: bool,
+    /// The line of help of the option shown now, empty for none ([`RowState::hint`]).
+    pub hint: String,
+    /// Why the row is locked now, empty when it is not ([`RowState::locked`]).
+    pub locked: String,
+}
+
+/// What a mod's row says beside its help now, as the Insert menu's rows say it: the Mods tab's rows and the kit's
+/// `<SettingRow>` read it ([`Settings::row_state`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RowState {
+    /// A choice's line of help of the option shown: its mod's `setHints`, else its declaration's; empty for none.
+    pub hint: String,
+    /// Why it is locked: its mod's `setLocked`, else its `lockedBy` while that other setting is on; empty when it is
+    /// not. The player's changes are refused meanwhile.
+    pub locked: String,
+    /// The value it shows while a `lockedBy` with a `value` locks it (its own is kept as it is).
+    pub shown: Option<J>,
 }
 
 /// One row of the game's own settings, as the menu draws it (`game.h`'s menu rows).
@@ -665,9 +733,31 @@ pub struct MenuRow {
     pub native: super::NativeUse,
 }
 
+/// A row whose `shown_if` row is itself hidden is hidden too, down a chain of them (Fast-forward toggle: shown with a
+/// Fast-forward trigger chosen, and that row only with Enable cheats on). `shown_if`, beside each row: its `shownIf` as
+/// `<mod>:<key>`; one that names no row leaves the row as it is.
+pub fn hide_rows_behind_hidden(rows: &mut [MenuRow], shown_if: &[Option<String>]) {
+    let at: BTreeMap<String, usize> =
+        rows.iter().enumerate().map(|(i, r)| (format!("{}:{}", r.mod_id, r.key), i)).collect();
+    // (each pass hides the rows behind those hidden by the last; a chain ends within as many passes as rows)
+    for _ in 0..rows.len() {
+        let mut changed = false;
+        for (i, other) in shown_if.iter().enumerate() {
+            let hidden = other.as_deref().and_then(|o| at.get(o)).is_some_and(|&j| j != i && !rows[j].shown);
+            if hidden && rows[i].shown {
+                rows[i].shown = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 /// A menu edit queued for the game's thread: the mod, the setting's key, its value, and the capabilities that supplied its
 /// displayed device choices.
-type MenuEdit = (String, String, SettingValue, Option<Arc<host_sys::settings_link::LsCapabilities>>);
+type MenuEdit = (String, String, Option<SettingValue>, Option<Arc<host_sys::settings_link::LsCapabilities>>);
 
 #[derive(Default)]
 struct MenuShared {
@@ -688,9 +778,21 @@ impl MenuHandle {
         Arc::clone(&self.shared.rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
+    /// The last edit of a row still queued (made at the next acquire phase), if any: `Some(None)` for a queued reset. Any thread.
+    #[must_use]
+    pub fn pending(&self, mod_id: &str, key: &str) -> Option<Option<SettingValue>> {
+        let edits = self.shared.edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        edits.iter().rev().find(|(m, k, ..)| m == mod_id && k == key).map(|e| e.2.clone())
+    }
+
     /// A row's value set by the player; made at the next acquire phase (and told to its mod then). Any thread.
     pub fn set(&self, mod_id: &str, key: &str, value: SettingValue) {
-        self.set_sampled(mod_id, key, value, None);
+        self.set_sampled(mod_id, key, Some(value), None);
+    }
+
+    /// Remove a player mod override. Selecting the displayed default is still a normal edit.
+    pub(crate) fn reset(&self, mod_id: &str, key: &str) {
+        self.set_sampled(mod_id, key, None, None);
     }
 
     /// Queue a menu edit with the capabilities that supplied its displayed device choices.
@@ -698,7 +800,7 @@ impl MenuHandle {
         &self,
         mod_id: &str,
         key: &str,
-        value: SettingValue,
+        value: Option<SettingValue>,
         caps: Option<Arc<host_sys::settings_link::LsCapabilities>>,
     ) {
         self.shared.edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((
@@ -758,7 +860,6 @@ pub struct Settings {
     setting_switch: SettingSwitch,
     native: BTreeMap<String, Native>,
     changes: Vec<(String, String, Source)>,
-    dropped: usize,
     native_changes: BTreeMap<String, Vec<String>>,
     save_seen: u32,
     published: BTreeMap<(String, String), Vec<Publisher>>,
@@ -817,7 +918,6 @@ impl Settings {
             setting_switch,
             native: BTreeMap::new(),
             changes: Vec::new(),
-            dropped: 0,
             native_changes: BTreeMap::new(),
             save_seen: 0,
             published: BTreeMap::new(),
@@ -890,21 +990,21 @@ impl Settings {
         None
     }
 
+    /// A setting changed, to be told: once a frame, by the last who changed it, at its last change's place (a mod whose
+    /// settings act on each other, Cheats' masks, hears them in the order the player left them).
     fn queue(&mut self, id: &str, key: &str, by: Source) {
-        if let Some(c) = self.changes.iter_mut().find(|c| c.0 == id && c.1 == key) {
-            c.2 = by; // (once a frame: the last who changed it)
-        } else if self.changes.len() < CHANGES {
-            self.changes.push((id.to_owned(), key.to_owned(), by));
-        } else {
-            self.dropped += 1;
+        if let Some(i) = self.changes.iter().position(|c| c.0 == id && c.1 == key) {
+            self.changes.remove(i);
         }
+        self.changes.push((id.to_owned(), key.to_owned(), by));
     }
 
     /// A setting's value now as JSON, and whether something valid is stored: what is kept when it is still one of its
     /// values, else its default.
     fn value_of(&self, storage: &Storage, id: &str, ver: Version, s: &SettingSpec, kept: Kept) -> (J, bool) {
+        let pack = self.options.pack().filter(|_| !super::pack::shared(id));
         let stored = match kept {
-            Kept::Options => options_value(&*self.options, s),
+            Kept::Options => pack.map_or_else(|| options_value(&*self.options, s), |p| p.saved(id, s)),
             Kept::Run => self.run.get(&(id.to_owned(), s.id.clone())).cloned(),
             Kept::Mod => match storage.setting_get(id, ver, s.scope, &s.id) {
                 Ok(Some(text)) => serde_json::from_str::<J>(&text).ok().filter(|v| setting::value_ok(s, v).is_ok()),
@@ -913,7 +1013,7 @@ impl Settings {
         };
         match stored {
             Some(v) => (v, true),
-            None => (s.default.clone(), false),
+            None => (pack.and_then(|p| p.preset(id, s)).unwrap_or_else(|| s.default.clone()), false),
         }
     }
 
@@ -971,6 +1071,13 @@ impl Settings {
             }
         };
         if kept == Kept::Options {
+            if let Some(pack) = self.options.pack().filter(|_| !super::pack::shared(id)) {
+                if !pack.put(id, s, v.as_ref()) {
+                    return Err(ApiError::argument("could not change the pack's settings file"));
+                }
+                self.options.pack_changed();
+                return Ok(setting::json_of(s, &self.value_of(storage, id, ver, s, kept).0) != before);
+            }
             let v = v.unwrap_or_else(|| s.default.clone());
             let lines = options_lines(s, &v, sampled)
                 .map_err(|why| ApiError::argument(format!("setting \"{}\" (a {}): {why}", s.id, s.kind.name())))?;
@@ -982,14 +1089,17 @@ impl Settings {
             } else {
                 setting::json_of(s, &v) != before
             };
+            // Reselecting the same distance preset can clear other mods' overrides.
+            let distances = || super::view_distance::ROWS.map(|(k, _)| self.options.line(k));
+            let prior = (!changed && s.id == super::view_distance::PRESET).then(distances);
             for (key, text) in lines {
                 self.options.owned_by(&key, id);
                 self.options.set_line(&key, &text);
             }
-            return Ok(changed);
+            return Ok(changed || prior.is_some_and(|old| old != distances()));
         }
         if kept == Kept::Run {
-            let v = v.unwrap_or_else(|| s.default.clone());
+            let v = v.or_else(|| self.options.pack()?.preset(id, s)).unwrap_or_else(|| s.default.clone());
             let changed = setting::json_of(s, &v) != before;
             self.run.insert((id.to_owned(), s.id.clone()), v);
             return Ok(changed);
@@ -1012,7 +1122,10 @@ impl Settings {
                 format!("setting \"{}\" (a {}): it could not be kept (the scope holds too many keys)", s.id, s.kind.name()),
             )
             .with_field(0, s.scope.name())),
-            Ok(true) => Ok(text.unwrap_or_else(|| s.default_json()) != before),
+            Ok(true) => {
+                let after = v.or_else(|| self.options.pack()?.preset(id, s)).unwrap_or_else(|| s.default.clone());
+                Ok(setting::json_of(s, &after) != before)
+            }
         }
     }
 
@@ -1031,6 +1144,14 @@ impl Settings {
             self.native.insert(id.to_owned(), n);
             self.menu_dirty = true;
         }
+    }
+
+    /// The run ends (the game closes): the values kept for the run alone (`store = "run"`) go with it, so the next
+    /// run's start has their defaults. (The game ends with its process; the fake game of `mod test` calls this at
+    /// `game.fresh()`, its next session.)
+    pub fn run_end(&mut self) {
+        self.run.clear();
+        self.menu_dirty = true;
     }
 
     /// A script mod that stopped: its settings are no rows of the menu any more (their values stay where they are kept).
@@ -1096,9 +1217,39 @@ impl Settings {
         Ok(())
     }
 
+    /// Whether [`Self::player_set`] would take `json` (a JSON text) for `key`: a setting of the mod's, the value one of
+    /// its own. Nothing is set (`mod test`'s fake game checks a value it keeps for a later start).
+    pub fn player_value_ok(m: &ModManifest, key: &str, json: &str) -> bool {
+        let Some(s) = row_spec(m, key) else { return false };
+        let Ok(v) = serde_json::from_str::<J>(json) else { return false };
+        if v.is_null() {
+            return true;
+        }
+        if setting::value_ok(&s, &v).is_err() {
+            return false;
+        }
+        Kept::of(s.store) != Kept::Options || options_lines(&s, &v, None).is_ok()
+    }
+
     /// The player's value for a row of a mod's page (the Mods tab's edit, made on the main thread): `false` when it
-    /// is not one of its values, or not editable now.
+    /// is not one of its values, or not editable now (a locked row takes no change of the player's, as the Insert
+    /// menu's takes none).
     pub fn player_set(
+        &mut self,
+        storage: &mut Storage,
+        id: &str,
+        m: &ModManifest,
+        key: &str,
+        json: Option<&str>,
+        editable: bool,
+    ) -> bool {
+        let locked = row_spec(m, key).is_some() && !self.row_state(storage, id, key).locked.is_empty();
+        !locked && self.player_kept(storage, id, m, key, json, editable)
+    }
+
+    /// As [`Self::player_set`], for a value the player stored before the game started (a test's start settings, as
+    /// the profile's own): kept whatever locks its row as the game starts, as a lock leaves the row's own value.
+    pub fn player_kept(
         &mut self,
         storage: &mut Storage,
         id: &str,
@@ -1182,12 +1333,48 @@ impl Settings {
         save_open: bool,
     ) -> SettingRow {
         let (v, stored) = self.value_of(storage, id, ver, &s, Kept::of(s.store));
+        // (the hint of the value the row shows: its kept one, as the tab shows it)
+        let RowState { hint, locked, shown } = self.row_state_of(storage, id, &s.id, Some(&v));
         SettingRow {
-            value: setting::json_of(&s, &v),
+            value: setting::json_of(&s, shown.as_ref().unwrap_or(&v)),
             is_default: !stored,
-            editable: s.scope != SettingScope::Save || (running && save_open),
+            editable: (s.scope != SettingScope::Save || (running && save_open)) && locked.is_empty(),
+            hint,
+            locked,
             spec: s,
         }
+    }
+
+    /// What mod `id`'s row `key` says beside its help now ([`RowState`]): nothing for a setting not declared (a mod
+    /// that does not run, a host's row).
+    #[must_use]
+    pub fn row_state(&self, storage: &Storage, id: &str, key: &str) -> RowState {
+        self.row_state_of(storage, id, key, None)
+    }
+
+    /// [`Self::row_state`], its hint of `value` (the run's when `None`: a system mod's setting switch's, else the kept
+    /// one) unless a lock shows a value of its own.
+    fn row_state_of(&self, storage: &Storage, id: &str, key: &str, value: Option<&J>) -> RowState {
+        let Some((i, n)) = self.native_spec(id, key) else { return RowState::default() };
+        let (d, s) = (&n.decls[i], &n.specs[i]);
+        let k = (id.to_owned(), key.to_owned());
+        let declared = self.declared_lock(storage, id, d);
+        let shown = declared.and_then(|l| l.value.clone());
+        let locked = self.locked_now.get(&k).cloned().or_else(|| declared.map(|l| l.why.clone())).unwrap_or_default();
+        let hint = match &d.kind {
+            SettingKind::Choice { hints, .. } => {
+                // (the option shown: the lock's while it shows one)
+                let v = shown
+                    .clone()
+                    .or_else(|| value.cloned())
+                    .unwrap_or_else(|| self.run_value(storage, id, n.ver, s, Kept::of(d.store)));
+                let at = usize::try_from(i64::of_value(&from_json(s, &v))).ok();
+                let hints = self.hints_now.get(&k).unwrap_or(hints);
+                at.and_then(|at| hints.get(at)).copied().unwrap_or("").to_owned()
+            }
+            _ => String::new(),
+        };
+        RowState { hint, locked, shown }
     }
 
     /// A mod's HUD layout as its store keeps it (JSON text: `services::shared::hud_layout_of` reads it).
@@ -1291,7 +1478,8 @@ impl Settings {
     }
 
     /// `settings.setHints`: a choice's hints (a line an option, shown under its row in the menu) in place of its
-    /// declaration's until set again; `None` puts the declaration's back. As [`Self::native_set_hints`].
+    /// declaration's until set again; `None` puts the declaration's back. As [`Self::native_set_hints`]; each hint is
+    /// checked as mod.toml's (its line breaks kept, a `\r\n` one), and one that is not is an ArgumentError.
     pub fn script_set_hints(
         &mut self,
         id: &str,
@@ -1299,9 +1487,26 @@ impl Settings {
         key: &str,
         hints: Option<&[String]>,
     ) -> ApiResult<()> {
+        // (as mod.toml's hints: its line breaks kept, a \r\n one; another control character refused)
+        let hints = hints
+            .map(|h| {
+                h.iter()
+                    .map(|t| {
+                        setting::para_text(t, setting::HELP_MAX).ok_or_else(|| {
+                            ApiError::argument(format!(
+                                "setHints(\"{key}\"): a hint is text of at most {} bytes, with no control \
+                                 character but line breaks",
+                                setting::HELP_MAX
+                            ))
+                        })
+                    })
+                    .collect::<ApiResult<Vec<_>>>()
+            })
+            .transpose()?;
         if m.setting(key).is_none() {
             return Err(unknown(key));
         }
+        // (interned only once the setting is the mod's: they last as long as the game)
         self.set_hints(id, key, hints.map(|h| Cow::Owned(h.iter().map(|t| decl::interned(t)).collect())))
     }
 
@@ -1332,8 +1537,8 @@ impl Settings {
 
     /// A native mod's row locked: shown, but the player cannot change it, `why` saying so under its help (`"Visit an
     /// area to tune its simulated turf."`); `None` unlocks it. The mod itself still sets it. Not kept: a start shows
-    /// it unlocked. An unknown key, or a reason that is empty, too long or holds a control character, is an
-    /// ArgumentError.
+    /// it unlocked. Its line breaks are kept (a `\r\n` one). An unknown key, or a reason that is empty, too long or holds
+    /// another control character, is an ArgumentError.
     pub fn native_set_locked(&mut self, id: &str, key: &str, why: Option<&str>) -> ApiResult<()> {
         self.set_locked(id, key, why)
     }
@@ -1349,19 +1554,19 @@ impl Settings {
     fn set_locked(&mut self, id: &str, key: &str, why: Option<&str>) -> ApiResult<()> {
         self.native_spec(id, key).ok_or_else(|| unknown(key))?;
         let k = (id.to_owned(), key.to_owned());
+        // (shown under the row's help, as a lockedBy's why: its line breaks kept)
+        let why = why.map(|w| crate::manifest::setting::para_text(w, crate::manifest::setting::HELP_MAX));
         match why {
-            Some(w)
-                if !crate::manifest::setting::setting_text_ok(w, crate::manifest::setting::HELP_MAX)
-                    || w.is_empty() =>
-            {
+            Some(w) if w.as_deref().is_none_or(str::is_empty) => {
                 return Err(ApiError::argument(format!(
-                    "{key}: a lock's reason is text of 1 to {} bytes, with no control character",
+                    "{key}: a lock's reason is text of 1 to {} bytes, with no control character but line breaks",
                     crate::manifest::setting::HELP_MAX
                 )));
             }
             Some(w) => {
-                if self.locked_now.get(&k).map(String::as_str) != Some(w) {
-                    self.locked_now.insert(k, w.to_owned());
+                let w = w.unwrap_or_default();
+                if self.locked_now.get(&k) != Some(&w) {
+                    self.locked_now.insert(k, w);
                     self.menu_dirty = true;
                 }
             }
@@ -1444,6 +1649,86 @@ impl Settings {
         self.fire_with(main, storage, || running.to_vec())
     }
 
+    /// The Aspect ratio and the Output resolution kept one picture (`services::output`): the player's change of one
+    /// (`key`, from the menu, its Reset or the control bridge alike) moves the other, as the player's change too. The
+    /// Aspect ratio moves the Output resolution to the same height at its shape (the game's 16:9, the monitor's, or
+    /// another: 4:3 from 1920x1080 is 1440x1080; typed as Custom's where the list has no such size; the game's own
+    /// 2048x1152 back by its own value; a shape with no size the game takes there sets the Aspect ratio back to the
+    /// picture the Output resolution draws); an Output resolution chosen sets the Aspect ratio to the shape it draws (a
+    /// shape of its own shows as itself: `options_value`). Not under the Handheld profile or `HOS_ASPECT`, which choose the picture
+    /// themselves, nor into a row the run sets or its mod locked.
+    fn pair_follows(&mut self, storage: &mut Storage, id: &str, key: &str) {
+        use crate::services::{devices, output};
+        let line = |k: &str| self.options.line(k);
+        if key != "ultrawide" {
+            // (the player's own Output resolution: the way back no longer returns a size they moved from)
+            devices::forget_move();
+        }
+        let handheld = line("handheld_profile").and_then(|t| leading_int(&t)).unwrap_or(0) != 0;
+        if handheld || host_sys::paths::switch("HOS_ASPECT").is_some() {
+            return;
+        }
+        let Some(size) = line("output_res").map(|t| output::line_size(&t)) else { return };
+        let mut moved = None;
+        let (other, value, said) = if key == "ultrawide" {
+            let value = line("ultrawide").and_then(|t| leading_int(&t)).unwrap_or(1);
+            if let Some(to) = devices::aspect_output(size, value) {
+                let said = format!("the Output resolution {}x{} -> {}x{}", size.0, size.1, to.0, to.1);
+                moved = Some((size, to));
+                if to == output::GAME {
+                    ("output_res", J::from(0), said)
+                } else {
+                    ("custom_output_size", J::String(format!("{}x{}", to.0, to.1)), said)
+                }
+            } else {
+                // (no size of that shape the game takes from this one: the Aspect ratio back to the picture drawn,
+                //  the pair as it was)
+                let Some(back) = devices::aspect_kept(size, value) else { return };
+                let said = format!("no size of that shape from {}x{}: the Aspect ratio back to {back}", size.0, size.1);
+                ("ultrawide", J::from(back), said)
+            }
+        } else {
+            // (a 16:9 size on a 16:9 monitor, or one not known, after a shape (`ultrawide=2` on): the line back to the
+            // monitor's shape, the default the row shows, the same picture as the game's 16:9 there)
+            let saved = line("ultrawide").and_then(|t| leading_int(&t)).unwrap_or(1);
+            let Some(monitor) =
+                devices::output_aspect(size).or((saved >= 2 && !output::own_shape(size)).then_some(true))
+            else {
+                return;
+            };
+            let said = format!(
+                "the Aspect ratio -> {}, the picture {}x{} draws",
+                if monitor { "the monitor's shape" } else { "the game's 16:9" },
+                size.0,
+                size.1
+            );
+            ("ultrawide", J::from(i64::from(monitor)), said)
+        };
+        // (Custom's text writes the Output resolution's line: a run's or a mod's lock on that row holds it too, as does
+        // a row's declared "lockedBy")
+        let held = |k: &str| {
+            self.locked_now.contains_key(&(id.to_owned(), k.to_owned()))
+                || self.native_spec(id, k).is_some_and(|(i, n)| self.declared_lock(storage, id, &n.decls[i]).is_some())
+        };
+        if held(other) || (other == "custom_output_size" && held("output_res")) {
+            return;
+        }
+        let Some((i, n)) = self.native_spec(id, other) else { return };
+        let (s, ver, kept) = (n.specs[i].clone(), n.ver, Kept::of(n.decls[i].store));
+        match self.put_sampled(storage, id, ver, &s, kept, Some(&value), true, None) {
+            Ok(true) => {
+                self.queue(id, other, Source::Player);
+                host_sys::log::info(&format!("menu: the {key} change moves the pair to one picture: {said}"));
+                // (kept only once applied: a held row or a refused change moved nothing to come back from)
+                if let Some((from, to)) = moved {
+                    devices::keep_move(from, to);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => host_sys::log::warn(&format!("menu: {other} could not follow {key}: {}", e.message)),
+        }
+    }
+
     /// [`Settings::fire`], `running` asked for only when there is something to tell (a save's change, a change
     /// queued): a frame with nothing to tell makes no list.
     pub fn fire_with(
@@ -1464,11 +1749,15 @@ impl Settings {
                 continue;
             }
             let (s, ver, kept) = (n.specs[i].clone(), n.ver, Kept::of(n.decls[i].store));
-            match self.put_sampled(storage, &id, ver, &s, kept, Some(&to_json(&v)), true, sampled.as_deref()) {
+            let edit = v.as_ref().map(to_json);
+            match self.put_sampled(storage, &id, ver, &s, kept, edit.as_ref(), true, sampled.as_deref()) {
                 // (a button has no value to change: each press is told to its mod)
                 Ok(changed) if changed || matches!(s.kind, SettingType::Button) => {
                     self.queue(&id, &key, Source::Player);
                     self.menu_dirty = true;
+                    if changed && matches!(key.as_str(), "ultrawide" | "output_res" | "custom_output_size") {
+                        self.pair_follows(storage, &id, &key);
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -1499,15 +1788,11 @@ impl Settings {
                 self.queue(&id, &key, Source::Save);
             }
         }
-        if self.dropped > 0 {
-            host_sys::log::warn(&format!(
-                "script runtime: {} settings changes were not told (more than {CHANGES} in a frame)",
-                self.dropped
-            ));
-            self.dropped = 0;
-        }
+        // (at most CHANGES told a frame, oldest first: the rest wait for the next frames, never dropped)
+        let rest = self.changes.split_off(self.changes.len().min(CHANGES));
+        let now = std::mem::replace(&mut self.changes, rest);
         let mut out = Vec::new();
-        for (id, key, by) in std::mem::take(&mut self.changes) {
+        for (id, key, by) in now {
             // (the mods whose "reads" list it are told by settings.readChanged, with its value now: null while its mod
             // does not run, as settings.get("<mod>:<id>") reads it)
             let read = format!("{id}:{key}");
@@ -1569,6 +1854,8 @@ impl Settings {
     /// The game's settings' rows published for the menu.
     pub fn publish_menu(&self, storage: &Storage) {
         let mut rows = Vec::new();
+        // (each row's shownIf as `<mod>:<key>`, for hide_rows_behind_hidden)
+        let mut shown_if = Vec::new();
         for (id, n) in self.native.iter().filter(|(id, _)| !self.hidden.contains(*id)) {
             // (a script mod's settings with a place: a native mod's every one)
             // (a hidden setting has no row: kept and set for a run alone)
@@ -1599,6 +1886,11 @@ impl Settings {
                     }
                     (k, _) => k.clone(),
                 };
+                shown_if.push(
+                    d.shown_if
+                        .as_deref()
+                        .map(|other| if other.contains(':') { other.to_owned() } else { format!("{id}:{other}") }),
+                );
                 rows.push(MenuRow {
                     mod_id: id.clone(),
                     key: d.key.to_string(),
@@ -1611,7 +1903,11 @@ impl Settings {
                     value: from_json(s, &v),
                     text: row_text(d, s, &v),
                     format: d.format.clone(),
-                    default: d.default.clone(),
+                    default: self
+                        .options
+                        .pack()
+                        .and_then(|p| p.preset(id, s))
+                        .map_or_else(|| d.default.clone(), |v| from_json(s, &v)),
                     shown,
                     locked: self
                         .locked_now
@@ -1623,6 +1919,7 @@ impl Settings {
                 });
             }
         }
+        hide_rows_behind_hidden(&mut rows, &shown_if);
         *self.menu.shared.rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(rows);
     }
 }
@@ -1693,6 +1990,19 @@ mod tests {
         )
     }
 
+    /// A keybind's line and its value, both ways: Num+'s name ends in the `+` its chord follows.
+    #[test]
+    fn a_keybinds_line_is_its_value_num_plus_too() {
+        let s = debug_key();
+        for (line, key, pad) in
+            [("Num+", Some("Num+"), None), ("Num++l", Some("Num+"), Some("l")), ("F6+l+r", Some("F6"), Some("l+r"))]
+        {
+            let v = line_value(&s, line).unwrap_or_else(|| panic!("{line:?}"));
+            assert_eq!(v, setting::keybind(key, pad), "{line:?}");
+            assert_eq!(options_text(&s, &v), line);
+        }
+    }
+
     #[test]
     fn a_read_setting_is_told_by_read_changed_not_changed() {
         host_sys::fake::reset();
@@ -1758,6 +2068,41 @@ mod tests {
     }
 
     #[test]
+    fn more_changes_than_a_frame_tells_wait_for_the_next_frames() {
+        host_sys::fake::reset();
+        let main = MainThread::for_tests();
+        let mut st = storage();
+        let mut s = Settings::new(Arc::new(MemOptions::with(&[])), Box::new(|_, _| None));
+        let n = CHANGES + 44;
+        let decls: Vec<String> = (0..n).map(|i| format!(r#"{{"id":"s{i}","type":"toggle","label":"S{i}"}}"#)).collect();
+        let text = format!(
+            r#"{{"id":"mooki/a","name":"A","version":"1.0.0","api":"0.3","runtime":"js","entry":"main.js","settings":[{}]}}"#,
+            decls.join(",")
+        );
+        let m = Arc::new(parse(text.as_bytes(), Reader::Player).unwrap());
+        s.attach(&main, &mut st, "mooki/a", &m);
+        for i in 0..n {
+            s.set(&main, &mut st, "mooki/a", &m, &format!("s{i}"), &J::from(true)).unwrap();
+        }
+        let running = [("mooki/a".to_owned(), Arc::clone(&m))];
+        let ids = |told: &[(String, &'static str, Value)]| -> Vec<String> {
+            told.iter()
+                .filter_map(|(_, _, p)| match p.field("id") {
+                    Some(Value::String(id)) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = ids(&s.fire(&main, &mut st, &running));
+        assert_eq!(first.len(), CHANGES, "a frame tells at most CHANGES");
+        let second = ids(&s.fire(&main, &mut st, &running));
+        assert_eq!(second.len(), 44, "the rest told the next frame, none dropped");
+        let all: BTreeSet<String> = first.into_iter().chain(second).collect();
+        assert_eq!(all.len(), n, "each setting told once");
+        assert!(s.fire(&main, &mut st, &running).is_empty(), "then nothing waits");
+    }
+
+    #[test]
     fn script_settings_are_checked_kept_and_told_once() {
         host_sys::fake::reset();
         let main = MainThread::for_tests();
@@ -1782,6 +2127,190 @@ mod tests {
         assert!(s.player_set(&mut st, "system/x", &m, SOUND_VOLUME, Some("50"), true));
         assert!((s.sound_volume(&st, "system/x", m.version) - 0.25).abs() < 1e-9);
         assert!(s.fire(&main, &mut st, &[("system/x".into(), m)]).is_empty(), "the host's rows tell nothing");
+    }
+
+    #[test]
+    fn a_pack_menu_reset_removes_the_override_and_follows_the_release_again() {
+        use crate::settings::pack::PackSettings;
+        struct Options(PackSettings);
+        impl OptionsFile for Options {
+            fn pack(&self) -> Option<&PackSettings> {
+                Some(&self.0)
+            }
+            fn line(&self, _: &str) -> Option<String> {
+                panic!("no profile read")
+            }
+            fn set_line(&self, _: &str, _: &str) {
+                panic!("no profile write")
+            }
+        }
+        host_sys::fake::reset();
+        let main = MainThread::for_tests();
+        let dir = std::env::temp_dir().join(format!("ls-pack-menu-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("release")).unwrap();
+        std::fs::write(dir.join("release/settings.toml"), "[\"me/compass\"]\nshow=true\n").unwrap();
+        let opts = Arc::new(Options(PackSettings::open(&dir)));
+        let mut st = storage();
+        let mut settings = Settings::new(Arc::clone(&opts) as Arc<dyn OptionsFile>, Box::new(|_, _| None));
+        let m = parse(
+            br#"{"id":"me/compass","name":"Compass","version":"1.0.0","settings":[
+              {"id":"show","type":"toggle","label":"Show","store":"options","place":{"tab":"gameplay","order":5}},
+              {"id":"extra","type":"toggle","label":"Extra","store":"options","place":{"tab":"gameplay","order":6}}]}"#,
+            Reader::Player,
+        )
+        .unwrap();
+        settings.attach(&main, &mut st, "me/compass", &m);
+        settings.publish_menu(&st);
+        let menu = settings.menu();
+        menu.set("me/compass", "extra", SettingValue::Bool(true));
+        settings.fire(&main, &mut st, &[]);
+        menu.set("me/compass", "extra", SettingValue::Bool(false));
+        settings.fire(&main, &mut st, &[]);
+        assert!(
+            opts.0
+                .flush(|_, text| {
+                    assert!(text.contains("extra"), "choosing the default explicitly must keep the override");
+                    Ok(())
+                })
+                .unwrap()
+        );
+        menu.reset("me/compass", "extra");
+        settings.fire(&main, &mut st, &[]);
+        let reset = menu.rows()[0].default.clone();
+        assert_eq!(reset, SettingValue::Bool(true));
+        menu.set("me/compass", "show", SettingValue::Bool(false));
+        settings.fire(&main, &mut st, &[]);
+        assert_eq!(menu.rows()[0].value, SettingValue::Bool(false));
+        menu.set("me/compass", "show", reset);
+        settings.fire(&main, &mut st, &[]);
+        assert!(
+            opts.0
+                .flush(|_, text| {
+                    assert!(text.contains("show"), "explicitly selecting the preset value is still an override");
+                    Ok(())
+                })
+                .unwrap()
+        );
+        menu.reset("me/compass", "show");
+        settings.fire(&main, &mut st, &[]);
+        assert_eq!(menu.rows()[0].value, SettingValue::Bool(true));
+        assert!(opts.0.flush(|_, _| Err(std::io::Error::other("try again"))).is_err());
+        assert!(
+            opts.0
+                .flush(|_, text| {
+                    assert!(!text.contains("show"));
+                    assert!(!text.contains("extra"));
+                    Ok(())
+                })
+                .unwrap()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A saved Aspect ratio past the monitor's shape (`ultrawide=2` and on: a shape chosen, or one of the list #2822
+    /// offered, which the host and the widescreen mod read as `!= 0`) reads as the monitor's shape, the picture it
+    /// drew, unless the Output resolution is of a shape of its own: then that shape, the picture drawn.
+    #[test]
+    fn a_saved_aspect_ratio_past_the_monitors_shape_reads_as_the_monitors_shape() {
+        let path = format!("{}/../../mods/graphics/mod.toml", env!("CARGO_MANIFEST_DIR"));
+        let man =
+            crate::manifest::parse_toml(&std::fs::read(path).expect("mod.toml"), Reader::System).expect("graphics");
+        let spec = man.settings.iter().find(|s| s.id == "ultrawide").expect("the Aspect ratio");
+        for (line, value) in [("0", 0), ("1", 1), ("2", 1), ("4", 1), ("9", 1)] {
+            let opts = MemOptions::with(&[("ultrawide", line)]);
+            assert_eq!(options_value(&opts, spec), Some(J::from(value)), "ultrawide={line}");
+        }
+        // (kept as the host's number in the settings file, as before, not by its two names)
+        assert_eq!(crate::settings::decl::decl_of(spec).choice_names(), None);
+
+        // (the shapes past the two, from the capabilities (the run's Output not made, as here): an Output resolution
+        // of one shows it whatever the line says, 2 on; a 16:9 one or the monitor's shape the line's)
+        let mut caps = host_sys::settings_link::LsCapabilities::default();
+        for (field, name) in caps.aspects.iter_mut().zip(["21:9", "4:3", "16:10"]) {
+            field[..name.len()].copy_from_slice(name.as_bytes());
+        }
+        (caps.n_aspects, caps.aspect_monitors) = (3, 1);
+        host_sys::settings_link::fake_set(Some(caps.clone()), None);
+        for (size, line, value) in [
+            ("1440x1080", "0", 2),
+            ("1024x768", "1", 2),
+            ("1728x1080", "9", 3),
+            ("2560x1080", "0", 0),
+            ("2560x1080", "3", 1),
+            ("1920x1080", "2", 1),
+        ] {
+            let opts = MemOptions::with(&[("ultrawide", line), ("output_res", size)]);
+            assert_eq!(options_value(&opts, spec), Some(J::from(value)), "{size}, ultrawide={line}");
+        }
+        // (written as it is, up to the last shape the capabilities list)
+        for (v, ok) in [(0, true), (1, true), (2, true), (3, true), (4, false), (-1, false)] {
+            assert_eq!(options_lines(spec, &J::from(v), Some(&caps)).is_ok(), ok, "{v}");
+        }
+        assert_eq!(
+            options_lines(spec, &J::from(3), Some(&caps)).ok(),
+            Some(vec![("ultrawide".to_owned(), "3".to_owned())])
+        );
+        host_sys::settings_link::fake_set(None, None);
+    }
+
+    /// The Aspect ratio and the Output resolution move each other through the menu (`pair_follows`), at a 16:9
+    /// monitor: a shape moves the size to it at the same height and the way back returns it; the monitor's shape picked
+    /// while the line already says so, at a 4:3 size the row shows as 4:3, still moves (the change is the shown
+    /// value's); and a 16:9 size typed after a shape puts the line back to the monitor's shape.
+    #[test]
+    fn the_aspect_ratio_and_the_output_resolution_move_each_other_from_the_menu() {
+        use crate::services::{devices, output};
+        host_sys::fake::reset();
+        let screen = (1920, 1080);
+        let modes = vec![screen, (1440, 1080), (2560, 1080), (1920, 1200), (1280, 1024)];
+        let o = output::Output::new(
+            output::Start { ultrawide: true, ..output::Start::default() },
+            output::Screens { modes, window: Some(screen), main: Some(screen) },
+        );
+        let four_three = 2 + i64::try_from(o.aspect_shapes().iter().position(|s| s == "4:3").expect("4:3")).unwrap();
+        // (the capabilities the host hands the game from it: the row's values to check a write against)
+        let mut caps = host_sys::settings_link::LsCapabilities::default();
+        o.capabilities(&mut caps);
+        host_sys::settings_link::fake_set(Some(caps), None);
+        devices::set_output_for_tests(Some(o));
+        devices::forget_move();
+
+        let path = format!("{}/../../mods/graphics/mod.toml", env!("CARGO_MANIFEST_DIR"));
+        let man =
+            crate::manifest::parse_toml(&std::fs::read(path).expect("mod.toml"), Reader::System).expect("graphics");
+        let decls: Vec<SettingDecl> = man.settings.iter().map(crate::settings::decl::decl_of).collect();
+        let main = MainThread::for_tests();
+        let mut st = storage();
+        let opts = Arc::new(MemOptions::with(&[("output_res", "1920x1080"), ("ultrawide", "1")]));
+        let mut s = Settings::new(Arc::clone(&opts) as Arc<dyn OptionsFile>, Box::new(|_, _| None));
+        s.declare_native("system/graphics", Version::new(1, 0, 0), &decls);
+        s.fire(&main, &mut st, &[]);
+        let mut pick = |key: &str, v: SettingValue| {
+            s.menu().set("system/graphics", key, v);
+            s.fire(&main, &mut st, &[]);
+            (opts.line("output_res").unwrap_or_default(), opts.line("ultrawide").unwrap_or_default())
+        };
+
+        // (4:3 from 1920x1080: 1440x1080, and back with the monitor's shape)
+        assert_eq!(pick("ultrawide", SettingValue::Int(four_three)), ("1440x1080".into(), four_three.to_string()));
+        assert_eq!(pick("ultrawide", SettingValue::Int(1)), ("1920x1080".into(), "1".into()));
+        // (the way back is the size the move came from, kept by the move: 1600x896, not 1592x896, the 16:9 size at
+        // 1192x896's height)
+        opts.set_line("output_res", "1600x896");
+        assert_eq!(pick("ultrawide", SettingValue::Int(four_three)), ("1192x896".into(), four_three.to_string()));
+        assert_eq!(pick("ultrawide", SettingValue::Int(1)), ("1600x896".into(), "1".into()));
+        // (a 4:3 size with the line at 1: the row shows 4:3, so the monitor's shape picked is a change, and moves it)
+        opts.set_line("output_res", "1440x1080");
+        devices::forget_move();
+        assert_eq!(pick("ultrawide", SettingValue::Int(1)), ("1920x1080".into(), "1".into()));
+        // (a shape, then a 16:9 size typed: the line back to the monitor's shape, the row's default here)
+        assert_eq!(pick("ultrawide", SettingValue::Int(four_three)).1, four_three.to_string());
+        assert_eq!(
+            pick("custom_output_size", SettingValue::Text("2560x1440".into())),
+            ("2560x1440".into(), "1".into())
+        );
+        devices::set_output_for_tests(None);
+        host_sys::settings_link::fake_set(None, None);
     }
 
     #[test]
@@ -1814,6 +2343,15 @@ mod tests {
         let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, ["hearts_on", "hearts-style"], "the rows with a place alone");
         assert!(rows[0].preset_exempt && rows[1].shown);
+        // (a hint's line breaks kept as mod.toml's, a \r\n one; any other control character refused)
+        s.script_set_hints("mooki/hearts", &m, "hearts-style", Some(&["x\r\nz".to_owned(), "y".to_owned()])).unwrap();
+        s.fire(&main, &mut st, &running);
+        assert!(
+            matches!(&s.menu().rows()[1].kind, SettingKind::Choice { hints, .. } if hints.as_ref() == ["x\nz", "y"])
+        );
+        assert!(
+            s.script_set_hints("mooki/hearts", &m, "hearts-style", Some(&["x\ty".to_owned(), "y".to_owned()])).is_err()
+        );
         s.script_set_hints("mooki/hearts", &m, "hearts-style", Some(&["x".to_owned(), "y".to_owned()])).unwrap();
         assert!(s.script_set_hints("mooki/hearts", &m, "hearts-style", Some(&["x".to_owned()])).is_err());
         assert!(s.script_set_hints("mooki/hearts", &m, "hearts_on", None).is_err(), "not a choice");
@@ -1913,6 +2451,56 @@ mod tests {
     }
 
     #[test]
+    fn a_mods_tab_row_says_its_hint_and_why_it_is_locked_and_takes_no_change_while_locked() {
+        // (settings with no place: rows of the mod's page in the Mods tab alone, as the tab reads them)
+        host_sys::fake::reset();
+        let main = MainThread::for_tests();
+        let mut st = storage();
+        let opts = Arc::new(MemOptions::with(&[]));
+        let mut s = Settings::new(Arc::clone(&opts) as Arc<dyn OptionsFile>, Box::new(|_, _| None));
+        let m = Arc::new(
+            parse(
+                br#"{"id":"mooki/marks","name":"M","version":"1.0.0","settings":[
+                  {"id":"show","type":"toggle","label":"Show","help":"Marks pots."},
+                  {"id":"extra","type":"toggle","label":"Extra","help":"Marks crates.",
+                   "lockedBy":{"setting":"show","why":"On while Show is on.","value":true}},
+                  {"id":"style","type":"choice","label":"Style","help":"How a mark looks.",
+                   "options":[{"label":"Dot","hint":"A small dot."},{"label":"Ring","hint":"A ring round it."}]}]}"#,
+                Reader::Player,
+            )
+            .unwrap(),
+        );
+        s.attach(&main, &mut st, "mooki/marks", &m);
+        let row = |s: &Settings, st: &Storage, key: &str| {
+            let rows = s.rows("mooki/marks", &m, true, true, st);
+            crate::services::mods_host::setting_json(rows.iter().find(|r| r.spec.id == key).unwrap())
+        };
+        let style = row(&s, &st, "style");
+        assert_eq!((style["help"].as_str(), style["hint"].as_str()), (Some("How a mark looks."), Some("A small dot.")));
+        s.set(&main, &mut st, "mooki/marks", &m, "style", &J::from(1)).unwrap();
+        assert_eq!(row(&s, &st, "style")["hint"], "A ring round it.", "the option chosen's");
+        s.script_set_hints("mooki/marks", &m, "style", Some(&["Now a dot.".into(), "Now a ring.".into()])).unwrap();
+        assert_eq!(row(&s, &st, "style")["hint"], "Now a ring.", "its mod's hints now");
+        let extra = row(&s, &st, "extra");
+        assert_eq!((extra["locked"].as_str(), extra["editable"].as_bool()), (Some(""), Some(true)), "unlocked");
+        assert_eq!(extra["hint"], "", "a toggle has none");
+        // (locked by its other setting: why, the value it shows meanwhile, and the player's change refused)
+        s.set(&main, &mut st, "mooki/marks", &m, "show", &J::from(true)).unwrap();
+        let extra = row(&s, &st, "extra");
+        assert_eq!(extra["locked"], "On while Show is on.");
+        assert_eq!((extra["value"].as_bool(), extra["editable"].as_bool()), (Some(true), Some(false)));
+        assert!(!s.player_set(&mut st, "mooki/marks", &m, "extra", Some("false"), true), "refused while locked");
+        assert_eq!(s.value(&st, "mooki/marks", &m, "extra").unwrap(), "false", "its own value kept as it was");
+        // (locked by its mod: the same)
+        s.set(&main, &mut st, "mooki/marks", &m, "show", &J::from(false)).unwrap();
+        s.script_set_locked("mooki/marks", &m, "style", Some("Set by the run.")).unwrap();
+        let style = row(&s, &st, "style");
+        assert_eq!((style["locked"].as_str(), style["editable"].as_bool()), (Some("Set by the run."), Some(false)));
+        assert!(!s.player_set(&mut st, "mooki/marks", &m, "style", Some("0"), true), "refused while locked");
+        assert!(s.player_set(&mut st, "mooki/marks", &m, "extra", Some("true"), true), "unlocked: the player's again");
+    }
+
+    #[test]
     fn a_locked_row_shows_why_and_takes_no_change_of_the_players() {
         host_sys::fake::reset();
         let main = MainThread::for_tests();
@@ -1938,6 +2526,9 @@ mod tests {
         s.script_set_locked("mooki/turf", &m, "turf_mult", Some("Visit an area.")).unwrap();
         assert!(s.script_set_locked("mooki/turf", &m, "turf_mult", Some("")).is_err(), "a reason says why");
         assert!(s.script_set_locked("mooki/turf", &m, "turf_mult", Some("a\u{7}b")).is_err());
+        s.script_set_locked("mooki/turf", &m, "turf_mult", Some("Visit\r\nan area.")).unwrap();
+        assert_eq!(s.locked("mooki/turf", "turf_mult"), Some("Visit\nan area."), "its line breaks kept, a \\r\\n one");
+        s.script_set_locked("mooki/turf", &m, "turf_mult", Some("Visit an area.")).unwrap();
         assert_eq!(s.script_set_locked("mooki/turf", &m, "nope", None).unwrap_err().class, ErrorClass::UnknownName);
         s.fire(&main, &mut st, &running);
         assert_eq!(s.menu().rows()[0].locked, "Visit an area.");
@@ -2000,6 +2591,42 @@ mod tests {
     }
 
     #[test]
+    fn reselecting_a_preset_republishes_dependent_menu_rows() {
+        use crate::settings::view_distance::PRESET;
+        struct Options(MemOptions);
+        impl OptionsFile for Options {
+            fn line(&self, key: &str) -> Option<String> {
+                self.0.line(key)
+            }
+            fn set_line(&self, key: &str, value: &str) {
+                self.0.set_line(key, value);
+                if key == PRESET {
+                    self.0.set_line("grass_distance", "4");
+                }
+            }
+        }
+        host_sys::fake::reset();
+        let main = MainThread::for_tests();
+        let mut st = storage();
+        let opts = Options(MemOptions::with(&[(PRESET, "0"), ("grass_distance", "1")]));
+        let mut s = Settings::new(Arc::new(opts), Box::new(|_, _| None));
+        for (id, key) in [("system/detail", PRESET), ("system/grass", "grass_distance")] {
+            let mut row = decls().remove(1);
+            row.key = key.into();
+            row.shown_if = None;
+            row.default = SettingValue::Int(0);
+            row.kind = SettingKind::Slider { lo: 0, hi: 6, step: 1 };
+            s.declare_native(id, Version::new(1, 0, 0), &[row]);
+        }
+        s.fire(&main, &mut st, &[]);
+        let grass = || s.menu().rows().iter().find(|r| r.key == "grass_distance").unwrap().value.clone();
+        assert_eq!(grass(), SettingValue::Int(1));
+        s.menu().set("system/detail", PRESET, SettingValue::Int(0));
+        s.fire(&main, &mut st, &[]);
+        assert_eq!(s.menu().rows().iter().find(|r| r.key == "grass_distance").unwrap().value, SettingValue::Int(4));
+    }
+
+    #[test]
     fn the_games_settings_live_in_the_options_file_and_reach_the_menu_and_handlers() {
         host_sys::fake::reset();
         let main = MainThread::for_tests();
@@ -2021,6 +2648,64 @@ mod tests {
         assert_eq!(s.take_native_changes(&crate::call::ModId::new("system/sprint")), ["sprint"]);
         assert_eq!(s.by_legacy_id(41), Some(("system/sprint", "sprint")));
         assert_eq!(s.native_get(&main, &st, "system/sprint", "sprint_speed").unwrap(), SettingValue::Int(2));
+    }
+
+    #[test]
+    fn settings_changed_in_one_frame_are_told_in_the_order_of_their_last_changes() {
+        // (Cheats' Debug tab, its masks: one mask given returns the other, so the one checked last must reach the game
+        // last. Keaton checked, Truth checked, then Keaton cleared and checked again, all before the next frame: Keaton
+        // was told first, at its first change's place, and Truth was given last.)
+        host_sys::fake::reset();
+        let main = MainThread::for_tests();
+        let mut st = storage();
+        let opts = Arc::new(MemOptions::default());
+        let mut s = Settings::new(Arc::clone(&opts) as Arc<dyn OptionsFile>, Box::new(|_, _| None));
+        let rows: Vec<SettingDecl> = ["keaton", "truth"]
+            .into_iter()
+            .map(|key| {
+                let mut row = decls().remove(0);
+                row.key = key.into();
+                row.legacy_id = None;
+                row
+            })
+            .collect();
+        s.declare_native("system/cheats", Version::new(1, 0, 0), &rows);
+        s.fire(&main, &mut st, &[]);
+        let id = crate::call::ModId::new("system/cheats");
+        let _ = s.take_native_changes(&id);
+        for (key, on) in [("keaton", true), ("truth", true), ("keaton", false), ("keaton", true)] {
+            s.menu().set("system/cheats", key, SettingValue::Bool(on));
+        }
+        s.fire(&main, &mut st, &[]);
+        assert_eq!(s.take_native_changes(&id), ["truth", "keaton"]);
+    }
+
+    #[test]
+    fn a_row_behind_a_hidden_row_is_hidden_too() {
+        // (Fast-forward toggle: shown with a trigger chosen, whose row shows only with Enable cheats on; here a row shown
+        // with Sprint speed past 0, which shows only while Sprint is on)
+        host_sys::fake::reset();
+        let main = MainThread::for_tests();
+        let mut st = storage();
+        let opts = Arc::new(MemOptions::default());
+        let mut s = Settings::new(Arc::clone(&opts) as Arc<dyn OptionsFile>, Box::new(|_, _| None));
+        let mut d = decls();
+        let mut third = d[1].clone();
+        third.key = "sprint_sound".into();
+        third.label = "Sprint sound".into();
+        third.kind = SettingKind::Toggle;
+        third.default = SettingValue::Bool(true);
+        third.shown_if = Some("sprint_speed".into());
+        d.push(third);
+        s.declare_native("system/sprint", Version::new(1, 0, 0), &d);
+        s.fire(&main, &mut st, &[]);
+        let rows = s.menu().rows();
+        assert!(!rows[1].shown, "Sprint off: Sprint speed hidden");
+        assert!(!rows[2].shown, "behind it, though Sprint speed is 2, not 0");
+        s.menu().set("system/sprint", "sprint", SettingValue::Bool(true));
+        s.fire(&main, &mut st, &[]);
+        let rows = s.menu().rows();
+        assert!(rows[1].shown && rows[2].shown, "Sprint on: both");
     }
 
     #[test]

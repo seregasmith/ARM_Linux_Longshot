@@ -245,9 +245,7 @@ fn bound() -> bool {
 pub fn on() -> bool {
     let mut m = MODE.load(Ordering::Acquire);
     if m < 0 {
-        let off =
-            host_sys::paths::switch("HOS_GAME_BARRIER_WAIT").is_some_and(|v| crate::fixes::high_fps::value_off(&v));
-        let mut want = i32::from(!off);
+        let mut want = i32::from(host_sys::paths::switch_on_or("HOS_GAME_BARRIER_WAIT", true));
         if want == 1 && !bound() {
             host_sys::log::info("barrier: no WaitOnAddress on this system: the game's job barriers sleep as before");
             want = 0;
@@ -546,15 +544,22 @@ mod tests {
         let b = Arc::new(Barrier::new());
         let p = Arc::new(TestPlatform::new());
         let w = Arc::new(words(0, 0, 1));
+        // (the waiter held after its first look until the OR and the wake are made, so no timing decides their order; each
+        // wait here is bounded, so a failure ends)
+        let (looked_tx, looked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *p.at_looked.lock().unwrap() = Some(Box::new(move || {
+            looked_tx.send(()).unwrap();
+            go_rx.recv_timeout(Duration::from_secs(30)).expect("told to go on");
+        }));
         let waiter = {
             let (b, p, w) = (b.clone(), p.clone(), w.clone());
-            std::thread::spawn(move || b.wait(&*p, 0x8000_1000, &*w, &[0, 0], 0xff, 5_000_000_000))
+            std::thread::spawn(move || b.wait(&*p, 0x8000_1000, &*w, &[0, 0], 0xff, 60_000_000_000))
         };
-        while b.waiters.0.load(Ordering::SeqCst) == 0 {
-            std::thread::yield_now();
-        }
+        looked_rx.recv_timeout(Duration::from_secs(30)).expect("the waiter looked");
         w.0[0].fetch_or(1, Ordering::SeqCst);
-        assert!(b.wake(&*p, 0x8000_1000));
+        assert!(b.wake(&*p, 0x8000_1000), "the waiter is armed");
+        go_tx.send(()).unwrap();
         assert_eq!(waiter.join().unwrap(), WaitEnd::Moved);
     }
 

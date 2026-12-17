@@ -12,7 +12,7 @@
 > Mods that replace the game's files work today: see [Using mods](../user/using-mods.md).
 
 <!-- generated:version -->
-This guide describes API **0.1** (schema sha256 `40bdfb5335e2dfbb`).
+This guide describes API **0.1**.
 <!-- /generated:version -->
 The tables marked *from the schema* below are written by the API's generator, as are the [reference](reference.md)
 and the [permission table](permissions.md), so they always say what the API really has.
@@ -323,7 +323,7 @@ flag names: tests, like everything you publish, carry nothing taken from the gam
 | `game.flag(name)` | A flag as the game holds it now, after the mod's writes. Link's `PlayerStatus.Life`, `.MaxLife` and `.CurrentRupee` are his `setPlayer` values while he is there (`player.state()` not null) |
 | `game.writes` | Every write the mod tried: `{ frame, call, flag, before, value, result }`, `result` `"ok"` or the error's name |
 | `game.setVersion({ longshot, gameBuild })` | What `version` says (before `start()`: it is the same for the whole session) |
-| `game.checkPlace(id, { map, resets })`, `game.takeItem(item, count, reason)`, `game.setHeld(item, count)` | Items: a place checked, an item taken, what Link holds; `saveGame` and `loadSlot` (below) keep and give back the mod's grants as the game's saves do ([the items guide](items.md#in-the-fake-game)) |
+| `game.checkPlace(id, { map, resets })`, `game.takeItem(item, count, reason)`, `game.setHeld(item, count)`, `game.setMost(item, most)` | Items: a place checked, an item taken, what Link holds, the most he holds; `saveGame` and `loadSlot` (below) keep and give back the mod's grants as the game's saves do ([the items guide](items.md#in-the-fake-game)) |
 | `game.grant(...)`, `game.revoke(...)` | Permissions. A test starts with the manifest's |
 | `game.removeFeature(...)` | Makes this build lack features, to test your fallback |
 | `game.saveGame(slot)`, `loadSlot(slot)`, `reload()`, `copySlot(a, b)`, `deleteSlot(slot)` | The game's save moments, for `storage.save` ([storage](storage.md#testing-it)) |
@@ -338,7 +338,7 @@ the schema both ways: an argument of the wrong type throws `ArgumentError` in yo
 refused before the mod's code is read, as the game refuses it.
 
 Time limits: a test's code between two of the game's steps may run 10 s at most, to catch a loop that never ends; a
-mod's 5 ms budget would fail a test on a slow PC, so it is the game's to enforce (see [Running it in the
+mod's 50 ms budget would fail a test on a slow PC, so it is the game's to enforce (see [Running it in the
 game](#running-it-in-the-game)). Workers ([workers](workers.md)) and a fake server
 for the network (`game.net.server`: [the network](net.md)) are there, and so are the mod's settings (`game.setSetting`,
 `game.setting`: [settings](settings.md)).
@@ -347,7 +347,7 @@ for the network (`game.net.server`: [the network](net.md)) are there, and so are
 
 The loop is: edit, `Longshot.exe mod check --types` (and your editor's red marks), `mod test` against the fake game,
 `mod run` to play the game with the mod's folder linked in (it reloads the mod when a file changes), and a git
-repository, `publish` or `pack` to share it ([publishing](publishing.md)). The commands are the builder's ([the
+repository, a mods index or `pack` to share it ([running your own mod index](publishing.md)). The commands are the builder's ([the
 tools](tools.md)).
 
 | Command | Does |
@@ -359,7 +359,6 @@ tools](tools.md)).
 | `Longshot.exe mod test [folder] [--filter TEXT] [--echo]` | Runs the tests over the fake game ([testing](testing.md)) |
 | `Longshot.exe mod run [folder] [-- game arguments]` | Plays the game with the mod's folder linked in, in dev mode ([the tools](tools.md#run)) |
 | `Longshot.exe mod pack [folder] [--out FILE]` | Packs `<owner>.<name>_<version>.lsmod`: `mod.toml`, `src/` and the assets |
-| `Longshot.exe mod publish [folder] ...` | Check, pack and the release's repo entry, signed ([publishing](publishing.md)) |
 
 Screen effects' shaders are compiled with glslang by hand ([glslang](tools.md#screen-effects-glslang)). The game's test
 mode runs the tests in the real game ([testing](testing.md#in-the-game)). While the game runs, `status`, `log`,
@@ -385,30 +384,30 @@ The API is a few modules, each imported by name. *From the schema:*
 | Module | What it is | Exports | Permission | Reference |
 |---|---|---|---|---|
 | `longshot` | The API itself: its version, `has()`, the error classes, the types the other modules share, and `stopping`, before the player's switch in the Mods tab stops the mod. | `LongshotError`, `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError`, `UnknownNameError`, `ClaimError`, `StaleHandleError`, `ModCallError`, `NetError`, `MemoryError`, `NewerDataError`, `QuotaError`, `WriteRefusedError`, `LimitError`, `NotFoundError`, `HostError`, `SettingsHostError`, `ModsHostError`, `version`, `has`, `stopping` | `none` | [longshot](reference.md#longshot) |
-| `longshot/game` | The game as a whole: its state, its flags, and the events of its frame. | `state`, `after`, `pause`, `frame`, `update`, `mapLoading`, `mapLoaded`, `saveWriting`, `flagChanged`, `paused`, `songPlayed`, `textShown`, `flags`, `pauseMenu` | `camera.write`, `none`, `state.read`, `state.write`, `ui.pausemenu` | [longshot/game](reference.md#longshotgame) |
-| `longshot/player` | Link. | `state`, `set`, `setPosition`, `kill`, `setAge`, `provideStat` | `state.read`, `state.write` | [longshot/player](reference.md#longshotplayer) |
+| `longshot/game` | The game as a whole: its state, its flags, and the events of its frame. | `state`, `after`, `pause`, `frame`, `update`, `mapLoading`, `mapLoaded`, `saveWriting`, `flagChanged`, `paused`, `songPlayed`, `flagsChanged`, `textShown`, `flags`, `pauseMenu`, `titleMenu` | `camera.write`, `none`, `state.read`, `state.write`, `ui.pausemenu`, `ui.titlemenu` | [longshot/game](reference.md#longshotgame) |
+| `longshot/player` | Link. | `state`, `actor`, `target`, `attention`, `blockLockOn`, `preferTarget`, `clearPreferredTarget`, `magic`, `refillMagic`, `setFullMagicHighlight`, `set`, `setPosition`, `kill`, `resetAirPeak`, `speeds`, `setSpeedRate`, `clearSpeedRate`, `setAge`, `provideStat` | `actors.read`, `state.read`, `state.write` | [longshot/player](reference.md#longshotplayer) |
 | `longshot/log` | The mod's log. | `debug`, `info`, `warn`, `error` | `none` | [longshot/log](reference.md#longshotlog) |
-| `longshot/ui` | Custom UI (spec 11): components and hooks over the game's primitives (Box, Text, Pressable, List, Slider, Window, World, Slot ...), interned styles with state blocks and the player's theme tokens, and mount() for the HUD, windows, labels in the world, the settings and debug pages and other mods' slots; laid out, shaped and drawn by the game in Rust. | [ui.md](ui.md) | (none) | [longshot/ui](reference.md#longshotui) |
+| `longshot/ui` | Custom UI (spec 11) includes components and hooks over the game's primitives (Box, Text, Pressable, List, Slider, Window, World, Slot ...), interned styles with state blocks and the player's theme tokens. | [ui.md](ui.md) | (none) | [longshot/ui](reference.md#longshotui) |
 | `longshot/ui/jsx-runtime` | The JSX runtime TSX compiles to (`jsxImportSource: "longshot/ui"`, spec 11.2): jsx, jsxs and Fragment. | [ui.md](ui.md) | (none) | [longshot/ui/jsx-runtime](reference.md#longshotuijsx-runtime) |
-| `longshot/ui/kit` | The kit, where a mod takes its controls from: Button, Checkbox, Choice, Slider, Keybind, TextInput, Tabs, Row, Column, Card, Section, Badge, Progress, SettingRow and the rest, TypeScript Longshot ships over `longshot/ui`'s primitives and styles, compiled by the game at its first import. | [ui.md](ui.md) | (none) | [longshot/ui/kit](reference.md#longshotuikit) |
+| `longshot/ui/kit` | The kit, where a mod takes its controls from: Button, Checkbox, Choice, Slider, Keybind, TextInput, Tabs, Row, Column, Card, Section, Badge, Progress, SettingRow, PauseMenu and the rest, TypeScript Longshot ships over `longshot/ui`'s primitives and styles, compiled by the game at its first import. | [ui.md](ui.md) | (none) | [longshot/ui/kit](reference.md#longshotuikit) |
 | `longshot/storage` | The mod's own data (spec 9.5, 9.6): `global`, `profile` and `save`, each a `Store`. | `global`, `profile`, `save`, `saves` | `state.read`, `storage` | [longshot/storage](reference.md#longshotstorage) |
-| `longshot/items` | Items (spec 9.1): the places Link checks, the items that reach his inventory, and items a mod gives. | `grant`, `pending`, `held`, `remove`, `setUsableCount`, `registerUsable`, `isSelected`, `checked`, `granted` | `input.write`, `items.grant`, `items.read` | [longshot/items](reference.md#longshotitems) |
+| `longshot/items` | Items (spec 9.1): the places Link checks, the items that reach his inventory, and items a mod gives. | `grant`, `pending`, `held`, `remove`, `equipmentEligible`, `setEquipment`, `clearEquipment`, `equipmentWorn`, `setEquipmentWorn`, `setAccessoryWorn`, `nativeItemEligible`, `nativeItemSelected`, `selectNativeItem`, `setQuickSelectHidden`, `setUsableCount`, `registerUsable`, `isSelected`, `checked`, `granted`, `equipmentChanged`, `checksReset` | `input.write`, `items.grant`, `items.read`, `state.write` | [longshot/items](reference.md#longshotitems) |
 | `longshot/settings` | The mod's declared settings (spec 11.5): their values, which the player sets in the mod's page of the Mods tab (or the launcher), and `changed`. | `get`, `set`, `setHints`, `setLocked`, `changed`, `readChanged` | `none`, `settings.read` | [longshot/settings](reference.md#longshotsettings) |
 | `longshot/permissions` | The permissions the player granted the mod, and asking for an optional one at run time (spec 12.4). | `has`, `request`, `changed` | `none` | [longshot/permissions](reference.md#longshotpermissions) |
 | `longshot/dev` | Helpers for making a mod: values that survive a hot reload, and `reloading` (spec 7.6). | `keep`, `enabled`, `reloading` | `none` | [longshot/dev](reference.md#longshotdev) |
-| `longshot/i18n` | A mod's translations: `t`, its `strings/<lang>.json` texts in the menu's language, with an English fallback. | `t`, `lang`, `langs` | `none` | [longshot/i18n](reference.md#longshoti18n) |
+| `longshot/i18n` | A mod's translations: `t`, its `strings/<lang>.json` texts in the menu's language, with an English fallback. | `t`, `tGame`, `gameLang`, `lang`, `langs` | `none` | [longshot/i18n](reference.md#longshoti18n) |
 | `longshot/time` | Real-time timers: `after` and `every`, in seconds of the clock on the wall, menus and loading included. | `after`, `every`, `now`, `gameStarted` | `none` | [longshot/time](reference.md#longshottime) |
-| `longshot/input` | The controller (spec 9.9): the mod's actions from its keybind settings, the pad as the game reads it, a filter on what the game reads, timed presses, rumble, and the mouse for a mod's own window. | `action`, `press`, `rumble`, `pad`, `pointer` | `input.read`, `input.write` | [longshot/input](reference.md#longshotinput) |
+| `longshot/input` | The controller (spec 9.9): the mod's actions from its keybind settings, the pad as the game reads it, a filter on what the game reads, timed presses, rumble, and the mouse for a mod's own window. | `action`, `press`, `rumble`, `pad`, `pointer` | `input.read`, `input.write`, `none` | [longshot/input](reference.md#longshotinput) |
 | `longshot/camera` | The camera (spec 9.10): its view each frame, and a view a mod sets in its place under the claim `camera`. | `state`, `override`, `setFovScale`, `follow` | `camera.write`, `state.read` | [longshot/camera](reference.md#longshotcamera) |
 | `longshot/rules` | Data rules (spec 8.2): values a mod sets ahead of time that the game applies on its own threads, never a script call on a hot path: what Link takes, what the other actors take, what a placement (a chest) gives, what a shop asks, and what a pickup heals, a fall does and a rupee gain adds. | `remove`, `damageTaken`, `damageDealt`, `rewards`, `skips`, `actorLife`, `prices`, `heals`, `falls`, `rupees`, `bottles` | `state.write` | [longshot/rules](reference.md#longshotrules) |
-| `longshot/actors` | The game's live actors (spec 9.3): a frozen list each frame, handles, their events (spawned, removed, died, damaged, lifted, thrown, dropped), writes to them, actors a mod spawns or attaches to another's bone, and answers to their behaviour's questions. | `animSlots`, `list`, `info`, `alive`, `damage`, `setLife`, `setPosition`, `setRotation`, `setVelocity`, `setVisible`, `light`, `spawn`, `remove`, `despawn`, `attach`, `detach`, `attached`, `pose`, `poseBone`, `setPose`, `clearPose`, `freeze`, `animation`, `faceNames`, `play`, `stopAnimation`, `expression`, `setAnimRate`, `clearAnimRate`, `setAnimVar`, `setAnimationRules`, `clearAnimationRules`, `answer`, `removed`, `spawned`, `died`, `damaged`, `guarded`, `lifted`, `thrown`, `dropped`, `animated` | `actors.animate`, `actors.pose`, `actors.read`, `actors.remove`, `actors.spawn`, `actors.write` | [longshot/actors](reference.md#longshotactors) |
-| `longshot/world` | The game's world (spec 9): a ray against its own collision, answered after the game's next physics step. | `ray`, `rayAll`, `sphereCast`, `sphereCastAll`, `capsuleCast`, `capsuleCastAll`, `boxCast`, `boxCastAll`, `overlapSphere`, `overlapCapsule`, `overlapBox`, `destinations`, `travel`, `states`, `state`, `setState` | `state.read`, `state.write` | [longshot/world](reference.md#longshotworld) |
+| `longshot/actors` | The game's live actors (spec 9.3): a frozen list each frame, handles, their events (spawned, removed, died, damaged, lifted, thrown, dropped), writes to them, actors a mod spawns or attaches to another's bone, and answers to their behaviour's questions. | `animSlots`, `list`, `info`, `alive`, `damage`, `setLife`, `setPosition`, `setRotation`, `setVelocity`, `setVisible`, `light`, `spawn`, `remove`, `despawn`, `attach`, `detach`, `attached`, `pose`, `poseBone`, `setPose`, `clearPose`, `freeze`, `materials`, `setMaterialVisible`, `animation`, `faceNames`, `sounds`, `playSound`, `play`, `stopAnimation`, `expression`, `setAnimRate`, `clearAnimRate`, `setAnimVar`, `setAnimationRules`, `clearAnimationRules`, `answer`, `removed`, `spawned`, `died`, `damaged`, `guarded`, `lifted`, `thrown`, `dropped`, `animated` | `actors.animate`, `actors.pose`, `actors.read`, `actors.remove`, `actors.sound`, `actors.spawn`, `actors.write` | [longshot/actors](reference.md#longshotactors) |
+| `longshot/world` | The game's world (spec 9): a ray against its own collision, answered after the game's next physics step. | `ray`, `rayAll`, `cast`, `overlap`, `destinations`, `travel`, `states`, `state`, `setState` | `state.read`, `state.write` | [longshot/world](reference.md#longshotworld) |
 | `longshot/nav` | The game's navmesh, where its characters walk: the closest point on it to a position, answered after the game's next navmesh update (docs/modding/nav.md). | `closest` | `state.read` | [longshot/nav](reference.md#longshotnav) |
 | `longshot/gfx` | Graphics of the mod's own (spec 10): screen effects, GLSL fragment shaders run over the picture before or after the upscaler (docs/modding/gfx.md), and the world layer, `gfx.world`: lines, boxes, circles and billboards drawn inside the 3D scene (docs/modding/world.md). | `effect`, `outputEffect`, `renderer`, `screenshot`, `setReShadeSplit`, `model`, `world`, `programs` | `gfx.afterdraw`, `gfx.capture`, `gfx.constants`, `gfx.curve`, `gfx.pipeline`, `gfx.seen`, `gfx.shader`, `gfx.world`, `none` | [longshot/gfx](reference.md#longshotgfx) |
 | `longshot/memory` | The unsafe tier (spec 8.3, 12.4): the running game's memory by address. | `read`, `write`, `regions` | `memory.read`, `memory.write` | [longshot/memory](reference.md#longshotmemory) |
 | `longshot/romfs` | The game's own files (its RomFS) as the game is served them, the mods' layers included (spec 6.1, 12.5): read by path, with a size cap. | `read`, `size`, `load` | `romfs.read` | [longshot/romfs](reference.md#longshotromfs) |
-| `longshot/hooks` | The unsafe tier's hooks (spec 8.3): the mod's own sites, declared in its `sites.toml` and built into the game by Restart to apply, heard here. | `listen`, `sites`, `publish`, `setRules`, `captures`, `setValue` | `hooks.observe`, `hooks.unsafe` | [longshot/hooks](reference.md#longshothooks) |
-| `longshot/content` | The content stage (spec 6.2): what a mod adds to the game (items, actors, models, placements, texts, flags, behaviour trees), declared once by its `content` module while the game starts; and, from a mod's entry, facts read from the game's data after the mods' changes (`read`). | `item`, `actor`, `model`, `modelOf`, `place`, `change`, `changeActor`, `text`, `flag`, `tree`, `messages`, `sound`, `path`, `patrol`, `schedule`, `patch`, `read` | `content.add`, `content.patch`, `content.read` | [longshot/content](reference.md#longshotcontent) |
+| `longshot/hooks` | The unsafe tier's hooks (spec 8.3): the mod's own sites, declared in its `sites.toml` and built into the game by Restart to apply, heard here. | `listen`, `sites`, `publish`, `setRules`, `captures`, `call`, `setValue` | `hooks.call`, `hooks.observe`, `hooks.unsafe` | [longshot/hooks](reference.md#longshothooks) |
+| `longshot/content` | The content stage (spec 6.2): what a mod adds to the game (items, actors, models, placements, texts, flags, behaviour trees), declared once by its `content` module while the game starts; and, from a mod's entry, facts read from the game's data after the mods' changes (`read`). | `item`, `actor`, `model`, `modelOf`, `place`, `change`, `changeActor`, `text`, `flag`, `tree`, `messages`, `sound`, `alias`, `path`, `patrol`, `schedule`, `patch`, `read` | `content.add`, `content.patch`, `content.read` | [longshot/content](reference.md#longshotcontent) |
 | `longshot/audio` | The mod's own sounds: WAV and Ogg Vorbis files of its folder, played over the game's sound, as they are or placed in the world (at a point, or on an actor) and heard from the camera. | `load`, `setGroupVolume`, `duck`, `play`, `playAt`, `playOn`, `routeToPad` | `audio`, `audio.game`, `audio.pad` | [longshot/audio](reference.md#longshotaudio) |
 | `longshot/files` | The mod's own files, read-only and with no permission: its data beside its scripts (JSON, text, bytes), read off the game's thread, and the files it has (`list`, `exists`, `size`). | `text`, `bytes`, `json`, `textSync`, `bytesSync`, `list`, `exists`, `size` | `none` | [longshot/files](reference.md#longshotfiles) |
 | `longshot/mods` | Other mods (spec 9.8): their exports (`import ... from "mod:owner/name"`, or `load()` for an optional one), their events, registries several mods add to, and claims. | [mods-together.md](mods-together.md) | `mods.inspect`, `mods.control` | [longshot/mods](reference.md#longshotmods) |
@@ -416,10 +415,14 @@ The API is a few modules, each imported by name. *From the schema:*
 | `longshot/ipc` | Local IPC (spec 9.4.1): a Unix socket or a Windows named pipe of another program on this PC, one the manifest's `ipc` declares, opened by Longshot's network engine (Longshot's builder when the game is confined); its bytes are heard at a serial phase. | [ipc.md](ipc.md) | `ipc` | [longshot/ipc](reference.md#longshotipc) |
 | `longshot/worker` | Workers (spec 7.4): a mod starts an interpreter of its own on a host thread for heavy work, and the two talk by messages. | [workers.md](workers.md) | (none) | [longshot/worker](reference.md#longshotworker) |
 | `longshot/behaviour` | Scripted components (the actor kit): a mod's own behaviour, attached to actor types (its new actors' `scripts`, or `attach()` for the game's), run from the actors' events and the frame's snapshot at the rate the component asks, each actor with a state of its own. | [behaviour.md](behaviour.md) | `actors.read` | [longshot/behaviour](reference.md#longshotbehaviour) |
-| `longshot/settings-host` | The Insert menu's settings as the renderer declares them, and the player's changes to them: for Longshot's own menu, a system mod (`settings.host`, which a player's mod cannot hold). | `state`, `decls`, `rows`, `texts`, `set`, `press`, `putText`, `status`, `open`, `answer`, `binding`, `bindQuestion`, `bind`, `changed`, `rowsChanged` | `settings.host` | [longshot/settings-host](reference.md#longshotsettings-host) |
+| `longshot/settings-host` | The Insert menu's settings as the renderer declares them, and the player's changes to them: for Longshot's own menu, a system mod (`settings.host`, which a player's mod cannot hold). | `state`, `decls`, `rows`, `texts`, `set`, `press`, `putText`, `putPad`, `putKeybind`, `status`, `open`, `answer`, `binding`, `bindQuestion`, `bind`, `reset`, `changed`, `rowsChanged` | `settings.host` | [longshot/settings-host](reference.md#longshotsettings-host) |
 | `longshot/settings-host/store` | The settings host's rows, declarations and status kept for the mod, pushed by the game (`rowsChanged`, `changed`), and hooks over them: useRow, useDecls, useRows, useStatus, useMenu. | [ui.md](ui.md) | (none) | [longshot/settings-host/store](reference.md#longshotsettings-hoststore) |
-| `longshot/mods-host` | The Mods tab's data and edits: for Longshot's own Mods tab, a system mod (`mods.host`, which a player's mod cannot hold). | `state`, `tab`, `setMods`, `edit`, `restartToApply`, `profileChanged`, `stateChanged` | `mods.host` | [longshot/mods-host](reference.md#longshotmods-host) |
+| `longshot/mods-host` | The Mods tab's data and edits: for Longshot's own Mods tab, a system mod (`mods.host`, which a player's mod cannot hold). | `state`, `tab`, `settings`, `find`, `options`, `startupFailed`, `setMods`, `edit`, `restartToApply`, `profileChanged`, `stateChanged` | `mods.host` | [longshot/mods-host](reference.md#longshotmods-host) |
+| `longshot/benchmark` | The built-in benchmark's run: for Longshot's own benchmark, a system mod (`benchmark`, which a player's mod cannot hold). | `run`, `request`, `noon`, `finish`, `stop`, `copy`, `openLogs`, `play`, `playback` | `benchmark` | [longshot/benchmark](reference.md#longshotbenchmark) |
 | `longshot/stats` | The renderer's frame statistics, read only (`stats.read`): the frame rate, the frame time, the graph's columns, where the time goes, the renderer's counters; and what this PC renders with (`stats.system`). | `frame`, `graph`, `history`, `system`, `modTime`, `mods` | `mods.inspect`, `none`, `stats.read`, `stats.system` | [longshot/stats](reference.md#longshotstats) |
+| `longshot/progress` | The Progress catalogue (what there is to do in the game, each line by a named id) and each line's state in the save being played, evaluated by the game for every mod. | `catalogue`, `details`, `lists`, `text`, `states`, `changed` | `none`, `state.read` | [longshot/progress](reference.md#longshotprogress) |
+| `longshot/map` | The game's map screens (the pause map and the minimap): what they show, the mod's own marker layers on them, the game's own icons, where things are on screen, and the map cursor. | `screen`, `pageAt`, `layer`, `add`, `gameIcons`, `override`, `toScreen`, `fromScreen`, `markerAt`, `setFloor`, `changed`, `focused`, `chosen`, `cursor` | `map.draw`, `state.read` | [longshot/map](reference.md#longshotmap) |
+| `longshot/navi` | Navi's voice: the lines this game has, and one played at the mod's ask. | `lines`, `say` | `navi`, `none` | [longshot/navi](reference.md#longshotnavi) |
 <!-- /generated:modules -->
 
 Every function is listed with its arguments, result, permission and errors in the [reference](reference.md).
@@ -493,6 +496,55 @@ if (flags.has("PlayerStatus.Life"))
 
 `get` throws `UnknownNameError` (its `list` is `"flags"`, its `value` the name) for a name the build's list does not
 have; `has` asks first. A switch reads 0 or 1.
+
+**Float flags** keep fractional values. With `state.read`, `flags.getFloat(name)` returns the number in the game's
+units, or `null` before the flags are ready or when the value is unreadable or non-finite. Use `flags.kind` to
+check the name and kind first. Once the flags are ready, a missing name or another kind throws `UnknownNameError`.
+Malformed content flag names such as `:9Seen` throw `UnknownNameError` even during startup.
+The existing `flags.get`, `flags.has`, `flags.getMany` and flag change events still cover whole numbers only.
+
+```js
+import { flags } from "longshot/game";
+import log from "longshot/log";
+
+const trial = "DreamWorld_TimeTrial.Enemy_DungeonBoss_Gohma";
+const best = trial + ".BestTimeFrame";
+if (flags.kind(best) === "floatingPoint" && flags.get(trial + ".HaveRecordedTime") === 1) {
+  const frames = flags.getFloat(best);
+  if (frames !== null) log.info("Gohma best time (raw BestTimeFrame)", frames);
+}
+```
+
+**Text flags** hold a name, not a number, so `get` does not read them: `flags.text(name)` does. Link's equipment is
+kept this way, by the game's own actor names: `PlayerStatus.EquipHeadArmor` is the mask on the D-pad's up,
+`PlayerStatus.EquipBoot` the boots on its down, `PlayerStatus.EquipOcarina` the ocarina on its left, and
+`PlayerStatus.EquipWeapon`, `PlayerStatus.EquipShield` and `PlayerStatus.EquipArmor`, by their names his sword,
+shield and tunic (only the mask's has been seen set in a game run; a new game reads `""` for these three, its Kokiri
+tunic included). An empty string means the flag holds no text; for `PlayerStatus.EquipHeadArmor` that is no mask on
+D-pad up. A mask is on the
+D-pad once the player equips it on the pause menu's Equipment page (a mask given goes to the pouch only), and stays
+there while D-pad up takes it off and puts it on again: whether he wears it now is the switch
+`PlayerStatus.IsActiveHeadArmor`, which `get` reads.
+
+```js
+import { flags } from "longshot/game";
+
+const mask = flags.text("PlayerStatus.EquipHeadArmor");   // "Armor_Child_Mask_Keaton"; "" when none; null before the title screen
+const worn = mask && flags.get("PlayerStatus.IsActiveHeadArmor") === 1 ? mask : null;
+```
+
+To hear when what he wears changes, rather than read these each frame, listen to `items.equipmentChanged`
+(`items.read`): once for each slot that changed, with what he wears there now and what he wore, a mask or boots only
+while they are on.
+
+```js
+import { equipmentChanged } from "longshot/items";
+
+let hood = false;
+equipmentChanged.on(({ slot, item }) => {
+  if (slot === "accessory") hood = item === "Armor_Child_Mask_Bunny";
+});
+```
 
 ### The game's checks: BoolExp flags and enum values
 
@@ -601,7 +653,7 @@ Your manifest lists the permissions the mod needs (`permissions`) and those it m
 | `items.read` | Can see the items you find and the places you take them from | low |
 | `input.read` | Can see the buttons you press on your controller | low |
 | `input.write` | Can press buttons for you, and change what your controller does | medium |
-| `camera.write` | Can move the camera, pause the game and hide its HUD | low |
+| `camera.write` | Can move the camera, pause the game and hide its HUD | medium |
 | `content.add` | Can add new items, characters and places to your game | medium |
 | `content.read` | Can read the names and data of the game's actors and texts | low |
 | `items.grant` | Can give you items, and keeps a list of what it gave | medium |
@@ -609,17 +661,18 @@ Your manifest lists the permissions the mod needs (`permissions`) and those it m
 | `audio.game` | Can change how loud the game's own music, sounds and voices are | low |
 | `audio.pad` | Can choose which of the game's sounds play from your controller's speaker | low |
 | `ui.hud` | Can draw on your screen over the game | low |
-| `ui.pausemenu` | Can add a button to the game's pause menu | low |
+| `ui.pausemenu` | Can add pages and buttons to the game's pause menu | low |
+| `ui.titlemenu` | Can replace the title screen's Continue and choose which of your saves it loads | medium |
 | `ui.window` | Can open its own windows | low |
 | `ui.settings` | Can show its own page in the Mods tab | low |
 | `gfx.world` | Can draw its own shapes and labels in the game's world | low |
 | `gfx.shader` | Can run its own graphics effects on your GPU | medium |
-| `gfx.capture` | Can save screenshots of the game to your screenshots folder | low |
+| `gfx.capture` | Can save screenshots of the game to your screenshots folder | medium |
 | `gfx.seen` | Can tell which of the game's graphics programs were drawn lately | low |
 | `gfx.afterdraw` | Can run its own graphics effects on the game's images while it draws | medium |
 | `gfx.pipeline` | Can change how the game's graphics are drawn (depth bias) | low |
 | `gfx.curve` | Can change the colours of the game's picture (its tone map) | low |
-| `gfx.constants` | Can change numbers the game's graphics programs read (draw distances) | low |
+| `gfx.constants` | Can change numbers the game's graphics programs read (draw distances) | medium |
 | `net:<origin>` | Can talk to <origin> | medium |
 | `net:*` | Can talk to any server on the internet | high |
 | `net.lan` | Can talk to devices on your home network | high |
@@ -641,6 +694,11 @@ Your manifest lists the permissions the mod needs (`permissions`) and those it m
 | `hooks.change` | Can change values at places in the game's code Longshot names | medium |
 | `stats.read` | Can see how fast the game runs: its frame rate and frame times | low |
 | `stats.system` | Can see what this PC is: the names of its processor, graphics card and driver, which can identify it (never with the network) | medium |
+| `benchmark` | Can restart the game into Longshot's benchmark and end the benchmark's run | high, [system mods only](system-mods.md#system-only-permissions) |
+| `hooks.call` | Can run the game's own functions with values it chooses, which can run any code on your PC, as you, with full access to your files: only for mods whose source you trust | unsafe |
+| `map.draw` | Can draw its own markers on the map and the minimap, show or hide the game's own map icons, and move the map's cursor and floor | low |
+| `navi` | Can make Navi say one of her lines | low |
+| `actors.sound` | Can make the game's characters and objects play their own sounds | low |
 <!-- /generated:permissions -->
 
 The [permission table](permissions.md) lists which members need each one. Logging, `has`, `version`, the `frame`
@@ -661,7 +719,28 @@ what the player was doing in the game as it appeared cannot answer it. It asks:
 - when a new version asks for more than the player granted the old one: it waits for those;
 - when the mod asks for an optional permission while it runs (below).
 
-The grants are kept in the profile's `profile.json` (`"granted"`, per mod), but the unsafe tier's (`native`, `memory.read`,
+**A mod of low-risk permissions is never asked.** When every permission in its `permissions` is of the low risk and
+nothing in its manifest is a way off the PC (`net`, a `net:` permission, `net.lan`, `ipc`, `discord.status`, required or
+optional), the game grants them as it is turned on or starts, with no prompt, and lists them on its **Permissions**
+page. They are kept in the `profile.json` entry's `"unasked"`, never in `"granted"`, which keeps the player's yes alone
+(an older Longshot reads `"granted"` only, so it asks). A mod that reads the game, draws over it, keeps its own data
+and has keys of its own ([actions](input.md#actions-keys-and-buttons-the-player-binds) need no permission) starts at
+once. Its request of a low optional one is granted at the next frame without asking; a medium or riskier one is asked
+as for any mod. One the player took back on its page is kept in the entry's `"takenBack"` and never given without
+asking again: its request of it is asked, and so is a new version that requires it (at the switch, at the start). A
+mod holds what it was given without asking only while it is such a mod and each permission is still of the low risk:
+one medium permission in `permissions`, or a way off the PC in either list, and the mod is asked for everything it
+lacks, what it was given without asking included, so the player sees what it reads before it can send anything; a
+permission rated above low since is asked for too.
+
+While it runs holding a grant given without asking, from its start to its stop (taking the grant back does not end
+it: the script keeps what it read), its data [stays on the PC](mods-together.md#game-data-stays-on-the-pc): nothing it
+gives other mods reaches one with a way off the PC, and a mod it gives anything to stays on the PC in turn. Such a mod
+gains no way off the PC while it runs: its `request()` of one settles `false` without asking, and one granted on its
+page applies from its next start.
+
+The player's grants are kept in the profile's `profile.json` (`"granted"`, per mod; `"unasked"` and `"takenBack"`
+above beside it), but the unsafe tier's (`native`, `memory.read`,
 `memory.write`, `hooks.unsafe`, `exefs`), which are kept in the profile's `trust.json` beside it, where the game cannot write while a script
 mod runs ([the trust file](../dev/reference/sandbox.md#the-trust-file)). While a script mod runs, a yes to one of those
 lasts the run (it is asked again at the next start) and taking one back is kept; a start with no script mod on keeps
@@ -685,7 +764,8 @@ showBadge();
 
 - `has(permission)` says whether it is granted now.
 - `request(permission)` asks the player for one of the manifest's (`optionalPermissions`, or a `permissions` one
-  taken back): a `Promise<boolean>` that settles at a later frame with their answer; at the next frame, without asking,
+  taken back): a `Promise<boolean>` that settles at a later frame with their answer (a mod of low-risk permissions is
+  granted a low one without a prompt, [above](#the-permission-prompt)); at the next frame, without asking,
   `true` when it is granted already and `false` when the player said no to it earlier in this session (the game asks
   once) or this Longshot does not have it. A name the manifest does not list is `ArgumentError`. A mod may have 4
   requests waiting at once, and all mods together 32 (`LimitError`).
@@ -752,6 +832,13 @@ and these events, in the order they fire within a frame, *from the schema:*
 | `songPlayed.on(listener)` | `longshot/game` | at the `acquire` phase | main | 29 | `state.read` | [SongPlayed](reference.md#songplayed-record) |
 | `animated.on(listener)` | `longshot/actors` | at the `acquire` phase | main | 30 | `actors.read` | [ActorAnimation](reference.md#actoranimation-record) |
 | `guarded.on(listener)` | `longshot/actors` | at the `acquire` phase | main | 32 | `actors.read` | [ActorGuard](reference.md#actorguard-record) |
+| `flagsChanged.on(listener)` | `longshot/game` | at the `acquire` phase | main | 33 | `state.read` | [FlagsChange](reference.md#flagschange-record) |
+| `checksReset.on(listener)` | `longshot/items` | at the `acquire` phase | main | 34 | `items.read` | [ItemChecksReset](reference.md#itemchecksreset-record) |
+| `changed.on(listener)` | `longshot/progress` | at the `acquire` phase | main | 35 | `state.read` | [ProgressChange](reference.md#progresschange-record) |
+| `changed.on(listener)` | `longshot/map` | at the `acquire` phase | main | 37 | `state.read` | [MapChange](reference.md#mapchange-record) |
+| `focused.on(listener)` | `longshot/map` | at the `acquire` phase | main | 38 | `state.read` | [MapTarget](reference.md#maptarget-record) |
+| `chosen.on(listener)` | `longshot/map` | at the `acquire` phase | main | 39 | `state.read` | [MapTarget](reference.md#maptarget-record) |
+| `equipmentChanged.on(listener)` | `longshot/items` | at the `acquire` phase | main | 43 | `items.read` | [EquipmentChangedEvent](reference.md#equipmentchangedevent-record) |
 <!-- /generated:events -->
 
 What that means for you:
@@ -778,7 +865,7 @@ TypeScript catches a typo; at run time `has()` takes any text and says `false` f
 have, so a mod written for a newer API runs on an older game and asks rather than throws. *From the schema:*
 
 <!-- generated:features -->
-`actors`, `actors.alive`, `actors.animated`, `actors.animation`, `actors.answer`, `actors.attach`, `actors.attached`, `actors.clearAnimRate`, `actors.clearAnimationRules`, `actors.clearPose`, `actors.damage`, `actors.damaged`, `actors.despawn`, `actors.detach`, `actors.died`, `actors.dropped`, `actors.expression`, `actors.faceNames`, `actors.freeze`, `actors.guarded`, `actors.info`, `actors.info.behaviour`, `actors.info.target`, `actors.lifted`, `actors.lifted.lifter`, `actors.light`, `actors.list`, `actors.play`, `actors.pose`, `actors.poseBone`, `actors.remove`, `actors.removed`, `actors.setAnimRate`, `actors.setAnimVar`, `actors.setAnimationRules`, `actors.setLife`, `actors.setPose`, `actors.setPosition`, `actors.setRotation`, `actors.setVelocity`, `actors.setVisible`, `actors.spawn`, `actors.spawned`, `actors.stopAnimation`, `actors.thrown`, `audio`, `audio.duck`, `audio.load`, `audio.play`, `audio.playAt`, `audio.playOn`, `audio.routeToPad`, `audio.setGroupVolume`, `camera`, `camera.follow`, `camera.override`, `camera.override.collide`, `camera.override.drivePlayerFacing`, `camera.override.lens`, `camera.override.near`, `camera.override.roll`, `camera.setFovScale`, `camera.state`, `camera.state.fov`, `content`, `content.actor`, `content.change`, `content.changeActor`, `content.flag`, `content.flag.saved`, `content.item`, `content.item.independentSlot`, `content.messages`, `content.model`, `content.modelOf`, `content.patch`, `content.path`, `content.patrol`, `content.place`, `content.read`, `content.read.actorName`, `content.read.component`, `content.read.mapName`, `content.read.placements`, `content.read.row`, `content.read.text`, `content.schedule`, `content.sound`, `content.text`, `content.tree`, `dev`, `dev.enabled`, `dev.keep`, `dev.reloading`, `files`, `files.bytes`, `files.bytesSync`, `files.exists`, `files.json`, `files.list`, `files.size`, `files.text`, `files.textSync`, `game`, `game.after`, `game.flagChanged`, `game.flags`, `game.flags.enumValue`, `game.flags.enumValues`, `game.flags.evaluate`, `game.flags.get`, `game.flags.has`, `game.flags.placement`, `game.flags.set`, `game.frame`, `game.mapLoaded`, `game.mapLoading`, `game.pause`, `game.pauseMenu`, `game.pauseMenu.addButton`, `game.paused`, `game.saveWriting`, `game.songPlayed`, `game.state`, `game.state.timeOfDay`, `game.textShown`, `game.update`, `gfx`, `gfx.effect`, `gfx.model`, `gfx.outputEffect`, `gfx.programs`, `gfx.programs.afterDraw`, `gfx.programs.blendHistory`, `gfx.programs.overridePipeline`, `gfx.programs.patchCurve`, `gfx.programs.scaleConstant`, `gfx.programs.seen`, `gfx.programs.watch`, `gfx.renderer`, `gfx.screenshot`, `gfx.setReShadeSplit`, `gfx.world`, `gfx.world.billboard`, `gfx.world.box`, `gfx.world.circle`, `gfx.world.line`, `gfx.world.model`, `hooks`, `hooks.captures`, `hooks.listen`, `hooks.publish`, `hooks.setRules`, `hooks.setValue`, `hooks.sites`, `i18n`, `i18n.lang`, `i18n.langs`, `i18n.t`, `input`, `input.action`, `input.pad`, `input.pad.intercept`, `input.pad.state`, `input.pointer`, `input.pointer.capture`, `input.press`, `input.rumble`, `ipc`, `ipc.connect`, `items`, `items.checked`, `items.grant`, `items.granted`, `items.held`, `items.isSelected`, `items.pending`, `items.registerUsable`, `items.remove`, `items.setUsableCount`, `log`, `log.debug`, `log.error`, `log.info`, `log.warn`, `memory`, `memory.read`, `memory.regions`, `memory.write`, `mods`, `modsHost`, `modsHost.edit`, `modsHost.profileChanged`, `modsHost.restartToApply`, `modsHost.setMods`, `modsHost.state`, `modsHost.stateChanged`, `modsHost.tab`, `nav`, `nav.closest`, `net`, `net.connect`, `net.fetch`, `permissions`, `permissions.changed`, `permissions.has`, `permissions.request`, `player`, `player.kill`, `player.provideStat`, `player.set`, `player.setAge`, `player.setPosition`, `player.state`, `player.state.heartPieces`, `player.state.life`, `player.state.maxLife`, `player.state.maxRupees`, `player.state.position`, `player.state.rupees`, `player.state.skulltulas`, `player.state.velocity`, `romfs`, `romfs.load`, `romfs.read`, `romfs.size`, `rules`, `rules.actorLife`, `rules.actorLife.add`, `rules.bottles`, `rules.bottles.add`, `rules.damageDealt`, `rules.damageDealt.add`, `rules.damageTaken`, `rules.damageTaken.add`, `rules.falls`, `rules.falls.add`, `rules.heals`, `rules.heals.add`, `rules.prices`, `rules.prices.add`, `rules.remove`, `rules.rewards`, `rules.rewards.add`, `rules.rupees`, `rules.rupees.add`, `rules.skips`, `rules.skips.add`, `settings`, `settings.changed`, `settings.get`, `settings.readChanged`, `settings.set`, `settings.setHints`, `settings.setLocked`, `settingsHost`, `settingsHost.answer`, `settingsHost.bind`, `settingsHost.bindQuestion`, `settingsHost.binding`, `settingsHost.changed`, `settingsHost.decls`, `settingsHost.open`, `settingsHost.press`, `settingsHost.putText`, `settingsHost.rows`, `settingsHost.rowsChanged`, `settingsHost.set`, `settingsHost.state`, `settingsHost.status`, `settingsHost.texts`, `stats`, `stats.frame`, `stats.graph`, `stats.history`, `stats.modTime`, `stats.mods`, `stats.system`, `stopping`, `storage`, `storage.global`, `storage.global.dataVersion`, `storage.global.get`, `storage.global.has`, `storage.global.keys`, `storage.global.remove`, `storage.global.set`, `storage.global.setDataVersion`, `storage.global.usedBytes`, `storage.profile`, `storage.profile.dataVersion`, `storage.profile.get`, `storage.profile.has`, `storage.profile.keys`, `storage.profile.remove`, `storage.profile.set`, `storage.profile.setDataVersion`, `storage.profile.usedBytes`, `storage.save`, `storage.save.dataVersion`, `storage.save.flags`, `storage.save.flags.get`, `storage.save.flags.has`, `storage.save.flags.names`, `storage.save.flags.set`, `storage.save.get`, `storage.save.has`, `storage.save.keys`, `storage.save.loaded`, `storage.save.remove`, `storage.save.set`, `storage.save.setDataVersion`, `storage.save.slot`, `storage.save.usedBytes`, `storage.saves`, `storage.saves.current`, `storage.saves.profile`, `storage.saves.start`, `storage.saves.titleSkip`, `time`, `time.after`, `time.every`, `time.gameStarted`, `time.now`, `worker`, `world`, `world.boxCast`, `world.boxCastAll`, `world.capsuleCast`, `world.capsuleCastAll`, `world.destinations`, `world.overlapBox`, `world.overlapCapsule`, `world.overlapSphere`, `world.ray`, `world.rayAll`, `world.setState`, `world.sphereCast`, `world.sphereCastAll`, `world.state`, `world.states`, `world.travel`
+`actors`, `actors.alive`, `actors.animated`, `actors.animation`, `actors.answer`, `actors.attach`, `actors.attached`, `actors.clearAnimRate`, `actors.clearAnimationRules`, `actors.clearPose`, `actors.damage`, `actors.damaged`, `actors.despawn`, `actors.detach`, `actors.died`, `actors.dropped`, `actors.expression`, `actors.faceNames`, `actors.freeze`, `actors.guarded`, `actors.info`, `actors.info.behaviour`, `actors.info.target`, `actors.lifted`, `actors.lifted.lifter`, `actors.light`, `actors.list`, `actors.materials`, `actors.play`, `actors.playSound`, `actors.pose`, `actors.poseBone`, `actors.remove`, `actors.removed`, `actors.setAnimRate`, `actors.setAnimVar`, `actors.setAnimationRules`, `actors.setLife`, `actors.setMaterialVisible`, `actors.setPose`, `actors.setPosition`, `actors.setRotation`, `actors.setVelocity`, `actors.setVisible`, `actors.sounds`, `actors.spawn`, `actors.spawned`, `actors.stopAnimation`, `actors.thrown`, `audio`, `audio.duck`, `audio.load`, `audio.play`, `audio.playAt`, `audio.playOn`, `audio.routeToPad`, `audio.setGroupVolume`, `benchmark`, `benchmark.copy`, `benchmark.finish`, `benchmark.noon`, `benchmark.openLogs`, `benchmark.play`, `benchmark.playback`, `benchmark.request`, `benchmark.run`, `benchmark.stop`, `camera`, `camera.follow`, `camera.override`, `camera.override.collide`, `camera.override.drivePlayerFacing`, `camera.override.lens`, `camera.override.near`, `camera.override.roll`, `camera.setFovScale`, `camera.state`, `camera.state.fov`, `content`, `content.actor`, `content.alias`, `content.change`, `content.changeActor`, `content.flag`, `content.flag.saved`, `content.item`, `content.item.independentSlot`, `content.item.lateName`, `content.messages`, `content.model`, `content.modelOf`, `content.patch`, `content.path`, `content.patrol`, `content.place`, `content.read`, `content.read.actorName`, `content.read.component`, `content.read.item`, `content.read.mapFrame`, `content.read.mapName`, `content.read.mapPages`, `content.read.mapPagesSync`, `content.read.mapParam`, `content.read.mapParamSync`, `content.read.placements`, `content.read.placementsSync`, `content.read.row`, `content.read.rowSync`, `content.read.text`, `content.read.version`, `content.schedule`, `content.sound`, `content.text`, `content.tree`, `dev`, `dev.enabled`, `dev.keep`, `dev.reloading`, `files`, `files.bytes`, `files.bytesSync`, `files.exists`, `files.json`, `files.list`, `files.size`, `files.text`, `files.textSync`, `game`, `game.after`, `game.flagChanged`, `game.flags`, `game.flags.enumValue`, `game.flags.enumValues`, `game.flags.evaluate`, `game.flags.exists`, `game.flags.get`, `game.flags.getFloat`, `game.flags.getMany`, `game.flags.has`, `game.flags.kind`, `game.flags.placement`, `game.flags.placements`, `game.flags.set`, `game.flags.text`, `game.flagsChanged`, `game.frame`, `game.mapLoaded`, `game.mapLoading`, `game.pause`, `game.pauseMenu`, `game.pauseMenu.addButton`, `game.pauseMenu.addFooterButton`, `game.pauseMenu.addPage`, `game.paused`, `game.saveWriting`, `game.songPlayed`, `game.state`, `game.state.timeOfDay`, `game.textShown`, `game.titleMenu`, `game.titleMenu.replaceButton`, `game.update`, `gfx`, `gfx.effect`, `gfx.model`, `gfx.outputEffect`, `gfx.programs`, `gfx.programs.afterDraw`, `gfx.programs.blendHistory`, `gfx.programs.overridePipeline`, `gfx.programs.patchCurve`, `gfx.programs.scaleConstant`, `gfx.programs.seen`, `gfx.programs.watch`, `gfx.renderer`, `gfx.screenshot`, `gfx.setReShadeSplit`, `gfx.world`, `gfx.world.billboard`, `gfx.world.box`, `gfx.world.circle`, `gfx.world.line`, `gfx.world.model`, `hooks`, `hooks.call`, `hooks.captures`, `hooks.listen`, `hooks.publish`, `hooks.setRules`, `hooks.setValue`, `hooks.sites`, `i18n`, `i18n.gameLang`, `i18n.lang`, `i18n.langs`, `i18n.t`, `i18n.tGame`, `input`, `input.action`, `input.pad`, `input.pad.device`, `input.pad.intercept`, `input.pad.state`, `input.pointer`, `input.pointer.capture`, `input.press`, `input.rumble`, `ipc`, `ipc.connect`, `items`, `items.checked`, `items.checksReset`, `items.clearEquipment`, `items.equipmentChanged`, `items.equipmentEligible`, `items.equipmentWorn`, `items.grant`, `items.granted`, `items.held`, `items.isSelected`, `items.nativeItemEligible`, `items.nativeItemSelected`, `items.pending`, `items.registerUsable`, `items.remove`, `items.selectNativeItem`, `items.setAccessoryWorn`, `items.setEquipment`, `items.setEquipmentWorn`, `items.setQuickSelectHidden`, `items.setUsableCount`, `log`, `log.debug`, `log.error`, `log.info`, `log.warn`, `map`, `map.add`, `map.changed`, `map.chosen`, `map.cursor`, `map.cursor.disable`, `map.cursor.enable`, `map.cursor.position`, `map.focused`, `map.fromScreen`, `map.gameIcons`, `map.layer`, `map.layer.file`, `map.layer.minimap`, `map.markerAt`, `map.override`, `map.pageAt`, `map.screen`, `map.setFloor`, `map.toScreen`, `memory`, `memory.read`, `memory.regions`, `memory.write`, `mods`, `modsHost`, `modsHost.edit`, `modsHost.find`, `modsHost.options`, `modsHost.profileChanged`, `modsHost.restartToApply`, `modsHost.setMods`, `modsHost.settings`, `modsHost.startupFailed`, `modsHost.state`, `modsHost.stateChanged`, `modsHost.tab`, `nav`, `nav.closest`, `navi`, `navi.lines`, `navi.say`, `net`, `net.connect`, `net.fetch`, `permissions`, `permissions.changed`, `permissions.has`, `permissions.request`, `player`, `player.actor`, `player.attention`, `player.blockLockOn`, `player.clearPreferredTarget`, `player.clearSpeedRate`, `player.kill`, `player.magic`, `player.preferTarget`, `player.provideStat`, `player.refillMagic`, `player.resetAirPeak`, `player.set`, `player.setAge`, `player.setFullMagicHighlight`, `player.setPosition`, `player.setSpeedRate`, `player.speeds`, `player.state`, `player.state.airPeakY`, `player.state.gait`, `player.state.heartPieces`, `player.state.life`, `player.state.maxLife`, `player.state.maxRupees`, `player.state.position`, `player.state.rupees`, `player.state.skulltulas`, `player.state.velocity`, `player.target`, `progress`, `progress.catalogue`, `progress.changed`, `progress.details`, `progress.lists`, `progress.states`, `progress.text`, `romfs`, `romfs.load`, `romfs.read`, `romfs.size`, `rules`, `rules.actorLife`, `rules.actorLife.add`, `rules.bottles`, `rules.bottles.add`, `rules.damageDealt`, `rules.damageDealt.add`, `rules.damageTaken`, `rules.damageTaken.add`, `rules.falls`, `rules.falls.add`, `rules.heals`, `rules.heals.add`, `rules.prices`, `rules.prices.add`, `rules.remove`, `rules.rewards`, `rules.rewards.add`, `rules.rupees`, `rules.rupees.add`, `rules.skips`, `rules.skips.add`, `settings`, `settings.changed`, `settings.get`, `settings.readChanged`, `settings.set`, `settings.setHints`, `settings.setLocked`, `settingsHost`, `settingsHost.answer`, `settingsHost.bind`, `settingsHost.bindQuestion`, `settingsHost.binding`, `settingsHost.changed`, `settingsHost.decls`, `settingsHost.open`, `settingsHost.press`, `settingsHost.putKeybind`, `settingsHost.putPad`, `settingsHost.putText`, `settingsHost.reset`, `settingsHost.rows`, `settingsHost.rowsChanged`, `settingsHost.set`, `settingsHost.state`, `settingsHost.status`, `settingsHost.texts`, `stats`, `stats.frame`, `stats.graph`, `stats.history`, `stats.modTime`, `stats.mods`, `stats.system`, `stopping`, `storage`, `storage.global`, `storage.global.dataVersion`, `storage.global.get`, `storage.global.has`, `storage.global.keys`, `storage.global.remove`, `storage.global.set`, `storage.global.setDataVersion`, `storage.global.usedBytes`, `storage.profile`, `storage.profile.dataVersion`, `storage.profile.get`, `storage.profile.has`, `storage.profile.keys`, `storage.profile.remove`, `storage.profile.set`, `storage.profile.setDataVersion`, `storage.profile.usedBytes`, `storage.save`, `storage.save.dataVersion`, `storage.save.flags`, `storage.save.flags.get`, `storage.save.flags.has`, `storage.save.flags.names`, `storage.save.flags.set`, `storage.save.get`, `storage.save.has`, `storage.save.keys`, `storage.save.loaded`, `storage.save.remove`, `storage.save.set`, `storage.save.setDataVersion`, `storage.save.slot`, `storage.save.usedBytes`, `storage.saves`, `storage.saves.current`, `storage.saves.profile`, `storage.saves.slots`, `storage.saves.start`, `storage.saves.titleSkip`, `time`, `time.after`, `time.every`, `time.gameStarted`, `time.now`, `ui.hud.lockOn`, `ui.surface.map`, `ui.surface.minimap`, `worker`, `world`, `world.cast`, `world.destinations`, `world.overlap`, `world.ray`, `world.rayAll`, `world.setState`, `world.state`, `world.states`, `world.travel`
 <!-- /generated:features -->
 
 ```js
@@ -809,7 +896,7 @@ enforce it against a mod that tries to escape (see [the warning above](#testing-
   an `Error` subclass, write `name = "MyError";` as a class field (or use `Object.defineProperty`) rather than
   `this.name = ...` in the constructor;
 - one interpreter per mod: two mods never share an object;
-- budgets: 5 ms of CPU time a callback, 64 MB of heap; a mod that faults 3 times in a minute is stopped for the session and named
+- budgets: 50 ms of CPU time a callback (hard hang guard; sustained overruns past 5 ms/frame are tracked by a wall-time-drained leaky bucket), 64 MB of heap; a mod that faults 3 times in a minute is stopped for the session and named
   ([the limits](#the-limits)).
 
 ## Errors
@@ -826,7 +913,7 @@ The API's errors are classes of the module `longshot`, so a mod tells them apart
 | `PermissionError` | The mod does not hold the permission the call needs. The message names the permission. | `permission` |
 | `NotAvailableError` | The feature does not exist in this game build (`has()` says false). The message names the feature. | `feature` |
 | `UnknownNameError` | A name (a flag, a map, an item) is not in this game build's name list. | `list`, `value` |
-| `ClaimError` | Another mod holds the exclusive claim this call needs (spec 9.8: `camera`, `input.pad`, `items.rewards`, `items.prices`, `audio.groups`), or names it in its manifest's `claims`. Nothing was taken. A claim is held from the call that takes it until its handle is released or the mod stops. | `claim`, `holder` |
+| `ClaimError` | Another mod holds the exclusive claim this call needs (spec 9.8: `camera`, `input.pad`, `items.rewards`, `items.prices`, `audio.groups`, `map.game-icons`), or names it in its manifest's `claims`; or the call needs a claim the mod's own manifest must name, and it does not (`map.game-icons`: `holder` is then empty). Nothing was taken. A claim is held from the call that takes it until its handle is released or the mod stops. | `claim`, `holder` |
 | `StaleHandleError` | The handle is no longer live: it was released (its `release()`, or the end of its `using` block), or the mod stopped (spec 9.2). Releasing it again is no error; anything else it is asked is. |  |
 | `ModCallError` | A call to another mod's export failed (spec 9.8): the mod is not running or stopped during the call, the export is not one it has, a value could not cross, or the export threw (the message says what it threw). | `mod`, `reason` |
 | `NetError` | A connection or a request failed or was refused by the network's rules (spec 9.4): an address on your own network without `net.lan`, a redirect to an origin not granted, a failed handshake, an unreachable server. | `url`, `reason` |
@@ -876,7 +963,8 @@ else at its next start. Then:
 2. **Its dependencies are resolved** as [the manifest guide](manifest.md#how-the-resolver-decides) says: a mod that
    does not load is named in the log (`mods: <id>: not loaded: ...`) and in its Mods tab row, with the reason code.
    A mod written for another API version is one of them (`api`): it never gets as far as an import.
-3. **Its permissions must be granted.** The game asks for them in [its own window](#the-permission-prompt). The grants
+3. **Its permissions must be granted.** The game asks for them in [its own window](#the-permission-prompt), or, for
+   a mod of low-risk permissions with no way off the PC, grants them without asking. The grants
    are kept in the profile's `profile.json`, in the mod's entry, where a test setup can also write them by hand:
 
    ```json
@@ -903,29 +991,29 @@ or not ([hot reload](dev.md)); a script mod's switch in the Mods tab applies at 
 |---|---|
 | 64 MB of heap a mod | The allocation fails with an out-of-memory error the script cannot catch: the callback faults |
 | Time | Every budget below is your script's own **CPU time**: the time your script's thread ran in user mode, never the clock on the wall nor the kernel's time for it. A PC that is loaded, swapping or reading its disk takes the thread off its core, or into the kernel to fetch its pages back (zram's decompression), and that time is not your mod's: it is shown in the fault's line ("in the kernel"), never counted. On Windows, which tells user time apart only in 15.6 ms steps, the budgets count the thread's whole CPU time: time off its core is still not yours, the kernel's work on your thread is, and the line shows about 0 in the kernel. Major page faults are logged as information (at most every 10 seconds a mod), never a fault. The API's work for a call runs on your mod's thread, in the frame, so it is your time: a costly call is no way round the budget. What a service does on another thread (`romfs.load`'s read of the file, a worker) is not counted, nor is a compile: your TypeScript's, as the game loads it, and a shader's in `gfx.effect()` ([gfx](gfx.md#cost-and-the-budget)). The wall clock is only a guard against a real hang: 10 times the budget, at least 5 seconds (a fault) |
-| 5 ms a callback | Interrupted, uncatchable; a fault. Once the 5 ms have passed, the interpreter checks at its next step (a call, or a loop going round), so a loop of slow built-ins stops after the one it is in. Regular expressions are interrupted too. Most other built-ins and the API's own code are not checked while they run: a callback that ran past 5 ms inside one (a large sort, maths on a huge BigInt) is counted as a fault when it returns, and the frame it ran in is that much late. BigInts can be up to a million bits, and converting one that size to text takes seconds: keep them small |
+| 50 ms a callback | Interrupted, uncatchable; a fault. Once the 50 ms have passed, the interpreter checks at its next step (a call, or a loop going round), so a loop of slow built-ins stops after the one it is in. Regular expressions are interrupted too. Most other built-ins and the API's own code are not checked while they run: a callback that ran past 50 ms inside one (a large sort, maths on a huge BigInt) is counted as a fault when it returns, and the frame it ran in is that much late. BigInts can be up to a million bits, and converting one that size to text takes seconds: keep them small |
 | 4,194,304 elements for `Array.prototype` methods | The engine's array methods do not check the clock while they walk a length, so a length above this (an array-like `{ length: 2 ** 53 - 1 }`, or `a.length = 2 ** 32 - 1`) throws `RangeError` before they start. A mutating method (`reverse`, `splice`, `sort`...) called on an object whose `length` is not a plain number of its own throws `TypeError` |
-| Long searches and sorts | Built-ins whose own loops grow with the square of their input are done in steps the interrupt sees past a size, with the same answers: a string's `indexOf`, `lastIndexOf`, `includes`, `split`, `replace` and `replaceAll` once the string's length times the needle's passes 2^24, an array's `indexOf`, `lastIndexOf` and `includes` of a string longer than 4,096, an array's default `sort` and `toSorted` (the spec's comparison, as a function), and a typed array's default sort past 65,536 elements. They are slower there than the engine's own, and interrupted at 5 ms like your code |
-| Promise jobs | Run after the callback that queued them, within its 5 ms; what is left when the time is up stays queued for the mod's next callback, and the call counts as a fault |
+| Long searches and sorts | Built-ins whose own loops grow with the square of their input are done in steps the interrupt sees past a size, with the same answers: a string's `indexOf`, `lastIndexOf`, `includes`, `split`, `replace` and `replaceAll` once the string's length times the needle's passes 2^24, an array's `indexOf`, `lastIndexOf` and `includes` of a string longer than 4,096, an array's default `sort` and `toSorted` (the spec's comparison, as a function), and a typed array's default sort past 65,536 elements. They are slower there than the engine's own, and interrupted at 50 ms like your code |
+| Promise jobs | Run after the callback that queued them, within its 50 ms; what is left when the time is up stays queued for the mod's next callback, and the call counts as a fault |
 | 2 ms of one mod's script in a frame | Warned about in the log, at most every 10 seconds |
-| 8 ms of one mod's script in a frame | A fault: the callback that crosses it is interrupted there, and the mod's callbacks after it wait for the next frame |
+| 50 ms of one mod's script in a frame | A fault: the callback that crosses it is interrupted there, and the mod's callbacks after it wait for the next frame. Sustained per-frame overruns past 5 ms/frame (drained by wall time between bursts) log a slowdown warning once per mod instance |
 | 4 ms of every mod's script together in a frame | Warned about in the log |
-| 3 faults in a minute | The mod is stopped for the session: its subscriptions end, its interpreter is freed, and the log and the Mods tab say why. A built-in mod (`system/`) starts again by itself once, 5 s later, and stays stopped if its faults stop it again |
+| 3 faults in a minute | The mod is stopped for the session: its subscriptions end, its interpreter is freed, and the log and the Mods tab say why. A built-in mod (`system/`) starts again by itself 5 s later, rate-limited by a 60 s cooldown between automatic attempts |
 | One call 500 ms past its budget | The mod is stopped at once, as for 3 faults: a built-in or API call that held the game that long, where nothing could interrupt it |
 | 1 s for the entry module, its imports included | The mod does not start |
 | 100 log lines a second | The rest of that second's lines are dropped and counted; the log says how many once the second is over. Nothing is thrown |
 | 1,024 subscriptions at once | `LimitError` is thrown (a slot freed by `off()` is used again) |
 
 A fault is a callback that threw, was interrupted, ran out of memory or left a rejected promise that nothing handled.
-One slow moment is one fault: a callback that faulted for its time is not counted again for its frame's 8 ms.
+One slow moment is one fault: a callback that faulted for its time is not counted again for its frame's 50 ms.
 
 A warning or a fault for time says where the time went, so you can tell your script from a busy PC:
 
 ```
-local/enemy-names: fault in longshot/game update listener: it ran 6.1 ms of CPU, over the 5 ms a callback may (6.1 ms
-of CPU, 14.8 ms on the wall clock: the API's calls 5.2 ms, 4.9 ms of CPU (3, the most actors.list 5.0 ms in 1, 4.8 ms
+local/enemy-names: fault in longshot/game update listener: it ran 56.1 ms of CPU, over the 50 ms a callback may (56.1 ms
+of CPU, 64.8 ms on the wall clock: the API's calls 52.0 ms, 49.0 ms of CPU (3, the most actors.list 50.0 ms in 1, 48.0 ms
 of CPU), the garbage collector
-0.0 ms (0 runs), its own JavaScript ~9.6 ms; 0.1 ms in the kernel (not counted), 0 major page faults)
+0.0 ms (0 runs), its own JavaScript ~12.8 ms; 0.1 ms in the kernel (not counted), 0 major page faults)
 ```
 
 The API's calls count the making of their results as script objects (a `list()` of 500 actors is 500 objects: filter
@@ -1012,7 +1100,7 @@ stopping.on(({ reason, mod }) => {
 });
 ```
 
-What a `stopping` listener may do: read the game, write storage and settings, log. It runs under the same 5 ms as
+What a `stopping` listener may do: read the game, write storage and settings, log. It runs under the same 50 ms as
 every callback. What it may not count on:
 
 - **Writes are not made.** A `flags.set` or `player.set` asked in the listener is refused at the frame's writes (as a
@@ -1038,7 +1126,12 @@ a reload):
 - **Changes already in a save stay.** The game's save (asked, then written) keeps the changes made before it; a save
   loaded drops the changes not in it from the record (the game's state they describe is gone), so nothing of them is
   undone later.
-- Items need play (the pouch): out of play their undo waits for it.
+- Items need play (the pouch): out of play their undo waits for it. An item counts what the game's pouch showed moved
+  (a grant of five bombs with room for one counts one; a gift's item, `rewards.gift`, is the one undone), and its undo
+  counts as done once the pouch shows it, a frame later. Rupees (the wallet) and bottles (their slots) are not undone.
+  A grant with a key whose item an undo took back is given again at the mod's next start, unless a save asked before
+  the undo holds it. A save made from the pause menu holds every change made before it: a mod stopped just before it
+  keeps them, as saved.
 - The mod's page in the Mods tab says what its stop did, on its **Changes** line while it is off: for example
   "Turned off: 12 changes undone, 3 kept (already saved)" (and how many were left as the game has them now, or wait
   for play).

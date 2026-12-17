@@ -3,6 +3,9 @@
    out differently (both read here at their offsets: SDL_Event is 128 bytes in SDL3, 56 in SDL2). */
 #include "hos.h"
 #include "hos_sdl.h"
+#if defined(__APPLE__)
+#include "posix/darwin_vulkan.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +45,8 @@ static struct {
     /* (longshot: the pop-out windows; optional, without them none: hos_sdl_popout_window NULL) */
     void *DestroyWindow, *GetWindowID, *SetWindowSize, *SetWindowTitle, *SetWindowHitTest, *GetWindowSurface,
         *UpdateWindowSurface, *GetWindowDisplayScale, *GetWindowPixelDensity, *SizeInPixels;
+    void *SetWindowAlwaysOnTop;   /* (longshot: a pop-out window's popOutOnTop; optional, SDL2 2.0.16 on, SDL3) */
+    void *SetWindowMinimumSize;   /* (longshot: a pop-out window's least size as the player resizes it; optional) */
     /* sound */
     void *OpenAudioDevice, *PauseAudioDevice, *OpenAudioDeviceStream, *ResumeAudioStreamDevice, *PutAudioStreamData;
     /* controllers */
@@ -57,6 +62,7 @@ static struct {
     void *PadTriggers, *HidOpenPath, *HidWrite, *HidClose, *HidReadTimeout;
     void *GetGamepads, *GetGamepadID, *Free;   /* (SDL3) */
     void *NumJoysticks, *IsGameController, *DeviceInstanceID, *GetJoystick, *JoystickInstanceID;   /* (SDL2; GetJoystick also SDL3's diagnostics) */
+    void *GetVersion;   /* (SDL2: whether its wheel event gives the cursor's point, read_event; optional) */
 } f;
 #define CALL(type, fn) ((type)f.fn)
 
@@ -140,6 +146,8 @@ static int get_all(HMODULE m, int three) {
     *(FARPROC *)&f.GetWindowSurface = GetProcAddress(m, "SDL_GetWindowSurface");
     *(FARPROC *)&f.UpdateWindowSurface = GetProcAddress(m, "SDL_UpdateWindowSurface");
     *(FARPROC *)&f.SizeInPixels = GetProcAddress(m, "SDL_GetWindowSizeInPixels");
+    *(FARPROC *)&f.SetWindowAlwaysOnTop = GetProcAddress(m, "SDL_SetWindowAlwaysOnTop");
+    *(FARPROC *)&f.SetWindowMinimumSize = GetProcAddress(m, "SDL_SetWindowMinimumSize");
     if (three) {
         *(FARPROC *)&f.GetWindowDisplayScale = GetProcAddress(m, "SDL_GetWindowDisplayScale");
         *(FARPROC *)&f.GetWindowPixelDensity = GetProcAddress(m, "SDL_GetWindowPixelDensity");
@@ -180,6 +188,7 @@ static int get_all(HMODULE m, int three) {
         GET(DeviceInstanceID, "SDL_JoystickGetDeviceInstanceID");
         GET(GetJoystick, "SDL_GameControllerGetJoystick");
         GET(JoystickInstanceID, "SDL_JoystickInstanceID");
+        *(FARPROC *)&f.GetVersion = GetProcAddress(m, "SDL_GetVersion");
     }
 #undef GET2
 #undef GET
@@ -192,6 +201,9 @@ int hos_sdl_load(void) {
         HMODULE m = want && atoi(want) == 2 ? NULL : load_one("SDL3.dll");
         if (m && get_all(m, 1)) version = 3;
         else if ((m = load_one("SDL2.dll")) && get_all(m, 0)) version = 2;
+#if defined(__APPLE__)
+        if (version) hos_darwin_vulkan_sdl(m, version);
+#endif
         hos_log(version ? "sdl: SDL%d" : "sdl: no SDL3 or SDL2 found: no window, sound or SDL controllers", version);
         /* (no window: nothing reads SDL's quit event, and SDL's own SIGINT/SIGTERM handlers turned a timeout's or a service
            manager's SIGTERM into it: the run went on until SIGKILL. SDL installs them when its first subsystem starts
@@ -265,6 +277,9 @@ const char *hos_sdl_error(void) { return version ? CALL(const char *(*)(void), G
 /* ---- the window ---- */
 enum { WIN_HIDDEN = 0x8, WIN_RESIZABLE = 0x20, WIN_HIGH_DENSITY = 0x2000, WIN_VULKAN = 0x10000000, CENTRED = 0x2FFF0000 };
 void *hos_sdl_window(const char *title, int width, int height, int hidden) {
+#if defined(__APPLE__)
+    if (!hos_darwin_vulkan_prepare()) return NULL;
+#endif
     const uint32_t flags = WIN_RESIZABLE | WIN_HIGH_DENSITY | WIN_VULKAN | (hidden ? WIN_HIDDEN : 0);
     if (version == 2)
         return CALL(void *(*)(const char *, int, int, int, int, uint32_t), CreateWindow)(
@@ -279,7 +294,9 @@ enum { WIN_BORDERLESS = 0x10 };
 void *hos_sdl_popout_window(const char *title, int width, int height, int x, int y) {
     if (!version || !f.DestroyWindow || !f.GetWindowID || !f.SetWindowSize || !f.GetWindowSurface || !f.UpdateWindowSurface)
         return NULL;
-    const uint32_t flags = WIN_BORDERLESS | WIN_HIGH_DENSITY | WIN_HIDDEN;
+    /* (resizable: without it SDL gives the window manager its size as both its least and its most, under X11 and
+       Wayland alike, and the player cannot resize it at all; its edges are hit_test's, it having no frame) */
+    const uint32_t flags = WIN_BORDERLESS | WIN_RESIZABLE | WIN_HIGH_DENSITY | WIN_HIDDEN;
     if (version == 2)
         return CALL(void *(*)(const char *, int, int, int, int, uint32_t), CreateWindow)(title, x, y, width, height, flags);
     void *w = CALL(void *(*)(const char *, int, int, uint64_t), CreateWindow)(title, width, height, flags);
@@ -296,6 +313,11 @@ void hos_sdl_set_window_size(void *window, int width, int height) {
     if (!window || !f.SetWindowSize) return;
     if (version == 3) CALL(_Bool (*)(void *, int, int), SetWindowSize)(window, width, height);
     else CALL(void (*)(void *, int, int), SetWindowSize)(window, width, height);
+}
+void hos_sdl_set_window_min_size(void *window, int width, int height) {
+    if (!window || !f.SetWindowMinimumSize || width <= 0 || height <= 0) return;
+    if (version == 3) CALL(_Bool (*)(void *, int, int), SetWindowMinimumSize)(window, width, height);
+    else CALL(void (*)(void *, int, int), SetWindowMinimumSize)(window, width, height);
 }
 void hos_sdl_set_window_title(void *window, const char *utf8) {
     if (!window || !f.SetWindowTitle) return;
@@ -329,15 +351,28 @@ float hos_sdl_window_scale(void *window) {
     }
     return hos_sdl_window_density(window);
 }
-static int (*drag_of)(void *window, int x, int y, void *data);
-static int hit_test(void *window, const int *point, void *data) {   /* (SDL_HitTest: SDL_HITTEST_DRAGGABLE 1, NORMAL 0) */
-    return drag_of && point && drag_of(window, point[0], point[1], data) ? 1 : 0;
+static int (*hit_of)(void *window, int x, int y, void *data);
+static int hit_test(void *window, const int *point, void *data) {   /* (SDL_HitTest: SDL_HitTestResult, HOS_SDL_HIT_*) */
+    const int hit = hit_of && point ? hit_of(window, point[0], point[1], data) : HOS_SDL_HIT_NORMAL;
+    return hit >= HOS_SDL_HIT_NORMAL && hit <= HOS_SDL_HIT_LEFT ? hit : HOS_SDL_HIT_NORMAL;
 }
-int hos_sdl_window_drag(void *window, int (*drag)(void *window, int x, int y, void *data), void *data) {
+int hos_sdl_window_hit_test(void *window, int (*hit)(void *window, int x, int y, void *data), void *data) {
     if (!window || !f.SetWindowHitTest) return 0;
-    drag_of = drag;
+    hit_of = hit;
     if (version == 3) return CALL(_Bool (*)(void *, int (*)(void *, const int *, void *), void *), SetWindowHitTest)(window, hit_test, data);
     return CALL(int (*)(void *, int (*)(void *, const int *, void *), void *), SetWindowHitTest)(window, hit_test, data) == 0;
+}
+const char *hos_sdl_video_driver(void) {
+    const char *driver = version && f.GetCurrentVideoDriver ? CALL(const char *(*)(void), GetCurrentVideoDriver)() : NULL;
+    return driver ? driver : "none";
+}
+int hos_sdl_window_on_top(void *window, int on) {
+    if (!window) return 0;
+    /* (no such ask here: an SDL older than 2.0.16, or native Wayland, whose compositors keep no client window on top) */
+    if (!f.SetWindowAlwaysOnTop || !strcmp(hos_sdl_video_driver(), "wayland")) return -1;
+    if (version == 3) return CALL(_Bool (*)(void *, _Bool), SetWindowAlwaysOnTop)(window, on != 0) ? 1 : 0;
+    CALL(void (*)(void *, int), SetWindowAlwaysOnTop)(window, on != 0);   /* (SDL2: an SDL_bool, said nothing back) */
+    return 1;
 }
 int hos_sdl_window_blit(void *window, const uint8_t *bgra, int w, int h, int stride, uint32_t background) {
     if (!window || !bgra || w <= 0 || h <= 0 || !f.GetWindowSurface || !f.UpdateWindowSurface) return 0;
@@ -366,13 +401,17 @@ int hos_sdl_window_blit(void *window, const uint8_t *bgra, int w, int h, int str
         return 0;
     }
     const uint32_t br = background >> 16 & 255, bgg = background >> 8 & 255, bb = background & 255;
+    uint8_t lb[256], lg[256], lr[256];   /* (the background's share by 255 - alpha, worked out once: no division per pixel) */
+    for (uint32_t k = 0; k < 256; k++)
+        lb[k] = (uint8_t)((bb * k + 127) / 255), lg[k] = (uint8_t)((bgg * k + 127) / 255), lr[k] = (uint8_t)((br * k + 127) / 255);
+    const int same = sw == w && sh == h;   /* (the usual case: no scaling) */
     for (int y = 0; y < sh; y++) {
-        const uint8_t *row = bgra + (size_t)(y * h / sh) * stride;
+        const uint8_t *row = bgra + (size_t)(same ? y : y * h / sh) * stride;
         uint8_t *d = px + (size_t)y * pitch;
         for (int x = 0; x < sw; x++, d += 4) {
-            const uint8_t *p = row + (size_t)(x * w / sw) * 4;
-            const uint32_t k = 255u - p[3];   /* (premultiplied over the background) */
-            const uint32_t b0 = p[0] + (bb * k + 127) / 255, g0 = p[1] + (bgg * k + 127) / 255, r0 = p[2] + (br * k + 127) / 255;
+            const uint8_t *p = row + (size_t)(same ? x : x * w / sw) * 4;
+            const uint8_t k = (uint8_t)(255u - p[3]);   /* (premultiplied over the background) */
+            const uint32_t b0 = p[0] + lb[k], g0 = p[1] + lg[k], r0 = p[2] + lr[k];
             const uint8_t b = (uint8_t)(b0 > 255 ? 255 : b0), g = (uint8_t)(g0 > 255 ? 255 : g0), r = (uint8_t)(r0 > 255 ? 255 : r0);
             if (bgr) d[0] = b, d[1] = g, d[2] = r, d[3] = 255;
             else d[0] = r, d[1] = g, d[2] = b, d[3] = 255;
@@ -666,11 +705,13 @@ static void read_event(const uint8_t *raw, HosSdlEvent *e) {
             e->button = raw[24];
             memcpy(&e->x, raw + 28, 4), memcpy(&e->y, raw + 32, 4);
             break;
-        case 0x403: {   /* (SDL_MouseWheelEvent: y at 28, a float; direction at 32, 1 flipped) */
+        case 0x403: {   /* (SDL_MouseWheelEvent: y at 28, a float; direction at 32, 1 flipped; mouse_x and mouse_y at 36
+                           and 40, floats) */
             uint32_t dir;
             e->type = HOS_SDL_EV_MOUSE_WHEEL;
             memcpy(&e->wheel, raw + 28, 4), memcpy(&dir, raw + 32, 4);
             if (dir == 1) e->wheel = -e->wheel;
+            memcpy(&e->x, raw + 36, 4), memcpy(&e->y, raw + 40, 4), e->at = 1;
             break;
         }
         }
@@ -712,11 +753,20 @@ static void read_event(const uint8_t *raw, HosSdlEvent *e) {
         e->button = raw[16];
         memcpy(i, raw + 20, 8), e->x = (float)i[0], e->y = (float)i[1];
         break;
-    case 0x403: {   /* (SDL_MouseWheelEvent: y at 20, whole notches; direction at 24, 1 flipped) */
+    case 0x403: {   /* (SDL_MouseWheelEvent: y at 20, whole notches; direction at 24, 1 flipped; mouseX and mouseY at 36
+                       and 40, whole pixels, since 2.26) */
         uint32_t dir;
         e->type = HOS_SDL_EV_MOUSE_WHEEL;
         memcpy(i, raw + 20, 4), memcpy(&dir, raw + 24, 4);
         e->wheel = (float)(dir == 1 ? -i[0] : i[0]);
+        static int at = -1;   /* (mouseX and mouseY came in 2.26: an older SDL2's bytes there are not a point; asked once,
+                                 on the window's thread) */
+        if (at < 0) {
+            uint8_t v[3] = {0};
+            if (f.GetVersion) CALL(void (*)(uint8_t *), GetVersion)(v);
+            at = v[0] == 2 && v[1] >= 26;
+        }
+        if (at) memcpy(i, raw + 36, 8), e->x = (float)i[0], e->y = (float)i[1], e->at = 1;
         break;
     }
     }
@@ -1079,6 +1129,7 @@ static void pull2(void *p, uint8_t *out, int len) {   /* (SDL2: a device callbac
     s->pull(s->user, out, len);
 }
 static SRWLOCK audio_open_lock = SRWLOCK_INIT;
+__attribute__((visibility("default")))   /* (the renderer's waveOut finds it in the executable: win32_posix.c) */
 void *hos_sdl_audio_open(unsigned device, int freq, int channels, int s16, int frames,
                         void (*pull)(void *user, uint8_t *out, int len), void *user) {
     uint32_t physical = 0xFFFFFFFFu;
@@ -1140,6 +1191,7 @@ void *hos_sdl_audio_open(unsigned device, int freq, int channels, int s16, int f
     p->device = dev;
     return p;
 }
+__attribute__((visibility("default")))   /* (the renderer's waveOut finds it in the executable: win32_posix.c) */
 void hos_sdl_audio_close(void *audio) {
     Pull *p = (Pull *)audio;
     if (!p) return;
@@ -1148,6 +1200,7 @@ void hos_sdl_audio_close(void *audio) {
     else ((void (*)(uint32_t))playback.Close)(p->device);
     free(p);
 }
+__attribute__((visibility("default")))   /* (the renderer's waveOut finds it in the executable: win32_posix.c) */
 int hos_sdl_audio_alive(void *audio) {
     Pull *p = (Pull *)audio;
     if (!p) return 0;
@@ -1169,6 +1222,7 @@ int hos_sdl_audio_alive(void *audio) {
         ((int (*)(uint32_t))playback.Status)(p->device) == 0) p->alive = 0;   /* SDL_AUDIO_STOPPED */
     return p->alive;
 }
+
 /* SDL3's format of the default device; SDL2's default audio info (2.24 on: the bundled 2.32 has it). Looked up here,
    not at load: an SDL without it still plays, in stereo. */
 int hos_sdl_audio_channels(void) {
@@ -1553,7 +1607,7 @@ int hos_sdl_pad_rumble_triggers(void *pad, uint16_t left, uint16_t right, uint32
 const char *hos_sdl_pad_path(void *pad) {
     PAD_REMOTE("");
     /* (looked up here, on first use, not with the rest at load: the connection diagnostics read no path or serial
-       number, tests/test_sdl_pad_diagnostics.py. The path only opens the device; it is never logged) */
+       number, host/tests/sdl/pad_diag.c. The path only opens the device; it is never logged) */
     static void *path_of;
     static int looked;
     if (!looked) {

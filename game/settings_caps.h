@@ -113,13 +113,14 @@ typedef struct LsCapabilities {
                                                   reason codes, their text keys once the game has them */
     LsLocked locked[LS_CAPS_LOCKS];            /* the settings locked now, and why */
     /* the choice lists the rows made alone: the choices' own data, which the game names */
-    uint16_t n_aspects;       /* the Aspect ratio's values, in its order */
-    uint16_t aspect_monitors; /* a bit a value: that aspect is the monitor's own shape */
+    uint16_t n_aspects;       /* the Aspect ratio's values past its own Game's 16:9: the monitor's shape, then the shapes */
+    uint16_t aspect_monitors; /* a bit a value: that aspect is the monitor's own shape (the first's) */
     uint16_t n_menu_langs;    /* the Menu language's languages, after its Auto */
     uint16_t n_game_langs;    /* the Game language's */
     uint16_t n_nfc_tags;      /* the NFC folder's tags, in the NFC tag's order */
     uint16_t reserved5[3];    /* (to the lists' 8: no padding the mirror must guess) */
-    char aspects[LS_CAPS_LIST][LS_CAPS_NAME_BYTES];   /* each a shape ("21:9"), "" the monitor's when its own is not known */
+    char aspects[LS_CAPS_LIST][LS_CAPS_NAME_BYTES];   /* the monitor's shape ("21:9", "" when it is not known), then the
+                                                         Output resolution's other shapes, narrowest first (values 2 on) */
     char menu_langs[LS_CAPS_LANGS][LS_CAPS_NAME_BYTES];   /* each by its own name */
     char game_langs[LS_CAPS_LANGS][LS_CAPS_NAME_BYTES];
     char nfc_tags[LS_CAPS_LIST][LS_CAPS_NAME_BYTES];  /* names as the files have them */
@@ -138,10 +139,11 @@ typedef struct LsCapabilities {
    game runs to, or the display's refresh uncapped) */
 enum {
     LS_LOAD_NONE = 0,      /* nothing measured yet */
-    LS_LOAD_OVER = 1,      /* frames missed (under 95% of the cap), the GPU over 90% of the cap's frame time */
-    LS_LOAD_CPU = 2,       /* frames missed, the GPU under 90% of it and idle a quarter of the frame shown: the CPU holds it */
+    LS_LOAD_OVER = 1,      /* frames missed (under 95% of the cap), the GPU over 90% of the cap's frame time, and a smaller
+                              picture (two steps down) would reach the cap */
+    LS_LOAD_CPU = 2,       /* else frames missed, the GPU idle a quarter of the frame shown: the CPU holds it */
     LS_LOAD_ROOM = 3,      /* the cap held, the GPU under 50% of its frame time */
-    LS_LOAD_HELD = 4       /* neither */
+    LS_LOAD_HELD = 4       /* none of them (the GPU the limit where no smaller picture reaches the cap among them) */
 };
 
 /* (LsRendererStatus.upscaler: the vendor's upscaler that runs now) */
@@ -193,7 +195,8 @@ typedef struct LsRendererStatus {
     uint8_t fg_through;       /* what the DLSS FG through row shows: gpu/vk/dlssg_rules.h ThroughRow (0 hidden, 1 RX_VK_DLSSG=0,
                                  2 Frame generation's Auto, 3 an Upscaler Streamline is not started with, 4 the choice) */
     uint16_t render_size[LS_RES_VALUES][2];   /* the 3D's width and height at each Render resolution value under the
-                                 Upscaler now, at the picture shown (gpu/vk/upscaler_rows.h render_size); 0x0 at Auto */
+                                 Upscaler now, at the picture shown (gpu/vk/upscaler_rows.h render_size); at Auto (0), the
+                                 picture's whole size, which Dynamic res. min.'s notes cut their shares from */
 } LsRendererStatus;
 /* (LsRendererStatus.fg_bits) */
 enum {
@@ -218,8 +221,14 @@ enum {
     LS_ROW_MIC_MISSING = 1u << 2,       /* the chosen microphone is not connected */
     LS_ROW_OUTPUT_FORCED = 1u << 3,     /* HOS_AUDIO_DEVICE chooses the audio output for this run */
     LS_ROW_FILTER_UNNEEDED = 1u << 4,   /* the window is the Output resolution's size: no Window scaling filter */
-    LS_ROW_DLSS_SMALL_VRAM = 1u << 5,   /* under 7 GB of video memory: the DLSS model's K draws as CNN (E) */
-    LS_ROW_HANDHELD = 1u << 6           /* Steam Deck / handheld APU: handheld frame-rate divisor hints apply */
+    LS_ROW_DLSS_SMALL_VRAM = 1u << 5,   /* the heap and active DLSS mode make the model row's K draw as CNN (E) */
+    LS_ROW_HANDHELD = 1u << 6,          /* Steam Deck / handheld APU: handheld frame-rate divisor hints apply */
+    LS_ROW_REFLEX_FG = 1u << 7,         /* frame generation holds NVIDIA Reflex at On over the row's Off (vk_reflex.cpp) */
+    LS_ROW_MFG_UNLOCKER_FROM_2X = 1u << 8,   /* MFG Unlocker, a community mod (NVIDIA GPU only), is loaded beside the
+                                                game's program while DLSS FG can run on an RTX 20 or 30, whose own DLSS FG
+                                                makes no frames: the Frame gen. multiplier's 2x and up are tagged
+                                                experimental (mfg_unlocker_rules.h experimental_from) */
+    LS_ROW_MFG_UNLOCKER_FROM_3X = 1u << 9    /* the same on an RTX 40, whose own DLSS FG makes 2x: 3x and up are tagged */
 };
 
 /* (LsRendererAction.kind) what the game asks the renderer to do: typed, never a key with a prefix */
@@ -332,7 +341,8 @@ typedef struct LsFrameStats {
     uint32_t vram_over;       /* the VRAM in use past what the driver allows */
     int32_t shaders_built;    /* over the graph's 4 s */
     int32_t draws_left_out;   /* likewise */
-    uint32_t reserved;
+    uint32_t framegen_with;   /* what the frame generation shown runs with (gpu/vk/mfg_unlocker_rules.h): 0 nothing, 1 MFG
+                                 Unlocker (a community mod beside the game's program, which DLSS FG runs through) */
     double fps;               /* the frames shown a second, over the last half second */
     double game_fps;          /* the game's own (fps without frame generation) */
     double target_ms;         /* the frame time aimed for (the cap's, or V-Sync's), 0 none */

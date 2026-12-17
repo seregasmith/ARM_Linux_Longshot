@@ -28,7 +28,7 @@ pub mod switch;
 
 use api::journal::Live;
 use api::mods::{Mod, ModCx, ModError};
-use game_sites::{Handler, SiteId, chain};
+use game_sites::SiteId;
 
 pub use config::ID;
 
@@ -43,18 +43,12 @@ impl Mod for SaveSlots {
             if with_slots && !config::on() {
                 continue; // (the game's own slots this run: not on a hot site for nothing)
             }
-            let Some(id) = SiteId::by_name(site) else {
+            if SiteId::by_name(site).is_none() {
                 log::say(format!("save slots: this build has no hook site {site}: the save list stays the game's"));
                 continue;
-            };
-            let handle = chain::add(id, priority, Handler::Fn(f))
-                .map_err(|e| ModError::Refused(format!("the save slots' handler on {site}: {e}")))?;
-            cx.journal().live(Live {
-                what: format!("the save slots' handler on {site}"),
-                undo: Box::new(move |_, _| {
-                    chain::remove(handle);
-                }),
-            });
+            }
+            // (taken off when the mod stops)
+            let _ = cx.api.site_handler_fn(site, priority, f)?;
         }
         config::set_running(true);
         cx.journal().live(Live {
@@ -98,6 +92,19 @@ mod tests {
         for (s, _) in hooks::ENGINE_CALLBACKS {
             assert!(!hooks::HANDLERS.iter().any(|(h, ..)| h == s), "{s}");
         }
-        assert_eq!(hooks::ENGINE_CALLBACKS.len() + hooks::HANDLERS.len(), 26, "its 22 sites and 2 of the core's");
+        assert_eq!(hooks::ENGINE_CALLBACKS.len() + hooks::HANDLERS.len(), 28, "its 24 sites and 4 of the core's");
+    }
+
+    /// #3509: the game makes a record's "CaptionData" heap only while its own parent has room (its first 13 records),
+    /// so a save in any other is a blank card that cannot be loaded. The mod makes the missing heaps through these
+    /// two sites: one at each record's creation, one as a record whose save loads gets one first.
+    #[test]
+    fn the_missing_caption_heaps_have_a_site_each() {
+        for site in ["save.captionHeap", "save.captionHeapLoad"] {
+            assert!(
+                hooks::ENGINE_CALLBACKS.iter().any(|(s, _)| *s == site),
+                "{site}: without it the records past the game's heap room stay blank (#3509)"
+            );
+        }
     }
 }

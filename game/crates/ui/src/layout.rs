@@ -109,6 +109,11 @@ pub struct LayoutCx<'a> {
     pub glyphs: u32,
     /// A Slider's value while it is dragged and not yet the mod's (`commitOnRelease`, or a frame ahead of the mod).
     pub pending: &'a dyn Fn(u32) -> Option<f64>,
+    /// The root window's size as the player left it by its grip (width, body's height), virtual px: over its own.
+    pub resized: Option<[f32; 2]>,
+    /// The root's own size, virtual px, whatever its props and style say (a popped-out window whose system window the
+    /// player resized); none: its own. Its style's least and most sizes still hold.
+    pub root_size: Option<[f32; 2]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -126,7 +131,7 @@ pub fn taffy_style(c: &Computed, rtl: bool, kind: Kind) -> Style {
     s.scrollbar_width = 0.0;
     match kind {
         Kind::Scroll | Kind::List => s.overflow = taffy::geometry::Point { x: Overflow::Scroll, y: Overflow::Scroll },
-        Kind::Window if s.padding == Rect::zero() => {
+        Kind::Window if !c.padding_set => {
             s.padding = Rect {
                 left: length(WINDOW_PAD),
                 right: length(WINDOW_PAD),
@@ -352,10 +357,14 @@ impl Build<'_, '_, '_, '_> {
                 // (as wide as the cap's text it shows now (the keys' or the pad's glyphs, a key's name), bold at its size
                 //  as a filled cap draws it, and half an em of room; a glyph's cap at least an em, square with the
                 //  style's padding and min size. 1.5 em high)
-                let t = crate::paint::prompt_text(p.action, p.key_name.as_deref(), self.cx.glyphs);
-                let ts = TextStyle { size: mine.font_size, weight: 700.0, wrap: false, ..TextStyle::default() };
-                let tw = text::layout(self.cx.fonts, t, &ts, 1.0).size().0;
-                let w = (tw + 0.5 * mine.font_size).max(mine.font_size);
+                let w = if crate::paint::playstation_button(p.action, self.cx.glyphs).is_some() {
+                    mine.font_size
+                } else {
+                    let t = crate::paint::prompt_text(p.action, p.key_name.as_deref(), self.cx.glyphs);
+                    let ts = TextStyle { size: mine.font_size, weight: 700.0, wrap: false, ..TextStyle::default() };
+                    let tw = text::layout(self.cx.fonts, t, &ts, 1.0).size().0;
+                    (tw + 0.5 * mine.font_size).max(mine.font_size)
+                };
                 measure = Some(Measure::Fixed(w, mine.font_size * 1.5));
             }
             Kind::Canvas => measure = Some(Measure::Fixed(0.0, 0.0)),
@@ -368,7 +377,10 @@ impl Build<'_, '_, '_, '_> {
                 measure = Some(Measure::Fixed(0.0, h));
             }
             Kind::Window if p.fullscreen => {
-                s.padding.top = top_plus(&s, TITLE_BAR);
+                // (no bar: the style's own top padding as it is, a percentage too)
+                if !p.no_title_bar {
+                    s.padding.top = top_plus(&s, TITLE_BAR);
+                }
                 s.size.width = Dimension::percent(1.0);
                 s.size.height = Dimension::percent(1.0);
             }
@@ -380,15 +392,30 @@ impl Build<'_, '_, '_, '_> {
                 s.display = taffy::style::Display::Grid;
             }
             Kind::Window => {
-                s.padding.top = top_plus(&s, TITLE_BAR);
+                if !p.no_title_bar {
+                    s.padding.top = top_plus(&s, TITLE_BAR);
+                }
                 if s.size.width.is_auto() {
                     s.size.width = Dimension::length(p.width.unwrap_or(WINDOW_W));
                 }
                 if s.size.height.is_auto()
                     && let Some(h) = p.height
                 {
-                    s.size.height = Dimension::length(h + TITLE_BAR);
+                    s.size.height = Dimension::length(h + title_bar(p));
                 }
+                if parent == usize::MAX
+                    && let Some([w, h]) = self.cx.resized
+                {
+                    s.size.width = Dimension::length(w);
+                    s.size.height = Dimension::length(h + title_bar(p));
+                }
+            }
+            Kind::MapAnchor | Kind::MapSide => {
+                // (out of the flow, at its root's top-left as wide and tall as its children: painting moves it to its
+                //  spot, or beside the map, each frame with no layout: crate::map. A map root that is one is sized so
+                //  too, not over the whole screen as a root is: taffy lays an absolute root out as wide as its content)
+                s.position = Position::Absolute;
+                s.inset = Rect { top: length(0.0), left: length(0.0), right: auto(), bottom: auto() };
             }
             Kind::Tabs if self.cx.bar_tabs != Some(id) => s.padding.top = top_plus(&s, TAB_STRIP),
             Kind::List if s.size.height.is_auto() => {
@@ -398,8 +425,18 @@ impl Build<'_, '_, '_, '_> {
             }
             _ => {}
         }
-        if parent == usize::MAX && self.fill_width && s.size.width.is_auto() {
+        if parent == usize::MAX
+            && self.fill_width
+            && s.size.width.is_auto()
+            && !matches!(n.kind, Kind::MapAnchor | Kind::MapSide)
+        {
             s.size.width = Dimension::percent(1.0);
+        }
+        if parent == usize::MAX
+            && let Some([w, h]) = self.cx.root_size
+        {
+            s.size.width = Dimension::length(w);
+            s.size.height = Dimension::length(h);
         }
         match placed {
             Placed::Own => {}
@@ -524,6 +561,12 @@ impl Build<'_, '_, '_, '_> {
 }
 
 /// A node's top padding with `v` more above it: a window's title bar, a Tabs' strip.
+/// A Window's title bar's height, virtual px: 0 for one with `titleBar={false}`.
+#[must_use]
+pub fn title_bar(p: &NodeProps) -> f32 {
+    if p.no_title_bar { 0.0 } else { TITLE_BAR }
+}
+
 fn top_plus(s: &Style, v: f32) -> LengthPercentage {
     let top = match s.padding.top.expand() {
         taffy::style::ExpandedLengthPercentage::Length(px) => px,

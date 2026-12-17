@@ -10,6 +10,7 @@ fn gpu(name: &str, api: u32, kind: u32, driver_version: u32) -> Gpu {
         driver_version,
         vendor: 0x1002,
         device: 0x73df,
+        cache_uuid: None,
         driver_id: 0,
         driver_name: String::new(),
         driver_info: String::new(),
@@ -256,9 +257,9 @@ fn the_game_running_is_the_profile_s_lock() {
     assert!(c.status == "warn" && c.text.contains("process 4242"));
     // (and the lock read as play holds it)
     let d = scratch("running");
-    let held = build_core::lock::ProfileLock::take(&d).unwrap().unwrap();
+    let held = build_base::lock::ProfileLock::take(&d).unwrap().unwrap();
     let ann = d.clone();
-    let seen = std::thread::spawn(move || build_core::lock::ProfileLock::held(&ann)).join().unwrap();
+    let seen = std::thread::spawn(move || build_base::lock::ProfileLock::held(&ann)).join().unwrap();
     assert!(seen);
     drop(held);
     std::fs::remove_dir_all(&d).unwrap();

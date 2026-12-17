@@ -5,8 +5,8 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from srccut import between, block
+sys.path.insert(0, str(Path(__file__).resolve().parent / "py"))
+from support import between, block
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
 DRAW = Path(__file__).resolve().parents[1] / "gpu/vk/vk_draw.cpp"
@@ -28,6 +28,8 @@ def main():
 #include <cstring>
 #define _Static_assert static_assert
 #include "rx_nvn.h"
+#include "draw_overhead_lean.h"
+namespace draw_overhead_lean = mkwvk::draw_overhead_lean;
 #include <string>
 #include <vector>
 struct Texture {
@@ -42,8 +44,8 @@ bool cmd_fast_on() { return false; }
 void texture_transition_layout(VkCommandBuffer, Texture*, VkImageLayout, bool) {}
 """
     fixture += block(source, "struct Targets {") + ";\n"
-    fixture += between(source, "enum class PassBreak", "struct Pass {")
-    fixture += block(source, "struct Pass {", unique=False) + ";\n"
+    fixture += between(source, "enum class PassBreak", "\nstruct Pass {")
+    fixture += block(source, "\nstruct Pass {") + ";\n"
     fixture += """
 Pass ps;
 Pass& pass() { return ps; }
@@ -53,7 +55,16 @@ std::string events;
 VkClearDepthStencilValue value;
 VkImageAspectFlags aspects;
 VkRect2D area;
-int st_passes, st_clears;
+int st_passes, st_clears, st_load_op_clears;
+bool clear_load_op_on() { return false; }
+constexpr bool kMacPaths = false;
+uint64_t w8_serial = 0;
+void widen8_before_pass(VkCommandBuffer, uint64_t) {}   // (Widen8: MoltenVK only)
+struct MeshBatchSt { bool open = false; void draw(int, uint16_t, bool) {} void split() {} };
+struct MeshBp { std::vector<VkCommandBuffer> segs; MeshBatchSt st; };   // (MeshBatch: no batch opens here)
+VkCommandBuffer mesh_batch_cmd(VkCommandBuffer cmd) { return cmd; }
+MeshBp& mesh_bp() { static MeshBp b; return b; }
+template <class T, class R> bool mesh_batch_open(VkCommandBuffer, const T&, const R&) { return false; }
 uint64_t other_work_epoch;
 bool work_since_barrier;
 bool depth_aspect(VkFormat f) { return f != VK_FORMAT_S8_UINT; }
@@ -66,7 +77,7 @@ void pass_start_barrier(VkCommandBuffer) {}
 void copy_block_attachment(VkCommandBuffer, Texture&, VkImage, uint32_t, uint32_t, bool) {}
 void gprof_begin(VkCommandBuffer) {}
 void logf(const char*, ...) {}
-void end_pass(VkCommandBuffer, const char*) { if (ps.open) events += 'E'; ps.open = false; }
+void end_pass(VkCommandBuffer, const char* = nullptr) { if (ps.open) events += 'E'; ps.open = false; }
 void vkCmdBeginRendering(VkCommandBuffer, const VkRenderingInfo* r) {
     const auto& a = *r->pDepthAttachment;
     assert(a.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
@@ -195,7 +206,7 @@ int main() {
         cpp = Path(tmp) / "fixture.cpp"
         exe = Path(tmp) / "fixture.exe"
         cpp.write_text(fixture, encoding="utf-8")
-        subprocess.run([args.cxx, "-std=c++20", "-I", args.headers, "-I", str(DRAW.parents[1] / "render"),
+        subprocess.run([args.cxx, "-std=c++20", "-I", args.headers, "-I", str(DRAW.parent), "-I", str(DRAW.parents[1] / "render"),
                         str(cpp), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 

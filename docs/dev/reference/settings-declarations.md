@@ -59,21 +59,22 @@ lists every function.
 
 ## A declaration
 
-`decls` gives one for each setting that has a place (`service_decl_json`): the settings service's rows, then the Play
+`decls` gives one for each setting that has a place (`service_decl_said`): the settings service's rows, then the Play
 recording page's buttons (`api::services::recordings`).
 
 | Field | |
 |---|---|
-| `key` | the setting's key in `settings.toml`, under its mod's table; it never changes (`tests/test_menu_ini_keys.py`'s FROZEN) |
+| `key` | the setting's key in `settings.toml`, under its mod's table; it never changes (`game/crates/api/tests/settings_keys.rs`'s FROZEN) |
 | `page`, `section` | its tab or page, and its heading (`""` the page's top) |
 | `after`, `before`, `order` | its place there ([rows in the Insert menu](../../modding/settings.md#rows-in-the-insert-menu)) |
 | `kind` | `toggle`, `choice`, `slider` (a number too), `button`, `text` (a colour and a keybind too) or `binding` (the TypeScript type has more kinds, which the service never sends) |
 | `label`, `help` | texts (below) |
-| `lo`, `hi`, `step`, `default`, `choices` | its range and values; `hi` stops at what this PC can run |
+| `lo`, `hi`, `step`, `default`, `choices` | its range and values; `hi` stops at what this PC can run. Whole numbers: a slider of a step that is not whole (0 to 1 by 0.5) gives them in tenths, hundredths and so on (0 to 10 by 5, `displayScale` 0.1), as do its rows' values, `texts` and `set` |
 | `choiceHints` | a choice's hint for each of its values from `lo`, whatever the value is now (empty: none declared): what the menu's search reads |
 | `unit`, `displayScale` | a slider's unit and the factor its value is shown at; no unit when its values' texts are words (Native, Auto) |
 | `notPickable` | values shown but never picked (Layout preset's Custom), and each choice whose `choiceNeeds` capability this PC or build has not (an Upscaler or a frame generation maker that cannot run here): the list shows one only while it is the value, and a `set` of one is refused |
 | `shownOrder` | a choice's values in the order its list shows them (Render resolution's Auto, then lowest to highest); empty, as declared. Display only: the values, the saved settings, `hintWhen`'s `value`s and the renderer's steps keep their numbers, and Left and Right step through the order shown |
+| `presets` | (slider) its named values, `{ label, value, hint }` each, in the order the menu lists them (empty: none): the row is a dropdown of them and Custom, the slider under it while the value is none of them |
 | `opens` | the page a link opens |
 | `verb`, `confirm` | what a press does, and the question asked first (Reset to defaults) |
 | `picks` | (a button) a choice setting of the mod: the button's row opens a page of one button an option, and a press there sets the choice to it, then presses (Teleport, Time of day). The choice has no row of its own |
@@ -82,8 +83,10 @@ recording page's buttons (`api::services::recordings`).
 | `flags` | `restart`, `presetExempt`, `stopsAtEnds`, `wraps`, `commitOnRelease` (set when the drag ends), `hints`, `game` (not an area mod's) |
 
 A row's state (`rows`) is its value, `shown` (its own rule and what this PC can run), its value's text, its hint (a
-restart waiting, why an upscaler cannot run here) and `locked`, why it is locked: a locked row is drawn disabled and its
-`set` rejects with `locked`.
+restart waiting, why an upscaler cannot run here) and `locked`, why it is locked: a locked row is drawn disabled. Its
+`set` rejects with `locked` when its mod locked the row (`settings.setLocked`, a native mod's `native_set_locked`); a
+lock of its declaration's `lockedWhen` only draws it so, and a `set` still takes (the Aspect ratio under the Handheld
+profile: its saved value stays the player's while the profile draws the game's 16:9).
 
 **A binding.** A control's inputs: two of the gamepad's (slots 0 and 1), two keys (2 and 3) and its toggle (4).
 `binding(key)` reads them from the host (`host_sys::bindings`). An input another control uses is never taken silently:
@@ -94,11 +97,19 @@ restart waiting, why an upscaler cannot run here) and `locked`, why it is locked
 (the Output resolution preview's countdown) are in the status (`question`, `previewSeconds`, which the game fills); the menu mod asks
 them in its own words and `answer(yes)` replies.
 
+**Save.** The `save` button requests an autosave through `game_core::save_now`. The power menu tracks the request by `status().save.run`. Save and Quit and Save and Restart proceed only after the host commits both the new `progress.sav` and its caption.
+
+The menu rejects a request before it reaches the game on the title screen (`title`), during loading (`loading`), during a conversation or cutscene (`cutscene`), or while the game's pause menu is open (`paused`). Closing the pause menu won't trigger a save. The reason appears in `status().save.why`.
+
+The menu checks once per frame. If at least two seconds have passed and the host still hasn't seen a new write, the menu reports `failed` with reason `busy` and cancels any pending quit or restart. A later commit cannot change that result. Until the write starts, the menu immediately reports `busy` for retries that pass the screen checks above.
+
+If the host sees a new write, the menu waits for it to commit until ten seconds after the request. While a `progress.sav` writer is open, the menu rejects new requests to preserve the pending mod data for that file. Once the writer closes, the player can retry a failed save even if the write never commits. Only a write that starts after the retry and commits by its deadline can satisfy it. For all other failures, `why` is empty.
+
 **Texts.** A text is a key and its values, never finished words: a literal is its English (`"Off"`), a formatted one
 `{ "key": "%d of %d", "vars": [3, 9] }`, each value a number, a string or a text of its own. `settings-host` gives each
 in the menu's language from the calling mod's strings, as its `t(key, vars)` would (`Services::text_for`). The menu's
 `test/text-keys.test.ts` checks every label the area mods and the layout give has a translation in every file, and
-`tests/test_i18n_complete.py` every text a shown row declares (label, help, choices, hints, the `*When` sentences,
+`game/crates/api/tests/i18n_complete.rs` every text a shown row declares (label, help, choices, hints, the `*When` sentences,
 confirm), the menu's and Mods tab's `t()` texts, the permissions' words and the engine's texts (a name, a developer
 tool's row and the cheats' place and item names stay English). What the
 engine draws itself (the menu frame's prompts, the start-up screen, the fallback menu) comes from
@@ -144,9 +155,9 @@ An expression: whole numbers, strings in quotes, names, `( )`, `!`, unary `-`, `
 - `render.w`, `render.h`: the 3D's size at Render resolution value `value` under the Upscaler now, at the picture shown, as
   the renderer draws it (`LsRendererStatus.render_size`, `gpu/vk/upscaler_rows.h` `render_size`); 0 at Auto, whose size moves as it runs;
 - the computed facts, each with the names it reads (`settings::facts::COMPUTED`): `fg.running` (Frame generation as it
-  runs while a change waits for a restart), `dlss.envPresetLetter`, `aspect.compare` and `output.compare` (a listed shape
-  or size against 16:9 or the screen), `dlss5.preset`, `dlss5.noCustom`, `simTurf.preset`, and the text fact
-  `upscalers.whyLine` (the row's own line with why DLSS, FSR 4 and XeSS are not offered).
+  runs while a change waits for a restart), `dlss.envPresetLetter`, `aspect.compare` (the monitor's shape against 16:9)
+  and `output.compare` (a listed size against 16:9 or the screen), `dlss5.preset`, `dlss5.noCustom`, `simTurf.preset`,
+  and the text fact `upscalers.whyLine` (the row's own line with why DLSS, FSR 4 and XeSS are not offered).
 
 What stays code: a binding's inputs (by its kind), a device list's missing device (by its `choicesFrom`), the Play
 recording rows (`services::recordings`), and the computed facts above.
@@ -175,8 +186,12 @@ named `mods`.
 
 A page of `layout.ts` may hold a section of a tab (`from`): the rows whose place names that tab and section are laid out
 on it, with the rows placed after or before one of them, and the tab's link to it shows while it has a row to show.
-Graphics' HDR, Post-processing, Detail, Accessibility and GPU and memory pages and Debug's Developer page are such: the
-mods' `place`s name the tab and section as before, a player's mod's too.
+Graphics' Post-processing page and Debug's Developer page are such: the mods' `place`s name the tab and section, a
+player's mod's too. Other pages take the rows placed on them by the page's key: Customize HDR (`hdr_custom`), Customize
+HUD Placement (`hud_custom`) and Customize FPS Counter (`fps_details`), each linked while its rows can show (the link's
+`shownWith`), so a mod's row there is `place = { tab = "hdr_custom" }`. Detail, Accessibility and the GPU device are
+sections of the tabs now (Graphics' `detail` and `more`, Display's `accessibility`); a row placed in a section a tab
+has not (Graphics' old `hdr`, `screen`, `framegen`, `accessibility` or `gpu`) goes to that tab's end.
 
 A link or a button's row may show what its page holds: the value of a row (`value` in `layout.ts`; `PICK_VALUES` for a
 picking button, whose page then has that value checked: Time of day shows the hour), or how many of a page's rows are on
@@ -208,11 +223,24 @@ other values of a picker are not listed.
   cheats of no mod, Commands and HUD layout, and in a safe start a line saying so.
 - **A mod's page**: its switch, its code's warning and Accept, its permissions, settings and cheats, its own settings
   page in place (`ModPage`), its screen effects (each a `Checkbox` of the player's switch, from `renderer_effects`), Open
-  debug page, About, Start again and Move.
+  debug page and its key's row (each while the mod has a debug page mounted: `Page::debug_key_shown`; the key itself
+  works in play from the start), About, Start again and Move. Its settings' labels, help and
+  choices are in the menu's language, looked up in the mod's `strings/` (the loader's page); the game's own rows (Open
+  debug page, Sound volume) in the Mods tab's.
 - **Keybinds**, **Commands**, **HUD layout**, and **the permission prompt** over every page while one waits.
 
 A change heard (`profileChanged`, `stateChanged`) is read once at the next frame; what did not change keeps its objects,
 so only a changed line is drawn again.
+
+**The notice at the start.** The loader counts the player's mods with a readable manifest that are on and did not load
+or start: those the start rules out at once, then each other one whose own start fails, as it has it. When none is left
+to start, those the player has not switched off meanwhile are counted, and the count is the session's (`longshot/mods-host`'s `startupFailed()`; null before). A switch is not a failure,
+whether it stops a mod that had started or one still to start, and a mod added or stopped later does not change the
+count. At the first frame of play (`game.state().mode` is `play`) with a count, the mod posts one
+[notice](../../modding/ui.md#notices) for 10 seconds when it is above zero, and keeps that it has looked (`dev.keep`, so a
+hot reload does not say it again). Not counted: a mod that is off, one the player has something to do for first
+(permissions, which the game asks for by itself; its code's warning; a build), Longshot's own mods, a `mod.toml` that
+cannot be read and a mod of the emulators' layout. It needs `state.read` and `ui.hud`. It is not a setting.
 
 ## The menu's search
 
@@ -246,7 +274,7 @@ bar, laid out from the window's size, the Menu size's unit and margin (`menu_inp
   `$radius.card` (Classic's smaller). The page is inside it, 16 design px in. Its shadow is cut out under it (ui-draw-list.md, SHADOW).
 - **The help card**: the same look, right beside the card (16 design px), its bottom level with the card's, up to 720
   wide, as tall as its text up to 40% of the screen.
-- **Compact** (the Compact menu key row's key, a keybind kept as its name (`compact_menu_key=RShift`, its snapshot field the key's code; none: no key; a key the menu uses keeps its job: `menu_input::menu_uses`), a pad's Y: `MKW_UI_NAV_COMPACT`; the key as it is let go, nothing else pressed meanwhile: `menu_input::HeldAlone`): the card a
+- **Compact** (the Compact menu keybind's key, kept as its name (`compact_menu_key=RShift`, its snapshot field the key's code; none: no key; a key the menu uses keeps its job: `menu_input::menu_uses`), a pad's Y: `MKW_UI_NAV_COMPACT`; the key as it is let go, nothing else pressed meanwhile: `menu_input::HeldAlone`): the card a
   quarter of the window wide and half of it high, at the bottom left, its bottom margin the left one's; while the controller bar shows, the bar pushes it (and the help card, their bottoms level) up above it, eased as the bar slides (`Host::lift`), `$cardCompact` (70%), the help card at its right; the page, the banner, its tabs and the help card
   at 0.625 (`COMPACT_DENSITY`, `Host::density`), their text no smaller than 11 px. It is the Compact menu row's setting
   (`compact_menu`): UI counts the key's asks (`Output::compacts`), the present flips the setting once for each. It ignores the key while a text field is typed into or a Keybind listens, and
@@ -266,5 +294,4 @@ mod's debug page key comes from the Mods tab's list (`mods_host::current_mod_key
 
 While `system/menu` or `system/mods-tab` does not run, the UI thread hosts the engine's fallback page in their place
 (`longshot-game/src/menu_fallback.rs`, its tree `engine:menu-fallback`, never in the mods' list): what happened, Resume,
-Restart the menu, Output resolution, Turn mods off and Quit. A built-in mod stopped by its faults starts again by itself
-once a session, 5 s later (the loader's `SYSTEM_RESTART_NS`), so the fallback stays only when it faults out again.
+Restart the menu, Output resolution, Turn mods off and Quit. A built-in mod stopped by its faults starts again by itself 5 s later (the loader's `SYSTEM_RESTART_NS`), rate-limited by a 60 s cooldown (`SYSTEM_RESTART_COOLDOWN_NS`) between automatic attempts, so the fallback stays while it waits or if it keeps faulting.

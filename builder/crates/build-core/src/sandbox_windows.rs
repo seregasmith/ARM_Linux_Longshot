@@ -742,7 +742,7 @@ mod os {
 
     fn write_record(path: &str, dir: &str, r: &Record) -> bool {
         std::fs::create_dir_all(dir).is_ok()
-            && crate::fsx::write_atomic(std::path::Path::new(path), r.write().as_bytes()).is_ok()
+            && build_base::fsx::write_atomic(std::path::Path::new(path), r.write().as_bytes()).is_ok()
     }
 
     /// `longshot-builder sandbox-revoke`: the record's grants taken back from the container (its SID derived from
@@ -1774,13 +1774,13 @@ mod os {
     pub(crate) mod serve {
         use super::{SLOTS, pipe_pair};
         use crate::files_rules::result;
-        use crate::frame;
         use std::io::{Read, Write};
         use std::os::windows::io::{AsRawHandle, OwnedHandle};
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::{Arc, Mutex, PoisonError};
         use windows_sys::Win32::Foundation::{DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use wire::frame;
 
         /// The slots (builder_link's slots.rs `PADS_SLOT`, `FILES_SLOT`): the pads'.
         pub const PADS: usize = 0;
@@ -2447,7 +2447,7 @@ mod tests {
         assert_eq!(r.grants.len(), 1);
         assert_eq!(r.keep(&[r"C:\G\bin\deeper".into()]), 1, "a grant above a never folder goes too");
 
-        // (tests/test_sandbox_windows.py's hostile records, each refused whole)
+        // (host/tests/sandbox/win_plan.c's hostile records, each refused whole)
         let head = RECORD_HEAD;
         for body in [
             "sid\tS-1-15-2-1\ngrant\tread\tC:\\G\n",
@@ -2588,5 +2588,56 @@ mod tests {
         assert_eq!((r, dedicated), (0, false));
         assert_eq!(hello(&2u32.to_le_bytes(), true, 1, caps).0, 1, "another version breaks the form");
         assert_eq!(hello(&[1, 0, 0, 0, 0], true, 1, caps).0, 1);
+    }
+
+    /// A start, as the builder makes its plan: the user folder's grant queue is granted and made first for a start
+    /// with no profile and for an older game's profile start (its record has no `items_per_save_tree`: that game reads
+    /// the file in every run); a profile's start of a game that keeps its queue with its saves has neither, and its
+    /// own `saves\modstore\` is written.
+    #[test]
+    #[cfg(windows)]
+    fn the_user_folder_s_grant_queue_is_a_profile_start_s_for_an_older_game_alone() {
+        let root = std::env::temp_dir().join(format!("w-sbx-items-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (game, user, profile) = (root.join("game"), root.join("user"), root.join("profile"));
+        for d in [&game, &user, &profile] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(game.join("image.bin"), "x").unwrap();
+        let exe = game.join("longshot-game.exe");
+        std::fs::write(&exe, "x").unwrap();
+        let items = user.join("longshot_mod_items.txt");
+        let tag = format!("w-sbx-items-{}", std::process::id());
+        // (what the plan gives the path ending `tail` under this test's folder: a root the builder serves, or an ACL)
+        let reach = |p: &Plan, tail: &str| {
+            let roots = p.roots.iter().map(|r| (r.0, r.1.as_str()));
+            let grants = p.grants.iter().map(|g| (g.0, g.2.as_str()));
+            roots.chain(grants).find(|(_, q)| q.contains(&tag) && q.ends_with(tail)).map(|(a, _)| a)
+        };
+        let start = |profile: Option<&std::path::Path>| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--user").arg(&user);
+            match profile {
+                Some(p) => cmd.env("LONGSHOT_PROFILE", p),
+                None => cmd.env_remove("LONGSHOT_PROFILE"),
+            };
+            gather::plan_for(&cmd, None).unwrap()
+        };
+        let queue = r"\user\longshot_mod_items.txt";
+        let p = start(None);
+        assert!(reach(&p, queue).is_some() && items.is_file(), "no profile: the user folder's, made first: {p:?}");
+        std::fs::remove_file(&items).unwrap();
+        std::fs::write(game.join("longshot_build.json"), r#"{"format":1,"features":["profile"]}"#).unwrap();
+        let p = start(Some(&profile));
+        assert!(reach(&p, queue).is_some() && items.is_file(), "an older game's profile start lost its queue: {p:?}");
+        std::fs::remove_file(&items).unwrap();
+        let record = r#"{"format":1,"features":["profile","items_per_save_tree"]}"#;
+        std::fs::write(game.join("longshot_build.json"), record).unwrap();
+        let p = start(Some(&profile));
+        assert_eq!(reach(&p, queue), None, "a profile's start has the user folder's grant queue");
+        assert!(!items.exists(), "made for a profile's start");
+        assert_eq!(reach(&p, r"\profile\saves\modstore"), Some(crate::files_rules::Access::Write), "{p:?}");
+        assert!(reach(&p, r"\user\mouse_sens.txt").is_some(), "mouse_sens.txt kept");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

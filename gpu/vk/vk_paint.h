@@ -86,6 +86,7 @@ public:
 
     /// Emptied for a frame drawing into a w x h target
     void reset(float w, float h);
+    void set_full_clip(float w, float h);
     void PushClipRect(Vec2 a, Vec2 b, bool intersect = false);
     void PushClipRectFullScreen();
     void PopClipRect();
@@ -126,6 +127,13 @@ public:
     void AddImage(Texture* tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, Col col);
     /// UTF-8 text from p (its line's top left), px high, wrapped at wrap pixels (0: not)
     void AddText(Font* font, float px, Vec2 p, Col col, const char* t, const char* end = nullptr, float wrap = 0);
+
+    /// The rect a full-screen clip is (reset's, set_full_clip's)
+    Vec4 full() const { return full_; }
+    /// What from holds (a list reset to this one's full() and drawn alone) added as if drawn here: the same vertices,
+    /// commands and gradients, its indices and offsets moved past this list's, its first command joined to this list's
+    /// last as header() joins them. Its clips and textures pushed are none of this list's
+    void append(const List& from);
 
 private:
     std::vector<Vec4> clips_;
@@ -201,6 +209,23 @@ void offscreen(paint::List* list, VkImage image, VkImageView view, uint32_t w, u
 /// The last frame recorded drew the offscreen list it was given (false: none, or its textures were not all up and nothing
 /// of the frame was drawn: the image is as it was)
 bool offscreen_drawn();
+
+/// Paint the hosted pause body to a transparent texture for the next native pause-overlay draw.
+/// picture contains the left, top, width and height of the game's image in the list's coordinates.
+/// back is the native Back button's rectangle normalized to that picture.
+void pause_body(const paint::List* list, uint32_t w, uint32_t h, const float picture[4], paint::Vec4 back, uint64_t display);
+/// A snapshot for the native overlay draw. The descriptor stays alive through the replay's timeline value.
+struct PauseBinding {
+    VkPipeline pipe;
+    VkPipelineLayout layout;
+    VkDescriptorSet set;
+    paint::Vec2 uv0, uv1;
+    float white;
+    paint::Vec4 back{};   // native Back bounds relative to the game picture
+};
+PauseBinding pause_binding(VkFormat format, uint64_t value, uint64_t display);
+/// Publish a prepared body only once the command buffer that wrote it is queued.
+void pause_body_submitted(const VkSubmitInfo2& submit, bool ok);
 /// (pop-out windows, vk_ui.cpp) list drawn at this frame's record into the picture of the system window key (w x h pixels,
 /// an image of the painter's own of overlay_format()'s encoding, cleared to nothing), then copied to the CPU: popouts_collect
 /// hands it over once the GPU is done with it. Several keys a frame; a later call for the same key replaces it
@@ -218,6 +243,7 @@ void record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, int col
 /// The same over another image (TRANSFER_DST_OPTIMAL before and after, colour-attachment use, a view of it; headless, the
 /// shots' RGBA: vk_replay.cpp RX_VK_SHOT_MENU)
 void record_to(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, int colour_vision = 0);
+bool record_capture(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, int colour_vision);
 /// A present with nothing drawn: what record let go is destroyed once the GPU is done with it, all the same
 void idle();
 

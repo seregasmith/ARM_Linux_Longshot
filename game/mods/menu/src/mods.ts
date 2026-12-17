@@ -4,13 +4,13 @@
 // control there, sent to it as the menu's event `goto` (main.tsx) when the result is chosen. Pure, so the tests and
 // the drawing read the same. The focus keys are system/mods-tab's (src/main.tsx): change them together.
 
-import type { ModsHostMod, ModsHostSetting, ModsHostTab } from "longshot/mods-host";
+import * as host from "longshot/mods-host";
+import type { ModsHostMod, ModsHostTab } from "longshot/mods-host";
 
 /** A page of the Mods tab (system/mods-tab's own names). */
 export type ModsPage =
   | { readonly kind: "list" }
   | { readonly kind: "mod"; readonly id: string }
-  | { readonly kind: "keybinds" }
   | { readonly kind: "commands" }
   | { readonly kind: "hud" };
 
@@ -20,6 +20,13 @@ export type ModsPlace = {
   readonly page: ModsPage;
   readonly focus: string;
 };
+
+/** Whether a line of the tab's keybinds is a mod's: the list also holds Longshot's own after the mods' (the game's
+ *  controls, owned by system/controls as `bind_<name>`, and the keys no setting changes, owned by `longshot`), so a
+ *  clash with them is found; those are the Bindings page's own rows and its Always line, never a mod's line or a search
+ *  result of the Mods tab's. */
+export const isModsKeybind = (k: { readonly modId: string; readonly action: string }): boolean =>
+  k.modId !== "longshot" && !(k.modId === "system/controls" && k.action.startsWith("bind_"));
 
 /** One thing of the Mods tab a search can find. */
 export interface ModsEntry {
@@ -46,17 +53,36 @@ const words = (id: string) => `${id} ${id.replace(/[_/:.-]+/g, " ")}`;
 /** A mod's name as the Mods tab says it. */
 const nameOf = (r: ModsHostMod) => r.page?.name || r.folder || r.id;
 
-const settingsOf = (r: ModsHostMod): readonly ModsHostSetting[] =>
-  r.page ? (r.page.debugKey ? [...r.page.settings, r.page.debugKey] : r.page.settings) : [];
 
-/** Everything of `tab` a search finds, one at a time (the search takes a few a frame). */
+/** The mods' settings `query` finds, searched by the game (modsHost.find: the script never holds them all), as the
+ *  search's entries, and how many more it found: none of `skip` (`<page>:<setting>`, the rows of the menu's, found
+ *  there), Longshot's own mods' only when `system`. A keybind setting is its keybind's entry (its id), found by its
+ *  help too: it takes the place of modEntries' entry for it. */
+export function settingEntries(tab: ModsHostTab, query: string, most: number, skip: readonly string[], system: boolean,
+  say: Say): { readonly entries: readonly ModsEntry[]; readonly more: number } {
+  const mods = say("Mods");
+  const rows = new Map(tab.mods.map((r) => [r.id, r]));
+  const keys = new Set(tab.keybinds.map((k) => `${k.modId}:${k.action}`));
+  const { found, more } = host.find(query, most, skip, system);
+  const entries = found.map((f): ModsEntry => {
+    const r = rows.get(f.id);
+    const row = `${f.page}:${f.setting}`;
+    const to: ModsPlace = { page: { kind: "mod", id: f.id }, focus: `@setting:${f.setting}` };
+    if (f.keybind && keys.has(row))
+      return { id: `@mods:keybind:${row}`, label: `${r ? nameOf(r) : f.id}: ${f.label}`, help: f.help,
+        keywords: words(f.setting), path: `${mods} › ${r ? nameOf(r) : f.id}`, to, row, late: f.system };
+    return { id: `@mods:setting:${f.id}:${f.setting}`, label: f.label, help: f.help, keywords: words(f.setting),
+      path: `${mods} › ${r ? nameOf(r) : f.id}`, to, row, late: f.system };
+  });
+  return { entries, more };
+}
+
+/** Everything of `tab` a search finds (its settings apart: settingEntries), one at a time (the search takes a few a frame). */
 export function* modEntries(tab: ModsHostTab, say: Say): Generator<ModsEntry, void> {
   const mods = say("Mods");
   const under = (page: string) => `${mods} › ${page}`;
   const line = (focus: string, label: string, keywords: string): ModsEntry =>
     ({ id: `@mods:line:${focus}`, label, help: "", keywords, path: mods, to: { page: LIST, focus } });
-  if (tab.keybinds.length)
-    yield line("@keybinds", say("Keybinds"), "keybinds keys");
   if (tab.commands.length)
     yield line("@commands", say("Commands"), "commands palette");
   if (tab.hud.length)
@@ -67,8 +93,6 @@ export function* modEntries(tab: ModsHostTab, say: Say): Generator<ModsEntry, vo
     const r = rows.get(id);
     return r ? nameOf(r) : id;
   };
-  // (a keybind that is a setting on its mod's page is found there, not a second time on the Keybinds page)
-  const onPage = new Set<string>();
   for (const r of tab.mods) {
     const name = nameOf(r);
     const page: ModsPage = { kind: "mod", id: r.id };
@@ -80,26 +104,16 @@ export function* modEntries(tab: ModsHostTab, say: Say): Generator<ModsEntry, vo
     if (p.permissions.length)
       yield { id: `@mods:permissions:${r.id}`, label: say("Permissions"), help: "",
         keywords: `permissions ${name} ${words(r.id)}`, path: under(name), to: { page, focus: "@permissions" } };
-    for (const s of settingsOf(r)) {
-      onPage.add(`${p.id}:${s.id}`);
-      // (no input on the page: a button, a binding; Longshot's own mods' debug pages' keys are not worth listing)
-      if (s.type === "button" || s.type === "binding" || (r.system && s === p.debugKey))
-        continue;
-      yield { id: `@mods:setting:${r.id}:${s.id}`, label: s.label, help: s.help ?? "", keywords: words(s.id),
-        path: under(name), to: { page, focus: `@setting:${s.id}` }, row: `${p.id}:${s.id}`, late: r.system };
-    }
   }
 
-  for (let i = 0; i < tab.keybinds.length; i++) {
-    const k = tab.keybinds[i]!;
+  for (const k of tab.keybinds.filter(isModsKeybind)) {
     const row = `${k.modId}:${k.action}`;
-    if (onPage.has(row))
-      continue;
-    // (a mod's setting is rebound on the Keybinds page; any other key is only shown there, nothing to focus: its link)
+    const r = rows.get(k.modId);
+    // (a mod's keybind setting is rebound on its page (and the Bindings page); any other key is only shown: its mod)
+    const page: ModsPage = { kind: "mod", id: r?.id ?? k.modId };
     yield { id: `@mods:keybind:${row}`, label: `${owner(k.modId)}: ${k.label}`, help: "",
-      keywords: `${words(k.modId)} ${words(k.action)} ${k.key ?? ""} ${k.pad ?? ""}`, path: under(say("Keybinds")),
-      to: k.setting ? { page: { kind: "keybinds" }, focus: `@keybind:${i}` } : { page: LIST, focus: "@keybinds" },
-      row, late: rows.get(k.modId)?.system ?? false };
+      keywords: `${words(k.modId)} ${words(k.action)} ${k.key ?? ""} ${k.pad ?? ""}`, path: under(owner(k.modId)),
+      to: { page, focus: k.setting ? `@setting:${k.action}` : "@switch" }, row, late: r?.system ?? false };
   }
   for (let i = 0; i < tab.commands.length; i++) {
     const c = tab.commands[i]!;

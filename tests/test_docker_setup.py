@@ -1,10 +1,13 @@
-"""The Docker setup build passes Cargo's executable and game library to the AppImage packer.
+"""Check the Docker setup build's inputs to the AppImage packer and its source payload.
 
 Run the setup commands with stand-ins for Cargo, Rustup and the packer, starting from a
-source mount distinct from the copied tree. No Docker, Rust toolchain or game files are needed.
+source mount distinct from the copied tree. Run the packer's source copy on a small Git tree.
+No Docker, Rust toolchain or game files are needed.
 
     python -I -B tests/test_docker_setup.py
 """
+import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,6 +19,41 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DockerSetupTests(unittest.TestCase):
+    def test_nix_setup_pins_resolve_from_the_checkout(self):
+        nix = ROOT / "scripts" / "nix" / "default.nix"
+        source = nix.read_text(encoding="utf-8")
+        pin_files = re.findall(r"builtins\.readFile\s+(\.\./[^\s)]+)", source)
+        self.assertTrue(pin_files, "Nix reads the shared build tool pins")
+        declared = set()
+        for relative in pin_files:
+            path = (nix.parent / relative).resolve()
+            self.assertTrue(path.is_file(), f"Nix reads missing pin file {relative}")
+            declared.update(re.findall(r"^([A-Z0-9_]+)=", path.read_text(encoding="utf-8"), re.M))
+        used = set(re.findall(r'\bpin "([A-Z0-9_]+)"', source))
+        self.assertTrue(used)
+        self.assertEqual(used - declared, set(), "Nix references undefined tool pins")
+
+    def test_appimage_carries_display_font_notices(self):
+        source = (ROOT / "scripts/linux/appimage.sh").read_text(encoding="utf-8")
+        copy_sources = source[source.index("git ls-files -z --"):source.index("while IFS=")]
+        fonts = Path("builder/crates/ui/fonts")
+        notices = [fonts / name for name in ("LongshotDisplay-OFL.txt", "LongshotDisplay-SOURCE.md")]
+        with tempfile.TemporaryDirectory(prefix="longshot-appimage-sources-") as tmp:
+            tree, payload = Path(tmp) / "source", Path(tmp) / "payload"
+            tree.mkdir()
+            payload.mkdir()
+            for path in [Path("LICENSE"), *notices]:
+                (tree / path).parent.mkdir(parents=True, exist_ok=True)
+                (tree / path).write_bytes((ROOT / path).read_bytes())
+            subprocess.run(["git", "init", "-q"], cwd=tree, check=True, timeout=10)
+            subprocess.run(["git", "add", "--", "LICENSE", *map(str, notices)], cwd=tree, check=True, timeout=10)
+            subprocess.run(["bash", "-e", "-o", "pipefail", "-c", copy_sources], cwd=tree, env={**os.environ, "T": str(payload)},
+                           check=True, timeout=10)
+            for path in notices:
+                with self.subTest(path=path):
+                    self.assertTrue((payload / path).is_file(), f"AppImage payload is missing {path}")
+                    self.assertEqual((payload / path).read_bytes(), (tree / path).read_bytes())
+
     def test_rust_build_outputs_reach_the_packer(self):
         source = (ROOT / "build_docker.sh").read_text(encoding="utf-8")
         setup = source.split("# ---- setup:")[1].split("# ---- test")[0]

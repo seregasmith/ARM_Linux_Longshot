@@ -1,5 +1,5 @@
 //! The builder's file service (build_core::files_windows) serving one game-side process, for
-//! tests/test_builder_files_wine.py: `files_serve_wine <root> <child.exe>`. It adds the roots (`<root>\game` read,
+//! tests/py/test_builder_integration.py: `files_serve_wine <root> <child.exe>`. It adds the roots (`<root>\game` read,
 //! `<root>\game\cache` written, `<root>\game\language.txt` written in place), makes the files pipe as the builder does
 //! (build_core::sandbox_windows::pipe_pair), starts the child with the pipe's end inheritable and in
 //! `LONGSHOT_BUILDER_PIPES`' files slot, and serves the game's file requests on it as the builder serves the confined game, until
@@ -16,10 +16,10 @@ fn main() {
 fn main() {
     use build_core::files_rules::Access;
     use build_core::files_rules::result;
-    use build_core::frame;
     use std::io::{Read, Write};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use wire::frame;
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {

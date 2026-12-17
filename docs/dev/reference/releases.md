@@ -19,7 +19,7 @@ One Forgejo release of MagicBeanDev/Longshot: a tag, a page with the notes, and 
 
 | File | What it is |
 |---|---|
-| `longshot-builder-<v>-linux-x64`, `longshot-builder-<v>-windows-x64.exe` | the builder, one self-contained program per platform (about 225 MB and 155 MB): the sources it builds the game from (`host/`, `gpu/`, the `third_party/` and assets the build reads, `VERSION`), the prebuilt third-party objects and the build tools, in one pack appended to the program after it is linked ([what it carries](builder.md#what-a-release-carries)) |
+| `longshot-builder-<v>-linux-x64`, `longshot-builder-<v>-windows-x64.exe` | the builder, one self-contained program per platform (about 225 MB and 155 MB): the sources it builds the game from (`host/`, `gpu/`, the `third_party/` and assets the build reads, `VERSION`), the prebuilt third-party objects and the build tools, in one pack appended to the program after it is linked ([what it carries](builder.md#what-a-release-carries)); the Rust crates' licence notices among them (`assets/licenses/rust-crates.txt`, made by `scripts/longshot_builder.py game-rust` in the tree before the pack, never committed; each game folder gets it as `data/licenses/rust-crates.txt`) |
 | `longshot-builder-<from>-to-<v>-<platform>.zst-patch` | a delta to it from each of the channel's last 3 releases, and a nightly's from the latest stable with the platform's file too (a player on a stable who switches to nightlies): `zstd --patch-from=<that release's file> --long=30`, about 760 KB for a one-file change |
 | `longshot-builder-<v>-<platform>.json` | the manifest: the full file's name, size and SHA-256, and each delta's, with the file it applies to |
 | `longshot-builder-<v>-<platform>-recomplauncher.zip` | for [RecompLauncher](#recomplauncher): the same program, as `Longshot.exe` (made a windowed program) or `Longshot`, and `recomplauncher.json`, stored |
@@ -270,10 +270,10 @@ tagged:
 - **Build and play:** with the launcher, build that nightly from their own copy and play to the title screen; then
   update to it from the nightly before, so the launcher installs it by its delta.
 - **Note what Windows says:** nothing is signed, so record what SmartScreen and the antivirus do.
-- **Run the Windows-only checks:** `python -I -B tests/run_all.py --strict` on Windows' Python (the checks Linux skips
-  name why in their `RUN_ALL_SKIP`), and from a Visual Studio 2022 developer prompt
-  `cl /nologo /std:c++17 /W4 /WX /EHsc gpu\vk\tests\present_rect_test.cpp && present_rect_test.exe` and
-  `python -I -B tests/test_invalidate_vcore.py --cxx cl`.
+- **Run the Windows-only checks:** `mise run test -- --strict` on Windows (the checks Linux skips
+  are the ones that declare `NEEDS windows`; `tests/README.md`), and from a Visual Studio 2022 developer prompt
+  `cl /nologo /std:c++17 /W4 /WX /EHsc gpu\vk\tests\present_rect.cpp && present_rect.exe` and
+  `host/tests/threads/invalidate_vcore.cpp` built with `cl` as well.
 
 A failure is an issue and blocks the stable.
 
@@ -330,7 +330,7 @@ README](https://git.magicbean.dev/MagicBeanAdmin/Release#records-of-every-releas
 [tools.lock](../../../tools.lock) is the one list of what builds the game and the builder: the compilers, the libraries,
 Rust, glslang and shaderc. The [build-tools](../../../builder/crates/build-tools/README.md) crate reads and installs it, for
 `longshot-builder`, the Longshot Launcher (a copy of the crate) and developers (`mise run tools`, `dev.py`). mise keeps
-developers' own tools and tasks; its Rust is this list's version (`tests/test_mise_build.py`).
+developers' own tools and tasks; its Rust is this list's version (`tests/py/test_mise_build.py`).
 
 ```text
 tool <name> <version> <system> <sha256> <size> <dest> <prefix> <url> [<url> ...]
@@ -406,7 +406,7 @@ and developers run. Making them is for whoever bumps a pin. A bump is two pull r
 1. **The pin.** Change it (the version and its SHA-256) in `builder/tools/pins.sh`, and its recipe if what it keeps
    changes, with its `LLVM_TRIM` or `LLVM_MINGW_TRIM` for a trimmed toolchain. For llvm-mingw, also
    `LLVM_MINGW_LINUX_SHA256` there, the same release's Linux build CI cross-builds with (`scripts/longshot_builder.py
-   llvm-mingw` reads both; `tests/test_windows_on_linux.py` checks tools.lock's line is that release). Try it locally
+   llvm-mingw` reads both; `tests/py/test_windows_on_linux.py` checks tools.lock's line is that release). Try it locally
    with `builder/tools/docker.sh --check <system>/<name>` (Ubuntu 22.04 in a container; `builder/tools/make.sh` on an
    Ubuntu 22.04 PC), and on the pull request's branch with the Check tools workflow (`tools-check.yml`), which makes it
    twice and uploads nothing. Check nothing made from the game is in it, and build the game with it: `make.sh` writes the
@@ -440,7 +440,7 @@ RenHDrum isn't a tool either: it is part of the game's Rust, built into `liblong
 `third_party/renhdrum` by [`game/crates/renhdrum`](../../../game/crates/renhdrum/Cargo.toml). A newer RenHDrum: its
 `PROVENANCE.md` says how. **A newer Rust, or glslang:**
 their lines in `tools.lock` (no archive to make), and `mise.toml`'s Rust, the same version. **A newer shaderc:** the crate
-in `Cargo.toml` and `Cargo.lock`, `SHADERC_SYS_VER` and its SHA-256 in `pins.sh` (`tests/test_tools_pins.py` holds them
+in `Cargo.toml` and `Cargo.lock`, `SHADERC_SYS_VER` and its SHA-256 in `pins.sh` (`tests/repo/tests/tools_pins.rs` holds them
 to Cargo.lock's), then the two archives as any other. cargo does not notice another archive of the same crate version: `cargo clean -p
 shaderc-sys` in a target folder kept from before.
 
@@ -542,7 +542,7 @@ Every pin it takes (Rust, the tools, the crates) is the source's own; where a to
 ## RecompLauncher
 
 [RecompLauncher](https://recomplauncher.com) can install and build Longshot through `recomplauncher.json`
-(`tests/test_recomplauncher_json.py`). A release carries it in `longshot-builder-<v>-<platform>-recomplauncher.zip`, made
+(`builder/crates/launcher-profile/tests/recomplauncher_json.rs`). A release carries it in `longshot-builder-<v>-<platform>-recomplauncher.zip`, made
 by the publish job from the platform's full file (the workflow's `scripts/recomplauncher.py`, the same bytes as
 `longshot-packager release recomplauncher` makes) and uploaded with it: `SHA256SUMS` names both. RecompLauncher only finds releases on GitHub, so a
 player adds the zip to it by hand.
@@ -552,8 +552,17 @@ ask for one program, the one players start, that builds the game when it must an
 a builder: with Easy Setup off, and from a shortcut or a Steam entry, RecompLauncher starts the release's program with
 its `start` arguments. So the zip holds longshot-builder once, as `Longshot.exe` on Windows and `Longshot` on
 Linux, and `start` and `prepare` both run it. The install folder is a version folder
-([play](build.md#play-the-version-folder-and-the-profile)), and the player's profile is `{config}/Longshot`
-(`%APPDATA%\Longshot` on Windows, where the game kept its saves before; `~/.config/Longshot` on Linux):
+([play](build.md#play-the-version-folder-and-the-profile)), and the player's profile is `{install}/profile`, the one a direct start uses. Releases before this one gave RecompLauncher
+`{config}/Longshot` (`%APPDATA%\Longshot` on Windows, `~/.config/Longshot` on Linux) as its profile. An upgrade carries
+what that held, once, when `{install}/profile/saves/save` has no saves yet: `saves/save` and the per-save mod data
+(`saves/modstore`) from `{config}/Longshot/saves` (after the install's own earlier `user/` folders, so an install's
+own saves win over a machine-wide profile; the source's save lock held while it is copied, the import left for the next
+start when it is busy: the game is not started until it is imported), `settings/settings.toml` when the install has none, and the game's `profile.json` when the
+install's names none (a start with Easy Setup off). The old folder is kept as it was. A backup made before the move
+restores to the old paths, which `saves` still lists: it is not read again once the install profile has saves, so
+to use it, copy its `save` folder into `{install}/profile/saves/save` by hand (with the game closed, after moving that
+one aside). Do not rely on emptying the profile for the importer to find the backup: it takes the first earlier place
+that has a save (the install's own `user/` folders, then `{config}/Longshot/saves`), which may be another one. The files:
 
 | Where | What it is |
 |---|---|
@@ -561,12 +570,12 @@ Linux, and `start` and `prepare` both run it. The install folder is a version fo
 | `{install}/recomplauncher.json` | this profile of RecompLauncher's |
 | `{install}/builds/default/` | the game folder the build makes: the game (`longshot-game`, `longshot-game.exe`), its record, `logs/` |
 | `{install}/cache/` | the builder's cache (tools, work folders, stores), the version folder's own |
-| `{config}/Longshot/profile.json` | the player's profile: the copy (`game`) and the upscalers, beside the Mod API's keys |
-| `{config}/Longshot/settings/settings.toml` | the game's settings (from `LONGSHOT_PROFILE`), written by the game alone |
-| `{config}/Longshot/settings/launcher.ini` | RecompLauncher's `config`: its settings rows' lines, which the game reads over `settings.toml` ([below](#recomplauncher-settings)) |
-| `{config}/Longshot/saves/` | the game's saves (from `LONGSHOT_PROFILE`): `save/`, `save-work/` |
+| `{install}/profile/profile.json` | the player's profile: the copy (`game`) and the upscalers, beside the Mod API's keys |
+| `{install}/profile/settings/settings.toml` | the game's settings (from `LONGSHOT_PROFILE`), written by the game alone |
+| `{install}/profile/settings/launcher.ini` | RecompLauncher's `config`: its settings rows' lines, which the game reads over `settings.toml` ([below](#recomplauncher-settings)) |
+| `{install}/profile/saves/` | the game's saves (from `LONGSHOT_PROFILE`): `save/`, `save-work/` |
 
-- **Play** (`start`: `Longshot.exe --profile {config}/Longshot`): longshot-builder plays (`src/play.rs`,
+- **Play** (`start`: `Longshot.exe --profile {install}/profile`): longshot-builder plays (`src/play.rs`,
   `build_driver::play`): the fast check, a rebuild only when it says so (the log in
   `builds/default/logs/longshot_update.log`), then `builds/default/longshot-game` with every other argument and
   `LONGSHOT_PROFILE` in its environment (the game's saves are the profile's `saves/`, its settings its `settings/settings.toml`). It waits for the game and its exit status is the game's; a game that asked to be built again over its channel and exited 0 is a rebuild and a new start. A profile with no copy and none chosen exits 120; a build or a
@@ -589,7 +598,7 @@ Linux, and `start` and `prepare` both run it. The install folder is a version fo
   main file with that one field (2 bytes at the PE header's offset + 92) set to 2.
 - **The game files** are its input `game`: the .nup (or a dump's folder), checked by its build ID. The game reads the
   .nup where it is, so it must stay there; nothing of it is copied, and there is no `keeps_copy`.
-- **The build** (`prepare`) is `Longshot.exe build --game <copy> --profile {config}/Longshot --output recomplauncher` (a builder
+- **The build** (`prepare`) is `Longshot.exe build --game <copy> --profile {install}/profile --output recomplauncher` (a builder
   command, so by that name too it builds): the profile's `profile.json` written (its copy and upscalers), then
   `{install}/builds/default` made current (built, built again, or nothing) with the stamp the fast check compares.
   RecompLauncher reads `progress <0..1> <the step>` and `error <text>` lines on stdout (`--output recomplauncher`, build-core's
@@ -618,8 +627,8 @@ Linux, and `start` and `prepare` both run it. The install folder is a version fo
   choice made in the game stays until the player changes that row in RecompLauncher (which writes every row before
   each start). A line of no setting is left out. `build --profile` makes `settings/` so the file can be written
   before the first start. An older release RecompLauncher installs has its own `recomplauncher.json`, which writes
-  that release's `{config}/Longshot/settings.ini`; this release reads that file once, when the profile has no
-  `settings.toml` yet ([the settings file](profiles.md#the-settings-file)).
+  that release's `{config}/Longshot/settings.ini`; this release reads the `longshot_options.ini` of a save source
+  beside the saves it carries, once, when the profile has no `settings.toml` yet ([the settings file](profiles.md#the-settings-file)).
 - **Saves** are the save folders only: the profile's `saves/save`, and the save folders and mouse sensitivity of the
   per-user place, where the game kept its saves before and keeps the mouse's sensitivity still (`{local}/longshot`,
   `{config}/Longshot`), never the whole data folder: on Linux, `~/.local/share/longshot` also holds the NFC tags, NVIDIA's files and the save backups.

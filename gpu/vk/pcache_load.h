@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // (longshot) Whether the pipeline cache's file (cache/longshot_vk_pipelines.bin, 1.2 GB after a preparation) is read
 // at the start (vk_draw.cpp pcache_init), where RX_VK_PCACHE_LOAD does not say, and how NVIDIA's own shader cache is found for
-// that. Nothing of Vulkan here: tests/test_pcache_load.py.
+// that. Nothing of Vulkan here: gpu/vk/tests/pipeline/pcache_load.cpp.
 //
 // Read, the file is handed whole to vkCreatePipelineCache and the driver keeps its copy in the process's private memory for
 // the session. On Linux NVIDIA's driver keeps its own shader cache too, with room for the preparation's pipelines
@@ -17,7 +17,8 @@
 //   twice as long, 29 s against 15 s);
 // - Linux and NVIDIA's own driver (VK_DRIVER_ID_NVIDIA_PROPRIETARY: the one measured; Mesa's drivers, NVK among them, keep
 //   their own disk caches, untested here);
-// - 20 GB of RAM or less, including a hard memory limit on the process or an ancestor cgroup;
+// - no room for the file in the RAM the game leaves (ram_budget.h: 16 GB has none, 24 GB has; the RAM is a hard memory
+//   limit on the process or an ancestor cgroup where that is lower);
 // - NVIDIA's own cache is on and its folder holds at least kWarmMb (nvidia_cache below: a cache turned off, emptied or never
 //   filled would leave every pipeline to be compiled in play, and there the file is what answers). Only NVIDIA's folder
 //   counts: Mesa's, or another driver's, cannot answer NVIDIA's pipelines;
@@ -27,7 +28,7 @@
 // private memory (a Market stand, RTX 4070 SUPER, 32 GB: vkCreatePipelineCache's allocations, counted by call stack). Not
 // read (RX_VK_PCACHE_LOAD=0, two stands each way): working set 1.0 GB and private memory 1.2 GB lower, steady frames the same,
 // but each load at create took its pipelines from NVIDIA's disk cache, median 3.4-3.8 ms against 0.9-1.0 ms, and draws ran
-// ~40 loads themselves against 11-18. So on Windows, as on Linux, only with 20 GB of RAM or less, where the gigabyte is what
+// ~40 loads themselves against 11-18. So on Windows, as on Linux, only where the RAM has no room for it, where the gigabyte is what
 // pushes the game into paging; the driver is NVIDIA's and its GLCache folder holds at least kWarmMb (not a --prepare-shaders
 // run); read as before everywhere else (more RAM, AMD, Intel, a folder nearly empty or not readable).
 // Read, too, where NVIDIA's cache is kept under kDriverRoomMb (nvidia_cache_limit.h: Windows' Shader Cache Size, 1 GB by default
@@ -44,12 +45,20 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+
+#include "ram_budget.h"
 #include <string>
 #include <system_error>
 
 namespace pcache_load {
 
-constexpr uint32_t kSmallRamMb = 20480;
+/// The file's size where the caller does not give it: what a preparation leaves (1.2-1.5 GB)
+constexpr uint32_t kFileMb = 1400;
+/// The RAM has no room for a file of file_mb (ram_budget.h; the RAM not known: room)
+constexpr bool no_room(uint32_t ram_mb, uint32_t file_mb) {
+    return ram_mb && !mkwvk::ram_budget::plan(ram_mb, file_mb, false).read_pcache;
+}
+constexpr uint32_t kSmallRamMb = 20480;   // Turnip uses Mesa alone on handhelds up to 20 GiB.
 constexpr uint64_t kWarmMb = 512;
 /// The size NVIDIA's cache must be allowed to grow to before it is left to answer (nvidia_cache_limit.h kRoomMb)
 constexpr uint64_t kDriverRoomMb = 4096;
@@ -67,15 +76,17 @@ struct Choice {
 
 /// Whether everything but the driver's own cache already says not to read the file: its folder is walked only then.
 /// sw: RX_VK_PCACHE_LOAD (-1 unset, 0 off, 1 on). linux_nvidia: Linux with NVIDIA's own driver. ram_mb: the PC's RAM (0: not known).
-/// windows_nvidia: Windows with NVIDIA's own driver (its RAM rule is Linux's)
+/// windows_nvidia: Windows with NVIDIA's own driver (its RAM rule is Linux's). file_mb: the file's size (kFileMb: not known)
 constexpr bool needs_cache(int sw, bool preparing, bool load_at_create, bool linux_nvidia, uint32_t ram_mb,
-                           bool windows_nvidia = false, bool linux_turnip = false) {
-    return sw < 0 && (!preparing || linux_turnip) && load_at_create && (linux_nvidia || windows_nvidia || linux_turnip) && ram_mb && ram_mb <= kSmallRamMb;
+                           bool windows_nvidia = false, uint32_t file_mb = kFileMb, bool linux_turnip = false) {
+    if (sw >= 0 || !load_at_create) return false;
+    if (linux_turnip) return ram_mb && ram_mb <= kSmallRamMb;
+    return !preparing && (linux_nvidia || windows_nvidia) && no_room(ram_mb, file_mb);
 }
 /// cache, cache_mb: the driver's own cache (nvidia_cache, nvidia_cache_windows or mesa_cache), looked at only where needs_cache(). limit_mb: the
 /// size the driver lets that cache grow to (nvidia_cache_limit.h; 0: not known, as before)
 constexpr Choice choose(int sw, bool preparing, bool load_at_create, bool linux_nvidia, uint32_t ram_mb, Cache cache,
-                        uint64_t cache_mb, bool windows_nvidia = false, uint64_t limit_mb = 0, bool linux_turnip = false) {
+                        uint64_t cache_mb, bool windows_nvidia = false, uint64_t limit_mb = 0, uint32_t file_mb = kFileMb, bool linux_turnip = false) {
     if (sw >= 0) return {sw == 1, Why::kSwitch};
     // (Turnip on a small PC: the preparation fills the driver's own cache, however empty it is now, as long as it is on)
     if (preparing)
@@ -83,7 +94,7 @@ constexpr Choice choose(int sw, bool preparing, bool load_at_create, bool linux_
                    ? Choice{false, Why::kPreparingIntoDriver} : Choice{true, Why::kPreparing};
     if (!load_at_create) return {true, Why::kStart};
     if (!linux_nvidia && !windows_nvidia && !linux_turnip) return {true, Why::kNotLinuxNvidia};
-    if (!ram_mb || ram_mb > kSmallRamMb) return {true, Why::kRam};
+    if (linux_turnip ? !ram_mb || ram_mb > kSmallRamMb : !no_room(ram_mb, file_mb)) return {true, Why::kRam};
     if (cache == Cache::kOff) return {true, Why::kDriverCacheOff};
     if (cache != Cache::kMeasured) return {true, Why::kDriverCacheUnknown};
     if (cache_mb < kWarmMb) return {true, Why::kColdDriverCache};
@@ -104,18 +115,18 @@ constexpr const char* why_text(Why w) {
         case Why::kPreparing: return "a --prepare-shaders run builds into it";
         case Why::kStart: return "programs are loaded before the title";
         case Why::kNotLinuxNvidia: return "not NVIDIA's own driver or Linux Turnip";
-        case Why::kRam: return "more than 20 GB of RAM, or the RAM not known";
+        case Why::kRam: return "the RAM has room for it (ram_budget.h), or the RAM not known";
         case Why::kDriverCacheOff: return "the driver's own shader cache is off";
         case Why::kDriverCacheUnknown: return "the driver's own shader cache could not be measured";
         case Why::kColdDriverCache: return "the driver's own shader cache is nearly empty";
-        case Why::kSmallPc: return "20 GB of RAM or less, programs loaded at create: NVIDIA's own shader cache answers them";
+        case Why::kSmallPc: return "RAM with no room for the file, programs loaded at create: NVIDIA's own shader cache answers them";
         case Why::kPreparingIntoDriver:
             return "Turnip, 20 GB of RAM or less, programs loaded at create: the preparation builds into the driver's own shader "
                    "cache alone";
         case Why::kSmallPcTurnip:
             return "Turnip, 20 GB of RAM or less, programs loaded at create: the driver's own shader cache answers them";
         case Why::kWindowsNvidia:
-            return "Windows with NVIDIA's own driver, 20 GB of RAM or less, programs loaded at create: NVIDIA's own shader cache "
+            return "Windows with NVIDIA's own driver, RAM with no room for the file, programs loaded at create: NVIDIA's own shader cache "
                    "answers them";
         case Why::kDriverCacheSmall:
             return "NVIDIA's own shader cache is kept under 4 GB (Shader Cache Size, or __GL_SHADER_DISK_CACHE_SIZE): it drops "
