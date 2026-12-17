@@ -1299,7 +1299,9 @@ fn game_cmd(args: &[String]) -> ExitCode {
     let keep_log = setup || args.first().is_some_and(|a| a == "--log");
     let args = &args[usize::from(wait || keep_log)..];
     let Some((program, rest)) = args.split_first() else {
-        eprintln!("usage: longshot-builder game [--setup | --log | --wait-for-debugger] <game process> [<its arguments>...]");
+        eprintln!(
+            "usage: longshot-builder game [--setup | --log | --wait-for-debugger] <game process> [<its arguments>...]"
+        );
         return ExitCode::from(2);
     };
     #[cfg(target_os = "linux")]
@@ -1327,7 +1329,9 @@ fn game_cmd(args: &[String]) -> ExitCode {
     build_driver::use_switches_file(
         &|k| {
             #[cfg(target_os = "linux")]
-            if k == launcher_profile::SWITCH && let Some(saves) = &setup_saves {
+            if k == launcher_profile::SWITCH
+                && let Some(saves) = &setup_saves
+            {
                 return Some(saves.profile.clone().into_os_string());
             }
             std::env::var_os(k)
@@ -1535,7 +1539,8 @@ fn game_channel(
     }
     // A modpack always keeps its own saves, even when Setup supplies a shared folder.
     let save_folder = save_folder.filter(|_| active == profile);
-    play::open_channel(cmd, &active, &version, &builder, true, save_folder).ok_or_else(|| "no channel for the game".to_owned())
+    play::open_channel(cmd, &active, &version, &builder, true, save_folder)
+        .ok_or_else(|| "no channel for the game".to_owned())
 }
 
 fn main() -> ExitCode {

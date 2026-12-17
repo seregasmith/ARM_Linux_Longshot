@@ -1665,11 +1665,7 @@ pub fn landlock_abi() -> i32 {
 /// exec `cmd`'s child makes the private folders (below ABI 9), sets no_new_privs and restricts itself. `None`: not
 /// confined (off, no Landlock, or a failure), the reason in the log; the game then adds only its seccomp filter.
 #[must_use]
-pub fn confine(
-    cmd: &mut std::process::Command,
-    settings: Option<&Path>,
-    saves: Option<&Path>,
-) -> Option<Confinement> {
+pub fn confine(cmd: &mut std::process::Command, settings: Option<&Path>, saves: Option<&Path>) -> Option<Confinement> {
     // (the environment as the game will have it, finished by crate::game_env: the file of switches' lines in it)
     let env = env_of(cmd);
     if mode_of(var(&env, "HOS_SANDBOX")) == Mode::Off {
@@ -2369,14 +2365,20 @@ mod tests {
         std::fs::remove_dir_all(profile.join("saves")).unwrap();
         let shared_saves = home.join(".local/share/longshot");
         let (setup, _) = gather(
-            &env, &game.join("longshot-game-process"), &[], &game,
-            Some(&profile.join("settings/settings.toml")), Some(&shared_saves),
+            &env,
+            &game.join("longshot-game-process"),
+            &[],
+            &game,
+            Some(&profile.join("settings/settings.toml")),
+            Some(&shared_saves),
         );
         assert_eq!(setup.save_dir.as_deref(), Some(shared_saves.as_path()));
         assert!(!profile.join("saves").exists());
-        assert!(served_roots(&setup).iter().any(|(access, p, _)| {
-            *access == Access::Write && *p == shared_saves.join("modstore")
-        }));
+        assert!(
+            served_roots(&setup)
+                .iter()
+                .any(|(access, p, _)| { *access == Access::Write && *p == shared_saves.join("modstore") })
+        );
         let pack = profile.join("modpacks/example.pack");
         std::fs::create_dir_all(pack.join("release")).unwrap();
         env.insert("LONGSHOT_MODPACK".into(), pack.clone().into());

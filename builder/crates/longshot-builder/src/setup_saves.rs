@@ -1,7 +1,7 @@
 //! Linux Setup shares the original per-user save folder while each game keeps its own settings and mods.
 
-use build_core::fsx;
-use build_core::lock::{SAVE_WAIT, SaveLock};
+use build_base::fsx;
+use build_base::lock::{SAVE_WAIT, SaveLock};
 use build_core::user_folder::{journal_pending, shared_folder};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -34,9 +34,9 @@ impl Saves {
             .ok_or("Another Longshot Setup game is using these saves. Close it before you start again.")?;
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         let profile = game.join("profile");
-        check_location(game, &root).and_then(|()| migrate(game, &profile, &root)).map_err(|error| {
-            format!("Could not use the saves in {}: {error}", root.display())
-        })?;
+        check_location(game, &root)
+            .and_then(|()| migrate(game, &profile, &root))
+            .map_err(|error| format!("Could not use the saves in {}: {error}", root.display()))?;
         Ok(Self { root, profile, _held: held })
     }
 }
@@ -85,7 +85,11 @@ fn migrate(game: &Path, profile: &Path, root: &Path) -> io::Result<()> {
     }
 
     let destination = root.join("save");
-    if !has_progress(root)? && !destination.is_symlink() && !root.join("modstore").is_symlink() && !root.join("modstore/save").is_symlink() {
+    if !has_progress(root)?
+        && !destination.is_symlink()
+        && !root.join("modstore").is_symlink()
+        && !root.join("modstore/save").is_symlink()
+    {
         let portable = game.join("user");
         let from = if has_progress(&backup)? { &backup } else { &portable };
         if has_progress(from)? {
