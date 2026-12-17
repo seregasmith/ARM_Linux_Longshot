@@ -2,6 +2,7 @@
 
 python -I -B tests/test_longshot_launch.py
 """
+import json
 import os
 from pathlib import Path
 import re
@@ -134,6 +135,45 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual((command, flag, arg), ("game", "--setup", "game argument"))
             self.assertEqual(profile, "")
             self.assertEqual(Path(executable).resolve(), folder.resolve() / "longshot-game")
+
+    def test_setup_installs_longshot_for_direct_and_linked_starts(self):
+        with tempfile.TemporaryDirectory(prefix="longshot-folder-") as tmp:
+            folder = Path(tmp) / "game folder"
+            (folder / "data").mkdir(parents=True)
+            (folder / "data/image.bin").touch()
+            (folder / "longshot-game").touch(mode=0o755)
+            app = Path(tmp) / "Setup = ARM.AppImage"
+            app.write_text('#!/bin/sh\n[ "$1" = --play ] || exit 2\nshift\nexec "$LAUNCH" "$@"\n', encoding="utf-8")
+            app.chmod(0o755)
+            (folder / "longshot_version.txt").write_text(f"version=test\nbuilder={app}\nsource=test\n")
+            builder = Path(tmp) / "builder"
+            done = json.dumps(dict(type="done", folder=str(folder), seconds=1, compile_seconds=1))
+            builder.write_text('#!/bin/sh\nif [ "$1" = game ]; then printf "%s\\n" "$@"; else echo "$DONE"; fi\n')
+            builder.chmod(0o755)
+            env = dict(os.environ, DONE=done, LAUNCH=str(LAUNCH), LONGSHOT_SETUP_PLAY_BUILDER=str(builder))
+            build = [sys.executable, "-I", "-B", str(LAUNCH.parent / "setup_ui/build_game.py"), str(builder),
+                     "--nup", "fixture.nup", "--out", str(folder)]
+            link = Path(tmp) / "shortcut"
+            link.symlink_to(folder / "longshot")
+            for entry in [folder / "longshot", link]:
+                subprocess.run(build, env=env, check=True, capture_output=True)
+                self.assertTrue(os.access(entry, os.X_OK), entry)
+                ran = subprocess.run([entry, "one argument"], env=env, cwd=tmp, capture_output=True, text=True, check=True)
+                self.assertEqual(ran.stdout.splitlines(), ["game", "--setup", str(folder.resolve() / "longshot-game"),
+                                                          "one argument"])
+            app.unlink()
+            missing = subprocess.run([link], env=env, capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("AppImage", missing.stderr)
+            launcher = folder / "longshot"
+            launcher.unlink()
+            launcher.symlink_to("longshot-game")
+            subprocess.run(build, env=env, check=True, capture_output=True)
+            self.assertFalse(launcher.is_symlink())
+            self.assertEqual((folder / "longshot-game").read_bytes(), b"")
+            launcher.write_text("custom launcher")
+            subprocess.run(build, env=env, check=True, capture_output=True)
+            self.assertEqual(launcher.read_text(), "custom launcher")
 
     def test_no_game_is_an_error(self):
         with tempfile.TemporaryDirectory(prefix="longshot-launch-") as tmp:
