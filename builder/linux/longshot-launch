@@ -12,7 +12,10 @@ builder=${LONGSHOT_SETUP_PLAY_BUILDER:-}
 
 game=./longshot
 [ -x "$folder/longshot" ] || game=./bin/longshot
-if [ -x "$folder/longshot-game" ] && [ -f "$folder/data/image.bin" ]; then
+if [ -f "$folder/data/image.bin" ] && [ -x "$folder/longshot" ] &&
+   { [ -x "$folder/data/longshot-builder" ] || [ ! -x "$folder/longshot-game" ]; }; then
+    game=./longshot
+elif [ -x "$folder/longshot-game" ] && [ -f "$folder/data/image.bin" ]; then
     game=./longshot-game
 elif ! [ -f "$folder/image.bin" ] || ! [ -x "$folder/$game" ]; then
     echo "Longshot: no built game to start in $folder. Build one with the Longshot Launcher, or pass its folder." >&2
@@ -58,6 +61,9 @@ preloads_for_this_cpu() {
 preloads_for_this_cpu
 
 cd "$folder"
+if [ "$game" = ./longshot ] && [ -f data/image.bin ]; then
+    exec "$game" "$@"
+fi
 if [ "$game" = ./longshot-game ]; then
     if [ ! -x "$builder" ]; then
         echo "Longshot: start this game folder with the Setup AppImage that built it." >&2

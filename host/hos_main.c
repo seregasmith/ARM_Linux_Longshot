@@ -61,6 +61,10 @@ const char *hos_version(void);   /* (host/version.c: the one file builder/crates
 #include <sys/prctl.h>
 #include <sys/sendfile.h>
 #include <sys/sysinfo.h>
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+#define HOS_ARM_SETUP 1
+#include "posix/arm_setup.h"
+#endif
 #endif
 #include <fcntl.h>
 #include <unistd.h>
@@ -1276,13 +1280,14 @@ static void driver_env_choose(void) {
 }
 int main(int argc, char **argv) {
     hos_start_mark("main");   /* (the executable and its libraries loaded: host/start_timeline.h) */
-#ifndef __EMSCRIPTEN__
-#endif
     {   /* (longshot) --version, --help and `longshot mod` (which points at the builder's mod tools): game/game.h
            game_mod_tool, in Rust: first, so it starts nothing of the game. -1: not the tools' command line, the game starts */
         const int tool = game_mod_tool(argc, argv);
         if (tool >= 0) return tool;
     }
+#ifdef HOS_ARM_SETUP
+    if (!getenv(LONGSHOT_BUILDER_CHANNEL)) return setup_direct_start(argc, argv);
+#endif
     if (!game_module_first(argc, argv)) return 1;
     if (!started_by_builder()) return 1;   /* (and the builder's channel ends kept from what the game starts) */
     wait_for_debugger();

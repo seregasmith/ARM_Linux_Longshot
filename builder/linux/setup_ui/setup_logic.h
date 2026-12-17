@@ -256,9 +256,8 @@ inline std::string format_settings(const std::vector<std::pair<std::string, std:
 
 // ---- Steam: "Add to Steam" asks the running Steam client to add the game as a non-Steam game (steam://addnonsteamgame,
 // as SteamOS's own "Add to Steam" does; TotK Recomp's installer/games.py). Steam names the entry after the file, so a short
-// script with the game's name goes in the game folder: it starts the folder's own longshot (builder/linux/longshot-folder),
-// which starts the game through the AppImage that built it. Not "Longshot": on a FAT or exFAT card that is the same name as
-// the folder's longshot.
+// script starts the folder's own longshot or the AppImage for older builds. On FAT and exFAT a script named
+// "Longshot" would collide with the folder's longshot.
 
 inline constexpr const char* STEAM_NAME = "Longshot - Ocarina of Time";
 

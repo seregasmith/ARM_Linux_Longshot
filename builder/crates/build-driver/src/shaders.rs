@@ -2158,11 +2158,12 @@ mod tests {
         std::fs::create_dir_all(module.parent().unwrap()).unwrap();
         std::fs::write(&module, b"renderer").unwrap();
         let driver = d.join("build/prepare/longshot");
+        let program = build_core::game_layout::program_name(false);
         std::fs::create_dir_all(driver.parent().unwrap()).unwrap();
         std::fs::write(
             &driver,
             format!(
-                "#!/bin/sh\n[ \"$(basename \"$0\")\" = longshot-game ] && [ -f longshot_vk.so ] && [ -f longshot_shaders.bin ] || exit 9\n\
+                "#!/bin/sh\n[ \"$(basename \"$0\")\" = {program} ] && [ -f longshot_vk.so ] && [ -f longshot_shaders.bin ] || exit 9\n\
                  echo '@@progress 0.5'\necho made > cache/longshot_programs.bin\necho ' more' >> cache/longshot_pipelines.bin\n\
                  echo '@@done shaders'\nexit {exit}\n"
             ),
@@ -2393,10 +2394,12 @@ mod tests {
     fn a_windows_early_preparation_waits_for_its_room_and_gives_way_at_the_shader_step() {
         let (out, finish, module, driver) = early_folder("shaders-early-windows", 0);
         let fixture = std::fs::read_to_string(&driver).unwrap();
-        let fixture = fixture.replace("= longshot-game ]", "= longshot-game.exe ] && [ -f avcodec-61.dll ]").replace(
-            "[ -f longshot_vk.so ]",
-            "[ -f longshot_vk.so ] && [ ! longshot_vk.so -ef ../../build/longshot_vk.so ]",
-        );
+        let name = build_core::game_layout::program_name(false);
+        let fixture =
+            fixture.replace(&format!("= {name} ]"), "= longshot-game.exe ] && [ -f avcodec-61.dll ]").replace(
+                "[ -f longshot_vk.so ]",
+                "[ -f longshot_vk.so ] && [ ! longshot_vk.so -ef ../../build/longshot_vk.so ]",
+            );
         std::fs::write(&driver, fixture).unwrap();
         std::fs::write(driver.with_file_name("avcodec-61.dll"), b"ffmpeg").unwrap();
         std::fs::write(driver.with_file_name("objs.rsp"), b"not a library").unwrap();
@@ -2447,7 +2450,9 @@ mod tests {
     #[test]
     fn a_windows_early_run_that_fails_or_faults_gives_way_and_lists_no_fault_but_its_own() {
         let (out, finish, module, driver) = early_folder("shaders-early-windows-faults", 0);
-        let fixture = std::fs::read_to_string(&driver).unwrap().replace("= longshot-game ]", "= longshot-game.exe ]");
+        let name = build_core::game_layout::program_name(false);
+        let fixture =
+            std::fs::read_to_string(&driver).unwrap().replace(&format!("= {name} ]"), "= longshot-game.exe ]");
         let staging = out.parent().unwrap().join("work/prepare");
         let shared = out.parent().unwrap().join("shared");
         let faults = crate::supervisor::FAULTS;

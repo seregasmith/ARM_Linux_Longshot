@@ -2,10 +2,10 @@
 
 python -I -B tests/test_longshot_launch.py
 """
-import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import subprocess
@@ -126,6 +126,7 @@ class LaunchTests(unittest.TestCase):
             (folder / "data").mkdir(parents=True)
             (folder / "data/image.bin").touch()
             (folder / "longshot-game").touch(mode=0o755)
+            (folder / "longshot").touch(mode=0o755)  # Previous Setup's script would start --play again.
             builder = Path(tmp) / "setup builder"
             builder.write_text('#!/bin/sh\nprintf "%s\\n" "$LONGSHOT_PROFILE" "$@"\n', encoding="utf-8")
             builder.chmod(0o755)
@@ -136,44 +137,45 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(profile, "")
             self.assertEqual(Path(executable).resolve(), folder.resolve() / "longshot-game")
 
-    def test_setup_installs_longshot_for_direct_and_linked_starts(self):
-        with tempfile.TemporaryDirectory(prefix="longshot-folder-") as tmp:
-            folder = Path(tmp) / "game folder"
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("clang"), "Linux /proc and Clang")
+    def test_arm_direct_link_and_play_use_the_local_builder_and_log_startup_errors(self):
+        with tempfile.TemporaryDirectory(prefix="longshot-launch-") as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "game folder"
             (folder / "data").mkdir(parents=True)
             (folder / "data/image.bin").touch()
-            (folder / "longshot-game").touch(mode=0o755)
-            app = Path(tmp) / "Setup = ARM.AppImage"
-            app.write_text('#!/bin/sh\n[ "$1" = --play ] || exit 2\nshift\nexec "$LAUNCH" "$@"\n', encoding="utf-8")
-            app.chmod(0o755)
-            (folder / "longshot_version.txt").write_text(f"version=test\nbuilder={app}\nsource=test\n")
-            builder = Path(tmp) / "builder"
-            done = json.dumps(dict(type="done", folder=str(folder), seconds=1, compile_seconds=1))
-            builder.write_text('#!/bin/sh\nif [ "$1" = game ]; then printf "%s\\n" "$@"; else echo "$DONE"; fi\n')
-            builder.chmod(0o755)
-            env = dict(os.environ, DONE=done, LAUNCH=str(LAUNCH), LONGSHOT_SETUP_PLAY_BUILDER=str(builder))
-            build = [sys.executable, "-I", "-B", str(LAUNCH.parent / "setup_ui/build_game.py"), str(builder),
-                     "--nup", "fixture.nup", "--out", str(folder)]
-            link = Path(tmp) / "shortcut"
-            link.symlink_to(folder / "longshot")
-            for entry in [folder / "longshot", link]:
-                subprocess.run(build, env=env, check=True, capture_output=True)
-                self.assertTrue(os.access(entry, os.X_OK), entry)
-                ran = subprocess.run([entry, "one argument"], env=env, cwd=tmp, capture_output=True, text=True, check=True)
-                self.assertEqual(ran.stdout.splitlines(), ["game", "--setup", str(folder.resolve() / "longshot-game"),
-                                                          "one argument"])
-            app.unlink()
-            missing = subprocess.run([link], env=env, capture_output=True, text=True)
-            self.assertNotEqual(missing.returncode, 0)
-            self.assertIn("AppImage", missing.stderr)
-            launcher = folder / "longshot"
-            launcher.unlink()
-            launcher.symlink_to("longshot-game")
-            subprocess.run(build, env=env, check=True, capture_output=True)
-            self.assertFalse(launcher.is_symlink())
-            self.assertEqual((folder / "longshot-game").read_bytes(), b"")
-            launcher.write_text("custom launcher")
-            subprocess.run(build, env=env, check=True, capture_output=True)
-            self.assertEqual(launcher.read_text(), "custom launcher")
+            exe = folder / "longshot"
+            source = """
+                #include "arm_setup.h"
+                int main(int argc, char **argv) {
+                    if (!getenv("LONGSHOT_BUILDER_CHANNEL")) return setup_direct_start(argc, argv);
+                    if (argc != 2 || !getenv("LONGSHOT_PROFILE")) return 2;
+                    puts(argv[0]);
+                    puts(argv[1]);
+                    return 0;
+                }
+            """
+            subprocess.run(["clang", "-std=gnu11", "-Wall", "-Werror", "-I", ROOT / "host/posix",
+                            "-x", "c", "-", "-o", exe], input=source, text=True, check=True)
+            link = root / "shortcut"
+            link.symlink_to(exe)
+            env = os.environ.copy()
+            env.pop("LONGSHOT_BUILDER_CHANNEL", None)
+            failed = subprocess.run([link], cwd=root, env=env, capture_output=True, timeout=10)
+            self.assertNotEqual(failed.returncode, 0)
+            log = folder / "diagnostics/logs/launch.log"
+            self.assertIn("cannot start data/longshot-builder", log.read_text())
+            helper = folder / "data/longshot-builder"
+            helper.write_text('#!/bin/sh\nset -eu\n[ "$1" = game ] && [ "$2" = --setup ] || exit 3\n'
+                              '[ -f data/image.bin ] || exit 4\nshift 2\n'
+                              'export LONGSHOT_BUILDER_CHANNEL=test LONGSHOT_PROFILE=profile\nexec "$@"\n')
+            helper.chmod(0o755)
+            for command in ([exe], [link], [LAUNCH, folder]):
+                ran = subprocess.run([*command, "game argument"], cwd=root, env=env, text=True,
+                                     capture_output=True, timeout=10)
+                self.assertEqual(ran.returncode, 0, log.read_text())
+                self.assertEqual(ran.stdout.splitlines(), [str(exe), "game argument"])
+            self.assertEqual(log.read_text().count("starting the local builder"), 4)
 
     def test_no_game_is_an_error(self):
         with tempfile.TemporaryDirectory(prefix="longshot-launch-") as tmp:

@@ -5,7 +5,6 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-import tempfile
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "assets"))
@@ -14,28 +13,6 @@ import shader_dump  # noqa: E402
 
 def say(key, value):
     print(f"@@{key} {value}", flush=True)
-
-
-def install_launcher(folder):
-    """Keep the original shortcut working while the builder starts longshot-game."""
-    launcher = folder / "longshot"
-    source = Path(__file__).resolve().parents[1] / "longshot"
-    if launcher.is_symlink():
-        # A link to the game process skips the required builder channel.
-        if launcher.readlink() not in (Path("longshot-game"), Path("bin/longshot"), folder.resolve() / "longshot-game"):
-            return
-    elif launcher.exists():
-        if not launcher.is_file():
-            return
-        with launcher.open("rb") as current:
-            if not current.read(64).startswith((b"#!/bin/sh\n# Longshot Setup folder launcher\n",
-                                               b"#!/bin/sh\n# The game folder's launcher,")):
-                return
-    with tempfile.TemporaryDirectory(dir=folder, prefix=".launcher-") as tmp:
-        staged = Path(tmp) / "longshot"
-        staged.write_bytes(source.read_bytes())
-        staged.chmod(0o755)
-        staged.replace(launcher)
 
 
 def build(args, rest):
@@ -97,7 +74,6 @@ def build(args, rest):
                 except (OSError, ValueError) as error:
                     print(f"Shader dump metadata could not be saved: {error}", flush=True)
             (cache / shader_dump.ACTIVE).unlink(missing_ok=True)
-    install_launcher(args.out)
     say("done", finished)
     return 0
 

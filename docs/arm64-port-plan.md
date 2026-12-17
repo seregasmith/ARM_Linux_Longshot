@@ -321,9 +321,9 @@ Written 2026-11-17, not yet run (it needs Docker on the Mac):
   There, `builder/linux/linux_tools.py` finds them before it would download anything, so `tools.lock` needs no ARM64
   lines yet.
   - On the handheld, run `./Longshot-<version>-aarch64.AppImage --cli --nup game.nup --out ~/Games/Longshot`.
-    Start the game with `~/Games/Longshot/longshot` or use that path for a shortcut. Keep the Setup AppImage at its
-    original path. The launcher reads that path from `longshot_version.txt`. Setup starts `longshot-game` with the
-    shared save folder.
+    Start the game with `~/Games/Longshot/longshot` or use that path for a shortcut. The game uses
+    `data/longshot-builder` to open the shared save folder and start the game process. You can move the Setup AppImage.
+    Check `diagnostics/logs/launch.log` for start errors and `diagnostics/logs/longshot_log.txt` for the game log.
   - **The setup window** (2026-11-17, `builder/linux/setup_ui`): the AppImage started with no arguments (or `--setup`) on
     a display, as Game Mode starts it, opens `usr/bin/longshot-setup`, an SDL2 + Dear ImGui program for the controller,
     touch, a mouse or a keyboard. It picks the `.nup` and the game folder with its own big-row file browser (Home,

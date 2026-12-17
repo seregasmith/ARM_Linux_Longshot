@@ -300,6 +300,13 @@ fn finished_files(
     let mut files = Vec::new();
     let exe = built.game.clone().ok_or_else(|| Error::format("the compile", "no game linked"))?;
     files.push((exe, game_dir.join(exe_name)));
+    // ARM Setup can be moved or deleted after installation. Keep its matching channel server in the
+    // same install transaction as the game, including the manifest and rollback.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !windows {
+        let helper = game_dir.join("data/longshot-builder");
+        files.push((std::env::current_exe().at(&helper)?, helper));
+    }
     // (RX_GAME_MODULE: the lifted game apart, beside the runtime, which looks for it there)
     if let Some(m) = &built.game_module {
         files.push((m.clone(), game_dir.join(build_compile::GAME_MODULE_SO)));
@@ -758,6 +765,9 @@ pub fn build(o: &BuildOptions, p: &Places, st: &Stages, r: &Reporter) -> Result<
     let mut remove: Vec<PathBuf> = folder::installed(&p.out)
         .into_iter()
         .filter(|rel| {
+            if cfg!(all(target_os = "linux", target_arch = "aarch64")) && !windows && rel == "longshot-game" {
+                return true;
+            }
             let rel = rel.strip_prefix("data/").unwrap_or(rel);
             let made = crate::assets::MADE.iter().any(|m| rel == *m || rel.starts_with(&format!("{m}/")));
             // (an older build's system mods: embedded in the program now, never read from there; its RenHDrum

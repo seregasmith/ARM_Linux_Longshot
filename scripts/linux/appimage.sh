@@ -39,7 +39,7 @@ mkdir -p "$T/longshot-rs/prebuilt"
 cp -a "$TARGET" "$T/longshot-rs/prebuilt/"
 mkdir -p "$T/builder/linux/setup_ui"
 cp builder/linux/setup_ui/build_game.py "$T/builder/linux/setup_ui/"
-cp builder/linux/longshot builder/linux/longshot-launch "$T/builder/linux/"
+cp builder/linux/longshot-launch "$T/builder/linux/"
 printf '%s\n' "$VERSION" > "$T/VERSION"
 
 install -m 755 builder/linux/AppRun "$APPDIR/AppRun"

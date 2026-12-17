@@ -38,6 +38,7 @@ class DockerSetupTests(unittest.TestCase):
         copy_sources = source[source.index("git ls-files -z --"):source.index("while IFS=")]
         fonts = Path("builder/crates/ui/fonts")
         required = [
+            Path("host/posix/arm_setup.h"),
             Path("builder/rt/a64.h"),
             Path("builder/rt/a64_config.h"),
             fonts / "LongshotDisplay-OFL.txt",

@@ -78,6 +78,7 @@ fn the_desktop_and_window_icons_use_separate_resource_groups() {
 #[test]
 fn the_linux_game_is_named_longshot() {
     // (NVIDIA's Linux driver files its shader cache by the program's file name alone: host/tests/driver/driver_env.cpp)
-    assert_eq!(game_exe_name(true), "longshot-game");
+    let arm_linux = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    assert_eq!(game_exe_name(true), if arm_linux { "longshot" } else { "longshot-game" });
     assert_eq!(game_exe_name(false), "longshot-game.exe");
 }
