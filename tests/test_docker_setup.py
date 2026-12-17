@@ -33,23 +33,28 @@ class DockerSetupTests(unittest.TestCase):
         self.assertTrue(used)
         self.assertEqual(used - declared, set(), "Nix references undefined tool pins")
 
-    def test_appimage_carries_display_font_notices(self):
+    def test_appimage_carries_runtime_headers_and_display_font_notices(self):
         source = (ROOT / "scripts/linux/appimage.sh").read_text(encoding="utf-8")
         copy_sources = source[source.index("git ls-files -z --"):source.index("while IFS=")]
         fonts = Path("builder/crates/ui/fonts")
-        notices = [fonts / name for name in ("LongshotDisplay-OFL.txt", "LongshotDisplay-SOURCE.md")]
+        required = [
+            Path("builder/rt/a64.h"),
+            Path("builder/rt/a64_config.h"),
+            fonts / "LongshotDisplay-OFL.txt",
+            fonts / "LongshotDisplay-SOURCE.md",
+        ]
         with tempfile.TemporaryDirectory(prefix="longshot-appimage-sources-") as tmp:
             tree, payload = Path(tmp) / "source", Path(tmp) / "payload"
             tree.mkdir()
             payload.mkdir()
-            for path in [Path("LICENSE"), *notices]:
+            for path in [Path("LICENSE"), *required]:
                 (tree / path).parent.mkdir(parents=True, exist_ok=True)
                 (tree / path).write_bytes((ROOT / path).read_bytes())
             subprocess.run(["git", "init", "-q"], cwd=tree, check=True, timeout=10)
-            subprocess.run(["git", "add", "--", "LICENSE", *map(str, notices)], cwd=tree, check=True, timeout=10)
+            subprocess.run(["git", "add", "--", "LICENSE", *map(str, required)], cwd=tree, check=True, timeout=10)
             subprocess.run(["bash", "-e", "-o", "pipefail", "-c", copy_sources], cwd=tree, env={**os.environ, "T": str(payload)},
                            check=True, timeout=10)
-            for path in notices:
+            for path in required:
                 with self.subTest(path=path):
                     self.assertTrue((payload / path).is_file(), f"AppImage payload is missing {path}")
                     self.assertEqual((payload / path).read_bytes(), (tree / path).read_bytes())
