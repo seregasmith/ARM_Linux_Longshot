@@ -427,6 +427,15 @@ fn crash_unclean_quit_clean_and_failed_starts() {
     assert_eq!(v(&none, &no_vulkan, None), (Verdict::Start, Cause::Vulkan));
     assert_eq!(title(Verdict::Start), "Longshot couldn't start");
     assert!(Cause::Vulkan.text().contains("Vulkan 1.3"));
+    let incompatible = facts(&[
+        "[hos host] vk: restored shader dump stamp c119918ae52e5424 differs from this run's d1a6e1251c344488",
+        "[hos host] display: the renderer did not start: the game ends",
+    ]);
+    let (kind, why) = v(&none, &incompatible, Some(1));
+    assert_eq!(kind, Verdict::Start);
+    assert!(why.text().contains("shader cache") && !why.text().contains("Vulkan 1.3"));
+    let other_driver = facts(&["[hos host] vk: restored shader dump needs Turnip Mesa 27.0.0-devel"]);
+    assert!(v(&none, &other_driver, Some(1)).1.text().contains("matching Turnip"));
     assert_eq!(v(&quit, &no_vulkan, None).0, Verdict::Start, "a black window closed: still a start that failed");
     assert_eq!(v(&none, &facts(&["cannot open /g/image.bin"]), None), (Verdict::Start, Cause::Files));
     assert!(Cause::Files.text().contains("Build the game again"));

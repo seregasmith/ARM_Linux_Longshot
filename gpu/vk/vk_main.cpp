@@ -911,6 +911,10 @@ bool create_device() {
     // slower with it on)
     static const bool robust = [] {
 #ifndef _WIN32
+#if defined(__linux__) && defined(__aarch64__)
+        if (const char* check = getenv("LONGSHOT_DUMP_CHECK"); check && env_on("LONGSHOT_PREPARE_ONLY") && strcmp(check, "auto"))
+            return !strcmp(check, "on");
+#endif
         if (const auto& dump = restored_shader_dump(); dump.dir[0] && dump.robust_buffers >= 0) {
             logf("vk: Robust buffers from the restored shader dump: %s", dump.robust_buffers ? "on" : "off");
             return dump.robust_buffers != 0;
@@ -2286,6 +2290,22 @@ void prepare_with_screen() {
     prep_running.store(false);
     logf("vk: start-up: the shaders took %.1f s", std::chrono::duration<double>(clock::now() - t0).count());
 }
+#ifndef _WIN32
+// Steam can hide stderr. Keep the failed check beside Setup's results even if startup ends before the log flushes.
+static void shader_dump_error(const char* format, ...) {
+    char message[1024];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(message, sizeof message, format, args);
+    va_end(args);
+    logf("%s", message);
+    if (FILE* f = std::fopen(log_path("shader-dump.log").c_str(), "a")) {
+        std::fprintf(f, "launch: %s\n", message);
+        std::fclose(f);
+    }
+}
+#endif
+
 bool started_up() {
     if (const char* e = getenv("RX_VK_START_DELAY")) Sleep((DWORD)atoi(e) * 1000);   // (diagnosis: a long start, as the first one is)
     if (!replay_start()) return false;
@@ -2294,9 +2314,9 @@ bool started_up() {
     if (const auto& dump = restored_shader_dump(); dump.dir[0]) {
         const uint64_t stamp = program_cache_stamp();
         if (stamp != std::strtoull(dump.stamp, nullptr, 16)) {
-            logf("vk: restored shader dump stamp %s differs from this run's %016llx (Robust buffers %s). "
-                 "The Vulkan driver matches. Use a dump made with a compatible Longshot shader translator and shader settings.", dump.stamp,
-                 (unsigned long long)stamp, dev.features.robustBufferAccess ? "on" : "off");
+            shader_dump_error("vk: restored shader dump stamp %s differs from this run's %016llx (Robust buffers %s). "
+                              "The Vulkan driver matches. Use a compatible dump or prepare shaders locally without the ZIP.",
+                              dump.stamp, (unsigned long long)stamp, dev.features.robustBufferAccess ? "on" : "off");
             return false;
         }
         logf("vk: using restored Mesa %s shader cache; skipping startup shader preparation", dump.mesa);
@@ -2596,6 +2616,20 @@ int start(void* hwnd) {
         dev.swap_extent = {1920, 1080};
         dev.swap_format = VK_FORMAT_R8G8B8A8_UNORM;
         logf("vk: no window: presents render offscreen (%ux%u)", dev.swap_extent.width, dev.swap_extent.height);
+#if defined(__linux__) && defined(__aarch64__)
+        // Use the same device, settings and page table decisions as started_up(). Stop before loading or
+        // compiling programs. Setup checks the result before it publishes the dump selection.
+        [[gnu::used, gnu::retain]] static const char check_capability[] = "longshot-dump-check-v1";
+        if (prepare_only() && getenv("LONGSHOT_DUMP_CHECK")) {
+            if (!replay_start()) return 0;
+            printf("@@dump_stamp %016llx %u %u %u %u ", (unsigned long long)program_cache_stamp(),
+                   dev.props.vendorID, dev.props.deviceID, (unsigned)dev.driver_id, dev.props.driverVersion);
+            for (auto byte : dev.props.pipelineCacheUUID) printf("%02x", (unsigned)byte);
+            printf("\n");
+            fflush(stdout);
+            return 1;
+        }
+#endif
         if (!started_up()) return 0;
         pipeline_cache_play();   // (play begins: what is made from now on goes into the play files)
         return 1;
@@ -2844,9 +2878,9 @@ static const MkwVkRenderer* init_body(const MkwVkHost* h) {
         for (size_t i = 0; i < VK_UUID_SIZE; i++) snprintf(uuid + 2 * i, 3, "%02x", (unsigned)dev.props.pipelineCacheUUID[i]);
         if (dump.vendor != dev.props.vendorID || dump.device != dev.props.deviceID || dump.driver != (unsigned)driver.driverID ||
             dump.version != dev.props.driverVersion || std::strcmp(dump.uuid, uuid)) {
-            logf("vk: restored shader dump needs Turnip Mesa %s (%04x:%04x, cache %s). Detected %s (%04x:%04x, cache %s). "
-                 "Select the matching driver and relaunch.", dump.mesa, dump.vendor, dump.device, dump.uuid, driver_text().c_str(),
-                 dev.props.vendorID, dev.props.deviceID, uuid);
+            shader_dump_error("vk: restored shader dump needs Turnip Mesa %s (%04x:%04x, cache %s). Detected %s (%04x:%04x, cache %s). "
+                              "Select the matching driver and relaunch.", dump.mesa, dump.vendor, dump.device, dump.uuid,
+                              driver_text().c_str(), dev.props.vendorID, dev.props.deviceID, uuid);
             return nullptr;
         }
     }

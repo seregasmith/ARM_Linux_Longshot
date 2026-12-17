@@ -7,6 +7,7 @@ from datetime import datetime
 import errno
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -558,9 +559,84 @@ def read_dump(archive):
     return manifest, inventory
 
 
-def inspect_dump(dump):
-    with zipfile.ZipFile(dump) as archive:
+@contextmanager
+def dump_log(game, action):
+    """Keep the reason for a rejected dump even when Setup has no terminal."""
+    def note(message):
+        if game is None or not game.is_dir():
+            return
+        try:
+            logs = game / "diagnostics/logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            with (logs / "shader-dump.log").open("a", encoding="utf-8") as log:
+                print(datetime.now().isoformat(timespec="seconds"), action, message, file=log)
+        except OSError as error:
+            print(f"Cannot write shader-dump.log: {error}", file=sys.stderr)
+    try:
+        yield note
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
+        note(f"failed: {error}")
+        raise
+
+
+def renderer_stamp(game, manifest):
+    """Ask the installed renderer for its actual program stamp without compiling shaders."""
+    exe, renderer = game / "longshot", game / "longshot_vk.so"
+    for binary in (exe, renderer):
+        with binary.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            if data.find(b"longshot-dump-check-v1\0") < 0:
+                raise DumpError("This installation cannot check the shader cache stamp. Rebuild with the new Setup.")
+    gpu, driver = manifest["gpu"], manifest["driver"]
+    expected = (gpu["vendor_id"], gpu["device_id"], driver["id"], driver["version_id"], driver["pipeline_cache_uuid"])
+    probe = Path(__file__).resolve().parents[3] / "bin/longshot-vulkan-driver"
+    if not probe.is_file():
+        raise DumpError("Open the Setup AppImage to check the shader cache and Vulkan driver.")
+    icd = next((path for path in dict.fromkeys(installed_turnip_manifests())
+                if path.is_file() and not any(c in str(path) for c in ":\r\n") and expected in probe_turnip(probe, path)), None)
+    if icd is None:
+        raise DumpError(f"No installed Turnip driver matches Mesa {driver['mesa_version']} and cache {expected[-1]}.")
+    robust = manifest["shader_settings"].get("robust_buffers")
+    mode = "auto" if robust is None else "on" if robust else "off"
+    env = os.environ.copy()
+    for name in ("LD_PRELOAD", "LD_LIBRARY_PATH", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE",
+                 "LONGSHOT_BUILDER_CHANNEL", "HOS_FILE_LOG"):
+        env.pop(name, None)
+    with tempfile.TemporaryDirectory(dir=game / "cache", prefix=".check-dump-") as scratch:
+        env.update(VK_DRIVER_FILES=str(icd), VK_ICD_FILENAMES=str(icd), LONGSHOT_SHADER_CACHE=scratch,
+                   LONGSHOT_SHADER_STORE="0", MESA_SHADER_CACHE_DIR=scratch, LONGSHOT_PROFILE=str(game / "profile"))
+        try:
+            run = subprocess.run([game / "data/longshot-builder", "game", exe, "--prepare-shaders",
+                                  "--check-shader-dump", mode], cwd=game, env=env, capture_output=True,
+                                 text=True, errors="replace", timeout=60)
+        except subprocess.TimeoutExpired as error:
+            raise DumpError("The shader cache check timed out. The dump was not activated.") from error
+    match = re.search(r"^@@dump_stamp ([0-9a-f]{16}) (\d+) (\d+) (\d+) (\d+) ([0-9a-f]{32})$", run.stdout, re.M)
+    if run.returncode or not match:
+        reason = (run.stderr.strip() or run.stdout.strip() or "no renderer response").splitlines()[-1]
+        raise DumpError(f"Shader cache check failed (exit {run.returncode}): {reason[:300]}")
+    if (*map(int, match.groups()[1:5]), match[6]) != expected:
+        raise DumpError("The renderer did not use the Turnip driver and GPU required by this dump.")
+    return match[1]
+
+
+def check_renderer(game, manifest, note):
+    if not (game / "data/longshot-builder").is_file():
+        return  # Older flat installations do not support the native ARM check.
+    expected = manifest["renderer_shader_cache_stamp"]
+    actual = renderer_stamp(game, manifest)
+    if actual != expected:
+        raise DumpError(f"Shader cache stamp {expected} differs from the renderer's {actual}. "
+                        "The driver matches. Clear the ZIP selection and prepare shaders locally.")
+    note(f"renderer stamp {actual} matches the dump")
+
+
+def inspect_dump(dump, *, game=None):
+    with dump_log(game, "inspect") as note, zipfile.ZipFile(dump) as archive:
         manifest, _ = read_dump(archive)
+        if game is not None and (game / "data/longshot-builder").is_file():
+            game = game.resolve(strict=True)
+            with cache_lock(game / "cache/.shader-dump.lock", exclusive=True):
+                check_renderer(game, manifest, note)
         return manifest
 
 
@@ -584,7 +660,7 @@ def restore(game, dump, *, on_progress=None, already_locked=False, built_by_setu
     game = game.resolve(strict=True)
     cache = game / "cache"
     cache.mkdir(exist_ok=True)
-    with ExitStack() as stack:
+    with dump_log(game, "restore") as note, ExitStack() as stack:
         if not already_locked:
             stack.enter_context(cache_lock(cache / ".shader-dump.lock", exclusive=True))
         archive = stack.enter_context(zipfile.ZipFile(dump))
@@ -592,8 +668,9 @@ def restore(game, dump, *, on_progress=None, already_locked=False, built_by_setu
         expected_translator = manifest.get("shader_translator")
         # The Builder already knows the new runtime supports restore. Check the translator if the ZIP records it.
         if not built_by_setup or expected_translator is not None:
-            executable = next((p for p in (game / "longshot-game", game / "longshot", game / "bin/longshot")
-                               if p.is_file()), game / "longshot-game")
+            programs = ("longshot",) if (game / "data/longshot-builder").is_file() else ("longshot-game", "longshot", "bin/longshot")
+            executable = next((game / name for name in programs
+                               if (game / name).is_file()), game / programs[0])
             supported, translator = shader_restore_support(executable, expected_translator is not None)
             renderer = executable.with_name("longshot_vk.so")
             if expected_translator is not None and renderer.is_file():
@@ -607,6 +684,7 @@ def restore(game, dump, *, on_progress=None, already_locked=False, built_by_setu
                                 "Use a dump from a compatible build, or clear the ZIP selection to prepare shaders for this build.")
         if shader_seed_hash(game) != manifest["shader_seed_sha256"]:
             raise DumpError("This shader dump was made from a different game shader seed.")
+        check_renderer(game, manifest, note)
         total = sum(item["size"] for item in inventory.values())
         if shutil.disk_usage(cache).free < total:
             raise DumpError("Not enough free space to restore the shader dump.")
@@ -687,7 +765,7 @@ def cli():
 
     try:
         if args.inspect:
-            target = inspect_dump(args.game)["driver"]["mesa_version"]
+            target = inspect_dump(args.game, game=args.destination)["driver"]["mesa_version"]
         elif args.destination is None:
             parser.error("a destination, shader dump ZIP, or Vulkan probe is required")
         elif args.steam_driver:

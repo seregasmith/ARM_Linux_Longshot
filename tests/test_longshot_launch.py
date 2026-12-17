@@ -177,6 +177,25 @@ class LaunchTests(unittest.TestCase):
                 self.assertEqual(ran.stdout.splitlines(), [str(exe), "game argument"])
             self.assertEqual(log.read_text().count("starting the local builder"), 4)
 
+            # Steam starts the same executable directly, with no executable shell script beside it.
+            (folder / "config").mkdir()
+            manifest = root / "Turnip driver's folder" / "icd.aarch64.json"
+            manifest.parent.mkdir()
+            manifest.touch()
+            selection = folder / "config/steam-driver"
+            selection.write_text(str(manifest) + "\n")
+            helper.write_text('#!/bin/sh\n'
+                              'printf "%s\\n" "$VK_DRIVER_FILES" "$VK_ICD_FILENAMES" "${HOS_FILE_LOG-unset}" '
+                              '"${VK_LOADER_DRIVERS_SELECT-unset}" "${VK_LOADER_DRIVERS_DISABLE-unset}" "$DISPLAY"\n')
+            env.update(SteamAppId="4240520501", HOS_FILE_LOG="1", DISPLAY=":4", VK_DRIVER_FILES="system",
+                       VK_ICD_FILENAMES="system", VK_LOADER_DRIVERS_SELECT="other", VK_LOADER_DRIVERS_DISABLE="*")
+            def start():
+                return subprocess.run([exe], cwd=root, env=env, text=True, capture_output=True,
+                                      check=True, timeout=10).stdout.splitlines()
+            self.assertEqual(start(), [str(manifest), str(manifest), "unset", "unset", "unset", ":4"])
+            selection.write_text("/invalid.json\nextra line\n")
+            self.assertEqual(start()[:2], ["system", "system"])
+
     def test_no_game_is_an_error(self):
         with tempfile.TemporaryDirectory(prefix="longshot-launch-") as tmp:
             folder = Path(tmp) / "game"

@@ -504,7 +504,9 @@ struct App {
     void choose_shader_zip(const std::string& path) {
         shader_zip = path;
         shader_driver.clear();
-        start_shader_task(ShaderTask::Inspect, {apprun, "--inspect-shader-dump", path});
+        std::vector<std::string> args{apprun, "--inspect-shader-dump", path};
+        if (built(out)) args.push_back(out);
+        start_shader_task(ShaderTask::Inspect, args);
     }
 
     void restore_shader_zip() {
@@ -669,21 +671,37 @@ struct App {
     }
 
     void write_steam_entry(const std::string& driver = {}, const std::string& driver_notice = {}) {
-        const std::string script = setup::join(out, setup::STEAM_NAME);
         const bool local = access(setup::join(out, "data/longshot-builder").c_str(), X_OK) == 0 &&
                            access(setup::join(out, "longshot").c_str(), X_OK) == 0;
-        bool armada_devel = false;
 #if defined(__aarch64__)
-        armada_devel = is_file(setup::ARMADA_DEVEL);
+        const bool native = local;
+        const bool armada_devel = is_file(setup::ARMADA_DEVEL);
+#else
+        const bool native = false, armada_devel = false;
 #endif
-        const std::string contents = setup::steam_script(driver, local ? "" : env("LONGSHOT_BUILDER_EXE"), armada_devel);
-        if (read_text(script) != contents) {
-            if (!write_text(script, contents)) {
+        const std::string target = setup::join(out, setup::steam_target(native));
+        if (native) {
+            const auto config = setup::join(out, "config");
+            if (!mkdirs(config) || !write_text(setup::join(config, "steam-driver"), setup::steam_driver_file(driver, armada_devel))) {
+                say("Could not save the Steam driver selection in " + config + ": " + std::strerror(errno), true);
+                return;
+            }
+            // Retire only a script we can reproduce byte for byte. Keep custom shortcuts untouched.
+            const auto old = setup::join(out, setup::STEAM_NAME);
+            const auto backup = setup::join(config, "steam-shortcut.previous");
+            struct stat st;
+            if (lstat(old.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size < 8192 &&
+                read_text(old) == setup::steam_script(driver, {}, armada_devel) &&
+                lstat(backup.c_str(), &st) != 0 && errno == ENOENT && std::rename(old.c_str(), backup.c_str()) == 0)
+                chmod(backup.c_str(), 0644);
+        } else {
+            const auto contents = setup::steam_script(driver, local ? "" : env("LONGSHOT_BUILDER_EXE"), armada_devel);
+            if (read_text(target) != contents && !write_text(target, contents)) {
                 say("The Steam entry's script could not be written in " + out + ": " + std::strerror(errno), true);
                 return;
             }
+            chmod(target.c_str(), 0755);
         }
-        chmod(script.c_str(), 0755);
         // (Steam's launcher writes the running client's pid; a pid file of a process that ended: Steam isn't running)
         bool running = true, found = false;
         for (const char* rel : {".steam/steam.pid", ".var/app/com.valvesoftware.Steam/.steam/steam.pid"}) {
@@ -702,17 +720,17 @@ struct App {
         std::string tool = program_on_path("steam");
         if (tool.empty()) tool = program_on_path("xdg-open");
         if (tool.empty()) {
-            say("Neither steam nor xdg-open is on PATH: add " + script + " to Steam yourself.", true);
+            say("Neither steam nor xdg-open is on PATH: add " + target + " to Steam yourself.", true);
             return;
         }
-        note("steam: %s %s", tool.c_str(), setup::steam_url(script).c_str());
+        note("steam: %s %s", tool.c_str(), setup::steam_url(target).c_str());
         if (!driver.empty()) note("steam: using the shader cache's Vulkan driver %s", driver.c_str());
         else if (armada_devel) note("steam: using Armada's default for this shortcut %s", setup::ARMADA_DEVEL);
-        if (!spawn_detached({tool, setup::steam_url(script)})) {
+        if (!spawn_detached({tool, setup::steam_url(target)})) {
             say("Steam could not be asked: " + std::string(std::strerror(errno)), true);
             return;
         }
-        std::string status = "Steam was asked to add \"" + std::string(setup::STEAM_NAME) + "\" to its library.";
+        std::string status = "Steam was asked to add \"" + std::string(setup::steam_target(native)) + "\" to its library.";
         if (!driver.empty()) status += " The shortcut uses the Vulkan driver for the shader cache.";
         if (!driver_notice.empty()) status += " " + driver_notice;
         say(status, !driver_notice.empty());

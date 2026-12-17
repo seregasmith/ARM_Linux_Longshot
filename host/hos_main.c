@@ -1298,7 +1298,12 @@ int main(int argc, char **argv) {
     int hos_display_init(void);
     void hos_display_loop(void);
     hos_game_layout();   /* (the game folder's cache/ and logs/, before anything writes there, --prepare-shaders too: longshot-game's layout.rs) */
+#ifdef HOS_ARM_SETUP
+    const int checking = setup_shader_check(argc, argv);
+    if (checking < 0 || (!checking && !shader_dump_launch_allowed())) return 1;
+#else
     if (!shader_dump_launch_allowed()) return 1;
+#endif
     hos_profiling_env();   /* (HOS_PROFILE=1, host/profiling.c: the environment the builder gave, its file's lines in it) */
     {   /* (longshot) the game's test mode's switches (--mod-tests <folder>, or HOS_MOD_TESTS) and --mod-dev, before the
            options file, the sandbox and the mods are looked at (game/game.h game_start_args): -1 goes on, else the run

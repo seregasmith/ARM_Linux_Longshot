@@ -64,6 +64,8 @@ pub struct LogFacts {
     pub files: bool,
     /// The Vulkan back end did not start.
     pub vulkan: bool,
+    /// A restored shader cache prevented startup. The later renderer failure is a consequence.
+    pub shader_cache: Option<Cause>,
     /// The window did not open.
     pub window: bool,
     /// The guest's window could not be reserved.
@@ -225,6 +227,13 @@ impl LogFacts {
         }
         if line.starts_with("cannot reserve the guest window") {
             self.reserve = true;
+        }
+        if has("] vk: restored shader dump stamp ") && has(" differs from this run's ") {
+            self.shader_cache = Some(Cause::ShaderCache);
+            self.vulkan = true;
+        } else if has("] vk: restored shader dump needs Turnip Mesa ") {
+            self.shader_cache = Some(Cause::ShaderDriver);
+            self.vulkan = true;
         }
         if has("] rx: RX_BACKEND=vulkan, but ")
             || has("] vk: load_global failed")
@@ -550,6 +559,10 @@ pub enum Cause {
     Files,
     /// Vulkan did not start.
     Vulkan,
+    /// The restored cache has a different program stamp.
+    ShaderCache,
+    /// The restored cache needs a different driver.
+    ShaderDriver,
     /// The window did not open.
     Window,
     /// Out of memory.
@@ -577,6 +590,9 @@ pub fn cause(v: Verdict, r: &Record, f: &LogFacts, exit: Exit) -> Cause {
         return Cause::Files;
     }
     if f.vulkan && !f.map {
+        if let Some(reason) = f.shader_cache {
+            return reason;
+        }
         return match f.no_gpu {
             Some(NoGpu::NvidiaRt) => Cause::NvidiaRt,
             Some(NoGpu::NvidiaUnloaded) => Cause::NvidiaUnloaded,
@@ -624,6 +640,12 @@ impl Cause {
         match self {
             Cause::Files => {
                 "Longshot's game files are missing or don't match each other. Build the game again with the Longshot Launcher."
+            }
+            Cause::ShaderCache => {
+                "The restored shader cache does not match this renderer or its settings. The driver matches. Use a compatible dump or prepare shaders locally without the ZIP."
+            }
+            Cause::ShaderDriver => {
+                "The restored shader cache needs a matching Turnip driver. Check the driver version and cache ID in the game log."
             }
             Cause::Vulkan => {
                 "Vulkan didn't start on your graphics card. Update your graphics driver: Longshot needs a graphics card and \

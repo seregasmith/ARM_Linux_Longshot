@@ -255,12 +255,18 @@ inline std::string format_settings(const std::vector<std::pair<std::string, std:
 }
 
 // ---- Steam: "Add to Steam" asks the running Steam client to add the game as a non-Steam game (steam://addnonsteamgame,
-// as SteamOS's own "Add to Steam" does; TotK Recomp's installer/games.py). Steam names the entry after the file, so a short
-// script starts the folder's own longshot or the AppImage for older builds. On FAT and exFAT a script named
-// "Longshot" would collide with the folder's longshot.
+// as SteamOS's own "Add to Steam" does. Native ARM Linux installs start longshot directly.
+// Earlier layouts still need the script to start their AppImage.
 
 inline constexpr const char* STEAM_NAME = "Longshot - Ocarina of Time";
 inline constexpr const char* ARMADA_DEVEL = "/usr/share/armada/turnip/devel/icd.aarch64.json";
+
+inline const char* steam_target(bool native) { return native ? "longshot" : STEAM_NAME; }
+
+inline std::string steam_driver_file(const std::string& driver, bool armada_devel_installed) {
+    if (!driver.empty()) return driver + "\n";
+    return armada_devel_installed ? std::string(ARMADA_DEVEL) + "\n" : "";
+}
 
 inline std::string steam_script(std::string driver = {}, const std::string& appimage = {}, bool armada_devel_installed = false) {
     const auto quote = [](const std::string& path) {

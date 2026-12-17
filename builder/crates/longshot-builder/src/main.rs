@@ -1495,7 +1495,8 @@ fn game_record(
     let run = crash::Run { pid, started, exit: crash::Exit { code: status.code().map(|c| c as u32) }, oom: false, end };
     let shown = crash::after_run(paths, &run)?;
     let mut said = format!("longshot-builder: {}", shown.text());
-    if shown.record_name.is_none() {
+    // A renderer that reports a startup error and exits cleanly has no crash record by design.
+    if shown.record_name.is_none() && !run.end.head.ended {
         said.push_str(&format!("\nlongshot-builder: no record could be written to {}", paths.pending().display()));
     }
     eprintln!("{said}");

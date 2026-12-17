@@ -329,15 +329,21 @@ Written 2026-11-17, not yet run (it needs Docker on the Mac):
     touch, a mouse or a keyboard. It picks the `.nup` and the game folder with its own big-row file browser (Home,
     Downloads, Games and the SD card's mounts on the side), runs the AppImage's own `--cli` build, and shows the four
     stages, a progress bar from `make_game.py`'s builder lines (`@@stage`, `@@progress`, `@@plan`, `@@file`, `@@eta`),
-    the compile's time left and the live log. When the game is built: Play, and **Add to Steam**, as TotK's installer
-    does it (a `Longshot - Ocarina of Time` script in the game folder, then `steam://addnonsteamgame` to the running
-    Steam). It remembers its choices in `~/.config/longshot/setup.ini`; full screen under gamescope.
-    The Steam shortcut uses the driver that matches the shader cache. If Setup finds no match on ARM64,
-    it uses `/usr/share/armada/turnip/devel/icd.aarch64.json` when installed. With that driver the shortcut
-    changes to the game folder, clears `HOS_FILE_LOG`, and sets `DISPLAY=:1`. Select **Add to Steam** again
-    to update the script in an existing game folder.
+    the compile's time left and the live log. For a native ARM Linux installation, **Add to Steam** registers
+    the game's `longshot` executable directly. It saves the selected Vulkan manifest in `config/steam-driver`.
+    When no driver matches, Setup selects Armada's development driver if installed. With that driver, `longshot`
+    sets `DISPLAY=:1`. It clears `HOS_FILE_LOG` and starts in its own folder. After an upgrade, use the new
+    `longshot` Steam entry. Older entries can still point to the old script. Setup keeps its choices in
+    `~/.config/longshot/setup.ini` and runs full screen under gamescope.
     `build_docker.sh setup` builds it against the sysroot and runs its `--selftest` (every screen offscreen, and a
     stand-in build, `stand_in_build.sh`, through the window to its end). Checks: `tests/test_setup_ui.py`.
+  - **Shader dumps.** With an installed native ARM game, Setup checks the program stamp when you select a ZIP
+    and before it activates a restored cache. It uses the installation's renderer and the matching Turnip driver.
+    The check runs without a window or game and writes to a temporary cache. Before the first build, Setup
+    can only check the ZIP itself. The full check runs after the build. See `diagnostics/logs/shader-dump.log`
+    for rejected dumps. A stamp mismatch leaves the previous selection in place. To keep a dump but stop
+    using it, close the game and Setup, then move `cache/shader-dump.active` to a new name. The next launch
+    can compile shaders locally.
   - **Build logs** go next to the AppImage, in `Longshot-logs/build-<date>-<time>.log` (`AppRun` adds `--log` to a
     `--cli` build that names none; `$XDG_STATE_HOME/longshot/logs` when that folder can't be written). The window shows
     the path. The window has its own, `Longshot-logs/setup-window.log` (the run before it kept as `setup-window.prev.log`):

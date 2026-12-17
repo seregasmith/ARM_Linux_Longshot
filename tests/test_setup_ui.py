@@ -152,6 +152,11 @@ int main() {
     CHECK(is_game_file("Zelda.NUP") && is_game_file("x.nup") && !is_game_file("x.nup.part") && !is_game_file("nup"));
     CHECK(log_name(2026, 11, 7, 9, 5, 3) == "build-20261107-090503.log");
     CHECK(std::string(STEAM_NAME) != "longshot" && std::string(STEAM_NAME) != "Longshot");
+    CHECK(steam_url(join("/game folder", steam_target(true))) == "steam://addnonsteamgame/%2Fgame%20folder%2Flongshot");
+    CHECK(std::string(steam_target(false)) == STEAM_NAME);
+    CHECK(steam_driver_file({}, true) == "@ARMADA@\n");
+    CHECK(steam_driver_file("@DRIVER@", true) == "@DRIVER@\n");
+    CHECK(steam_driver_file({}, false).empty());
 
     // ---- for the script's half: the URLs, and the Steam script's text
     for (const char* path : {@PATHS@}) std::printf("URL %s\n", steam_url(path).c_str());

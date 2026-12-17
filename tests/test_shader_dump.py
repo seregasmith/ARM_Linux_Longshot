@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 RUN_ALL_SKIP = {"windows": "the Linux Setup AppImage exports under POSIX cache locks"}
@@ -174,7 +175,7 @@ class ShaderDumpTest(unittest.TestCase):
         with self.assertRaisesRegex(shader_dump.DumpError, "could not match"):
             self.export()
 
-    def run_apprun(self, *args, driver=None, probe=None):
+    def run_apprun(self, *args, driver=None, probe=None, status=0):
         source = Path(__file__).resolve().parents[1]
         appdir = self.root / "unpacked"
         tools = appdir / "usr/share/longshot/assets"
@@ -194,7 +195,7 @@ class ShaderDumpTest(unittest.TestCase):
             env["VK_DRIVER_FILES"] = str(driver)
         result = subprocess.run(["sh", str(apprun), *(str(arg) for arg in args)], capture_output=True, text=True,
                                 env=env)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout
 
     def test_apprun_exports_beside_image_without_build_tools(self):
@@ -276,6 +277,50 @@ class ShaderDumpTest(unittest.TestCase):
         report = self.report.replace("\tMesa ", f"\t0\ttranslator={translator}\tMesa ")
         shader_dump.record_preparation(self.game, report, "earlier-setup")
         self.assertEqual(shader_dump.inspect_dump(self.export())["shader_translator"], translator)
+
+    def test_native_restore_checks_live_stamp_before_activation(self):
+        target = self.restore_target()
+        (target / "data").mkdir()
+        (target / "data/longshot-builder").touch()
+        exe = target / "longshot"
+        exe.write_bytes(b"longshot-shader-dump-v1\0longshot-dump-check-v1\0")
+        (target / "longshot_vk.so").write_bytes(b"longshot-dump-check-v1\0longshot-shader-translator=1234567890abcdef\0")
+        dump = self.export()
+        self.rewrite_dump(dump, lambda manifest, _: manifest.update(shader_translator="1234567890abcdef"))
+        pointer = target / "cache" / shader_dump.ACTIVE
+        pointer.write_text("shader-dump-" + "0" * 32 + "\n")
+        old = pointer.read_bytes()
+        with patch.object(shader_dump, "renderer_stamp", return_value="d1a6e1251c344488"):
+            with self.assertRaisesRegex(shader_dump.DumpError, "0000000000000017.*d1a6e1251c344488"):
+                shader_dump.restore(target, dump)
+            self.assertEqual(pointer.read_bytes(), old)
+            self.assertFalse(list(pointer.parent.glob("shader-dump-*")))
+            self.assertIn("d1a6e1251c344488", (target / "diagnostics/logs/shader-dump.log").read_text())
+            with self.assertRaisesRegex(shader_dump.DumpError, "d1a6e1251c344488"):
+                shader_dump.inspect_dump(dump, game=target)
+        with patch.object(shader_dump, "renderer_stamp", return_value="0000000000000017"):
+            self.assertEqual(shader_dump.restore(target, dump), "27.0.0-devel")
+            self.assertNotEqual(pointer.read_bytes(), old)
+
+    def test_setup_checks_the_device_and_renderer_even_without_a_translator_field(self):
+        dump = self.export()
+        target = self.restore_target()
+        (target / "data").mkdir()
+        for name in ("longshot", "longshot_vk.so"):
+            (target / name).write_bytes(b"longshot-shader-dump-v1\0longshot-dump-check-v1\0")
+        driver, probe = self.driver_fixture("turnip.json", "1 2 18 3 " + "a" * 32)
+        builder = target / "data/longshot-builder"
+        builder.write_text(
+            '#!/bin/sh\nset -eu\n'
+            '[ "$1" = game ] && [ "$2" = "$PWD/longshot" ] && [ "$3" = --prepare-shaders ] || exit 4\n'
+            '[ "$4" = --check-shader-dump ] && [ "$5" = auto ] || exit 5\n'
+            '[ "$VK_DRIVER_FILES" = "$VK_ICD_FILENAMES" ] && [ -d "$LONGSHOT_SHADER_CACHE" ] || exit 6\n'
+            'echo "@@dump_stamp d1a6e1251c344488 1 2 18 3 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n')
+        builder.chmod(0o755)
+        output = self.run_apprun("--inspect-shader-dump", dump, target, driver=driver, probe=probe, status=1)
+        self.assertIn("@@error Shader cache stamp 0000000000000017 differs", output)
+        self.assertNotIn("@@done", output)
+        self.assertFalse(list((target / "cache").glob(".check-dump-*")))
 
     def test_restore_retains_robust_buffers_on_and_rejects_invalid_metadata(self):
         dump = self.export()
