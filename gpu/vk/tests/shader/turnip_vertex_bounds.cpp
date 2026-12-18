@@ -44,3 +44,61 @@ TEST_CASE("Turnip vertex loads keep both unsigned bounds, including an empty bin
     w.back() = 3; // different data flow
     CHECK(patch(w.data(), w.size(), out) == 0);
 }
+
+TEST_CASE("Turnip queries descriptor length only for a candidate table entry") {
+    using namespace turnip_vertex_bounds;
+    std::vector<uint32_t> w = {
+        0x07230203, 0, 0, 40, 0, inst(EntryPoint, 5), 0, 5, 0, 0,
+        inst(TypeInt, 4), 1, 64, 0, inst(TypeBool, 2), 2,
+        inst(Function, 5), 1, 5, 2, 6, inst(FunctionParameter, 3), 1, 7,
+        inst(248,2), 17, inst(113,4), 1, 18, 11, inst(128,5), 1, 4, 19, 18,
+        inst(65,5), 20, 21, 22, 23, inst(68,5), 24, 25, 21, 0,
+        inst(196,5), 24, 26, 25, 27, inst(113,4), 1, 28, 26, inst(128,5), 1, 3, 15, 28,
+        inst(ULessThan, 5), 2, 8, 3, 4, inst(Select, 6), 1, 9, 8, 3, 4,
+        inst(IEqual, 5), 2, 10, 11, 12, inst(Select, 6), 1, 13, 10, 3, 9,
+        inst(UGreaterThanEqual, 5), 2, 14, 7, 15, inst(ULessThan, 5), 2, 16, 7, 13,
+        inst(LogicalAnd,5), 2, 29, 14, 16,
+    };
+    unsigned deferred = 0;
+    std::vector<uint32_t> out;
+    REQUIRE(patch(w.data(), w.size(), out, true, &deferred) == 1);
+    REQUIRE(deferred == 1);
+    REQUIRE(out[3] == 46);
+    for (unsigned address : {9, 10, 11, 12, 14, 16}) for (unsigned size : {0, 2, 6}) {
+        uint64_t id[46]{};
+        id[7] = address;
+        id[15] = 10;
+        id[11] = size;
+        id[4] = 10 + size;
+        bool read = false;
+        for (size_t i = 5; i < out.size(); i += out[i] >> 16) {
+            const auto* p = out.data()+i;
+            switch (p[0] & 65535) {
+            case IEqual: id[p[2]] = id[p[3]] == id[p[4]]; break;
+            case ULessThan: id[p[2]] = id[p[3]] < id[p[4]]; break;
+            case UGreaterThanEqual: id[p[2]] = id[p[3]] >= id[p[4]]; break;
+            case LogicalAnd: id[p[2]] = id[p[3]] && id[p[4]]; break;
+            case LogicalOr: id[p[2]] = id[p[3]] || id[p[4]]; break;
+            case 250:
+                if (!id[p[1]]) {
+                    while (i < out.size() && (out[i] != inst(248,2) || out.at(i+1) != p[3]))
+                        i += out[i] >> 16;
+                    REQUIRE(i < out.size());
+                }
+                break;
+            case 68: read = true; id[3] = 14; break;
+            case 245:
+                CHECK(p[4] == 17);
+                CHECK(p[6] == 43);
+                id[p[2]] = id[read ? p[5] : p[3]];
+                break;
+            }
+        }
+        CHECK(read == (address >= 10 && (!size || address < 10+size)));
+        CHECK(id[29] == (address >= 10 && address < 14 && (!size || address < 10+size)));
+    }
+    // A different length source must fall back to the original bounds optimization.
+    *std::find(w.begin(), w.end(), inst(68,5)) = inst(65,5);
+    REQUIRE(patch(w.data(), w.size(), out, true, &deferred) == 1);
+    CHECK(deferred == 0);
+}
