@@ -20,3 +20,5 @@ ls_test(subgroup_pin_limit SOURCES subgroup_pin_limit.cpp CUTS subgroup_internal
 ls_test(shader_module_guard SOURCES shader_module_guard.cpp NO_DOCTEST CUTS guarded_shader_module NEEDS windows
         FLAGS -fms-extensions)   # (__try, as the renderer is built for Windows: build-compile toolchain.rs)
 ls_test(translation_pools SOURCES translation_pools.cpp CUTS translation_pools NO_DOCTEST INCLUDES "${REPO}/gpu/vk/eden" FLAGS -O1)
+
+ls_test(turnip_vertex_bounds SOURCES turnip_vertex_bounds.cpp WARN)
