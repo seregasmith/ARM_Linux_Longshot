@@ -13,6 +13,7 @@ T H(uint64_t v) { return reinterpret_cast<T>(static_cast<uintptr_t>(v)); }
 struct Texture {};
 struct Pass {
     bool open = false;
+    bool no_color_store = false;
     VkImageView color[8]{};
     VkImageView depth = VK_NULL_HANDLE;
     VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -38,9 +39,11 @@ bool mesh_batch_opens = false, opens_in_call = false;
 int begins = 0, mismatches = 0, checks = 0;
 bool cmd_fast = false;
 [[maybe_unused]] bool cmd_fast_on() { return cmd_fast; }
-void begin_pass(VkCommandBuffer, const Targets& at) {
+void begin_pass(VkCommandBuffer, const Targets& at, VkImageAspectFlags, VkClearDepthStencilValue, uint8_t,
+                const VkClearColorValue*, bool writes_color) {
     ++begins, opens_in_call = mesh_batch_opens;
-    if (pass_keeps(ps, at)) return;   // (begin_pass's own test: the pass kept)
+    if ((!ps.no_color_store || !writes_color) && pass_keeps(ps, at)) return;
+    ps.no_color_store = false;
     ps.open = true, ps.n = at.n, ps.depth = at.depth_view, ps.depth_layout = at.depth ? at.depth_layout : VK_IMAGE_LAYOUT_UNDEFINED;
     ps.width = at.width, ps.height = at.height, ps.rt_serial = at.rt_serial;
     for (int i = 0; i < 8; i++) ps.color[i] = i < at.n ? at.color_view[i] : VK_NULL_HANDLE;
@@ -48,7 +51,12 @@ void begin_pass(VkCommandBuffer, const Targets& at) {
 [[maybe_unused]] void draw_lean_note_check(const char*, bool ok, bool = false, uint64_t = 0, uint64_t = 0) { ++checks, mismatches += !ok; }
 [[maybe_unused]] bool mesh_batch_on() { return true; }
 [[maybe_unused]] bool writes_memory(const Program&) { return false; }
+bool omit_color_store_on() { return false; }
+bool fallback_narrow_barriers_on() { return false; }
+uint64_t shader_write_barrier_epoch = 0;
+uint64_t barrier_last_epoch() { return 0; }
 void Step(VkCommandBuffer cmd, const Program& p, const DrawArgs& d, const Targets& at, int lean_mode) {
+    constexpr unsigned writes = 1;
     const bool joined = false, batched = false;
     (void)lean_mode;   // (main's block, before the lean comparison came back, read none)
     {

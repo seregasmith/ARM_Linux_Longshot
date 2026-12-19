@@ -77,9 +77,9 @@ def source_checks():
     d = block(draw, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {")
     in_order(d, ["MeshBatchOwed mesh_owed;", "mesh_indirect_convert(cmd, d);", "writes = draw_hazards(cmd, p, s, at, samples);",
                  "const bool joined = !batched && p.fallback && d.mesh && mesh_bp_open() && mesh_batch_join(cmd, p, at, writes_memory(p));",
-                 "const bool recorded = !(p.fallback && d.mesh) || batched || fallback_record(cmd, p, d);", "mesh_batch_slot = nullptr;",
+                 "const bool recorded = !(p.fallback && d.mesh) || batched || prepared_fallback || fallback_record(cmd, p, d);", "mesh_batch_slot = nullptr;",
                  "if (joined) mesh_batch_member(cmd);",
-                 "mesh_batch_opens = p.fallback && d.mesh && !joined && !batched && mesh_batch_on() && !writes_memory(p);", "begin_pass(cmd, at);",
+                 "mesh_batch_opens = p.fallback && d.mesh && !joined && !batched && mesh_batch_on() && !writes_memory(p);", "begin_pass(cmd, at, 0, {}, 0, nullptr, writes_color);",
                  "mesh_batch_opens = false;", "cmd = mesh_batch_cmd(cmd);",
                  "const uint16_t stencil = at.depth && s.ds.st && has_stencil(at.depth_format) ? 1u << 8 : 0u;",
                  "b.st.draw(attachments_sampled(at), (uint16_t)(writes | stencil), writes_memory(p));", "ps.written |= writes;"],
@@ -91,11 +91,11 @@ def source_checks():
     require(d.count("SKIP_HERE()") > 10 and "mesh_batch_slot = nullptr;\n    if (!recorded) {" in d,
             "draw(): the joining member's set not cleared before a left-out draw returns")
     conv = block(draw, "bool mesh_indirect_convert(VkCommandBuffer cmd, const DrawArgs& d) {")
-    in_order(conv, ["if (!mesh_batch_holds(cmd)) {", "end_pass(cmd);", "} else {",
+    in_order(conv, ["if (!mesh_batch_holds(cmd)) {", 'end_pass(cmd, "mesh indirect conversion");', "} else {",
                     "mesh_batch_owed = true;", "vkCmdFillBuffer(cmd, mesh_ring"], "mesh_indirect_convert")
     rec = block(draw, "bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d) {")
     in_order(rec, ["FallbackBuffers* f = mesh_batch_slot;", "if (!f && !fallback_buffers_of(p, f))", "provoking_fallback(p, d, f->area_words)",
-                   "fallback_record_count(cmd, p, d, *f, rot)", "if (!mesh_batch_slot) {", "end_pass(cmd);", "mesh_batch_owed = true;",
+                   "fallback_record_count(cmd, p, d, *f, rot)", "if (!mesh_batch_slot) {", 'end_pass(cmd, "mesh fallback compute");', "mesh_batch_owed = true;",
                    "full_barrier(cmd);"], "fallback_record")
     count = block(draw, "bool fallback_record_count(VkCommandBuffer cmd, Program& p, const DrawArgs& d, FallbackBuffers& f,")
     in_order(count, ["if (!mesh_batch_slot) {", "end_pass(cmd);", "mesh_batch_owed = true;", "full_barrier(cmd);"], "fallback_record_count")
@@ -128,7 +128,7 @@ def source_checks():
                     'full_barrier(cmd, "barrier (pass start)");', "vkCmdBeginRendering(cmd, &b.ri);",
                     "vkCmdExecuteCommands(cmd, (uint32_t)(to - from), b.segs.data() + from);", "b.st.close(), b.segs.clear();"],
              "mesh_batch_emit")
-    ep = block(draw, "void end_pass(VkCommandBuffer cmd) {")
+    ep = block(draw, "void end_pass(VkCommandBuffer cmd, const char* reason, int64_t guest_barrier_flags) {")
     in_order(ep, ["if (!ps.open) return;", "mesh_batch_owed = false;", "const bool batch = mesh_bp_open();", "if (batch) cmd = mesh_batch_emit();",
                   "vkCmdEndRendering(cmd);", "if (batch) draw_binds_carry(cmd);", "ps.open = false;"], "end_pass")
     cc = block(draw, "void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float rgba[4], uint32_t mask) {")

@@ -17,6 +17,9 @@ using mkwvk::kMacPaths;
 #include <cstring>
 #include <utility>
 #include <vector>
+#include <string>
+#include "gpu/vk/draw_overhead_lean.h"
+namespace draw_overhead_lean = mkwvk::draw_overhead_lean;
 
 #define EXPECT(cond, msg) CHECK_MESSAGE((cond), msg)
 
@@ -31,6 +34,7 @@ struct Texture {
     bool gpu_written = false;   // (what texture_written sets, and build_descriptors reads for gfx_sampled)
     bool pack = false;          // (a texture pack's override, which texture_written detaches)
     int rendered = 0;
+    unsigned id = 0;
 };
 
 struct Targets {
@@ -53,7 +57,14 @@ struct Targets {
 #include "cut/clo_pending.inc"
 ;
 
+enum class PassBreak { Guest11, Guest12, MeshFallback, None };
+enum class PassResume { Same, WithWork, OtherTargets, RecordingEnd };
 struct Pass {
+    bool no_color_store = false, has_fallback_draw = false, depth_load_clear = false;
+    PassBreak ended_by = PassBreak::None;
+    VkCommandBuffer ended_cmd = VK_NULL_HANDLE;
+    uint64_t end_work_epoch = 0;
+    std::vector<std::string> clear_interval;
     bool open = false;
     VkImageView color[8]{};
     VkImage block_image[8]{};
@@ -263,7 +274,15 @@ static void vkCmdSetScissor(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D*
 static void vkCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*) {}
 static void vkCmdDraw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) { g_masked_draws++; }
 
-void end_pass(VkCommandBuffer cmd);
+static struct { VkDriverId driver_id{}; } dev;
+static std::atomic<uint64_t> color_stores_omitted{}, color_store_splits{}, repeat_mesh_passes{};
+static uint64_t other_work_epoch = 0;
+static bool omit_color_store_on() { return false; }
+static bool pass_break_log_on() { return false; }
+static void count_pass_resume(Pass&, PassResume) {}
+constexpr int NVN_BARRIER_ORDER_PRIMITIVES_BIT = 1, NVN_BARRIER_ORDER_FRAGMENTS_BIT = 2,
+              NVN_BARRIER_INVALIDATE_TEXTURE_BIT = 16;
+void end_pass(VkCommandBuffer cmd, const char* reason = "", int64_t flags = -1);
 
 #include "cut/clo_pass_open.inc"
 #include "cut/clo_match.inc"
