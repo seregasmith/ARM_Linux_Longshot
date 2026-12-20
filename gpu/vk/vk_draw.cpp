@@ -60,7 +60,6 @@
 #endif
 #include "draw_key.h"     // (the draw path's questions answered from their arguments alone: pipe_same, dyn_same, ...)
 #include "page_table_census.h"
-#include "turnip_vertex_bounds.h"
 #include "flat_map.h"
 #include "settings/options.h"          // (opts.anisotropy: the Anisotropic filtering row; resolution_scale)
 #include "settings/settings.h"         // (settings_now().game_aa: the Anti-aliasing row)
@@ -7972,23 +7971,6 @@ VkResult extern_guarded_compute(VkPipelineCache cache, const VkComputePipelineCr
     return made ? VK_SUCCESS : p == VK_SUCCESS ? r : p;
 }
 VkResult extern_guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShaderModule* m) {
-    static const bool defer_length = env_on("RX_VK_TURNIP_VERTEX_DEFER_LENGTH");
-    static const bool vertex_bounds = defer_length || env_on("RX_VK_TURNIP_VERTEX_BOUNDS");
-    std::vector<uint32_t> words;
-    VkShaderModuleCreateInfo patched;
-    if (vertex_bounds && dev.driver_id == VK_DRIVER_ID_MESA_TURNIP) {
-        unsigned deferred = 0;
-        if (const unsigned tests = turnip_vertex_bounds::patch(ci->pCode, ci->codeSize / 4, words, defer_length, &deferred)) {
-            patched = *ci;
-            patched.pCode = words.data();
-            patched.codeSize = words.size() * sizeof(uint32_t);
-            ci = &patched;
-            static std::atomic<unsigned> modules{0};
-            const unsigned total = ++modules;
-            if (total == 1 || total % 100 == 0)
-                logf("vk: Turnip vertex bounds: %u modules, %u tests in this module, %u deferred", total, tests, deferred);
-        }
-    }
     if (!journal_wanted()) return guarded_shader_module(ci, m);
     // (a --prepare-shaders run with a journal: the module's program is the one make_module has just asked
     // driver_faulted_program about on this thread; 0 for a shader of the renderer's own)
