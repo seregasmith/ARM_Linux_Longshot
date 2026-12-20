@@ -104,6 +104,7 @@ static Targets g_targets;
 static CmdBound g_bound;
 static bool g_cmd_fast = true;
 static bool g_clear_load_op = true;
+static bool turnip_clear_discard = false;
 static bool work_since_barrier = false;
 static int64_t st_passes = 0, st_clears = 0, st_masked_clears = 0, st_load_op_clears = 0;
 static VkPipelineLayout clear_layout = reinterpret_cast<VkPipelineLayout>(0x9999);
@@ -1021,4 +1022,38 @@ TEST_CASE("run_submit sends a burst's waiting clears out under replay_mu, ahead 
 
 TEST_CASE("draw_begin_recording reads the switch for each recording") {
     src_has_all(repo_block("gpu/vk/vk_draw.cpp", "void draw_begin_recording("), {"clear_load_op_begin_recording();"});
+}
+
+TEST_CASE("Turnip keeps the explicit clear and skips only fully overwritten aspects") {
+    dev.driver_id = VK_DRIVER_ID_MESA_TURNIP;
+    g_ab = -1;
+    clear_load_op_begin_recording();
+    CHECK_FALSE(turnip_clear_discard);
+    g_ab = 1;
+    clear_load_op_begin_recording();
+    CHECK(turnip_clear_discard);
+    for (bool partial : {false, true}) for (unsigned mask : {1u, 2u, 3u}) {
+        g_pass = Pass{};
+        g_targets = make_mrt(&c0, nullptr, &d24s8, 1280, 720, 1);
+        reset_log();
+        NvnState s{};
+        if (partial) s.scissor = {{1, 0}, {1279, 720}};
+        clear_depth_stencil(cmd, s, 0.5f, (mask & 1) != 0, 7, (mask & 2) ? 0xff : 0);
+        CHECK(g_begins.size() == 1);
+        CHECK(g_clear_atts.size() == 1);
+        if (!g_begins.empty()) {
+            const auto& b = g_begins.front();
+            CHECK(b.color_load[0] == VK_ATTACHMENT_LOAD_OP_LOAD);
+            CHECK(b.depth_load == (!partial && (mask & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD));
+            CHECK(b.stencil_load == (!partial && (mask & 2) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD));
+        }
+        clear_depth_stencil(cmd, s, 1.0f, true, 0, 0);
+        CHECK(g_begins.size() == 1);
+        CHECK(g_clear_atts.size() == 2);
+        end_pass(cmd);
+    }
+    dev.driver_id = {};
+    clear_load_op_begin_recording();
+    CHECK_FALSE(turnip_clear_discard);
+    g_ab = -1;
 }

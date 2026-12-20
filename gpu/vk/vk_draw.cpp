@@ -127,7 +127,7 @@
 #include "fan_indirect.h"   // (FanIndirect: on MoltenVK, the indirect fan draws of more than one record)
 #include "quad_draws.h"   // (IndirectQuads: the triangles a quad becomes)
 #include "widen8.h"   // (Widen8: restart-off 8-bit draws' indices widened zero-extended by LS at the draw, MoltenVK only: index8_raw)
-#include "mesh_batch.h"   // (MeshBatch: on MoltenVK, a pass's mesh fallback draws in that pass, their dispatches first)
+#include "mesh_batch.h"   // (MeshBatch: on MoltenVK or Turnip, a pass's mesh fallback draws in that pass, their dispatches first)
 
 #include "vk_builtin_spv.h"   // (RX_VK_SHADER_DIR)
 #include "shaders/clear_f_frag_spv.h"
@@ -8917,7 +8917,7 @@ struct IndexBind {
 };
 int64_t st_desc_reused;
 
-// ---- (longshot, MeshBatch: mesh_batch.h) on MoltenVK, a pass's mesh fallback draws drawn in that pass, their dispatches first. The open
+// ---- (longshot, MeshBatch: mesh_batch.h) on MoltenVK or Turnip, a pass's mesh fallback draws drawn in that pass, their dispatches first. The open
 // batch's pass is recorded into secondary command buffers, a segment a member (MeshBatchPass::segs), and emitted into the primary as it
 // ends (end_pass: mesh_batch_emit); its members' argument conversions and dispatches go into the primary before it ----
 struct MeshBatchPass {
@@ -8930,15 +8930,16 @@ struct MeshBatchPass {
     VkCommandBufferInheritanceRenderingInfo inh{};   // (what each segment continues: those attachments' formats and samples)
 };
 TLS_OBJECT(mesh_bp, MeshBatchPass)   // (the thread's batch: vectors inside, so made on first use, as test_tls_objects asks)
-/// Whether the thread's batch is open. Off Apple a constant false (mac_paths.h): a batch opens only with mesh_batch_on, MoltenVK's alone
-bool mesh_bp_open() { return kMacPaths && mesh_bp().st.open; }
+/// The recording selects the path once. No batch can span recordings.
+thread_local bool mesh_batch_enabled = false;
+bool mesh_bp_open() { return kMeshBatchPaths && mesh_batch_enabled && mesh_bp().st.open; }
 thread_local bool mesh_batch_opens = false;   // (draw(): its fallback draw's dispatches are recorded, and its begin_pass may open a batch)
 // (a pass end the replay without batching makes at this draw, for its argument conversion or its dispatches, not made because they went
 // before the open batch's pass: made at the draw's end unless the draw joined (its segment's virtual split is that end) or the pass ended)
 thread_local bool mesh_batch_owed = false;
 struct MeshBatchOwed {   // (the draw's, on every way out of it)
     ~MeshBatchOwed() {
-        if (!kMacPaths || !mesh_batch_owed) return;   // (mac_paths.h: never owed off Apple)
+        if (!kMeshBatchPaths || !mesh_batch_owed) return;
         mesh_batch_owed = false;
         if (!mesh_bp().st.open) return;
         end_pass(mesh_bp().primary);
@@ -8966,7 +8967,7 @@ bool records_into_recording(VkCommandBuffer cmd) {
 /// Whether a fallback draw's argument conversion may be recorded into cmd before the open batch's pass, which then stays open: cmd is its
 /// primary and no draw of the pass may write memory (the game's records the conversion reads)
 bool mesh_batch_holds(VkCommandBuffer cmd) {
-    if (!kMacPaths) return false;   // (mac_paths.h: no batch opens off Apple)
+    if (!mesh_bp_open()) return false;
     const MeshBatchPass& b = mesh_bp();
     return b.st.holds() && cmd == b.primary;
 }
@@ -9007,7 +9008,7 @@ bool mesh_batch_segment_begin() {
 /// begin_pass: a batch opened on cmd for the fallback draw whose dispatches draw() just recorded (mesh_batch_opens), ri kept for the
 /// emission and its first segment begun. False: an ordinary pass (BC targets' block images and passes with no attachment are not batched)
 bool mesh_batch_open(VkCommandBuffer cmd, const Targets& at, const VkRenderingInfo& ri) {
-    if (!kMacPaths || !mesh_batch_opens || cmd != rec_cmd || !cur || at.has_block_images || (!at.n && !at.depth) || !mesh_batch_on() ||
+    if (!kMeshBatchPaths || !mesh_batch_enabled || !mesh_batch_opens || cmd != rec_cmd || !cur || at.has_block_images || (!at.n && !at.depth) || !mesh_batch_on() ||
         !desc_carry(VK_NULL_HANDLE, false))
         return false;
     MeshBatchPass& b = mesh_bp();
@@ -9201,7 +9202,7 @@ bool pass_keeps(const Pass& ps, const Targets& at) {
 void begin_pass(VkCommandBuffer cmd, const Targets& at, VkImageAspectFlags depth_clear_aspect = 0,
                 VkClearDepthStencilValue depth_clear_val = VkClearDepthStencilValue(),
                 uint8_t color_clear_mask = 0, const VkClearColorValue* color_clear_val = nullptr,
-                bool writes_color = true) {
+                bool writes_color = true, VkImageAspectFlags overwrite = 0) {
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
     bool same = false;
     if (cmd_fast_on() && ps.open && ps.rt_serial != ~0ull && ps.rt_serial == at.rt_serial) {
@@ -9285,6 +9286,9 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at, VkImageAspectFlags depth
         da.clearValue.depthStencil = depth_clear_val;
         sa = da;
         sa.loadOp = (depth_clear_aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        // The first command clears the entire render area. Preserve the other aspect.
+        if (overwrite & VK_IMAGE_ASPECT_DEPTH_BIT) da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        if (overwrite & VK_IMAGE_ASPECT_STENCIL_BIT) sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         if (!ro) texture_written(at.depth, "a pass's depth target");
         texture_rendered(at.depth);
     }
@@ -10251,6 +10255,7 @@ int format_kind(VkFormat f) {   // 0 float, 1 unsigned integer, 2 signed integer
 // the depth clears that open a pass, as before the switch; with it on, every full-rect clear not in its targets' open pass)
 int64_t st_clears, st_masked_clears, st_load_op_clears;
 bool clear_load_op_on();
+thread_local bool turnip_clear_discard = false;
 
 // doc: docs/dev/reference/architecture.md#rules-from-mkw (rule 5: clears after draws get a pass of their own)
 /// A clear after draws of the open pass: in a pass of its own, after a full barrier (begin_pass makes it). In the pass
@@ -10401,7 +10406,7 @@ void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float
     begin_pass(cmd, at);
     cmd = mesh_batch_cmd(cmd);   // (MeshBatch: in the open batch's segment)
     if (!rect.extent.width || !rect.extent.height) return;
-    if (kMacPaths) mesh_bp().st.draw(0, (uint16_t)(1u << index), false);   // (MeshBatch: a write of an attachment the segments before sampled: mesh_batch.h)
+    if (mesh_bp_open()) mesh_bp().st.draw(0, (uint16_t)(1u << index), false);   // (MeshBatch: a write of an attachment the segments before sampled: mesh_batch.h)
     st_clears++, pass().clears++;
     if (mask == 0xF) {
         VkClearAttachment ca{};
@@ -10503,9 +10508,11 @@ void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool dep
         begin_pass(cmd, at, aspect, val);
         st_load_op_clears++;   // (RX_VK_CLEAR_LOAD_OP=0: this pass's load op clears it, as on main: counted for what it is)
     } else {
-        begin_pass(cmd, at);
+        // Turnip still needs the explicit clear. Only a new pass can skip its initial load.
+        const bool discard = turnip_clear_discard && !same_open && full_rect;
+        begin_pass(cmd, at, 0, {}, 0, nullptr, true, discard ? aspect : 0);
         cmd = mesh_batch_cmd(cmd);   // (MeshBatch: in the open batch's segment)
-        if (kMacPaths) mesh_bp().st.draw(0, 1u << 8, false);   // (MeshBatch: a write of an attachment the segments before sampled: mesh_batch.h)
+        if (mesh_bp_open()) mesh_bp().st.draw(0, 1u << 8, false);   // (MeshBatch: a write of an attachment the segments before sampled: mesh_batch.h)
         VkClearAttachment ca{};
         ca.aspectMask = aspect;
         ca.clearValue.depthStencil = val;
@@ -10581,6 +10588,13 @@ void clear_load_op_begin_recording() {
     // (HOS_AB=RX_VK_CLEAR_LOAD_OP=<v>: each recording runs one way whole; end_pass flushes pending clears before recording end)
     const int v = host && host->ab_value ? host->ab_value("RX_VK_CLEAR_LOAD_OP", env) : env;
     g_clear_load_op = v != 0;
+    if (dev.driver_id == VK_DRIVER_ID_MESA_TURNIP) {
+        static const int discard = env_on_or("RX_VK_TURNIP_CLEAR_DISCARD", 0) ? 1 : 0;
+        turnip_clear_discard = host && host->ab_value ? host->ab_value("RX_VK_TURNIP_CLEAR_DISCARD", discard) != 0
+                                                      : discard != 0;
+    } else {
+        turnip_clear_discard = false;
+    }
 }
 bool clear_load_op_on() { return g_clear_load_op; }
 } // namespace
@@ -10717,6 +10731,9 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
     r.c1_at.reset();   // (its array kept: emptied at every recording's start, it fills again to about the same size)
     static std::atomic<uint64_t> ub_snap_epochs{0};   // (every recording a number of its own: ub_snap_slot gives out only its copies)
     r.ub_snap_epoch = ++ub_snap_epochs;   // (the uniform copies of the slot's last recording are no longer given out)
+    mesh_batch_enabled = kMeshBatchPaths && mesh_batch_on() &&
+        (dev.policy.mesh_batch || (dev.mesh_fallback && !dev.mesh_shader && !fallback_pairing_on() &&
+                                   !fallback_batch_capacity() && !rt::on()));
     mesh_batch_recording_begun(r);   // (MeshBatch: the slot's segments back to their pool)
     cur = &r;
     count_pass_resume(pass(), PassResume::RecordingEnd);
@@ -12885,7 +12902,7 @@ void mesh_census_copy(VkCommandBuffer cmd) {
 } // namespace
 
 void draw_mesh_batch_report(const char* when, double frames) {
-    if (!dev.policy.mesh_batch || !dev.mesh_fallback) return;
+    if (!dev.mesh_fallback || (!dev.policy.mesh_batch && dev.driver_id != VK_DRIVER_ID_MESA_TURNIP)) return;
     const MeshBatchTally& t = mesh_batch_tally;
     const int64_t batches = t.batches.load(), members = t.members.load(), splits = t.splits.load();
     if (!mesh_batch_members() && !batches) return;   // (off, and the bench's B arm never ran)
@@ -12901,9 +12918,10 @@ void draw_mesh_batch_report(const char* when, double frames) {
         l_refused[i] = n;
     }
     const double b = (batches - l_batches) / frames, m = (members - l_members) / frames, r = (splits - l_splits) / frames;
-    logf("vk: mesh batch (RX_VK_MESH_BATCH=%d, %s): %.1f batches a frame of %.1f fallback draws (%.1f joined one, their dispatches before "
+    logf("vk: mesh batch (%s=%d, %s): %.1f batches a frame of %.1f fallback draws (%.1f joined one, their dispatches before "
          "its pass), %.1f segments a pass of their own: %.1f pass ends saved a frame; refused to join: %s; records sets %lld (%lld MB); so "
-         "far %lld batches, %lld draws in them", mesh_batch_members(), when, b, m, m - b, r, m - b - r, refused.empty() ? "none" : refused.c_str(),
+         "far %lld batches, %lld draws in them", dev.driver_id == VK_DRIVER_ID_MESA_TURNIP ? "RX_VK_TURNIP_PASS_BATCH" : "RX_VK_MESH_BATCH",
+         mesh_batch_members(), when, b, m, m - b, r, m - b - r, refused.empty() ? "none" : refused.c_str(),
          (long long)t.slots.load(), (long long)t.slot_mb.load(), (long long)batches, (long long)members);
     l_batches = batches, l_members = members, l_splits = splits;
 }
@@ -14285,7 +14303,7 @@ enum BatchTake { kNot, kTaken, kRedone };
 BatchTake fallback_batch_take(VkCommandBuffer cmd, NvnState& s, Program& p, const DrawArgs& d) {
     if (fallback_batch_records || !fallback_overlap_on() || fallback_no_batch) return kNot;
     auto& batch = fallback_batch();
-    const bool mesh_open = mesh_bp_open();   // (MeshBatch's; constant false off Apple)
+    const bool mesh_open = mesh_bp_open();
     if (mesh_open && batch.empty()) return kNot;
     const bool fits = !mesh_open && fallback_compute_batchable(p) && fallback_fits_slice(p, d) &&
                       batch.size() < fallback_overlap_draws();

@@ -160,18 +160,23 @@ MeshBatchTally mesh_batch_tally;
 int mesh_batch_members() {
     static const int n = [] {
         bool bad = false;
-        const char* e = getenv("RX_VK_MESH_BATCH");
+        // This only changes command recording. RX_VK_MESH_* would invalidate the shader cache.
+        const bool turnip = dev.driver_id == VK_DRIVER_ID_MESA_TURNIP;
+        const char* e = turnip ? getenv("RX_VK_TURNIP_PASS_BATCH") : getenv("RX_VK_MESH_BATCH");
         const int v = mesh_batch::parse_members(e, &bad);
+        // Turnip is opt-in. Extra records buffers can be 128 MB each.
+        if (turnip)
+            return e && *e && !bad && v <= 4 ? v : 0;
         if (bad) logf("vk: RX_VK_MESH_BATCH=%s is not 0 or a number from 2 to %d: ignored", e, mesh_batch::kMostMembers);
         return v;
     }();
     return n;
 }
-/// Whether this recording thread batches now: on MoltenVK alone (KosmicKrisp and every other driver never), with RX_VK_MESH_BATCH not 0, the replay recording its own command buffers in order (no recorder
-/// thread, no parallel replay), and none of the tools that record work around a pass (dumps, probes, draw statistics, a pass a draw)
-#if LS_MAC_PATHS   // (elsewhere vk_draw_mesh_batch.h's stand-in: mac_paths.h)
+/// Secondary command buffers are begun and ended directly. Their commands
+/// must also be recorded directly, in order, before the primary executes them.
+#if LS_MAC_PATHS || (defined(__linux__) && defined(__aarch64__))
 bool mesh_batch_on() {
-    if (!dev.policy.mesh_batch) return false;
+    if (!dev.policy.mesh_batch && dev.driver_id != VK_DRIVER_ID_MESA_TURNIP) return false;
     if (!mesh_batch_members()) return false;
     static const bool tools = probe_on() || getenv("RX_VK_DRAW_STATS") || env_on("RX_VK_BARRIER_EVERY_DRAW");
     return !tools && !dump_on() && !rec::on();

@@ -1,4 +1,4 @@
-"""MeshBatch: on MoltenVK the mesh fallback's draws of one render pass are drawn in that pass, their dispatches first
+"""MeshBatch: on MoltenVK and Turnip the mesh fallback's draws of one render pass are drawn in that pass, their dispatches first
 (gpu/vk/mesh_batch.h; reports/2026-11-14-mesh-batch.md). No game or GPU required.
 
 Runs tests/mesh_batch_test.cpp: command shapes recorded without and with batching by a model of vk_draw.cpp's order of decisions,
@@ -68,9 +68,12 @@ def source_checks():
     switch = (VK / "vk_draw_mesh_batch.cpp").read_text(encoding="utf-8")   # (the batch's switch, moved out of vk_draw.cpp)
     require('#include "mesh_batch.h"' in draw, "vk_draw.cpp: mesh_batch.h not included")
     on = block(switch, "bool mesh_batch_on() {")
-    in_order(on, ["if (!dev.policy.mesh_batch) return false;", "if (!mesh_batch_members()) return false;", "return !tools && !dump_on() && !rec::on();"],
-             "mesh_batch_on (MoltenVK only, the switch, no dump, recorder thread or parallel replay)")
+    in_order(on, ["if (!dev.policy.mesh_batch && dev.driver_id != VK_DRIVER_ID_MESA_TURNIP) return false;", "if (!mesh_batch_members()) return false;", "return !tools && !dump_on() && !rec::on();"],
+             "mesh_batch_on (MoltenVK or Turnip, the switch, no dump, recorder thread or parallel replay)")
     members = block(switch, "int mesh_batch_members() {")
+    in_order(members, ["dev.driver_id == VK_DRIVER_ID_MESA_TURNIP", 'getenv("RX_VK_TURNIP_PASS_BATCH")',
+                       "if (turnip)", "return e && *e && !bad && v <= 4 ? v : 0;"],
+             "Turnip must opt in and use at most four records sets")
     require('static const int n = [] {' in members and 'getenv("RX_VK_MESH_BATCH")' in members and "mesh_batch::parse_members" in members,
             "mesh_batch_members: RX_VK_MESH_BATCH not read once through parse_members")
     # draw(): the order of the decisions the model makes
@@ -98,13 +101,13 @@ def source_checks():
                    "fallback_record_count(cmd, p, d, *f, rot)", "if (!mesh_batch_slot) {", 'end_pass(cmd, "mesh fallback compute");', "mesh_batch_owed = true;",
                    "full_barrier(cmd);"], "fallback_record")
     count = block(draw, "bool fallback_record_count(VkCommandBuffer cmd, Program& p, const DrawArgs& d, FallbackBuffers& f,")
-    in_order(count, ["if (!mesh_batch_slot) {", "end_pass(cmd);", "mesh_batch_owed = true;", "full_barrier(cmd);"], "fallback_record_count")
+    in_order(count, ["if (!mesh_batch_slot) {", 'end_pass(cmd);', "mesh_batch_owed = true;", "full_barrier(cmd);"], "fallback_record_count")
     join = block(draw, "bool mesh_batch_join(VkCommandBuffer cmd, const Program& p, const Targets& at, bool writes) {")
     in_order(join, ["cmd != b.primary ? Refuse::Recording : b.st.join(same, writes, attachments_sampled(at), mesh_batch_most())",
                     "desc_carry(VK_NULL_HANDLE, false)", "fallback_buffers_of(p, f)", "batch_records_of(b.st.members, f->records_bytes, r)",
                     "mesh_batch_set = *f;", "mesh_batch_set.records = r.buffer", "mesh_batch_slot = &mesh_batch_set;"], "mesh_batch_join")
     member = block(draw, "void mesh_batch_member(VkCommandBuffer cmd) {")
-    in_order(member, ["if (!mesh_batch_segment_begin()) {", "end_pass(cmd);", "mesh_bp().st.split();", "mesh_batch_owed = false;",
+    in_order(member, ["if (!mesh_batch_segment_begin()) {", 'end_pass(cmd);', "mesh_bp().st.split();", "mesh_batch_owed = false;",
                       "ps.draws = 0;", "ps.sampled.clear(), ps.sampled_targets = 0, ps.written = 0;"], "mesh_batch_member")
     records = block(draw, "bool batch_records_of(int j, uint64_t bytes, BatchRecords& out) {")
     require("mesh_area::affordable(bytes, used, allowed)" in records and "VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT" in records,
@@ -137,10 +140,10 @@ def source_checks():
     # (a whole depth clear that opens the pass is its attachments' load ops (begin_pass); otherwise it clears in the batch's segment,
     # which is MeshBatch's: written before it, as clear_color_target's is)
     cd = block(draw, "void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool depth_mask, uint32_t stencil,")
-    in_order(cd, ["clear_after_draws(cmd);", "begin_pass(cmd, at, aspect, val);", "begin_pass(cmd, at);", "\n        cmd = mesh_batch_cmd(cmd);",
+    in_order(cd, ["clear_after_draws(cmd);", "begin_pass(cmd, at, aspect, val);", "begin_pass(cmd, at, 0, {}, 0, nullptr, true, discard ? aspect : 0);", "\n        cmd = mesh_batch_cmd(cmd);",
                   "mesh_bp().st.draw(0, 1u << 8, false);", "vkCmdClearAttachments(cmd"], "clear_depth_stencil")
     owed = block(draw, "struct MeshBatchOwed {")
-    in_order(owed, ["if (!kMacPaths || !mesh_batch_owed) return;", "mesh_batch_owed = false;", "if (!mesh_bp().st.open) return;", "end_pass(mesh_bp().primary);"],
+    in_order(owed, ["if (!kMeshBatchPaths || !mesh_batch_owed) return;", "mesh_batch_owed = false;", "if (!mesh_bp().st.open) return;", "end_pass(mesh_bp().primary);"],
              "MeshBatchOwed")
     carry = block(draw, "void draw_binds_carry(VkCommandBuffer to) {")
     in_order(carry, ["CmdBound& cb = bound();", "cb.dyn_valid = false, cb.vb_valid = false, cb.pipeline = VK_NULL_HANDLE;",
@@ -152,6 +155,10 @@ def source_checks():
     require("if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) last_desc_set = set;" in block(draw, "bool bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bp, const Program& p) {"),
             "bind_descriptors: the graphics set bound not kept for desc_carry")
     begin = block(draw, "void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {")
+    in_order(begin, ["mesh_conv_begin_recording();", "mesh_batch_enabled = kMeshBatchPaths && mesh_batch_on()",
+                     "!fallback_pairing_on()", "!fallback_batch_capacity()", "!rt::on()"],
+             "Turnip batching cannot mix with pairing, overlap or ray tracing")
+    require("!mesh_batch_enabled" in op, "opening a batch must check the recording's mode")
     in_order(begin, ["r.c1_at.reset();", "mesh_batch_recording_begun(r);", "cur = &r;"], "draw_begin_recording")
     begun = block(draw, "void mesh_batch_recording_begun(RecordingRes& r) {")
     in_order(begun, ["if (r.batch_pool) vkResetCommandPool(dev.device, r.batch_pool, 0);", "r.batch_used = 0;", "mesh_batch_owed = false;"],
