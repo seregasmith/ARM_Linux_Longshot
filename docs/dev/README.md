@@ -9,6 +9,7 @@ agents also read [AGENTS.md](../../AGENTS.md).
 | [Setup](setup.md) | take a PC from nothing to a built game: tools, the Tooling repository and plugin, the compiler, your dump |
 | [Developing](developing.md) | build quickly, test against a base, use the job queue, run checks and the game, measure, profile, debug, and take a change from claim to merge |
 | [Standards](standards.md) | know what a change must meet: switches, code rules, fixes and checks, measured gains, pull requests |
+| [Odin 3 on Armada OS](../odin3/README.md) | repeat the Turnip recorder tests and check the December 2026 results and rollback |
 
 ## Reference
 
