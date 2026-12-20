@@ -39,6 +39,8 @@ typedef struct LsSettings {
     int32_t invert_aim_y;                    /* invert_aim_y (controls: host) */
     int32_t ocarina_controls;                /* ocarina_controls (controls: host) */
     int32_t camera_speed;                    /* camera_speed (controls: host) */
+    int32_t menu_confirm_button;             /* menu_confirm_button (controls: host) */
+    int32_t menu_back_button;                /* menu_back_button (controls: host) */
     int32_t controller_in_background;        /* controller_in_background (controls: host) */
     int32_t keyboard;                        /* keyboard (controls: host) */
     int32_t stick_dead_zone_percent;         /* stick_dead_zone_percent (controls: host) */
@@ -64,6 +66,14 @@ typedef struct LsSettings {
     int32_t invert_motion_y;                 /* invert_motion_y (controls: host) */
     int32_t motion_deadzone;                 /* motion_deadzone (controls: host) */
     int32_t headset_aim_hand;                /* headset_aim_hand (controls: host) */
+    int32_t motion_style;                    /* motion_style (controls: host) */
+    int32_t gyro_active;                     /* gyro_active (controls: host) */
+    int32_t gyro_space;                      /* gyro_space (controls: host) */
+    int32_t horizontal_sensitivity;          /* horizontal_sensitivity (controls: host) */
+    int32_t vertical_sensitivity;            /* vertical_sensitivity (controls: host) */
+    int32_t gyro_dead_zone;                  /* gyro_dead_zone (controls: host) */
+    int32_t gyro_tightening;                 /* gyro_tightening (controls: host) */
+    int32_t touchpad_pauses_gyro;            /* touchpad_pauses_gyro (controls: host) */
     int32_t bind_a;                          /* bind_a (controls: host) */
     int32_t bind_b;                          /* bind_b (controls: host) */
     int32_t bind_x;                          /* bind_x (controls: host) */
@@ -228,6 +238,7 @@ typedef struct LsSettings {
     int32_t retire_seconds;                  /* retire_seconds (memory-settings: renderer, at the next start) */
     int32_t sparse_spare_mb;                 /* sparse_spare_mb (memory-settings: renderer, at the next start) */
     int32_t target_pool_mb;                  /* target_pool_mb (memory-settings: renderer, at the next start) */
+    int32_t target_pool_floor_mb;            /* target_pool_floor_mb (memory-settings: renderer, at the next start) */
     int32_t target_reuse_memory;             /* target_reuse_memory (memory-settings: renderer, at the next start) */
     int32_t texture_ahead_us;                /* texture_ahead_us (memory-settings: renderer, at the next start) */
     int32_t upload_budget_us;                /* upload_budget_us (memory-settings: renderer, at the next start) */
@@ -369,6 +380,8 @@ typedef struct LsSettings {
     "invert_aim_y int32_t 0\n" \
     "ocarina_controls int32_t 0\n" \
     "camera_speed int32_t 0\n" \
+    "menu_confirm_button int32_t 0\n" \
+    "menu_back_button int32_t 0\n" \
     "controller_in_background int32_t 0\n" \
     "keyboard int32_t 0\n" \
     "stick_dead_zone_percent int32_t 0\n" \
@@ -394,6 +407,14 @@ typedef struct LsSettings {
     "invert_motion_y int32_t 0\n" \
     "motion_deadzone int32_t 0\n" \
     "headset_aim_hand int32_t 0\n" \
+    "motion_style int32_t 0\n" \
+    "gyro_active int32_t 0\n" \
+    "gyro_space int32_t 0\n" \
+    "horizontal_sensitivity int32_t 0\n" \
+    "vertical_sensitivity int32_t 0\n" \
+    "gyro_dead_zone int32_t 0\n" \
+    "gyro_tightening int32_t 0\n" \
+    "touchpad_pauses_gyro int32_t 0\n" \
     "bind_a int32_t 0\n" \
     "bind_b int32_t 0\n" \
     "bind_x int32_t 0\n" \
@@ -478,7 +499,7 @@ typedef struct LsSettings {
     "memory_budget int32_t 0\n" \
     "reshade_preset int32_t 0\n" \
     "reshade_user_pick int32_t 0\n" \
-    "dlss int32_t 0\n" \
+    "dlss int32_t 0 upscaler\n" \
     "dlss_model int32_t 0\n" \
     "fsr4_model int32_t 0\n" \
     "dlss_pre_bloom int32_t 0\n" \
@@ -486,7 +507,7 @@ typedef struct LsSettings {
     "skip_upscaler_wait int32_t 0\n" \
     "drs_min_scale int32_t 0\n" \
     "drs_target_fps int32_t 0\n" \
-    "resolution int32_t 0\n" \
+    "resolution int32_t 0 resolution\n" \
     "sharpness int32_t 0\n" \
     "dlss5 int32_t 0\n" \
     "dlss5_resolution int32_t 0\n" \
@@ -558,6 +579,7 @@ typedef struct LsSettings {
     "retire_seconds int32_t 0\n" \
     "sparse_spare_mb int32_t 0\n" \
     "target_pool_mb int32_t 0\n" \
+    "target_pool_floor_mb int32_t 0\n" \
     "target_reuse_memory int32_t 0\n" \
     "texture_ahead_us int32_t 0\n" \
     "upload_budget_us int32_t 0\n" \
@@ -713,6 +735,8 @@ extern "C++" { template <uint64_t V> struct LsSettingsLayout { static constexpr 
     X(invert_aim_y, "invert_aim_y") \
     X(ocarina_controls, "ocarina_controls") \
     X(camera_speed, "camera_speed") \
+    X(menu_confirm_button, "menu_confirm_button") \
+    X(menu_back_button, "menu_back_button") \
     X(controller_in_background, "controller_in_background") \
     X(keyboard, "keyboard") \
     X(stick_dead_zone_percent, "stick_dead_zone_percent") \
@@ -738,6 +762,14 @@ extern "C++" { template <uint64_t V> struct LsSettingsLayout { static constexpr 
     X(invert_motion_y, "invert_motion_y") \
     X(motion_deadzone, "motion_deadzone") \
     X(headset_aim_hand, "headset_aim_hand") \
+    X(motion_style, "motion_style") \
+    X(gyro_active, "gyro_active") \
+    X(gyro_space, "gyro_space") \
+    X(horizontal_sensitivity, "horizontal_sensitivity") \
+    X(vertical_sensitivity, "vertical_sensitivity") \
+    X(gyro_dead_zone, "gyro_dead_zone") \
+    X(gyro_tightening, "gyro_tightening") \
+    X(touchpad_pauses_gyro, "touchpad_pauses_gyro") \
     X(minimap_button, "minimap_button") \
     X(minimap, "minimap") \
     X(autosave, "autosave:") \
@@ -872,6 +904,7 @@ extern "C++" { template <uint64_t V> struct LsSettingsLayout { static constexpr 
     X(retire_seconds, "retire_seconds") \
     X(sparse_spare_mb, "sparse_spare_mb") \
     X(target_pool_mb, "target_pool_mb") \
+    X(target_pool_floor_mb, "target_pool_floor_mb") \
     X(target_reuse_memory, "target_reuse_memory") \
     X(texture_ahead_us, "texture_ahead_us") \
     X(upload_budget_us, "upload_budget_us") \

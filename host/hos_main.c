@@ -139,39 +139,47 @@ int hos_game_is_mkw(void) { return !strcmp(hos_main_build_id, "d00e4f399e411d061
 /* nn_fs.c */
 extern const char *hos_romfs_dir, *hos_user_dir;
 
-/* HOS_LARGE_PAGES=1 (experiment): the guest window in 2 MB pages, for fewer TLB misses (the game touches hundreds of MB
-   of scattered heap; 4 KB pages cover only ~12 MB of it in the CPU's TLB). The whole window is then physical memory at
-   once (4 GB, locked), and Windows needs the account to hold "Lock pages in memory" (SeLockMemoryPrivilege, Local
-   Security Policy > User Rights Assignment; log off and on after): without it this logs why and uses normal pages. */
-int hos_large_pages;   /* (hos_mem.c: freed pages are not discarded then) */
-#if defined(_WIN32) && !defined(A64_MEM_ZERO)
-#pragma comment(lib, "advapi32.lib")   /* (the token privilege calls) */
-static void *reserve_large(SIZE_T size) {
-    HANDLE token;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return NULL;
-    TOKEN_PRIVILEGES tp = {0};
-    tp.PrivilegeCount = 1;
-    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    const BOOL looked = LookupPrivilegeValueA(NULL, "SeLockMemoryPrivilege", &tp.Privileges[0].Luid);
-    const BOOL adjusted = looked && AdjustTokenPrivileges(token, FALSE, &tp, 0, NULL, NULL);
-    const DWORD err = GetLastError();
-    CloseHandle(token);
-    if (!adjusted || err == ERROR_NOT_ALL_ASSIGNED) {
-        hos_log("mem: HOS_LARGE_PAGES: this account does not hold SeLockMemoryPrivilege (\"Lock pages in memory\"): "
-                "normal pages");
-        return NULL;
-    }
-    const SIZE_T large = GetLargePageMinimum();
-    if (!large || size % large) return NULL;
-    void *p = VirtualAlloc((void *)A64_HOST_BASE, size, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
-    if (!p) hos_log("mem: HOS_LARGE_PAGES: %llu MB of large pages not available (error %lu): normal pages",
-                    (unsigned long long)(size >> 20), GetLastError());
-    return p;
-}
-#endif
-
 #if !defined(_WIN32) && !defined(A64_MEM_ZERO)
 extern int hos_guest_memfd;   /* (below) */
+#endif
+#if !defined(_WIN32) && !defined(A64_MEM_ZERO) && !defined(__APPLE__)
+/* (linux) Whether /dev/udmabuf opens, asked once at the start (reserve_guest). asked: the guest_memfd row (0 Auto, 1 Off,
+   2 On). Permission denied warns once. Under Auto a device that does not open is said with errno's reason, and a missing
+   one (ENOENT: the kernel module not loaded, or a container that hides the device) with what loads it: without the
+   device every pool is a host-pointer import, 15-45 ms a submission on amdgpu (reserve_guest's comment) */
+static int udmabuf_usable(int asked) {
+    int usable = 0;
+    const int u = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    const int err = u < 0 ? errno : 0;
+    if (u < 0 && (err == EACCES || err == EPERM)) {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            const char *warning = "WARNING: /dev/udmabuf permission denied; GPU imports may be slower, especially on AMD/RADV. "
+                "Ask your administrator for access via its device group or a device-specific udev rule "
+                "(see https://longshot.magicbean.dev/settings/advanced/, udmabuf). Do not run the game as root.";
+            hos_log("%s (%s)", warning, strerror(err));
+        }
+    }
+    if (u >= 0) {
+        close(u);
+        /* usable whatever size_limit_mb says: the renderer reads the limit itself and takes udmabuf's
+           default, 64 MB, when it can't (gpu/vk/vk_memory.cpp import_dma_buf), and a limit too small only makes more
+           dma-bufs. A Flatpak's or Steam's container shows /dev/udmabuf but not /sys/module */
+        FILE *f = fopen("/sys/module/udmabuf/parameters/size_limit_mb", "r");
+        if (f)
+            fclose(f);
+        else
+            hos_log("mem: udmabuf's size_limit_mb cannot be read (in a container?): its default, 64 MB, assumed");
+        usable = 1;
+    }
+    if (!usable && !asked)
+        hos_log("mem: guest memory stays host-pointer imports for the GPU (slow submissions on AMD): "
+                "/dev/udmabuf cannot be opened (%s)%s", strerror(err),
+                err == ENOENT ? "; `sudo modprobe udmabuf` loads the device where the kernel has it as a module (see "
+                                "https://longshot.magicbean.dev/settings/advanced/, udmabuf)" : "");
+    return usable;
+}
 #endif
 /* The guest window lives at the constant A64_HOST_BASE (rt/a64.h), so lifted code never loads its base. */
 static int reserve_guest(void) {
@@ -181,11 +189,6 @@ static int reserve_guest(void) {
 #elif defined(_WIN32)
     /* Committed but untouched pages cost no physical memory. Not write-watched: lifted stores and host writes mark
        their pages themselves (the soft write watch, rt/a64.h A64_MARK), and the renderer reads those marks. */
-    if (env_on("HOS_LARGE_PAGES") && reserve_large(GUEST_SPACE) == (void *)A64_HOST_BASE) {
-        hos_large_pages = 1;
-        hos_log("mem: the guest window is in large pages (%llu MB)", (unsigned long long)(GUEST_SPACE >> 20));
-        return 1;
-    }
     /* mkw-recomp: 512 GB reserved, committed as the runtime hands memory out (hos_commit) or on first touch */
     void hos_commit_init(void);
     hos_commit_init();
@@ -216,39 +219,7 @@ static int reserve_guest(void) {
            size_limit_mb (64 MB unless raised) is imported as several dma-bufs bound into one sparse buffer, so no setting is
            needed. system/memory-settings:guest_memfd On (HOS_GUEST_MEMFD=1): the memfd all the same; Off (=0): anonymous) */
         const int asked = HOS_SETTING_START(guest_memfd, 0);   /* (0 Auto, 1 Off, 2 On) */
-        int usable = 0;
-        {
-            const int u = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
-            const int open_errno = errno;   /* (arm64 port: also said below, where there are no host pointers either: Turnip) */
-            if (u < 0 && (open_errno == EACCES || open_errno == EPERM)) {
-                const int err = open_errno;
-                static int warned;
-                if (!warned) {
-                    warned = 1;
-                    const char *warning = "WARNING: /dev/udmabuf permission denied; GPU imports may be slower, especially on AMD/RADV. "
-                        "Ask your administrator for access via its device group or a device-specific udev rule "
-                        "(see https://longshot.magicbean.dev/settings/advanced/, udmabuf). Do not run the game as root.";
-                    hos_log("%s (%s)", warning, strerror(err));
-                }
-            }
-            if (u >= 0) {
-                close(u);
-                /* usable whatever size_limit_mb says: the renderer reads the limit itself and takes udmabuf's
-                   default, 64 MB, when it can't (gpu/vk/vk_memory.cpp import_dma_buf), and a limit too small only makes more
-                   dma-bufs. A Flatpak's or Steam's container shows /dev/udmabuf but not /sys/module */
-                FILE *f = fopen("/sys/module/udmabuf/parameters/size_limit_mb", "r");
-                if (f)
-                    fclose(f);
-                else
-                    hos_log("mem: udmabuf's size_limit_mb cannot be read (in a container?): its default, 64 MB, assumed");
-                usable = 1;
-            }
-            if (!usable && !asked)
-                hos_log("mem: guest memory stays host-pointer imports for the GPU (slow submissions on AMD; where the driver "
-                        "has none, as Turnip, the renderer places its own memory under the pools): /dev/udmabuf cannot be "
-                        "opened (%s%s)", strerror(open_errno),
-                        open_errno == ENOENT ? ": no udmabuf in this kernel, or its module not loaded" : "");
-        }
+        const int usable = udmabuf_usable(asked);
         if (asked ? asked == 2 : usable) {
             const int fd = (int)syscall(SYS_memfd_create, "longshot-guest", 1u /* MFD_CLOEXEC */ | 2u /* MFD_ALLOW_SEALING */);
             if (fd >= 0 && ftruncate(fd, (off_t)GUEST_SPACE) == 0) {
@@ -997,7 +968,9 @@ static int game_main(int argc, char **argv) {
         /* (a headset's picture at an eye's shape, narrower than 5:4, takes it at the game's own size too: hos_wide_eye,
            rx_backend.c hos_wide_reported) */
         const int headset = HOS_SETTING_START(headset, 0) != 0;
-        if (!hos_output_chosen() && !hos_wide_eye(headset, want_w, want_h) && want_h > 0) {
+        /* (the Handheld profile takes the shape: its own frame, the cameras at the shape, as v4.1.0 drew it) */
+        const int handheld = HOS_SETTING_START(handheld_profile, 0) != 0;
+        if (hos_wide_keeps_16_9(hos_output_chosen(), handheld, headset, want_w, want_h)) {
             hos_log("boot: widescreen: the game's own size keeps its 16:9 (the %s's %.4f is for a chosen size)",
                     e ? "HOS_ASPECT" : "Aspect ratio", (double)want_w / (double)want_h);
             want_w = want_h = 0;
@@ -1013,6 +986,9 @@ static int game_main(int argc, char **argv) {
             hos_aspect_ratio = hos_wide_ratio;
         }
     }
+#ifndef A64_MEM_ZERO
+    if (!hos_game_is_mkw()) hos_mem_fit_rt_pool(hos_rt_pool_planned(0x13100000ULL));
+#endif
     hos_log("boot: image %zu MB at %#llx, %llu MB of memory for the game", n >> 20, IMAGE_BASE,
             (unsigned long long)(hos_total_memory >> 20));
     if (hos_game_module_path()) hos_log("boot: the game module %s", hos_game_module_path());
@@ -1316,6 +1292,11 @@ int main(int argc, char **argv) {
     {   /* (the packaged Vulkan driver, KosmicKrisp or MoltenVK, set in the environment before any thread reads it) */
         void hos_darwin_vulkan_choose_driver(void);
         hos_darwin_vulkan_choose_driver();
+        /* (RX_VK_METAL_CACHE_DIR: Metal fixes its shader cache's folder the first time anything in the process uses it, and
+           with a window that was before the renderer's thread started (start #35): asked here, before SDL is loaded and makes
+           the window, before the Vulkan library and before any other thread) */
+        void hos_darwin_metal_cache_ask(void);
+        hos_darwin_metal_cache_ask();
     }
 #endif
     driver_cache_room();

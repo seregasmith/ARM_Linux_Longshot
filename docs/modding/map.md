@@ -35,8 +35,8 @@ when the cursor is on it.
 The game's maps file (`content.read.mapParam`) splits the world into **pages**: `"Field"`, each dungeon's page, and
 others; Master Quest's dungeons have pages of their own (`InsideTheDekuTree_MQ`). `content.read.mapPages` lists them
 all, each with the capture its picture was made by: its `height` is the page's scale, the metres of the world the
-picture shows from top to bottom. A page with floors (a dungeon's) shows one at a time; `floor` numbers them as the
-game does, from its lowest.
+picture shows, from top to bottom for an area and from left to right for a dungeon. A page with floors (a dungeon's)
+shows one at a time; `floor` numbers them as the game does, from its lowest.
 
 A point of a page is given as `xz`: the **world's** X and Z, in metres, as the game keeps its own icons' spots (a
 chest's is its placement's position); the game moves the page's picture over them by the page's frame
@@ -111,12 +111,13 @@ A marker:
 | `id` | The layer's own name for it, 1 to 64 bytes, unique in the layer |
 | `at` | Where it is: `{ page, xz: [x, z] }` on the page, or `{ page, pos: { x, y, z } }` in the world |
 | `floor` | The floor it is on, for a page with floors; left out, every floor |
-| `icon` | Its picture: `{ game: "MapIcon..." }`, one of the game's map icons by its texture's name (as `<Icon mapIcon>` names one), or `{ file: "icons/x.png" }`, a PNG of the mod's folder, read as a UI image is (a larger one made smaller to fit 256 pixels a side; centred on a square, as the game's icons are; its shadow drawn from its outline) |
+| `icon` | Its picture: `{ game: "MapIconTreasure_00" }`, one of the game's common UI textures by its name (letters, digits and `_`, 1 to 55 bytes), any of them, not only the `uiTexture:` names a Canvas draws: one of the map's icons, or another picture of the game's menus and HUD, a song's note (`OcarinaMelodyIcon_00`) or Navi (`HUDNaviIcon_Body_00`). It is drawn in the game's place icon's stead, filling its square (a picture that is not square is stretched to it), as its file holds it, untinted: a song's note, grey in its file, shows grey. Its shadow is the game's shadow of it where there is one (`HUDNaviIcon_BodySh_00`), else none. A name the game has not leaves the place icon there, which the log says once. Or `{ file: "icons/x.png" }`, a PNG of the mod's folder, read as a UI image is (a larger one made smaller to fit 256 pixels a side; centred on a square, as the game's icons are; its shadow drawn from its outline) |
 | `done` | Its picture once done; left out, the game's checked picture of `icon` where it has one, else `icon` with a tick drawn over its lower right corner (a badge of its own, in the screen's room for markers); for a PNG, the PNG with the same tick |
 | `state` | `"todo"` (the default), `"done"`, or `"hidden"`: kept, not drawn |
 | `show` | `{ pause, minimap }`: which screens show it; left out, both |
 | `scale` | Its size, 1 the game's own icons' (0.25 to 4) |
 | `badges` | The game's prize-heart badges on it, as it draws them on a place with prize hearts: at most 2 `{ done }` (more is an `ArgumentError`). One ticked heart is drawn for each done badge; a badge not done is not drawn, the game's own look, since it draws only collected prize hearts. On the pause map only (the game draws none on the minimap, its own places' neither). The cursor's targets do not tell a badge apart from its marker: to show something over one, use a `MapAnchor` on the marker ([the map surface](ui.md#the-map-surface)) and `cursor.position()`. Left out, none |
+| `shadow` | Its picture's shadow drawn under it, a pale glow around the picture: `false`, none. Left out, `true` |
 | `data` | Anything of the mod's (JSON's data, at most 1 KiB), handed back with the marker by `markerAt`, `focused` and `chosen` |
 
 A marker that is not one (a field it does not have, an id given twice, a page or icon name that is no name, a file
@@ -138,8 +139,9 @@ restart may be needed to show the change whole.
 
 `has("map.layer.minimap")` says whether the minimap shows the layers' markers in this build, and
 `has("map.layer.file")` whether a marker's picture can be a PNG of the mod's (else such a marker is a
-`NotAvailableError`). A PNG marker shows the game's place icon until its file is read, a frame or two after it is
-first named.
+`NotAvailableError`). A PNG marker shows the game's place icon while its picture is read and prepared, a few frames
+after it is first named. A prepared picture is kept while the mod runs, so a layer that names it again shows it at once:
+a mod keeps 16 at most, those its layers name among them, the one named longest ago let go first.
 
 ## The game's own icons
 
@@ -154,10 +156,15 @@ override("counters", { totals: true });                        // the area's cou
 ```
 
 - `gameIcons(page)` is the game's icons on a page, as the page was last loaded into a map screen: `{ kind, placement,
-  at, floor, shown, done }`. `kind` is `chest`, `skull` (a Gold Skulltula's sign), `heart`, `boss`, `tablet`,
+  at, floor, shown, done, drawnAt }`. `kind` is `chest`, `skull` (a Gold Skulltula's sign), `heart`, `boss`, `tablet`,
   `facility` or `other`; `placement` the placement's id (16 hex digits, as `content.read.placements` and
   `items.checked` give it) when the icon is of one; `shown` whether the game shows it now, after the overrides;
-  `done` whether it is drawn as done. Empty for a page not loaded yet this session.
+  `done` whether it is drawn as done; `drawnAt` where the map screen showing the page draws its picture's middle now,
+  or null while no screen draws it. Empty for a page not loaded yet this session.
+- `at` is the icon's own spot; the game draws a few icons off it, and `drawnAt` is where: the boss room's face beside
+  its door, towards the boss room (further while the door is locked), the Water Temple's tablets, and the Magic Bean
+  seller on Zora's River. To put the mod's own UI on an icon, take `drawnAt` to `toScreen`; the cursor and `markerAt`
+  find an icon there.
 - `override(select, options)` shows or hides the game's icons, or forces their done look, whatever the game would do:
   every icon of a kind, or one placement's (which stands over its kind's). `show` is `"always"`, `"never"` or
   `"game"` (as the game decides); `done` forces the done look on or off. `show: "game"` with no `done` lets the
@@ -166,17 +173,23 @@ override("counters", { totals: true });                        // the area's cou
   its own rule from the frame it opens (a rule changed at `changed` would draw the other screen's for that frame);
   left out, it is both screens'. One for a screen stands over one for both there, and letting one for a screen go
   (`show: "game"`) leaves the one for both elsewhere; one for both replaces the selection's every override.
-  `gameIcons` tells `shown` and `done` as the screen showing the page draws them (the pause map's before the
-  minimap's). `override("counters", { totals })` makes the area's chest and Gold Skulltula counters show the totals
-  there are beside those found. Overrides stand until the mod changes them or stops.
+  `gameIcons` tells `shown` and `done` as the screen showing the page draws them (an open one first, then one closed on
+  the page, the pause map's before the minimap's; a page neither shows, by the pause map's rules): the minimap draws
+  none of the game's `skull` and `heart` icons but those an override shows `"always"`. The game draws a `skull` or
+  `heart` only once it is taken, and as done: one not taken is neither `shown` nor `done`, whatever an override says.
+  It draws a `facility` only once it is found (the save's flag its place names; the Gerudo carpenters' four only while
+  one is left to help): one not found is not `shown` unless an override shows it `"always"`. A place of no name, or
+  whose name names no flag the save has, it draws at once, found or not. `override("counters", { totals })` makes the
+  area's chest and Gold Skulltula counters show the totals there are beside those found. Overrides stand until the mod
+  changes them or stops.
 
 | Kind | `show` by kind | `show` by placement | `done` |
 |---|---|---|---|
 | `chest` | yes | yes | yes |
-| `skull`, `heart` | yes | yes | no: their tick is the game's done mark itself |
+| `skull`, `heart` | yes, once taken | yes, once taken | no: their tick is the game's done mark itself |
 | `boss` | yes | yes | no |
 | `tablet` | yes | no: the game shows a page's tablets all or none | no |
-| `facility` | `"never"` (or `"game"`): the game draws every place it has | the same | no |
+| `facility` | yes | yes | no |
 | `other` | no | no | no |
 
 A placement's override is checked by its icon's kind when a page the game loaded this session has that icon; one not
@@ -284,16 +297,19 @@ markers as the game would draw them, moves the cursor and chooses, and reads wha
   also sets `Drawn::map` so the features are there).
 - A layer is checked and kept on the host, and handed to the game side whole at the frame's end
   (`Services::map_frame_end`), only when it changed; the game side diffs it by id. A marker's PNG is one of the mod's
-  UI images (`api::services::ui`'s image set, kept while a layer names it), its texture key the mod's UI serial and
-  the image's id. Once decoded its pixels go to the game side (`MapGame::set_picture`, once a key; let go when no
-  layer names it), which makes them square, a shadow and a done copy (`game_core::map`'s `pictures/host.rs`), and
-  at the first icon update that binds one has the host make it a texture (`hos_ui_texture_make`, `host/nvn_native.c`:
-  guest memory the renderer reads as the game's textures, registered in the game's texture pool past the game's own
-  descriptors), bound on the icon's panes as a game picture is.
+  UI images (`api::services::ui`'s image set, kept while a layer names it, and let go at its layers' next change once
+  the game side holds it), its texture key the mod's UI serial and the image's id. Once decoded its pixels go to the
+  game side (`MapGame::set_picture`, once a key), which holds them while the mod runs (`MapService::held`: a layer
+  naming the PNG again names the same key; 16 a mod at most with those named, the least recently named let go first),
+  makes them square, a shadow and a done copy (`game_core::map`'s `pictures/host.rs`), and at the first icon update that
+  binds one has the host make it a texture (`hos_ui_texture_make`, `host/nvn_native.c`: guest memory the renderer reads
+  as the game's textures, registered in the game's texture pool past the game's own descriptors), bound on the icon's
+  panes as a game picture is. A held picture no layer names rests (`MapGame::rest_picture`): its textures' slots go to
+  other pictures, and its next binding makes them again from the pixels kept.
 - `map.changed`, `map.focused` and `map.chosen` are orders 37 to 39 ([the frame's order](api-schema.md#the-frames-order)),
   from what the game side gathered since the last frame (`take_changes`, `take_cursor_events`); the cursor's are fired
   to each listening mod with its own view of the target.
-- A mod's stop drops its layers, its overrides (and the claim), its cursor and its owner on the game side
+- A mod's stop drops its layers, its PNGs held, its overrides (and the claim), its cursor and its owner on the game side
   (`remove_owner`).
 - Each frame (`Services::map_step`) the game side is told, as each changes: whether the screens it makes from now on
   have room for the mods' markers (`set_marker_room`, while a running mod holds `map.draw`; turned on after a screen

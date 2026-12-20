@@ -351,13 +351,23 @@ fn the_log_says_the_stage_the_failures_and_the_gpu() {
     assert!(facts(&["[hos host] mem: commit of 0x10000 bytes at 0x1000 failed (error 1455)"]).memory);
     assert!(facts(&["[hos host] boot: LOW MEMORY: 7000 MB of memory"]).low_memory);
     // (a refusal for want of host memory is the PC's RAM; for graphics memory it is the card's, and RAM advice is wrong)
-    let host = facts(&["[hos host] [error] vk: FATAL: the graphics driver refused to copy a frame (VkResult -1, out of host memory): x"]);
+    let host = facts(&[
+        "[hos host] [error] vk: FATAL: the graphics driver refused to copy a frame (VkResult -1, out of host memory): x",
+    ]);
     assert!(host.memory && !host.gpu_memory);
-    let card = facts(&["[hos host] [error] vk: FATAL: the graphics driver refused to copy a frame (VkResult -2, out of graphics memory): x"]);
+    let card = facts(&[
+        "[hos host] [error] vk: FATAL: the graphics driver refused to copy a frame (VkResult -2, out of graphics memory): x",
+    ]);
     assert!(card.gpu_memory && !card.memory);
-    assert_eq!(v(&record("unclean", &[("reason", "ended without a clean exit")]), &card, None).1, Cause::GpuMemory, "the card's memory is its own cause");
+    assert_eq!(
+        v(&record("unclean", &[("reason", "ended without a clean exit")]), &card, None).1,
+        Cause::GpuMemory,
+        "the card's memory is its own cause"
+    );
     assert!(!Cause::GpuMemory.text().contains("RAM") && !Cause::GpuMemory.text().contains("page file"));
-    assert!(!facts(&["[hos host] [error] vk: FATAL: the graphics driver refused to copy a frame (VkResult -13): x"]).memory);
+    assert!(
+        !facts(&["[hos host] [error] vk: FATAL: the graphics driver refused to copy a frame (VkResult -13): x"]).memory
+    );
     assert!(facts(&["[hos host] [error] vk: FATAL: vkQueueSubmit: VK_ERROR_DEVICE_LOST"]).device_lost);
     assert_eq!(
         facts(&["[hos host] vk: no Vulkan device (cause nvidia-unloaded): x"]).no_gpu,
@@ -469,6 +479,11 @@ fn crash_unclean_quit_clean_and_failed_starts() {
     );
     assert_eq!(v(&record("crash", &[("reason", "device lost")]), &plain, None).1, Cause::GpuDriver);
     assert_eq!(v(&record("crash", &[("reason", "Vulkan fatal")]), &plain, None).1, Cause::GpuDriver);
+    // (AMD's Windows driver can lose the device at the first mesh draws of every start until the PC restarts (#3906,
+    // #3978): the restart is said, and before the driver's update)
+    let said = Cause::GpuDriver.text();
+    let at = |s: &str| said.find(s).unwrap_or_else(|| panic!("{s:?} is not in {said:?}"));
+    assert!(at("Restart your PC") < at("update your graphics driver"));
     for module in [
         "nvoglv64.dll+0x1",
         "amdvlk64.dll+0x2",

@@ -1,6 +1,7 @@
 // RX_VK_READBACK_EARLY's end after a writer keeps RX_VK_SPLIT_BEFORE_DRAW's rule: where a part ends only before a plain
 // draw (Intel by default) the writer's part ends at the next plain draw, so no part begins with a mesh draw or a dispatch;
 // elsewhere right after the writer (the Steam Deck). The replay loop's steps cut from vk_replay.cpp run on op streams.
+#include "gpu/vk/perf_lines.h"   // (a cut of the renderer uses it)
 #include "self_run.h"
 #include "source_text.h"
 #include "std_all.h"
@@ -62,6 +63,9 @@ static void fallback_batch_flush(VkCommandBuffer&) {}
 static void flush_ub_updates(VkCommandBuffer&) {}
 static void memory_end_submission(VkCommandBuffer&, uint64_t) {}
 static void memory_begin_submission() {}
+static void mesh_conv_part_end() {}   // (RX_VK_MESH_CONV=3: the batch handed over the part's end)
+static void mesh_conv_part_begin(VkCommandBuffer) {}
+static void ub_tell_mesh_batch() {}   // (the part's uniform updates, told to the plants' batch before they are written)
 static void full_barrier(VkCommandBuffer&, const char*) {}
 static void occ_copy_part(VkCommandBuffer&) {}
 static void submit_recording(Recording&, bool) {}

@@ -143,6 +143,7 @@ struct Device {
          index8_size = false,   // (VK_KHR_maintenance5 on for vendor fix index8_size: a direct draw's 8-bit indices bound with their size)
          index8_raw = false,    // (vendor fix index8_raw with push descriptors: restart-off 8-bit draws fetch 0xFF as vertex 255, widen8.h)
          maintenance5 = false;  // (VK_KHR_maintenance5 with A1B5G5R5 sampled and rendered to: NVN's RGB5A1 as is)
+    std::atomic<bool> coopmat_ready{false};   // (coopmat_init finished: mma_* and left_out_path are final)
     bool float_atomic_add = false;   // (longshot) VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd: the translator's float adds
     bool eds3_polygon = false, eds3_clamp = false, eds3_blend = false, eds3_a2c = false;
     bool swapchain_colorspace = false;   // (longshot) VK_EXT_swapchain_colorspace: HDR10 surfaces are listed
@@ -590,6 +591,14 @@ bool desc_span_fast_on();
 /// Around each submission's recording: mirrors wanted since the last one are made (begin), what the GPU wrote into
 /// mirrors goes back to guest memory (end, outside any pass, before the closing barrier)
 void memory_begin_submission();
+/// (#1879) The driver refused a submit for want of memory (vk_replay.cpp submit_give_back and submit_or_retry, the
+/// queue's lock held): for a while the import valves count the system heap as past its watermark (retired_give_back.h
+/// kRefusedHoldMs)
+void memory_submit_refused();
+/// (#1879) At the next present after such a refusal (texture_frame's thread): the capture spares down to 32 MB, wherever
+/// they are (a card with a system heap keeps them there, where the imports are), once a run of refusals. Returns the
+/// bytes let go
+uint64_t memory_refused_spares();
 /// (issue 3851) The game's own pause (the pause menu, game over) is up or gone: the host's HOS_OPT_GAME_PAUSED notice.
 /// Its submissions are not counted toward an unbound mirror's long idle (vk_memory.cpp mirror_epoch_advance)
 void memory_game_paused(bool paused);
@@ -664,6 +673,16 @@ uint64_t memory_in_place_part();
 /// (longshot) The buffer pools have VRAM mirrors (vk_memory.cpp mirror_on): the GPU reads the copies the replay makes of guest
 /// memory, not guest memory itself (but for a pool bound in place: memory_in_place_part)
 bool memory_mirrors_on();
+/// (longshot, async DLSS) What the GPU would read of guest memory itself in a frame's tail (after the gameplay upscale) is copied into
+/// the recording's stream as the submission had it: the next frame's work goes before it. memory_tail_copies: whether it is on.
+/// memory_tail_begin / _end: around the tail, on the recording thread; _end true where every read of it was copied.
+/// memory_tail_in_place: a read that was not (why: TailMiss)
+enum TailMiss { TAIL_BIG, TAIL_GPU_WRITTEN, TAIL_NO_ROOM, TAIL_POOL, TAIL_POINTERS, TAIL_MISS_COUNT };
+bool memory_tail_copies();
+void memory_tail_begin();
+bool memory_tail_end();
+bool memory_tail_open();
+void memory_tail_in_place(TailMiss why, uint64_t at, uint64_t size);
 /// RX_VK_TEX_CAPTURE (on with the capture; =0 off): the storage of a texture uploaded from guest memory joins the
 /// capture (its pool up to 256 MB, else its 2 MB regions), and what the capture took of it is kept for the uploads
 void memory_note_texture_upload(uint64_t guest, uint64_t size);
@@ -681,6 +700,7 @@ VkResult memory_sparse_bind(const VkBindSparseInfo& si, bool idle, uint64_t* sig
 void memory_sparse_done(uint64_t value);   // (vk_memory.cpp: the CPU waits until the binds' timeline reaches it)
 uint64_t memory_capture_view();          // (bumped when a capture is published or any page is stamped)
 uint64_t memory_page_stamp(uint64_t gpu); // (that address's page only)
+bool memory_part_copies(uint64_t gpu, uint64_t size, uint64_t* mirror);   // (what a part's start copies over a mirror's bytes: vk_memory.cpp)
 uint64_t gpu_pool_end(uint64_t gpu);   // (longshot) where the memory pool holding that address ends, 0: in none (vk_memory.cpp)
 uint64_t gpu_pool_start(uint64_t gpu); // (EvilOOT) and where it begins
 uint64_t gpu_pool_piece(uint64_t gpu, uint64_t n, bool& in_pool);   // (longshot) how much of a range from gpu one import can hold (vk_memory.cpp)

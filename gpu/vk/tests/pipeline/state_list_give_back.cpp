@@ -3,6 +3,7 @@
 // start on a Steam Machine held 4.7 GB of their modules and made their pipelines in play. RX_VK_STATE_GIVE_BACK=0 keeps them.
 #include "gpu/vk/thread_stack.h"   // (a cut of the renderer uses it)
 #include "gpu/vk/spirv_lengths.h"   // (a cut of the renderer uses it)
+#include "gpu/vk/private_memory.h"   // (a cut of the renderer uses it)
 #include "self_run.h"
 #include <array>
 #include "std_all.h"
@@ -144,6 +145,7 @@ void disk_init() {}
 void programs_load_wait(uint64_t) {}
 void module_id_learned(uint64_t, uint64_t, VkShaderModule) {}
 void descriptor_arrays_note(const Program&) {}   // (the census of indexed descriptor arrays, vk_programs.cpp: none here)
+void program_note_loaded(const Program&) {}      // (cached compute WMMA16 fit check, vk_shader.cpp: none here)
 namespace rt {   // (the ray tracing rows, vk_rt.h: off here)
 bool on() { return false; }
 void scene_program_translated(const Program&, const std::vector<std::vector<uint32_t>>&) {}

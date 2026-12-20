@@ -398,7 +398,7 @@ Whether `get` can read this switch, counter or enum. Use `exists` to check other
 flags.exists(name: string) -> bool
 ```
 
-Whether the name identifies a supported flag. See `kind` for the supported kinds. False for missing names and unsupported kinds such as arrays. Before the game's flags are made, only a BoolExp can return true.
+Whether the name identifies a supported flag. See `kind` for the supported kinds. False for missing names and unsupported kinds such as a float array. Before the game's flags are made, only a BoolExp can return true.
 
 | | |
 |---|---|
@@ -416,7 +416,7 @@ Whether the name identifies a supported flag. See `kind` for the supported kinds
 flags.kind(name: string) -> GameFlagKind?
 ```
 
-What kind of flag the game keeps under a name, and so which read takes it: `boolean`, `integer`, `natural` and `enumeration` are `get`'s (an enum's name is `enumValue`'s), `text` is `text`'s, `boolExp` is `evaluate`'s, and `floatingPoint` is `getFloat`'s. Null for a missing name, an unsupported kind or before the game's flags are made. A BoolExp is known once the game's list is read.
+What kind of flag the game keeps under a name, and so which read takes it: `boolean`, `integer`, `natural` and `enumeration` are `get`'s (an enum's name is `enumValue`'s), `text` is `text`'s, `boolExp` is `evaluate`'s, `floatingPoint` is `getFloat`'s, and the arrays (`booleanArray`, `integerArray`, `naturalArray` and `enumerationArray`) are `getArray`'s (an enum array's names are `enumArray`'s). Null for a missing name, an unsupported kind or before the game's flags are made. A BoolExp is known once the game's list is read.
 
 | | |
 |---|---|
@@ -434,7 +434,7 @@ What kind of flag the game keeps under a name, and so which read takes it: `bool
 flags.evaluate(name: string) -> bool?
 ```
 
-One of the game's BoolExp flags, worked out now: a flag the game never stores, a rule over other flags that the game's checks ask (`SageOfForest_IsCompleted_Exp` is "`Step_SageOfForest` is `Complete`"; the event flows ask them with `GameDataActor`'s `EventQueryIsGameDataBoolExp`). `get` reads only stored flags, so it does not find these. The rules come from the player's own game (its `GameDataList`). Null when it cannot be answered now: in the game's first frames, while the list is read; a flag it reads is not there yet (before the title screen); or it reads a kind Longshot does not (a BoolArray). Read-only.
+One of the game's BoolExp flags, worked out now: a flag the game never stores, a rule over other flags that the game's checks ask (`SageOfForest_IsCompleted_Exp` is "`Step_SageOfForest` is `Complete`"; the event flows ask them with `GameDataActor`'s `EventQueryIsGameDataBoolExp`). `get` reads only stored flags, so it does not find these. The rules come from the player's own game (its `GameDataList`). Null when it cannot be answered now: in the game's first frames, while the list is read; a flag it reads is not there yet (before the title screen); or it reads an element of a BoolArray, which `evaluate` does not read (`getArray` reads the whole array). Read-only.
 
 | | |
 |---|---|
@@ -452,7 +452,7 @@ One of the game's BoolExp flags, worked out now: a flag the game never stores, a
 flags.enumValue(name: string) -> string?
 ```
 
-An Enum flag's value by its name in the game's list: a challenge's step (`Step_SageOfForest` reads `"Complete"`), a quest's state. `get` gives the same value as the name's hash. Null when the game's flags are not made yet (or the list is still being read, in the game's first frames) or the value is none of the enum's.
+An Enum flag's value by its name in the game's list: a challenge's step (`Step_SageOfForest` reads `"Complete"`), a quest's state. `get` gives the same value as the name's hash. Null when the game's flags are not made yet (or the list is still being read, in the game's first frames) or the value is none of the enum's. An EnumArray's values are `enumArray`'s.
 
 | | |
 |---|---|
@@ -470,7 +470,7 @@ An Enum flag's value by its name in the game's list: a challenge's step (`Step_S
 flags.enumValues(name: string) -> list<string>
 ```
 
-An Enum flag's values' names, in the game's order: a challenge's steps from first to last, so a mod can tell whether a step is reached or passed (`indexOf`), as the game's own "after" checks (strictly after) do. Empty in the game's first frames, while the list is read.
+An Enum or EnumArray flag's values' names, in the game's order: a challenge's steps from first to last, so a mod can tell whether a step is reached or passed (`indexOf`), as the game's own "after" checks (strictly after) do. Empty in the game's first frames, while the list is read.
 
 | | |
 |---|---|
@@ -478,8 +478,44 @@ An Enum flag's values' names, in the game's order: a challenge's steps from firs
 | Context | `mod` |
 | Since | 0.1 |
 | Feature | `game.flags.enumValues` |
-| `name` | `string`: The Enum flag's name (`"Step_SageOfForest"`). |
+| `name` | `string`: The Enum or EnumArray flag's name (`"Step_SageOfForest"`). |
 | Returns | list<`string`>: Its values' names, in order. |
+| Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError`, `UnknownNameError` |
+
+### flags.getArray()
+
+```
+flags.getArray(name: string) -> list<int>?
+```
+
+An array flag's values (a BoolArray, IntArray, UIntArray or EnumArray in the game's list), each as `get` reads one of its kind: a switch 0 or 1, a number, an enum value's hash (`enumArray` gives their names). The game keeps some records as arrays side by side, one element a slot: `PoeBigInfoData.FenceId[i]` is the Hyrule Field Big Poe spot (1 to 10) of slot `i`, -1 for none yet, and `PoeBigInfoData.IsCompleted[i]` whether that Big Poe was sold ([flag-names.md](flag-names.md) lists them). An array's length is fixed for the run. Read at the call, all at once. Null when the game's flags are not made yet (before the title screen) or the values cannot be read now. Read-only.
+
+| | |
+|---|---|
+| Permission | `state.read` |
+| Context | `mod` |
+| Since | 0.1 |
+| Feature | `game.flags.getArray` |
+| `name` | `string`: The array flag's name (`"PoeBigInfoData.FenceId"`). |
+| Returns | list<`int`>?: Its values, in order; null when not known. |
+| Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError`, `UnknownNameError` |
+
+### flags.enumArray()
+
+```
+flags.enumArray(name: string) -> value
+```
+
+An EnumArray flag's values by their names in the game's list, as `enumValue` names an Enum's (`PoeBigInfoData.BottleType[i]` is the bottle holding slot `i`'s Big Poe, `"Empty"` when none). Null when the game's flags are not made yet, the list is still being read (in the game's first frames) or the values cannot be read now, and an element null when its value is none of the enum's.
+
+| | |
+|---|---|
+| Permission | `state.read` |
+| Context | `mod` |
+| Since | 0.1 |
+| Feature | `game.flags.enumArray` |
+| `name` | `string`: The EnumArray flag's name (`"PoeBigInfoData.BottleType"`). |
+| Returns | [`value`](#values): Its values' names, in order (a string each, or null); null when not known. |
 | Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError`, `UnknownNameError` |
 
 ### flags.getFloat()
@@ -1101,7 +1137,7 @@ Custom UI (spec 11) includes components and hooks over the game's primitives (Bo
 JavaScript Longshot ships (`modapi/ui/runtime.js`), not schema functions: its exports and their rules are in
 [ui.md](ui.md), and their types in `modapi/ui/longshot-ui.d.ts`, included in the API's `longshot.d.ts`.
 
-Features (`has()`): `ui.surface.map`, `ui.surface.minimap`, `ui.hud.lockOn`.
+Features (`has()`): `ui.surface.map`, `ui.surface.minimap`, `ui.hud.lockOn`, `ui.buttonPrompt.gameIcon`, `ui.icon.commonTexture`.
 
 ## longshot/ui/jsx-runtime
 
@@ -3778,7 +3814,7 @@ Reads one of the mod's glTF 2.0 models, a `.glb` or a `.gltf` (with its `.bin` a
 
 ### world
 
-A namespace: `world` and its members. The world layer: simple shapes and the mod's own glTF models the renderer draws inside the 3D scene, hidden (or dimmed) where the scene is in front of them, under the game's HUD. Each shape is a handle the mod moves, restyles or releases; nothing is sent again unless it changes, and a shape that follows an actor is moved by the game each frame with no script running. They are drawn as overlay objects in their own colours, not lit by the game. Limits: 2,000 shapes a mod, 16,384 primitives (a line is 1, a box 12, a circle 48, a billboard 1, a text 1 a byte and 1 for its background, a model 1), and 200,000 triangles of models. Since 0.1. Feature `gfx.world`.
+A namespace: `world` and its members. The world layer: simple shapes and the mod's own glTF models the renderer draws inside the 3D scene, hidden (or dimmed) where the scene is in front of them, under the game's HUD. Each shape is a handle the mod moves, restyles or releases; nothing is sent again unless it changes, and a shape that follows an actor is moved by the game each frame with no script running. They are drawn as overlay objects in their own colours, not lit by the game. Limits: 16,384 shapes a mod, 16,384 primitives (a line is 1, a box 12, a circle 48, a billboard 1, a text 1 a byte and 1 for its background, a model 1), and 200,000 triangles of models. Since 0.1. Feature `gfx.world`.
 
 ### world.line()
 
@@ -4314,7 +4350,7 @@ A new item: an actor copied from an existing item (`from`) with its own paramete
 actor(def: value) -> string
 ```
 
-A new actor (an enemy, a character, an object): a copy of an existing actor's pack (`from`) under a new name, with the component parameters, table rows and model the mod changes, or the copied model with the mod's images as its textures (`skin`). Its behaviour is the actor it copies.
+A new actor (an enemy, a character, an object): a copy of an existing actor's pack (`from`) under a new name, with the component parameters, table rows and model the mod changes, or the copied model with the mod's images as its textures (`skin`). Its behaviour is the actor it copies. `animations` gives it animation files: the mod's own, or the game's (`content.actor.gameAnimations`: `{ game }` one of them, `{ from }` another game actor's). A character's `name`, what it `holds` and how far away it lives (`range`) are `content.actor.character`'s.
 
 | | |
 |---|---|
@@ -4322,7 +4358,7 @@ A new actor (an enemy, a character, an object): a copy of an existing actor's pa
 | Context | `content` |
 | Since | 0.1 |
 | Feature | `content.actor` |
-| `def` | [`value`](#values): The actor: `{ id, from, params?, rows?, model?, skin?, animations?, components?, add?, remove?, scripts? }` (docs/modding/content.md#actors) |
+| `def` | [`value`](#values): The actor: `{ id, from, name?, holds?, range?, params?, rows?, model?, skin?, animations?, components?, add?, remove?, scripts? }` (docs/modding/content.md#actors) |
 | Returns | `string`: The actor's game name, such as `Enemy_M1a2b3c4d_RedOctorok`. |
 | Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError` |
 
@@ -4376,7 +4412,7 @@ An actor placed in a map: the game's own or the mod's, at a position, with a rot
 | Context | `content` |
 | Since | 0.1 |
 | Feature | `content.place` |
-| `def` | [`value`](#values): The placement: `{ id, map, actor, position, rotation?, scale?, params?, age?, layer? }` (docs/modding/content.md#placements) |
+| `def` | [`value`](#values): The placement: `{ id, map, actor, position, rotation?, scale?, params?, age?, layer?, createRange? }` (docs/modding/content.md#placements) |
 | Returns | `string`: The placement id, `0x` and 16 hex digits (the child's, when it is placed for both ages). |
 | Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError` |
 
@@ -4412,7 +4448,7 @@ Changes one of the game's own actors: `actor()`'s kit (a model, a skin, componen
 | Context | `content` |
 | Since | 0.1 |
 | Feature | `content.changeActor` |
-| `def` | [`value`](#values): The change: `{ actor, model?, skin?, components?, add?, remove?, rows?, animations? }` (docs/modding/content.md#changing-the-games-actors) |
+| `def` | [`value`](#values): The change: `{ actor, model?, skin?, components?, add?, remove?, rows?, animations?, holds?, range? }` (docs/modding/content.md#changing-the-games-actors) |
 | Returns | `string`: The actor's name, as given. |
 | Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError` |
 
@@ -4548,7 +4584,7 @@ A path through one of the game's maps, from points of the mod's: the game's own 
 patrol(def: value) -> string
 ```
 
-A placed character walks a path of the mod's, at every hour: the placement names the path's rail (and reaches as far as the rail goes), and the actor's schedule becomes the game's own walk along the rail its placement names, in place of its other actions, in every state of the story the game schedules it for. Its talk and its other events stay, each state's own. The schedule is the actor's, so every placement of a game actor follows it: the game names an actor for each place it schedules differently. An actor this mod made of a game actor (`actor({ from })`) gets a schedule of its own, a changed copy of the copied actor's, and a placement of the mod's own may walk (`place` with `layer: "static"` and the path's age). The game's walkers find their own way onto the path and back to it when something moves them off. A game placement the map's file does not have, one that is another actor's, or an actor with no schedule is the stage's error at the start: the mod's content is not added (docs/modding/content.md#paths-and-patrols). **Preview**: a game run has confirmed a game character's patrol; a mod's own actor's is yet to be seen.
+A placed character walks a path of the mod's, at every hour: the placement names the path's rail (and reaches as far as the rail goes), and the actor's schedule becomes the game's own walk along the rail its placement names, in place of its other actions, in every state of the story the game schedules it for. Its talk and its other events stay, each state's own. The schedule is the actor's, so every placement of a game actor follows it: the game names an actor for each place it schedules differently. An actor this mod made of a game actor (`actor({ from })`) gets a schedule of its own, a changed copy of the copied actor's, and a placement of the mod's own may walk (`place` with `layer: "static"` and the path's age). The game's walkers find their own way onto the path and back to it when something moves them off. A game placement the map's file does not have, one that is another actor's, or an actor with no schedule is the stage's error at the start: the mod's content is not added (docs/modding/content.md#paths-and-patrols). **Preview**: a game run has confirmed a game character's patrol, and a mod's own guard (a copy of a villager, with `range: 200`) walking.
 
 | | |
 |---|---|
@@ -4556,7 +4592,7 @@ A placed character walks a path of the mod's, at every hour: the placement names
 | Context | `content` |
 | Since | 0.1 |
 | Feature | `content.patrol` |
-| `def` | [`value`](#values): The patrol: `{ path, actor, placement, gait? }` (docs/modding/content.md#paths-and-patrols) |
+| `def` | [`value`](#values): The patrol: `{ path, actor, placement, gait?, holds? }` (docs/modding/content.md#paths-and-patrols) |
 | Returns | `string`: The placement's id, `0x` and 16 hex digits. |
 | Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError` |
 
@@ -4566,7 +4602,7 @@ A placed character walks a path of the mod's, at every hour: the placement names
 schedule(def: value) -> string
 ```
 
-A placed character's day, by the hour: a list of actions, each a path walked (`walk`) or a place gone to (`go`, with the way it stands there and what it does), from its hour (`at`) until the next action's. One action alone holds at every hour. It is the actor's schedule, as `patrol` writes one walk: the game's own actions of each kind, in place of the actor's other actions, in every state of the story the game schedules it for; its talk stays, each state's own. A place gone to is made a placement of the game's own kind for it in the map's static file (an anchor), which the character's placement is linked to; the character walks there by itself when the hour comes. A schedule walks one path and goes to at most 9 places. The actor and the placement are the game's or the mod's own, as `patrol`'s (docs/modding/content.md#a-schedule). **Preview**: read from the game's schedules; a game run has yet to confirm it.
+A placed character's day, by the hour: a list of actions, each a path walked (`walk`) or a place gone to (`go`, with the way it stands there and what it does), from its hour (`at`) until the next action's. One action alone holds at every hour. It is the actor's schedule, as `patrol` writes one walk: the game's own actions of each kind, in place of the actor's other actions, in every state of the story the game schedules it for; its talk stays, each state's own. A place gone to is made a placement of the game's own kind for it in the map's static file (an anchor), which the character's placement is linked to; the character walks there by itself when the hour comes. A schedule walks one path and goes to at most 9 places. It may go `home` (by a door of the map) and `sleep`, and have other days while flags are set (`states`, `content.schedule.states`). The actor and the placement are the game's or the mod's own, as `patrol`'s (docs/modding/content.md#a-schedule). **Preview**: read from the game's schedules; a game run has confirmed a bed, a state's `not` and that the last state that holds is the day; a home through a door (that the character disappears there) and `warp` on a change of state are not confirmed yet.
 
 | | |
 |---|---|
@@ -4574,7 +4610,7 @@ A placed character's day, by the hour: a list of actions, each a path walked (`w
 | Context | `content` |
 | Since | 0.1 |
 | Feature | `content.schedule` |
-| `def` | [`value`](#values): The schedule: `{ actor, placement, map, age, actions }` (docs/modding/content.md#a-schedule) |
+| `def` | [`value`](#values): The schedule: `{ actor, placement, map, age, actions?, states?, home?, bed? }` (docs/modding/content.md#a-schedule) |
 | Returns | `string`: The placement's id, `0x` and 16 hex digits. |
 | Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError` |
 
@@ -4663,7 +4699,7 @@ A text by its label in one of the game's message files (`ActorMsg/Enemy.msbt`), 
 read.actorName(actor: string, options?: ReadTextOptions) -> Promise<value>
 ```
 
-An actor's display name, as the game names it to the player (`Enemy_Octorok`: "Octorok"): its `_Name` label in `ActorMsg/PouchContent.msbt`, else `ActorMsg/Enemy.msbt`, else `ActorMsg/Npc.msbt`. Null when none of them names it (most objects have no name). A mod's own actor or item by its id too (`:id`, `owner/name:id`).
+An actor's display name, as the game names it to the player (`Enemy_Octorok`: "Octorok"): its `_Name` label in `ActorMsg/PouchContent.msbt`, else `ActorMsg/Enemy.msbt`, else `ActorMsg/Npc.msbt`; without one, that of the actor its `ActorInfo` row names for its name (`ActorName`: `Npc_Kokiri_Fado_Adult` is named as `Npc_Kokiri_Fado_Child`). Null when none of them names it (most objects have no name). A label of its own comes first even where its row names another actor: a mod's copy of such an actor keeps the name its content module gave it, though the game may show the other actor's there. A mod's own actor or item by its id too (`:id`, `owner/name:id`).
 
 | | |
 |---|---|
@@ -4723,7 +4759,7 @@ A map's place name, as the game names it to the player in its language (`KokiriF
 read.mapFrame(map: string) -> Promise<value>
 ```
 
-What the game's own picture of a map on its map screen shows of the world, to put a point of the world on it (a placement's `position` from `placements`, Link's): `picture` the picture's name, which `<Image map>` shows (`longshot/ui`), and the world's X at the picture's left and right edges (`left`, `right`) and its Z at its top and bottom edges (`top`, `bottom`), in the units of `placements`' positions. A point `[x, y, z]` is at `(x - left) / (right - left)` across the picture and `(z - top) / (bottom - top)` down it, whichever way the picture lies over the world. `location` is the place the map screen shows it as (`KokiriForest`). Read from the map screen's files (`Game/MapMenuInfo/`, `Game/MapCaptureInfo/`, as the layers serve them): the first place whose maps name this one, its child's or adult's picture by the map's rank among them (an `_Alternative` map the place lists: the map it stands for), the top-down capture that picture was made by. A dungeon's map is drawn floor by floor: `floors` lists them top to bottom, each `{ name, back, main, y, places, rooms }` (`name` as the map screen shows it, `3F`, `B1`; `back` its ground and `main` its rooms, pictures `<Image map>` shows, null when the game has none), the floors the game has pictures of, and `picture` is the whole dungeon's (null when it has none), all over the same edges; an area's `floors` is empty. From the game's dungeon maps file (`Banc/BancBasedResource/MapParam`): `places` the ids of the placements its map screen shows on that floor (chests, Gold Skulltulas, doors: ids as `placements` gives them), `rooms` the dungeon's rooms on it (a placement's `params.DefaultDungeonRoomIndex`; a room on several floors is on each), `y` the height the floor starts at (null, and no places or rooms, when the file says nothing of it): a floor above starts higher. `drawn` is the part of the picture the map is drawn on, its opaque pixels' box (a small area's map fills only its middle), `{ left, top, right, bottom }` as fractions of the picture's width and height (a dungeon's: its whole's picture's, else its first floor's; all of it, 0 to 1, when the picture cannot be decoded): to scale that part up to a box. Null when no place names the map or it has no picture of its own. A map screen's file that cannot be read is HostError.
+What the game's own picture of a map on its map screen shows of the world, to put a point of the world on it (a placement's `position` from `placements`, Link's): `picture` the picture's name, which `<Image map>` shows (`longshot/ui`), and the world's X at the picture's left and right edges (`left`, `right`) and its Z at its top and bottom edges (`top`, `bottom`), in the units of `placements`' positions. A point `[x, y, z]` is at `(x - left) / (right - left)` across the picture and `(z - top) / (bottom - top)` down it, whichever way the picture lies over the world. The capture's `height` is the picture's extent along Z for an area and across X for a dungeon (its width), its pixels square. `location` is the place the map screen shows it as (`KokiriForest`). Read from the map screen's files (`Game/MapMenuInfo/`, `Game/MapCaptureInfo/`, as the layers serve them): the first place whose maps name it, but the place named as this one when it has a picture of the map's rank, its child's or adult's picture by the map's rank among them (an `_Alternative` map the place lists: the map it stands for), the top-down capture that picture was made by. A dungeon's map is drawn floor by floor: `floors` lists them top to bottom, each `{ name, back, main, y, places, rooms }` (`name` as the map screen shows it, `3F`, `B1`; `back` its ground and `main` its rooms, pictures `<Image map>` shows, null when the game has none), the floors the game has pictures of, and `picture` is the whole dungeon's (null when it has none), all over the same edges; an area's `floors` is empty. From the game's dungeon maps file (`Banc/BancBasedResource/MapParam`): `places` the ids of the placements its map screen shows on that floor (chests, Gold Skulltulas, doors: ids as `placements` gives them), `rooms` the dungeon's rooms on it (a placement's `params.DefaultDungeonRoomIndex`; a room on several floors is on each), `y` the height the floor starts at (null, and no places or rooms, when the file says nothing of it): a floor above starts higher. `drawn` is the part of the picture the map is drawn on, its opaque pixels' box (a small area's map fills only its middle), `{ left, top, right, bottom }` as fractions of the picture's width and height (a dungeon's: its whole's picture's, else its first floor's; all of it, 0 to 1, when the picture cannot be decoded): to scale that part up to a box. Null when no place names the map or it has no picture of its own. A map screen's file that cannot be read is HostError.
 
 | | |
 |---|---|
@@ -4742,7 +4778,7 @@ What the game's own picture of a map on its map screen shows of the world, to pu
 read.mapParam(page: string) -> Promise<value>
 ```
 
-One page of the game's maps files (`Banc/BancBasedResource/MapParam`; a page it lacks, a Master Quest dungeon's, from Master Quest's `AoC1/Banc/BancBasedResource/MapParam`; each as the layers serve it after the mods' changes): what its map screen and minimap show of an area or a dungeon, by the file's own keys, so a path read here (`TBox[0].Trans`) is the path a typed patch of the file changes (`<page>/TBox/0/Trans`). A page is a map's name as `state().map` and `longshot/map`'s `screen().page` give it (`KokiriForest_Child`, `InsideTheDekuTree`, `InsideTheDekuTree_MQ`); `mapPages` lists them. Its lists of the whole page: `Facility` (the places the map shows an icon of: `IconType`, `GameDataHashName`, `HeartPieceHash0`, `HeartPieceHash1`), `CollectSign` and `CollectSignAll` (Gold Skulltulas: `OriginTrans`, `IsUseOriginTrans`, `IsInBox`), `CollectHeart` and `CollectHeartAll` (Pieces of Heart: `ActorHash`, `GameDataHashName`, `Type`, `IsInvisible`) and `TBox` (chests), each entry with its `InstanceID` (its placement's id, as `placements` gives it) and its `Trans` (`[x, y, z]`). A dungeon's page has `MinFloor`, `FloorNum`, `BossRoomId` and `Floor`, its floors from the lowest up, each with `name` (as the map screen names it, `B1`, `1F`; null past `B9` to `9F`), `TransY` (the height it starts at) and its own `Facility`, `CollectSign`, `CollectHeart` and `TBox`; and `Room`, its rooms by index (a placement's `params.DefaultDungeonRoomIndex`), each with `Floor` (the floors it is on, as the file numbers them: `MinFloor` is the first), `CenterTrans`, `ZoomScale` and `IsInvisibleMiniMap`. `MapMode` is the page's own. Ids and hashes are 16 lower-case hex digits; a key the page lacks, or of a type other than the one named, is left out; an item that is no dictionary is null, so an item's index is the file's. Beside the file's: `page`, `file` (the maps file read: a patch's `target`), `menu` and `capture` (the map screen's place and the top-down capture its picture was made by, as `mapFrame` reads them: `location`, `picture`; the capture's middle `x` and `z`, the `height` along Z it shows, `dungeon` a dungeon's; a Master Quest page no place names, its normal quest's map's: the same rooms, drawn by the same pictures), and `dungeon` (the DungeonParam its map's game parameters name, `param`; `name` the dungeon whose `DungeonInfo.<name>` flags hold its map, compass and boss key, null when it names none or one of another name: only the DungeonParam's own name and that name without `_Child` or `_Adult` are tried; `field` an area's), each null when the game has none. The page's scale is its capture's: its picture shows `height` metres of the world from top to bottom, so a picture drawn `h` pixels high draws `h / height` pixels a metre. Null when no maps file has such a page. A page past 256 KiB as JSON, or one that takes more than 4 Mi steps to read (a byte of the file's key table, an entry or an item looked at, a byte of a key compared: a page whose lists point at one big entry many times, or a file whose keys pass 4 MiB), is LimitError; a file that cannot be read or is broken is HostError.
+One page of the game's maps files (`Banc/BancBasedResource/MapParam`; a page it lacks, a Master Quest dungeon's, from Master Quest's `AoC1/Banc/BancBasedResource/MapParam`; each as the layers serve it after the mods' changes): what its map screen and minimap show of an area or a dungeon, by the file's own keys, so a path read here (`TBox[0].Trans`) is the path a typed patch of the file changes (`<page>/TBox/0/Trans`). A page is a map's name as `state().map` and `longshot/map`'s `screen().page` give it (`KokiriForest_Child`, `InsideTheDekuTree`, `InsideTheDekuTree_MQ`); `mapPages` lists them. Its lists of the whole page: `Facility` (the places the map shows an icon of: `IconType`, `GameDataHashName`, `HeartPieceHash0`, `HeartPieceHash1`), `CollectSign` and `CollectSignAll` (Gold Skulltulas: `OriginTrans`, `IsUseOriginTrans`, `IsInBox`), `CollectHeart` and `CollectHeartAll` (Pieces of Heart: `ActorHash`, `GameDataHashName`, `Type`, `IsInvisible`), `TBox` (chests), `EntranceAnchor` (the entrances the map shows an icon of: `IconType`, `IconRotate`, `Location`, `IsVisible`), `PlayerIconAnchor` (where the map shows Link after a warp: `Rotate`) and `CenterTrans` (the page's areas, on a few pages: `AreaID`, `RoomNo`, `ZoomScale`), each entry with its `Trans` (`[x, y, z]`) and, but for `CenterTrans`'s and a room's `AreaAnchor`'s, its `InstanceID` (its placement's id, as `placements` gives it). A dungeon's page has `MinFloor`, `FloorNum`, `BossRoomId` and `Floor`, its floors from the lowest up, each with `name` (as the map screen names it, `B1`, `1F`; null past `B9` to `9F`), `TransY` (the height it starts at) and its own `Facility`, `CollectSign`, `CollectHeart`, `TBox`, `EntranceAnchor`, `PlayerIconAnchor`, `Door` (doors and shutters: `Rotate`, `IsBossRoom`, `IsChainLocked`, `ChainLockHash`) and `StoneTablet` (`WaterLevelChange`); and `Room`, its rooms by index (a placement's `params.DefaultDungeonRoomIndex`), each with `Floor` (the floors it is on, as the file numbers them: `MinFloor` is the first), `CenterTrans`, `ZoomScale`, `IsInvisibleMiniMap`, `Entrance` (its ways in, `DungeonRoomArea` placements) and `AreaAnchor` (its areas: `AreaID`, `ZoomScale`). `MapMode` is the page's own. Ids and hashes are 16 lower-case hex digits; a key the page lacks, or of a type other than the one named, is left out; an item that is no dictionary is null, so an item's index is the file's. Beside the file's: `page`, `file` (the maps file read: a patch's `target`), `menu` and `capture` (the map screen's place and the top-down capture its picture was made by, as `mapFrame` reads them: `location`, `picture`; the capture's middle `x` and `z`, how much it shows (`height`: along Z an area's, across X a dungeon's), `dungeon` a dungeon's; a Master Quest page no place names, its normal quest's map's: the same rooms, drawn by the same pictures), and `dungeon` (the DungeonParam its map's game parameters name, `param`; `name` the dungeon whose `DungeonInfo.<name>` flags hold its map, compass and boss key, null when it names none or one of another name: only the DungeonParam's own name and that name without `_Child` or `_Adult` are tried; `field` an area's), each null when the game has none. The page's scale is its capture's: its picture shows `height` metres of the world, from top to bottom for an area and from left to right for a dungeon, so a picture drawn `h` pixels high draws `h / height` pixels a metre (a dungeon's, `w` pixels wide, `w / height`). Null when no maps file has such a page. A page past 256 KiB as JSON, or one that takes more than 4 Mi steps to read (a byte of the file's key table, an entry or an item looked at, a byte of a key compared: a page whose lists point at one big entry many times, or a file whose keys pass 4 MiB), is LimitError; a file that cannot be read or is broken is HostError.
 
 | | |
 |---|---|
@@ -4761,7 +4797,7 @@ One page of the game's maps files (`Banc/BancBasedResource/MapParam`; a page it 
 read.mapPages() -> Promise<value>
 ```
 
-Every page of the game's maps files, as `mapParam` takes them: the normal quest's file's (`Banc/BancBasedResource/MapParam`) in its order, then those only Master Quest's has (`AoC1/Banc/BancBasedResource/MapParam`: its dungeons' pages, `InsideTheDekuTree_MQ`), each as the layers serve it after the mods' changes. Each is `{ page, file, menu, capture }`: `file` the maps file `mapParam` reads it from, `menu` and `capture` as `mapParam` gives them (the page's scale is its capture's `height`, the metres of the world its picture shows from top to bottom), each null when the map screen has none. A key of a file that is no page (its value no dictionary), or no name `mapParam` takes (1 to 63 letters, digits and `_`), is not listed. Empty when the game serves no maps file. The list past 256 KiB as JSON is LimitError; a file that cannot be read or is broken is HostError.
+Every page of the game's maps files, as `mapParam` takes them: the normal quest's file's (`Banc/BancBasedResource/MapParam`) in its order, then those only Master Quest's has (`AoC1/Banc/BancBasedResource/MapParam`: its dungeons' pages, `InsideTheDekuTree_MQ`), each as the layers serve it after the mods' changes. Each is `{ page, file, menu, capture }`: `file` the maps file `mapParam` reads it from, `menu` and `capture` as `mapParam` gives them (the page's scale is its capture's `height`, the metres of the world its picture shows, from top to bottom for an area and from left to right for a dungeon), each null when the map screen has none. A key of a file that is no page (its value no dictionary), or no name `mapParam` takes (1 to 63 letters, digits and `_`), is not listed. Empty when the game serves no maps file. The list past 256 KiB as JSON is LimitError; a file that cannot be read or is broken is HostError.
 
 | | |
 |---|---|
@@ -5655,7 +5691,7 @@ A part of a mod's settings, by its row id: what `tab()` leaves out (its page has
 | `id` | `string`: The mod's row id (`ModsHostMod.id`). |
 | `part` | `int`: The part, from 0. |
 | `setting` | `string`: A setting's id whose part to give, or `""`. |
-| Returns | [`value`](#values): `{ settings, part, parts, from, count }`: the part's settings (`ModsHostSetting[]`), which part it is of how many, its first setting's place in the page and the page's settings in all. |
+| Returns | [`value`](#values): `{ settings, part, parts, from, count }`: the part's settings (`ModsHostSetting[]`; a label at most 256 bytes and a help at most 1,024, a longer translation cut and ended with "…"), which part it is of how many, its first setting's place in the page and the page's settings in all. |
 | Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError` |
 
 ### find()
@@ -5676,7 +5712,7 @@ The settings of every mod's page a search finds, searched by the game so the scr
 | `most` | `int`: The most to give, 0 to 64. |
 | `skip` | [`value`](#values): The settings not to give, each `<page>:<setting>` (a row the menu finds itself), or null. |
 | `system` | `bool`: Whether Longshot's own mods' settings are given too. |
-| Returns | [`value`](#values): `{ found: [{ id, page, setting, label, help, system, keybind }], more }`: each its mod's row id, page id, the setting's id, label and help, whether the mod is Longshot's and whether the setting is a keybind (rebound on the Keybinds page). |
+| Returns | [`value`](#values): `{ found: [{ id, page, setting, label, help, system, keybind, rank }], more }`: each its mod's row id, page id, the setting's id, label and help (cut as `settings()` cuts them; the search reads them whole), whether the mod is Longshot's, whether the setting is a keybind (rebound on the Keybinds page), and its rank in that order (0 to 3, as the UI kit's `searchRanks` ranks), so a search of its own merges it in its place. |
 | Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError` |
 
 ### options()
@@ -5695,7 +5731,7 @@ A choice setting's options, by its mod's row id and the setting's id: what `tab(
 | Feature | `modsHost.options` |
 | `id` | `string`: The mod's row id (`ModsHostMod.id`). |
 | `setting` | `string`: The setting's id. |
-| Returns | [`value`](#values): Its options, in order (`string[]`). |
+| Returns | [`value`](#values): Its options, in order (`string[]`), in the menu's language: each at most 128 bytes, a longer translation cut and ended with "…". |
 | Throws | `ArgumentError`, `ContextError`, `PermissionError`, `NotAvailableError` |
 
 ### startupFailed()
@@ -6160,7 +6196,7 @@ The catalogue's lists, each in the order a list or a filter shows them, the same
 text(key: string, options?: ProgressTextOptions) -> string?
 ```
 
-A text of the catalogue by its key: a line's name by its id, `<id>.reward`, `<id>.needs`, `<id>.detail`, `chapter.<n>`, `place.<area>`, `kind.<kind>`, `reward.<reward>` or `needs.<word>` (each `lists()` entry's `textKey`). In the menu's language, or the one asked for, and in English where that language has no text for it (the catalogue's texts are in English and French for now). Null for a key the catalogue does not have. An area's name as the game itself writes it is `content.read.mapName`'s.
+A text of the catalogue by its key: a line's name by its id, `<id>.reward`, `<id>.needs`, `<id>.detail`, `chapter.<n>`, `place.<area>`, `kind.<kind>`, `reward.<reward>` or `needs.<word>` (each `lists()` entry's `textKey`). In the menu's language, or the one asked for, and in English where that language has no text for it (the catalogue's texts are in English, French and Spanish for now). Null for a key the catalogue does not have. An area's name as the game itself writes it is `content.read.mapName`'s.
 
 | | |
 |---|---|
@@ -6298,7 +6334,7 @@ Adds one marker to a layer, or changes the one of that `id` (whose handle this r
 gameIcons(page: string) -> list<GameIcon>
 ```
 
-The game's own icons on a page: its chests, Gold Skulltulas' signs, hearts, boss room, tablets and facilities, with their placements, where they are, and whether the game shows them now and draws them done. As the page was last loaded into a map screen: empty for a page not loaded yet this session (open the pause map on it, or walk into its area).
+The game's own icons on a page: its chests, Gold Skulltulas' signs, hearts, boss room, tablets and facilities, with their placements, where they are, and whether the game shows them now (a facility only once found; one of no name, or whose name names no flag the save has, at once) and draws them done. As the page was last loaded into a map screen: empty for a page not loaded yet this session (open the pause map on it, or walk into its area).
 
 | | |
 |---|---|
@@ -6316,7 +6352,7 @@ The game's own icons on a page: its chests, Gold Skulltulas' signs, hearts, boss
 override(select: value, options: MapOverrideOptions) -> void
 ```
 
-Shows or hides the game's own icons, or forces their done look, whatever the game would do: every icon of a kind (`"chest"`), or one placement's (`{ placement: "<16 hex digits>" }`); or with `"counters"` and `{ totals }`, whether the area's counters show the totals there are. An override stands until the mod changes it (`show: "game"` with no `done` lets it go) or stops; a placement's stands over its kind's. What the game cannot draw is an ArgumentError: a chest's show and done; a Gold Skulltula's sign's, a heart's and a boss's show; a tablet's show by its kind only; nothing of a facility's or another icon's (a placement's checked by its icon's kind once a page the game loaded has it). Only one mod changes the game's icons: the mod's manifest names the claim `map.game-icons` in its `claims` (a ClaimError otherwise, or when another mod holds it). Reading them (`gameIcons`) needs no claim.
+Shows or hides the game's own icons, or forces their done look, whatever the game would do: every icon of a kind (`"chest"`), or one placement's (`{ placement: "<16 hex digits>" }`); or with `"counters"` and `{ totals }`, whether the area's counters show the totals there are. An override stands until the mod changes it (`show: "game"` with no `done` lets it go) or stops; a placement's stands over its kind's. What the game cannot draw is an ArgumentError: a chest's show and done; a Gold Skulltula's sign's, a heart's, a boss's and a facility's show; a tablet's show by its kind only; nothing of another icon's (a placement's checked by its icon's kind once a page the game loaded has it). A Gold Skulltula's sign or a heart is drawn only once it is taken, whatever its override: the game draws none not taken. A facility shown always is drawn found or not. Only one mod changes the game's icons: the mod's manifest names the claim `map.game-icons` in its `claims` (a ClaimError otherwise, or when another mod holds it). Reading them (`gameIcons`) needs no claim.
 
 | | |
 |---|---|
@@ -8476,6 +8512,18 @@ An enum: one of these strings. A stock tab that anchors a mod page's placement. 
 | `items` | Items. |
 | `system` | System. |
 
+### PauseMenuAfterTab (enum)
+
+An enum: one of these strings. A stock tab a mod page goes after: the pause menu's, or the Minus menu's Map. Since 0.1.
+
+| Value | Meaning |
+|---|---|
+| `collection` | Collection. |
+| `equipment` | Equipment. |
+| `items` | Items. |
+| `system` | System. |
+| `map` | The Minus menu's Map, its last page. A page placed after it is a tab of the Minus menu, not of the pause menu, that R on the Map opens. |
+
 ### PauseMenuFooterShortcut (enum)
 
 An enum: one of these strings. A game control for a pause footer action. Each can be assigned once per page. The game reserves Back and the page navigation controls. Since 0.1.
@@ -8527,7 +8575,7 @@ An enum: one of these strings. How an override shows the game's icons. Since 0.1
 | Value | Meaning |
 |---|---|
 | `game` | As the game decides (the compass, the map, what was seen): the override let go. |
-| `always` | Always, whether the game would show it or not. |
+| `always` | Always, whether the game would show it or not; a Gold Skulltula's sign or a heart only once it is taken (the game draws none not taken). |
 | `never` | Never. |
 
 ### MapTargetKind (enum)
@@ -8554,6 +8602,10 @@ An enum: one of these strings. What kind of flag the game keeps under a name (`g
 | `floatingPoint` | A floating-point number (`float`). Read it with `flags.getFloat`. |
 | `text` | A text (`string`): `text` reads it. |
 | `boolExp` | A rule over other flags that the game never stores (`boolexp`): `evaluate` works it out. |
+| `booleanArray` | Switches (`boolarray`): `getArray` reads each 0 or 1. |
+| `integerArray` | Signed 32-bit numbers (`intarray`): `getArray` reads them. |
+| `naturalArray` | Unsigned 32-bit numbers (`uintarray`): `getArray` reads them. |
+| `enumerationArray` | Names of a list (`enumarray`): `getArray` reads each value's hash, `enumArray` its name. |
 
 ### SaveStart (record)
 
@@ -10107,7 +10159,7 @@ Supply at most one field. Choose one stock anchor. The default is after System. 
 | Field | Type | Meaning | Feature |
 |---|---|---|---|
 | `before` | [PauseMenuStockTab](#pausemenustocktab-enum) | The new tab goes in the gap before this stock tab. |  |
-| `after` | [PauseMenuStockTab](#pausemenustocktab-enum) | The new tab goes in the gap after this stock tab. |  |
+| `after` | [PauseMenuAfterTab](#pausemenuaftertab-enum) | The new tab goes in the gap after this stock tab, or after the Minus menu's Map. |  |
 
 ### PauseMenuPageEvent (record)
 
@@ -10215,6 +10267,7 @@ A record. One of the game's own icons on a map page, as the page was last loaded
 | `floor` | `int`? | Its floor, for a page with floors; null for one without, or an icon of every floor. |  |
 | `shown` | `bool` | The game shows it now (after the overrides). |  |
 | `done` | `bool` | The game draws it as done (a chest opened, a Piece of Heart taken). |  |
+| `drawnAt` | [MapAt](#mapat-record)? | Where the game draws it now: the middle of its picture, as the map screen showing its page draws it. Off `at` for the boss room (its face beside its door, further while the door is locked), two of the Water Temple's tablets and the Magic Bean seller; on `at`, to rounding, for the others. Null while no map screen draws it (not shown, on another floor, its page not known yet, or no open screen showing its area page). |  |
 
 ### MapOverrideOptions (record)
 
@@ -10405,6 +10458,8 @@ A field's feature is the path of the function returning its record, then the fie
 | `camera.state.fov` | field |
 | `content` | namespace |
 | `content.actor` | function |
+| `content.actor.character` | option |
+| `content.actor.gameAnimations` | option |
 | `content.alias` | function |
 | `content.change` | function |
 | `content.changeActor` | function |
@@ -10437,6 +10492,7 @@ A field's feature is the path of the function returning its record, then the fie
 | `content.read.text` | function |
 | `content.read.version` | function |
 | `content.schedule` | function |
+| `content.schedule.states` | option |
 | `content.sound` | function |
 | `content.text` | function |
 | `content.tree` | function |
@@ -10457,11 +10513,13 @@ A field's feature is the path of the function returning its record, then the fie
 | `game.after` | function |
 | `game.flagChanged` | event |
 | `game.flags` | namespace |
+| `game.flags.enumArray` | function |
 | `game.flags.enumValue` | function |
 | `game.flags.enumValues` | function |
 | `game.flags.evaluate` | function |
 | `game.flags.exists` | function |
 | `game.flags.get` | function |
+| `game.flags.getArray` | function |
 | `game.flags.getFloat` | function |
 | `game.flags.getMany` | function |
 | `game.flags.has` | function |
@@ -10754,7 +10812,9 @@ A field's feature is the path of the function returning its record, then the fie
 | `time.every` | function |
 | `time.gameStarted` | function |
 | `time.now` | function |
+| `ui.buttonPrompt.gameIcon` | function |
 | `ui.hud.lockOn` | function |
+| `ui.icon.commonTexture` | function |
 | `ui.surface.map` | function |
 | `ui.surface.minimap` | function |
 | `worker` | module |

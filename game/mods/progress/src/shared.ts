@@ -4,7 +4,7 @@
 // them.
 
 import { ArgumentError } from "longshot";
-import { mapLoaded, state } from "longshot/game";
+import { flags, mapLoaded, state } from "longshot/game";
 import { state as playerState } from "longshot/player";
 import { read } from "longshot/content";
 import { lang } from "longshot/i18n";
@@ -15,7 +15,7 @@ import { catalogue as progressCatalogue, changed, details, lists, states, text }
 import log from "longshot/log";
 import { registry } from "longshot/mods";
 import { save } from "longshot/storage";
-import { PlacementReads, STORY, Texts, areaMaps, areaOf, catalogueOf, mapAreaOf, nearestArea, placeId }
+import { PlacementReads, STORY, Texts, areaMaps, areaOf, catalogueOf, mapAreaOf, nearestArea, placeId, poesCaught }
   from "./view.ts";
 import type { Catalogue, State } from "./view.ts";
 
@@ -173,13 +173,18 @@ export function seeLink(): void {
     seen = { map, at: [me.x, me.y, me.z] };
 }
 
+/** Link's last place seen in the map he is in now (null: none seen there) */
+export function linkSeenNow(): [number, number, number] | null {
+  seeLink();
+  return seen && seen.map === (state().map ?? null) ? seen.at : null;
+}
+
 /** The area Link is in now (inside Hyrule Field, the area of the line nearest him, or of his last place seen in this
  *  map while the pause menu stops his update; the field when the map's placements are read and name no area by him:
  *  none of the catalogue's, or no place of his known) */
 export function hereNow(c: Catalogue): string {
   const g = state(), map = g.map ?? null;
-  seeLink();
-  const at = seen && seen.map === map ? seen.at : null;
+  const at = linkSeenNow();
   const near = at ? nearestArea(c, positionsNow(c), at) : null;
   return areaOf(map, g.savedPlace ?? null, near ?? (areaKnown(c) ? "HyruleField" : null));
 }
@@ -290,11 +295,24 @@ export function areaMapChoicesNow(area: string): AreaMap[] | undefined {
   return mapsRead.get(`${area}/${state().age === "adult"}`);
 }
 
-/** Where a placement lies, the map it is in, and its room in a dungeon (its DefaultDungeonRoomIndex) */
+/** Where a placement lies, the map it is in, its room in a dungeon (its DefaultDungeonRoomIndex) and a Hyrule Field
+ *  Big Poe's spot (its PoeBig_FenceID, poesCaught's) */
 export interface Place {
   at: [number, number, number];
   map: string;
   room?: number;
+  fence?: number;
+}
+
+/** The Hyrule Field Big Poes' spots caught in the save being played (poesCaught), null when the game's arrays cannot be
+ *  read (before its flags are made, a build that has none of them) */
+export function poesCaughtNow(): Set<number> | null {
+  try {
+    return poesCaught(flags.getArray("PoeBigInfoData.FenceId"), flags.getArray("PoeBigInfoData.IsCompleted"),
+      flags.enumArray("PoeBigInfoData.BottleType") as (string | null)[] | null);
+  } catch {
+    return null;
+  }
 }
 
 /** Each area's places of the catalogue's lines, by placement id, each map's, read once a run */
@@ -326,8 +344,11 @@ export function areaPlaces(c: Catalogue, area: string): Promise<ReadonlyMap<stri
           const id = placeId(p, wanted);
           if (!id)
             continue;
-          const room = (p.params as { DefaultDungeonRoomIndex?: unknown } | null | undefined)?.DefaultDungeonRoomIndex;
+          const params = p.params as { DefaultDungeonRoomIndex?: unknown; PoeBig_FenceID?: unknown } | null | undefined;
+          const room = params?.DefaultDungeonRoomIndex, fence = params?.PoeBig_FenceID;
           const place: Place = typeof room === "number" ? { at: p.position, map, room } : { at: p.position, map };
+          if (typeof fence === "number")
+            place.fence = fence;
           found.set(id, [...(found.get(id) ?? []), place]);
         }
       return found;

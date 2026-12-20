@@ -26,6 +26,7 @@
 #include "vk_api.h"
 #include "../../host/launcher_startup.h"
 #include "vk_draw.h"
+#include "vk_pipelines.h"
 #include "vk_texture.h"
 #include "vk_framegen.h"
 #include "vk_internal.h"
@@ -55,6 +56,7 @@
 #include "vk_shader.h"
 #include "vk_progcache.h"   // (program_cache_publish: the prepare run's end)
 #include "mesh_mode.h"
+#include "vk_perf.h"   // (PerfInstr: RX_VK_PERF_LINES, RX_VK_GPU_TIMELINE)
 #include "crash_markers.h"   // (mkwvk_close_asked: a close is not a crash)
 #include "prepare_journal.h"   // (kExitEntryLimit: the journalled preparation's exit status for one entry past its limit)
 #include "vk_fps.h"
@@ -70,6 +72,14 @@
 #ifndef _WIN32
 extern char** environ;
 #endif
+#if defined(__APPLE__)
+#include "metal_archive.h"
+#include "precompile_handoff.h"   // (the compile board: the giant compiles in flight, which the archives' saver waits for)
+namespace mkwvk {
+precompile_handoff::Board& compile_board();   // (vk_draw.cpp)
+extern int64_t presents_now;                  // (vk_replay.cpp: the game's presents so far)
+}
+#endif
 
 namespace vkx {
 #define VKX_DEFINE(f) PFN_##f f;
@@ -81,6 +91,16 @@ VKX_DEVICE3(VKX_DEFINE)
 #undef VKX_DEFINE
 
 static PFN_vkGetInstanceProcAddr get_instance_proc;
+#if defined(__APPLE__)
+// (RX_VK_METAL_ARCHIVE_DIR: begun after the device, closed with the window; never destroyed, because a pipeline's job may still run
+// on its own thread while the process exits)
+static metal_archive::Archives& metal_archives = *new metal_archive::Archives;
+// (what the archives wait on: their saver while a giant compile is in flight or the game is in play; their adds from the game's
+// first frame on, when pipelines are only looked up)
+static const metal_archive::Gate metal_archive_gate{
+    [] { return mkwvk::compile_board().giants(); },
+    [] { return __atomic_load_n(&mkwvk::presents_now, __ATOMIC_RELAXED) > 0; }};
+#endif
 
 bool load_global() {
     // (longshot: NVIDIA DLSS Frame Generation through Streamline, vk_dlssg.cpp) NVIDIA Streamline's loader in place of
@@ -1152,6 +1172,9 @@ bool create_device() {
     if (dev.policy.index8_size)
         logf("vk: 8-bit indices: a direct draw's bound with their own size, so MoltenVK widens only those (VK_KHR_maintenance5): %s",
              dev.index8_size ? "yes" : !dev.index_uint8 ? "no, no 8-bit indices on this device" : "no, VK_KHR_maintenance5 missing");
+    // (longshot, PerfInstr: vk_perf.h) RX_VK_GPU_TIMELINE: the GPU's timestamps placed on the CPU's clock (VK_KHR_calibrated_timestamps,
+    // or the EXT). Asked for only with that switch: otherwise the device is made as before
+    if (const char* calibrated = perf_timeline_extension(exts)) want.push_back(calibrated);
         native_zstd_default.store(dev.policy.native_zstd_keep_core ? 2 : 1, std::memory_order_release);
         logf("vk: vendor fixes for %s (%s): out-of-bounds texel fetches 0 %d, NaN tests by bits %d, gather offset %d, "
              "storage buffer tables in descriptor sets, not pushed %d, programs reading storage buffer lengths in descriptor sets, "
@@ -1192,6 +1215,17 @@ bool create_device() {
     // priority, if one was asked, is this queue's too. None to spare: on the replay's queue, as before
     const int headset_queue = headset::own_queue(families[dev.queue_family].queueCount, gate_queue ? 2 : 1);
     if (headset_queue >= 0) queues(dev.queue_family, (uint32_t)headset_queue + 1);
+    // (async DLSS, vk_dlss.h: a queue of a compute-only family for DLSS, not the presents' one)
+    uint32_t async_index = 0;
+    if (dlss_built() && dlss_async_wanted() && dev.props.vendorID == 0x10DE) {   // (NVIDIA: DLSS runs on no other)
+        for (uint32_t i = 0; i < n && g_dlss_async_family == UINT32_MAX; i++) {
+            const uint32_t at = i == compute_family ? 1 : 0;
+            if ((families[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) == VK_QUEUE_COMPUTE_BIT && families[i].queueCount > at)
+                g_dlss_async_family = i, async_index = at;
+        }
+        if (g_dlss_async_family != UINT32_MAX) queues(g_dlss_async_family, async_index + 1);
+        logf("vk: async DLSS: %s", g_dlss_async_family != UINT32_MAX ? "on, a compute queue for it (RX_VK_ASYNC_DLSS=0: off)" : "off, the GPU has no compute queue to spare");
+    }
     // (longshot) The queues' global priority (VK_KHR_global_priority, else VK_EXT_global_priority): the replay's queue's is
     // the device policy's (device_policy.h replay_queue_priority: none by default; with the Debug tab's Game queue priority
     // row at Low, low with NVIDIA's driver on Windows and a fixed frame generation multiplier at the start; its switch over
@@ -1363,6 +1397,7 @@ bool create_device() {
 
 
     load_device(dev.device);
+    perf_device_made();   // (PerfInstr: the switches, and T1's functions and first calibration with RX_VK_GPU_TIMELINE)
     rt::scene_device_made();   // (its functions, and whether the device traces)
     // (longshot: when programs are loaded, vk_programs.h. Without mesh shaders, or with the task + mesh draws through the
     // fallback, a start keeps the fallback's programs ready, and loads at create have not been shown to be as good there)
@@ -1373,6 +1408,7 @@ bool create_device() {
     if (compute_family != UINT32_MAX) vkGetDeviceQueue(dev.device, compute_family, 0, &dev.present_queue), dev.present_family = compute_family;
     if (gate_queue) vkGetDeviceQueue(dev.device, dev.queue_family, 1, &dev.present_queue), dev.present_family = dev.queue_family;
     dev.headset_queue = VK_NULL_HANDLE;
+    if (g_dlss_async_family != UINT32_MAX) vkGetDeviceQueue(dev.device, g_dlss_async_family, async_index, &g_dlss_async_queue);
     if (headset_queue >= 0)
         vkGetDeviceQueue(dev.device, dev.queue_family, (uint32_t)headset_queue, &dev.headset_queue), dev.headset_queue_index = (uint32_t)headset_queue;
     {
@@ -2397,6 +2433,11 @@ bool started_up() {
         prepare_moved(3, 0, 0);   // (the pipeline cache written out: the watchdog reports it, and stops it only when risky)
         say_phase("Saving the pipeline cache");
         pipeline_cache_save(true);
+#if defined(__APPLE__)
+        // (the run archives this preparation filled saved now: its windowless end never reaches the renderer's close)
+        vkx::metal_archives.close();
+#endif
+        log_psycho_preparation_status();
         program_cache_publish();   // (the next game folder begins from it: vk_progcache.cpp seed_path)
         remove(skipped_path().c_str());
         if (prepare_left_workers() || driver_faults() > 0) {   // (exit() would unload a driver that may still hold workers)
@@ -2754,6 +2795,9 @@ void mkwvk_close_asked(void) {
         std::chrono::steady_clock::now() - close_t0).count();
     logf("vk: renderer close continuing after XeSS at %lld ms", (long long)close_xess_ms);
     pipeline_cache_close();   // (in play: the pipelines made since the last save, kept for the next start)
+#if defined(__APPLE__)
+    vkx::metal_archives.close();   // (this start's binary archives saved: the next start makes their pipelines without a compile)
+#endif
     if (prep_running.load() && !prepare_stopped()) {
         logf("vk: the window was closed while the shaders were prepared: stopping, what is done is kept");
         prepare_stop();
@@ -2849,8 +2893,13 @@ static const MkwVkRenderer* init_body(const MkwVkHost* h) {
     cxx_escape::g_hooks.fatal = fatal_end;   // (vk_replay.cpp's replay_fatal: the crash window reads its "vk: FATAL:")
     // (#2434: the settings before anything reads them. Once: load_global's dlssg_load and create_device ask settings_start();
     // before settings_init, its start pass reads the same snapshots)
-    if (host->game_settings && host->game_settings_at_start)
-        (void)apply_settings_snapshot(host->game_settings(), host->game_settings_at_start());
+    // (the start snapshot in a statement of its own, before the current one: the order of a call's arguments is the compiler's,
+    // and the builder's --prepare-shaders path asks for the current one before the game has published it)
+    if (host->game_settings && host->game_settings_at_start) {
+        const LsSettings* at_start = host->game_settings_at_start();
+        const LsSettings* now = host->game_settings();
+        if (!apply_settings_snapshot(now, at_start)) logf("vk: initial settings snapshot rejected");
+    }
     if (!load_global()) {
 #ifdef _WIN32
         logf("vk: load_global failed (Vulkan loader library or vkCreateInstance missing)");
@@ -2890,6 +2939,13 @@ static const MkwVkRenderer* init_body(const MkwVkHost* h) {
         return nullptr;
     }
 #if defined(__APPLE__)
+    host->metal_cache_check();   // (RX_VK_METAL_CACHE_DIR, asked at the host's start: Metal has fixed its folder by now; did it take ours?)
+    // (before any pipeline: MoltenVK's are kept in binary archives, for the precompile's: they serve the compiles before the first
+    // frame, and in play are let go. Without it, opening them only delays the first frame: 316 archives, 17 GB, took 239 s on an
+    // M4 Max for 5 pipelines looked up, and each precompile added more)
+    // (a --prepare-shaders run precompiles whatever RX_VK_PRECOMPILE says: its archives too)
+    if (precompile_wanted() || env_on("LONGSHOT_PREPARE_ONLY")) metal_archive::begin(vkx::metal_archives, mkwvk::logf, vkx::metal_archive_gate);
+    else logf("vk: Metal binary archives: not opened (the precompile is off: RX_VK_PRECOMPILE=1 opens them)");
     logf("vk: the renderer's threads start with %zu MiB of stack (thread_stack.h; a macOS thread's own is 512 KiB)",
          thread_stack::kBytes >> 20);
 #endif

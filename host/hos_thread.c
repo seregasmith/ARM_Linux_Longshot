@@ -4,6 +4,9 @@
    (local-exec, after AArch64's 16-byte TCB); the area below TP is zeroed room for whatever the SDK's musl keeps
    there. TPIDRRO_EL0 (thread-local region): 0x200 bytes; the SDK's nn::os keeps the current ThreadType* at
    +0x1F8, so lifted SDK code that reads it inline finds the same thread the HLE knows. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "hos.h"
 #include "../game/game.h"   /* (game_clock_read: the game side's look at who reads the clock) */
 #include "game_settings.h"   /* (HOS_SETTING_START: the thread settings as the run started) */
@@ -21,6 +24,9 @@
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +42,9 @@
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
+#endif
+#if defined(__APPLE__)
+#include "posix/darwin_prof.h"
 #endif
 #ifdef __EMSCRIPTEN__
 #include <sched.h>
@@ -740,13 +749,20 @@ int hos_thread_handles(HANDLE *out, const char **names, int max) {
 }
 
 #if defined(__APPLE__)
-/* The host's profiler has no macOS sampler yet (host/posix/prof.c reads Linux's /proc): asked for, it says so */
-void hos_prof_start(void) {
-    static const char *const asked[] = {"HOS_PROFILE", "HOS_THREAD_TIMES", "HOS_WATCH"};
-    for (int i = 0; i < 3; i++)
-        if (getenv(asked[i]) && *getenv(asked[i])) hos_log("prof: %s is not available on macOS", asked[i]);
+int hos_darwin_guest_thread_name(uint64_t id, char *out, size_t cap) {
+    if (!out || !cap) return 0;
+    int found = 0;
+    out[0] = 0;
+    AcquireSRWLockShared(&threads_lock);
+    for (int i = 0; i < nthreads; i++) {
+        if (!threads[i]->handle || darwin_thread_id(threads[i]->handle) != id) continue;
+        snprintf(out, cap, "%s", threads[i]->name);
+        found = 1;
+        break;
+    }
+    ReleaseSRWLockShared(&threads_lock);
+    return found;
 }
-void hos_prof_relist(void) {}
 #endif
 
 /* (mkw-recomp) Every guest thread's name and guest registers as of its last call out of lifted code, with its
@@ -1036,8 +1052,9 @@ static int serial_name(const char *name) { return strstr(name, "MainThread") || 
 int hos_thread_serial(const HosThread *t) { return t && __atomic_load_n(&t->serial, __ATOMIC_RELAXED); }
 
 /* The processors this process may run on (its affinity mask, as the game starts with it): Windows with one processor
-   group; 0 = not known (more than one group, or elsewhere). Up to SHORT_SLEEP_TIMER_THREADS of them, the host keeps the
-   behaviour measured best there (sleep_ns's timer, hos_spin_ns's one spin). */
+   group, Linux sched_getaffinity (falling back to _SC_NPROCESSORS_ONLN); 0 = not known (more than one group, or
+   elsewhere). Up to SHORT_SLEEP_TIMER_THREADS of them, the host keeps the behaviour measured best there (sleep_ns's
+   timer, hos_spin_ns's one spin). */
 enum { SHORT_SLEEP_TIMER_THREADS = 6 };
 static int process_threads(void) {
     int threads = 0;
@@ -1046,6 +1063,17 @@ static int process_threads(void) {
     DWORD_PTR proc = 0, sys = 0;
     if (GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys))
         threads = __builtin_popcountll((uint64_t)proc);
+#elif defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        const int n = CPU_COUNT(&set);
+        if (n > 0) threads = n;
+    }
+    if (threads <= 0) {
+        const long n = sysconf(_SC_NPROCESSORS_ONLN);
+        if (n > 0) threads = (int)n;
+    }
 #endif
     return threads;
 }
@@ -2062,16 +2090,49 @@ int hos_site_present_poll_sleep(Ctx *A64_NOESC c) {
     }
     return 0;
 }
+/* (longshot, PerfInstr) The present poll's sleeps in progress: how many, and the sum of their starts, beside hos_poll_slept_ns
+   (the ones ended). The three change together under poll_seq (odd while a writer changes them; writers take turns on it), so a
+   reader's snapshot (a readback wait's start and end, PerfInstr L5) sees a sleep either in progress or ended, never both or
+   neither: a wait that starts and ends inside one sleep is counted inside it, and one that straddles a wake only from its start */
+static volatile int64_t poll_seq, poll_active, poll_since_sum;
+static void poll_write(int64_t active, int64_t since, int64_t slept) {
+    for (;;) {
+        int64_t q = __atomic_load_n(&poll_seq, __ATOMIC_RELAXED);
+        if (!(q & 1) && __atomic_compare_exchange_n(&poll_seq, &q, q + 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);   /* (the odd seq seen before any of the stores below: a seqlock's write side) */
+    __atomic_store_n(&poll_active, poll_active + active, __ATOMIC_RELAXED);
+    __atomic_store_n(&poll_since_sum, poll_since_sum + since, __ATOMIC_RELAXED);
+    __atomic_store_n(&hos_poll_slept_ns, hos_poll_slept_ns + slept, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&poll_seq, 1, __ATOMIC_RELEASE);
+}
+/* (host/rx_backend.c host_slept_ns) the present poll's sleeps so far, the elapsed part of those still asleep included */
+int64_t hos_poll_asleep_ns(void) {
+    for (;;) {
+        const int64_t q = __atomic_load_n(&poll_seq, __ATOMIC_ACQUIRE);
+        if (q & 1) continue;
+        const int64_t slept = __atomic_load_n(&hos_poll_slept_ns, __ATOMIC_RELAXED);
+        const int64_t active = __atomic_load_n(&poll_active, __ATOMIC_RELAXED);
+        const int64_t since = __atomic_load_n(&poll_since_sum, __ATOMIC_RELAXED);
+        const int64_t now = active ? hos_now_ns() : 0;   /* (inside the window: the sleeps were still in progress at now) */
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&poll_seq, __ATOMIC_RELAXED) != q) continue;
+        if (!active) return slept;
+        const int64_t in = active * now - since;
+        return slept + (in > 0 ? in : 0);
+    }
+}
 static void slept_since(int present_poll, int64_t t0) {
     if (!t0) return;
     const int64_t d = hos_now_ns() - t0;
-    if (present_poll) InterlockedAdd64(&hos_poll_slept_ns, d);
+    if (present_poll) poll_write(-1, -t0, d);
     else hos_slept_ns[1] += d;
 }
 HLE(_ZN2nn2os11SleepThreadENS_8TimeSpanE) {
     const int64_t t0 = hos_fps_timing ? hos_now_ns() : 0;
     const int present_poll = present_poll_next;   /* (present.pollSleep's mark, taken) */
     present_poll_next = 0;
+    if (present_poll && t0) poll_write(1, t0, 0);   /* (asleep from here: hos_poll_asleep_ns counts it as it goes) */
     hos_sleep_logged((int64_t)ARG(0), c->x[30]);
     slept_since(present_poll, t0);
 }

@@ -149,6 +149,13 @@ pub enum Codec {
     /// The ReShade preset: `key=<id>` (`off`, `user` or `<mod id>:<preset>`, [`crate::reshade`]), the value its place
     /// in the list of presets installed.
     Preset,
+    /// Render resolution: canonical twelfth (`0` Dynamic or `4..=12` = `33%..=100%`) in memory and snapshot, serialized
+    /// as legacy disk integer `1..=9` in `settings.toml` while accepting both `0..=9` and `"auto"` / `"33%"`..`"100%"`.
+    Resolution,
+    /// Upscaler: canonical dense engine (`0..=7` in `game/upscalers.toml` order) in memory and snapshot, coupled with
+    /// `resolution` at external load/save boundaries so legacy `2/5/8` and `"nvidia-dlaa"` / `"amd-fsr-4-native-aa"` /
+    /// `"intel-xess-native-aa"` round-trip losslessly.
+    Upscaler,
 }
 
 named_enum::named_enum!(Codec {
@@ -165,6 +172,8 @@ named_enum::named_enum!(Codec {
     Theme => "theme",
     Binding => "binding",
     Preset => "preset",
+    Resolution => "resolution",
+    Upscaler => "upscaler",
 });
 
 impl Codec {
@@ -189,12 +198,9 @@ impl Codec {
 /// PC (`LsCapabilities`, game/settings_abi.h), and the host's.
 pub const CAPABILITIES: &[&str] = &[
     "dlss",
-    "dlaa",
     "fsr3",
     "fsr4",
-    "fsr4Aa",
     "xess",
-    "xessAa",
     "dlssFg",
     "builtinFg",
     "fsr3Fg",
@@ -329,7 +335,7 @@ pub struct NativeUse {
     /// The environment switch that sets it for a run (`"switch"`: `RX_VK_...`, `HOS_...`, in the game's process
     /// environment, which the builder makes with `longshot_env.txt` resolved), as `LONGSHOT_SET` would ([`switch_value`]); `gpu/vk/switches.def`'s `SETTING` row names it.
     pub switch: Option<String>,
-    /// A choice's switch value per option (`"switchValues"`, `""` for an option no value gives): with none, a choice
+    /// A choice's switch value per option (`"switchValues"`, `""` for an option no value gives, `a|b` for several spellings, `<empty>` for an empty value, `*` for any value no option names): with none, a choice
     /// of Auto, Off, On takes a switch's off (`0`, `off`, `false`, `no`) as Off and any other value as On, and any
     /// other choice its option's index.
     pub switch_values: Vec<String>,
@@ -369,7 +375,24 @@ pub fn switch_value(d: &SettingDecl, text: &str) -> Result<String, String> {
         SettingKind::Toggle => Ok(if switch_off(t) { "0" } else { "1" }.to_owned()),
         SettingKind::Choice { choices, .. } => {
             let index = if !n.switch_values.is_empty() {
-                n.switch_values.iter().position(|v| !v.is_empty() && v.eq_ignore_ascii_case(t))
+                // A choice that names `<empty>` is the Intel compatibility alias, read as the host's old parser did (spaces
+                // and tabs off the front, spaces, tabs and line ends off the back; the text `<empty>` itself is no empty
+                // value); every other choice keeps `str::trim`.
+                let legacy = n.switch_values.iter().any(|v| v.split('|').any(|w| w == "<empty>"));
+                let t = if legacy {
+                    text.trim_start_matches([' ', '\t']).trim_end_matches([' ', '\t', '\r', '\n'])
+                } else {
+                    t
+                };
+                let spelled = |v: &String, f: &dyn Fn(&str) -> bool| v.split('|').any(f);
+                n.switch_values
+                    .iter()
+                    .position(|v| {
+                        spelled(v, &|w| {
+                            if t.is_empty() { w == "<empty>" } else { w != "<empty>" && w.eq_ignore_ascii_case(t) }
+                        })
+                    })
+                    .or_else(|| n.switch_values.iter().position(|v| spelled(v, &|w| w == "*")))
             } else if choices.len() == 3 && choices[0] == "Auto" && choices[1] == "Off" && choices[2] == "On" {
                 Some(if switch_off(t) { 1 } else { 2 })
             } else {
@@ -722,5 +745,18 @@ mod tests {
         let fov = Format::percent_with_default("100% (original)");
         assert_eq!(fov.text("100", true), "100% (original)");
         assert_eq!(fov.text("120", false), "120%");
+    }
+
+    #[test]
+    fn every_upscaler_spec_cap_is_in_capabilities() {
+        for spec in host_sys::upscaler_spec::UPSCALER_SPECS {
+            if let Some(cap) = spec.cap {
+                assert!(
+                    CAPABILITIES.contains(&cap),
+                    "upscaler {} cap {cap:?} is missing from decl::CAPABILITIES",
+                    spec.id
+                );
+            }
+        }
     }
 }

@@ -79,7 +79,8 @@ declare module "longshot/testing" {
     readonly result: "ok" | "later" | ErrorName;
   }
 
-  export type FlagKind = "bool" | "int" | "enum" | "uint" | "float" | "text";
+  export type ArrayFlagKind = "boolarray" | "intarray" | "enumarray" | "uintarray";
+  export type FlagKind = "bool" | "int" | "enum" | "uint" | "float" | "text" | ArrayFlagKind;
 
   /** mod.toml as the fake game read it (spec 5.2; docs/modding/manifest.md has every field). */
   export interface Manifest {
@@ -654,8 +655,9 @@ declare module "longshot/testing" {
   export type UiTarget = UiTreeNode | number | string;
   /** longshot/ui as the game runs it, headless: UI's own layout, text and drawing (docs/modding/ui.md, "Testing
    *  it"). The UI shows from the end of the first frame; what the player does reaches the mod at its next frame. */
-  /** A map screen up, as the game placed it this frame: its visible area (target px; round: the ellipse inside it),
-   *  its fade, and whether the built-in map cursor takes the pointer over it. */
+  /** A map screen up, as the game placed it this frame: its visible area (target px), its fade, and whether the
+   *  built-in map cursor takes the pointer over it. `round` is always false (no map is round), kept for the tests that
+   *  read it. */
   export interface UiMapView {
     clip: { x: number; y: number; width: number; height: number }; round: boolean; alpha: number; cursor: boolean;
   }
@@ -1042,9 +1044,10 @@ declare module "longshot/testing" {
      *  Promise settles. */
     allowRay(cast: (from: Vec3, to: Vec3) => { position: Vec3; normal: Vec3; distance?: number } | null | undefined): this;
     /** The game's data longshot/content's read answers from (content.read): tables by name, each its rows (with
-     *  `__RowId`); texts by an archive's code (`USen`), then message file, then label, each written as content.text takes
-     *  a text (its tags `{tag:<group>.<type>:<hex>}`, `{{` and `}}` braces: read.text gives it plain, or so with
-     *  `{ tags: true }`); the game's language (`en-US`). */
+     *  `__RowId`; an `ActorInfo` row's `ActorName` is the actor read.actorName reads a name under when the actor has
+     *  none of its own); texts by an archive's code (`USen`), then message file, then label, each written as
+     *  content.text takes a text (its tags `{tag:<group>.<type>:<hex>}`, `{{` and `}}` braces: read.text gives it
+     *  plain, or so with `{ tags: true }`); the game's language (`en-US`). */
     contentData(data: {
       tables?: { readonly [table: string]: readonly { readonly __RowId: string; readonly [field: string]: unknown }[] };
       texts?: { readonly [code: string]: { readonly [file: string]: { readonly [label: string]: string } } };
@@ -1145,21 +1148,26 @@ declare module "longshot/testing" {
     toTitle(): this;
     /** A flag of the game's set (made when new, of `kind` or of the value's type): `flagChanged` tells it at the next
      *  frame to a listener that named it, and `flagsChanged` to a listener whose list names it, the flags set in one
-     *  frame in one call. */
-    setFlag(name: string | number, value: number, options?: { kind?: FlagKind }): this;
-    /** A flag's value now (after the mod's writes), or undefined when the fake game has no such flag. */
+     *  frame in one call. An array flag (`kind` one of the four arrays, never told by those events) takes its values
+     *  as a list, at most 64: switches, numbers, an enum array's values by name. */
+    setFlag(name: string | number, value: number, options?: { kind?: Exclude<FlagKind, ArrayFlagKind> }): this;
+    setFlag(name: string | number, value: readonly (number | boolean | string)[],
+      options: { kind: ArrayFlagKind }): this;
+    /** A flag's value now (after the mod's writes), or undefined when the fake game has no such flag or it is an array
+     *  flag (read those with flags.getArray or flags.enumArray). */
     flag(name: string | number): number | undefined;
     /** The ocarina recognises a song, played on the note buttons (the default) or heard on the microphone: the running
      *  mods' content flags bound to "ocarina.sung" are set at once (true heard, false on the buttons), and songPlayed is
      *  told at the next frame, as in the game. */
     playSong(song: Song, options?: { source?: SongSource }): this;
-    /** The player's GameDataList, as flags.evaluate, enumValue and enumValues read it: Enum flags by name with their
-     *  values' names in order, and BoolExp flags by name as the game's rules (postfix steps `[opcode, operand]`, a name
-     *  for a flag or an enum value, a number for a number: 0 a Bool flag, 1 / 11 / 12 an Enum flag ==, before, at or
-     *  after the value in the next step `[2, value]`, 15 / 18 / 19 an Int flag ==, <, != the number in the next step
-     *  `[16, n]`, 10 another BoolExp, 3 and, 4 or, 5 not). Set an Enum flag's value by name:
-     *  `setFlag(name, "Step01", { kind: "enum" })`. */
-    setGameDataList(list: { enums?: Record<string, string[]>; boolExps?: Record<string, (string | number)[][]> }): this;
+    /** The player's GameDataList, as flags.evaluate, enumValue, enumValues and enumArray read it: Enum flags and
+     *  EnumArray flags (`enumArrays`) by name with their values' names in order, and BoolExp flags by name as the
+     *  game's rules (postfix steps `[opcode, operand]`, a name for a flag or an enum value, a number for a number: 0 a
+     *  Bool flag, 1 / 11 / 12 an Enum flag ==, before, at or after the value in the next step `[2, value]`, 15 / 18 /
+     *  19 an Int flag ==, <, != the number in the next step `[16, n]`, 10 another BoolExp, 3 and, 4 or, 5 not). Set an
+     *  Enum flag's value by name: `setFlag(name, "Step01", { kind: "enum" })`. */
+    setGameDataList(list: { enums?: Record<string, string[]>; enumArrays?: Record<string, string[]>;
+      boolExps?: Record<string, (string | number)[][]> }): this;
     /** One of the mod's declared settings (mod.toml "settings") changed as by the player in the Mods tab (null: its
      *  default): settings.changed (by "player") and useSetting see it at the next frame. Not one of its values, or its
      *  row locked (lockedBy while that setting is on, setLocked): throws, as the Mods tab takes no such change. Given
@@ -1486,7 +1494,8 @@ declare module "longshot/testing" {
     readonly page: string;
     readonly xz: readonly [number, number];
     readonly floor: number | null;
-    /** `{ game }`, one of the game's map icons; `{ texture }`, a mod's PNG by its UI image's key. */
+    /** `{ game }`, one of the game's common UI textures by its name; `{ texture }`, a mod's PNG by its UI image's
+     *  key. */
     readonly icon: { readonly game: string } | { readonly texture: number };
     readonly done: { readonly game: string } | { readonly texture: number } | null;
     readonly state: "todo" | "done" | "hidden";
@@ -1495,6 +1504,8 @@ declare module "longshot/testing" {
     readonly scale: number;
     /** Its heart badges, as the game draws them. */
     readonly badges: readonly { readonly done: boolean }[];
+    /** Drawn with its picture's shadow. */
+    readonly shadow: boolean;
   }
 
   /** The fake game's map screens. A page's map space is the world's x and z (a world point is at `[x, z]` on any
@@ -1508,10 +1519,12 @@ declare module "longshot/testing" {
     close(): this;
     /** The minimap shows a page; `null`: it is hidden. */
     minimap(page: string | null, options?: { floor?: number; origin?: readonly [number, number]; scale?: number }): this;
-    /** A page's floors and the game's icons on it (`map.gameIcons`), each shown and not done unless said. */
+    /** A page's floors and the game's icons on it (`map.gameIcons`), each shown and not done unless said (a facility
+     *  not found yet, `shown: false`); a skull or heart not done is not shown (the game draws none not taken). Each
+     *  is drawn at `drawn` (`GameIcon.drawnAt`, the cursor's target) while an open screen shows it; left out, `xz`. */
     page(page: string, options?: { floors?: readonly number[]; icons?: readonly { readonly kind: string;
       readonly xz: readonly [number, number]; readonly placement?: string; readonly floor?: number;
-      readonly shown?: boolean; readonly done?: boolean }[] }): this;
+      readonly shown?: boolean; readonly done?: boolean; readonly drawn?: readonly [number, number] }[] }): this;
     /** What `map.pageAt` answers, by the map asked (`"*"`: any map); null for one not given. */
     places(places: { readonly [map: string]: { readonly page: string; readonly floor?: number } }): this;
     /** Every marker the mods' layers handed the game (at the end of each frame), by layer. */
@@ -1548,13 +1561,15 @@ declare module "longshot/testing" {
     setGameLang(code: string): this;
     /** The mod buttons added to the stock System page with pauseMenu.addButton(), in display order. */
     readonly pauseButtons: readonly string[];
-    /** Visible pause tabs in navigation order. */
+    /** Visible pause tabs in navigation order. Pages placed after the Minus menu's Map are not among them. */
     readonly pausePages: readonly FakePausePage[];
-    /** The selected tab, or null when the pause menu is closed. */
+    /** The selected tab, or null when the pause menu is closed. In the Minus menu: "map", or a page placed after it. */
     readonly activePage: FakePausePage | null;
-    /** Open a fresh pause menu on a tab (default Items). Use await game.frames(1) to deliver events. */
+    /** Open a fresh pause menu on a tab (default Items). "map", or a page placed `{ after: "map" }`, opens the Minus
+     *  menu on it instead. Use await game.frames(1) to deliver events. */
     openPause(page?: FakePauseTarget): this;
-    /** Select a visible tab on the open menu. The fake game completes the turn immediately. */
+    /** Select a visible tab on the open menu (the Minus menu's own, there). The fake game completes the turn
+     *  immediately. */
     selectPage(page: FakePauseTarget): this;
     /** Close the current pause menu and discard pending presses. Advance a frame to deliver onExit. */
     closePause(): this;

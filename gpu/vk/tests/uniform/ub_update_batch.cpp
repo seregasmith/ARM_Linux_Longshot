@@ -2,6 +2,7 @@
 // uniform updates land in stream order as one copy behind one barrier, split where bytes overlap, the buffer changes,
 // the stream moves or is full; bytes no import holds go to the CPU.
 #define VK_NO_PROTOTYPES
+#include "gpu/vk/perf_lines.h"   // (a cut of the renderer uses it)
 #include <vulkan/vulkan_core.h>
 #include "check.h"
 #include "std_all.h"
@@ -90,6 +91,8 @@ size_t ub_first_of_recording = 0;
 #include "cut/inline_work_note.inc"
 thread_local uint64_t work_epoch = 0, other_work_epoch = 0;
 thread_local bool other_work_since_barrier = true;
+thread_local bool dispatch_barrier_owed = false;   // (no dispatch of the game's here: never owed)
+void dispatch_owed_barrier() {}
 bool gprof_glue_on() { return false; }
 GprofGlue::GprofGlue(VkCommandBuffer c, const char* l) : cmd(c), label(l) {}
 GprofGlue::~GprofGlue() {}

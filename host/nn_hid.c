@@ -28,6 +28,8 @@
    Npad states share one layout (NpadCommonState): { s64 sampling; u64 buttons; s32 lx, ly; s32 rx, ry; u32 attributes;
    pad } = 0x28 bytes. */
 #include "hos.h"
+#include "gyro_aim.h"
+#include "game_host.h"
 #include "hos_paths.h"
 #include "options_path.h"
 #include "control.h"
@@ -990,6 +992,16 @@ static uint64_t pad_left_stick_way(int32_t x, int32_t y, uint64_t held) {
     return 1ULL << (ax > ay ? (x > 0 ? HOS_PAD_LS_RIGHT : HOS_PAD_LS_LEFT) : (y > 0 ? HOS_PAD_LS_UP : HOS_PAD_LS_DOWN));
 }
 
+/* (longshot) On a mod's page of the pause or Select menu the arrow keys are the left stick, as W, A, S and D are by their
+   bindings: in play they are the camera's, which a page has none of. The stick itself, if pushed, stays. */
+static void page_arrows(int32_t s[4], int up, int down, int left, int right) {
+    if (!(up | down | left | right)) return;
+    s[2] = s[3] = 0;
+    if (s[0] || s[1]) return;
+    s[0] = 32767 * (right - left);
+    s[1] = 32767 * (up - down);
+}
+
 static void ff_pad_poll(uint64_t raw);   /* (Fast-forward toggle's pad presses, below hos_fast_forward_held's latch) */
 /* (longshot) the pads open (SDL's or XInput's, the VR controllers apart) at pads_read's reading, as it gave their buttons:
    what could hold ZR, for the Hookshot's assist (a pad gone, or the builder's stalled, drops its ZR with it) */
@@ -1249,6 +1261,11 @@ int hos_fast_forward_percent(void) {
    gyro moved while the player is in another window does not turn the camera. host/tests/input/motion_background.cpp */
 static int motion_counts(int front, const char *env, int menu) {
     return front || pads_in_background(env, menu);
+}
+
+int hos_gyro_aim_input_counts(void) {
+    return !hos_input_held() && !hos_input_movie_active() &&
+           motion_counts(game_in_front(), getenv("HOS_INPUT_BACKGROUND"), PADS_IN_BACKGROUND_SETTING);
 }
 
 #ifndef VK_XBUTTON1
@@ -1959,9 +1976,11 @@ static void npad_states(Ctx *c) {
     if (connected && !played) buttons = hos_title_input(buttons);
     uint64_t hos_frame_step_buttons(uint64_t buttons);   /* nn_vi.c: the frame step of the wheel and quick menus */
     if (connected && !played) buttons = hos_frame_step_buttons(buttons);
+    if (connected && !played && game_pause_page_interactive())
+        page_arrows(stick, key(VK_UP), key(VK_DOWN), key(VK_LEFT), key(VK_RIGHT));
     /* (the mods' controller, host/pad_mods.c: the player's read recorded, then the mods' filters, consumed buttons and
        presses; with no mod using input, one relaxed load) */
-    hos_pad_hook(connected, &buttons, stick);
+    hos_pad_hook(connected, played, &buttons, stick);
     /* (no stick direction bits 16-23 in the state: the game's own controllers take bits 16-19 as the D-pad, so the left
        stick pushed forward, bit 17, held one and A pressed while running forward did not roll. They work out the
        sticks' directions from the axes themselves) */
@@ -1969,7 +1988,7 @@ static void npad_states(Ctx *c) {
     uint64_t word = played ? 0 : oc_pad_word(buttons);   /* (while the game waits for a note button, the five are the controls: oc_notes) */
     const int reorder = played ? given.reorder : chord;
     if (played) {   /* (the frame's pad, with the cheats' inputs as it had them) */
-        word = given.bits;
+        word = hos_pad_menu_played(given.bits, given.stick);
         pad_raw_player_set(word & 0xffff, PAD_PLAYER_GIVEN);   /* (the recording's buttons are the chords', each read) */
         memcpy(stick, given.stick, sizeof given.stick);
         __atomic_store_n(&flight_input, given.flight, __ATOMIC_RELAXED);
@@ -2077,10 +2096,9 @@ HLE(_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxi
     static const char *background_env;
     static int background_looked;
     if (!background_looked) background_looked = 1, background_env = getenv("HOS_INPUT_BACKGROUND");
-    int hos_input_movie_active(void);
-    int hos_input_movie_playing(void);
     int hos_input_movie_gyro(MovieMotion *h, int max, int live);
-    const int counts = motion_counts(game_in_front(), background_env, PADS_IN_BACKGROUND_SETTING) && !hos_input_movie_playing();
+    const int counts = motion_counts(game_in_front(), background_env, PADS_IN_BACKGROUND_SETTING) &&
+                       !hos_gyro_aim_owns_sensor() && !hos_input_movie_playing();
     int live = count && counts ? hos_sdl_motion_history(h, count) : 0;
     if (hos_input_movie_active()) {   /* (HOS_INPUT_RECORD / HOS_INPUT_PLAY: the readings handed out, recorded, or the recording's) */
         MovieMotion mm[HOS_MOTION_HISTORY];

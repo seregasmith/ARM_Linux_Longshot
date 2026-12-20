@@ -130,6 +130,12 @@ void clear_stats(int64_t* clears, int64_t* masked, int64_t* load_op = nullptr);
 /// after it (none: the last batch let go); and the counts since the last call (vk_draw.cpp mesh_conv_stats)
 bool mesh_conv_batching();
 int mesh_conv_mode();
+/// (RX_VK_MESH_CONV=3) The last batch was let go before its draws were drawn; and the batch handed over a part's end
+bool mesh_conv_batch_lost();
+void mesh_conv_part_end();
+void mesh_conv_part_begin(VkCommandBuffer cmd);
+void mesh_conv_written(uint64_t gpu, uint64_t bytes);
+void mesh_conv_carry_stats(int64_t* out);
 void mesh_conv_batch(VkCommandBuffer cmd, const mesh_conv::Item* items, size_t n);
 void mesh_conv_stats(int64_t out[7]);
 struct TurfActorSnapshot {
@@ -188,6 +194,9 @@ void draw_fan_indirect_report(const char* when, double frames);
 /// and in all: direct (with flat-interpolated inputs, reading the primitive id) and indirect (left out; with a count, indexed). With
 /// the frame statistics ("at present N"). Log-only
 void draw_quad_report(const char* when, double frames);
+/// (longshot, PerfInstr; perf_lines.h, RX_VK_PERF_LINES only) Each op the replay records, before it is: what a pass end it causes
+/// means (L1), NVN's discards (NOP_DISCARD) and the copies that read a texture (L4). Log-only
+void draw_perf_op(NvnState& s, uint32_t op, const uint8_t* a, uint32_t avail);
 /// (longshot, ModeCensus; Apple only, mode_census.h) The graphics pipelines built and draws recorded by polygon mode, and the indexed
 /// strip or fan draws with restart off and those whose indices hold the all-ones value, so far: with the frame statistics ("at present
 /// N") and at close ("at close")

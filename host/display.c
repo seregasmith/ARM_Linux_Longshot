@@ -13,6 +13,7 @@
 #include "hos.h"
 void hos_input_clear_toggles(void);
 void hos_fast_forward_key_down(int vk), hos_fast_forward_focus_lost(void);   /* (Fast-forward toggle, host/nn_hid.c) */
+void hos_gyro_aim_focus_lost(void);   /* (host/gyro_aim.c: a sample gathered before it is stale on focus regained) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -863,7 +864,11 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if ((ui || game_menu_open) && known) pointer_publish_to(w, at, 0, 0, GET_WHEEL_DELTA_WPARAM(wp), ui);   /* (hidden or not) */
         else if (ui || game_menu_open) pointer_update_to(w, 0, 0, GET_WHEEL_DELTA_WPARAM(wp), ui);
         else if ((LONG64)hos_now_ns() - InterlockedCompareExchange64(&play_wheel_ns, 0, 0) < 200000000LL)
-            InterlockedExchangeAdd(&play_wheel, GET_WHEEL_DELTA_WPARAM(wp));   /* (a screen that takes the wheel only) */
+            InterlockedExchangeAdd(&play_wheel, GET_WHEEL_DELTA_WPARAM(wp));   /* (a screen that takes the wheel only: its alone) */
+        else {
+            extern void hos_vk_note_wheel(int delta);
+            hos_vk_note_wheel(GET_WHEEL_DELTA_WPARAM(wp));   /* (in play: a notch a press, for a mod's action) */
+        }
         return 0;
     }
     case WM_RBUTTONDOWN:
@@ -1073,6 +1078,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KILLFOCUS:
         gm_focus_changed(0);
         hos_fast_forward_focus_lost();
+        hos_gyro_aim_focus_lost();
         /* fall through */
     case WM_CANCELMODE:
         hos_input_clear_toggles();

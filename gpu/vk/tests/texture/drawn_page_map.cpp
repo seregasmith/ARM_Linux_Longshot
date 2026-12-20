@@ -75,6 +75,7 @@ void drawn_writeback_note(Texture*) {}
 void note_drawn_storage(Texture*) {}
 struct nvn_tex;
 void reuse_released(const nvn_tex*) {}   // (decoded ASTC used again, gpu/vk/astc_reuse.h: none here)
+void stream_on_released(const nvn_tex*) {}   // (unified texture stream queue, gpu/vk/texture_stream_queue.h: none here)
 void pack_detach(Texture&, const char*) {}   // (texture packs, gpu/vk/texture_pack.h: none here)
 
 // (the host's GPU mappings: each 64 KB virtual page's guest address, and their generations. `calls` counts what the code
@@ -126,6 +127,9 @@ void memory_written_runs(uint64_t guest, uint64_t size, uint32_t gen, Ranges& ou
 }
 
 
+// (async DLSS off: no frame's tail takes note of what is written)
+[[maybe_unused]] static bool dlss_async_on() { return false; }
+[[maybe_unused]] static void dlss_async_wrote(uint32_t) {}
 #include "cut/dpm_mix.inc"
 
 

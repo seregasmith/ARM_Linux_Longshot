@@ -116,22 +116,14 @@ pub fn pane_rect(m: &[f32; lm::PANE_TRANSFORM_FLOATS], size: [f32; 2], hud: [f32
     Some(Rect { x: x0.min(x1), y: y0.min(y1), w: (x1 - x0).abs(), h: (y1 - y0).abs() })
 }
 
-/// Whether a point is on a map's visible area: inside `clip`, and inside its ellipse when `round` (the minimap's
-/// circle), as the UI's anchors test (`ui::map::inside`). An empty clip holds nothing.
+/// Whether a point is on a map's visible area: inside `clip`, as the UI's anchors test (`ui::map::inside`). An empty
+/// clip holds nothing.
 #[must_use]
-pub fn inside(clip: Rect, round: bool, p: [f32; 2]) -> bool {
+pub fn inside(clip: Rect, p: [f32; 2]) -> bool {
     if !(clip.w > 0.0 && clip.h > 0.0) || !p[0].is_finite() || !p[1].is_finite() {
         return false;
     }
-    if p[0] < clip.x || p[0] > clip.x + clip.w || p[1] < clip.y || p[1] > clip.y + clip.h {
-        return false;
-    }
-    if !round {
-        return true;
-    }
-    let dx = (p[0] - (clip.x + clip.w * 0.5)) / (clip.w * 0.5);
-    let dy = (p[1] - (clip.y + clip.h * 0.5)) / (clip.h * 0.5);
-    dx * dx + dy * dy <= 1.0
+    p[0] >= clip.x && p[0] <= clip.x + clip.w && p[1] >= clip.y && p[1] <= clip.y + clip.h
 }
 
 /// The overlap of two rects (`None`: none).
@@ -142,76 +134,9 @@ pub fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
 }
 
-/// The pane the icons are placed in, as it was drawn: the one uniform scale and the offset that take each icon's place
-/// in the icons' pane (`local`) to where the game drew it (`drawn`, the layout's canvas). The scale is the median of
-/// every pair's, the offset the median of what is left, and the fit stands only when at least two icons and half of
-/// them lie within [`FIT_TOLERANCE`] of it (a slot the game has not laid out yet left out). `None` with fewer than two
-/// icons placed apart, or no fit.
-#[must_use]
-pub fn fit_drawn(pairs: &[([f32; 2], [f32; 2])]) -> Option<Affine> {
-    let mut scales = Vec::new();
-    for (i, (li, di)) in pairs.iter().enumerate() {
-        for (lj, dj) in &pairs[i + 1..] {
-            let dl = [lj[0] - li[0], lj[1] - li[1]];
-            let len2 = dl[0] * dl[0] + dl[1] * dl[1];
-            if len2 > FIT_APART * FIT_APART {
-                scales.push(((dj[0] - di[0]) * dl[0] + (dj[1] - di[1]) * dl[1]) / len2);
-            }
-        }
-    }
-    let median = |v: &mut Vec<f32>| -> Option<f32> {
-        v.retain(|x| x.is_finite());
-        v.sort_by(f32::total_cmp);
-        v.get(v.len() / 2).copied()
-    };
-    let s = median(&mut scales)?;
-    if s <= 0.0 {
-        return None;
-    }
-    let tx = median(&mut pairs.iter().map(|(l, d)| d[0] - s * l[0]).collect())?;
-    let ty = median(&mut pairs.iter().map(|(l, d)| d[1] - s * l[1]).collect())?;
-    let fit = Affine { a: s, b: 0.0, c: 0.0, d: s, tx, ty };
-    let near = pairs
-        .iter()
-        .filter(|(l, d)| {
-            let p = fit.apply(*l);
-            (p[0] - d[0]).abs() < FIT_TOLERANCE && (p[1] - d[1]).abs() < FIT_TOLERANCE
-        })
-        .count();
-    (near >= 2 && 2 * near >= pairs.len()).then_some(fit)
-}
-
-/// How far apart two icons' places must be, in the icons' pane, for their pair to give a scale.
-const FIT_APART: f32 = 4.0;
-/// How far from the fit an icon may be drawn, in the layout's canvas, and still count as drawn by it.
-const FIT_TOLERANCE: f32 = 3.0;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_drawn_pane_is_fitted_from_the_icons_where_the_game_drew_them() {
-        // (the minimap of #4048's run: the pane drawn at twice the scale its parent pane says, about its own offset)
-        let drawn = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 1370.0, ty: -768.0 };
-        let local = [[-57.0, -47.0], [15.4, -47.0], [-129.5, -47.0], [-57.0, -119.5], [-57.0, 25.4], [87.9, -192.0]];
-        let mut pairs: Vec<_> = local.iter().map(|&l| (l, drawn.apply(l))).collect();
-        assert!(close(fit_drawn(&pairs).unwrap().apply([10.0, 20.0]), drawn.apply([10.0, 20.0])));
-        // (a slot not laid out yet, drawn at the canvas' middle: left out)
-        pairs[1].1 = [0.0, 0.9];
-        assert!(close(fit_drawn(&pairs).unwrap().apply([10.0, 20.0]), drawn.apply([10.0, 20.0])));
-        // (one icon, or two at one place: no scale to fit)
-        assert_eq!(fit_drawn(&pairs[..1]), None);
-        assert_eq!(fit_drawn(&[pairs[0], pairs[0]]), None);
-        // (drawn nowhere near one pane: no fit)
-        let scattered = [
-            ([0.0, 0.0], [0.0, 0.0]),
-            ([10.0, 0.0], [10.0, 0.0]),
-            ([20.0, 0.0], [90.0, 70.0]),
-            ([30.0, 0.0], [-50.0, 9.0]),
-        ];
-        assert_eq!(fit_drawn(&scattered), None);
-    }
 
     fn close(a: [f32; 2], b: [f32; 2]) -> bool {
         (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3
@@ -275,14 +200,14 @@ mod tests {
     }
 
     #[test]
-    fn a_round_map_holds_its_ellipse_not_its_corners() {
+    fn a_map_holds_its_rect_to_its_corners() {
         let clip = Rect { x: 100.0, y: 100.0, w: 200.0, h: 100.0 };
-        assert!(inside(clip, false, [105.0, 105.0]));
-        assert!(!inside(clip, true, [105.0, 105.0]), "a corner is off the ellipse");
-        assert!(inside(clip, true, [200.0, 150.0]));
-        assert!(inside(clip, true, [299.0, 150.0]));
-        assert!(!inside(clip, false, [301.0, 150.0]));
-        assert!(!inside(Rect { x: 0.0, y: 0.0, w: 0.0, h: 10.0 }, false, [0.0, 5.0]), "an empty clip holds nothing");
-        assert!(!inside(clip, false, [f32::NAN, 150.0]));
+        assert!(inside(clip, [100.0, 100.0]), "its top-left corner");
+        assert!(inside(clip, [300.0, 200.0]), "its bottom-right corner");
+        assert!(inside(clip, [200.0, 150.0]));
+        assert!(!inside(clip, [99.9, 150.0]));
+        assert!(!inside(clip, [301.0, 150.0]));
+        assert!(!inside(Rect { x: 0.0, y: 0.0, w: 0.0, h: 10.0 }, [0.0, 5.0]), "an empty clip holds nothing");
+        assert!(!inside(clip, [f32::NAN, 150.0]));
     }
 }

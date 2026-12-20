@@ -7,7 +7,7 @@ which settings to start with on your PC, and what every row does.
 
 | Input | Open or close the menu | Move around it |
 |---|---|---|
-| **Keyboard** | <kbd>F1</kbd>, <kbd>Insert</kbd> or <kbd>Esc</kbd> (Insert is the **Open menu** key: **Controls → Bindings** takes any other) | <kbd>Q</kbd> and <kbd>E</kbd> (or <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd>) switch tabs, the arrow keys choose and change, <kbd>Enter</kbd> changes too, <kbd>Esc</kbd> goes back |
+| **Keyboard** | <kbd>F1</kbd>, <kbd>Insert</kbd> or <kbd>Esc</kbd> (Insert is the **Open menu** key: **Controls → Bindings** takes any other) | <kbd>Q</kbd> and <kbd>R</kbd> (or <kbd>Tab</kbd> and <kbd>Shift</kbd>+<kbd>Tab</kbd>) switch tabs, the arrow keys (or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>) choose and change, <kbd>Enter</kbd> changes too, <kbd>Esc</kbd> goes back |
 | **Controller** | **Select** and **Start** together, or the **Open menu** button of **Controls → Bindings** (**Home** by default; any button or buttons pressed together: a back button, the touchpad's click on a DualShock 4 or DualSense, Minus + R3) | LB and RB (or the triggers) switch tabs, the D-pad or the left stick chooses and changes, A changes and opens a page, B goes back |
 | **Mouse** | | Click a tab or a row's name, click the left or right half of a value to lower or raise it, drag a slider, turn the wheel to scroll, right-click to go back |
 
@@ -22,8 +22,7 @@ which settings to start with on your PC, and what every row does.
   Mods tab. Press <kbd>Enter</kbd> to type (with a controller, the **ABC** button opens keys on the screen), then pick a
   result to go to it. A row hidden just now is not listed.
 - **Compact menu** shrinks the menu to the bottom left so you can watch the game while you change things. Right Shift
-  (the **Compact menu** key of **Controls → Bindings**, which takes a controller's button or chord too) or a
-  controller's Y switches it on and off.
+  (the **Compact menu** key of **Controls → Bindings**, which takes a controller's button or chord too) or the displayed **Compact** / **Full size** controller prompt switches it on and off.
 - **Save, restart or quit** from the power button at the right of the menu's top bar.
 
 ### When a change applies
@@ -81,7 +80,7 @@ preset.
 | | V-Sync | Auto, On, Off | Auto |
 | | HDR | Off, Expanded, Native (the game's) | Off |
 | | Customize HDR | Opens the Customize HDR page: HDR paper white, HDR peak brightness, HDR contrast and HDR tone mapper (shown while HDR is on) | — |
-| | Aspect ratio | Game's 16:9, your monitor's shape ("21:9 (monitor's)"), then the other shapes of the Output resolution's sizes (4:3, 16:10, 21:9, 32:9, ...). It moves the Output resolution with it, to that shape at the same height: your monitor's shape moves a 16:9 size to the picture drawn (1920x1080 to 2560x1080 on a 2560x1080 monitor; past 5120x2160's pixels, that shape at fewer, the picture the game draws for it: 3840x2160 to 6256x1760 on a 32:9 monitor), another shape to a size of it (4:3 from 1920x1080: 1440x1080), and the game's 16:9 moves it back. An Output resolution of another shape shows that shape here. Locked with the Handheld profile (Game's 16:9) (after a restart) | Your monitor's |
+| | Aspect ratio | Game's 16:9, your monitor's shape ("21:9 (monitor's)"), then the other shapes of the Output resolution's sizes (4:3, 16:10, 21:9, 32:9, ...). It moves the Output resolution with it, to that shape at the same height: your monitor's shape moves a 16:9 size to the picture drawn (1920x1080 to 2560x1080 on a 2560x1080 monitor; past 5120x2160's pixels, that shape at fewer, the picture the game draws for it: 3840x2160 to 6256x1760 on a 32:9 monitor), another shape to a size of it (4:3 from 1920x1080: 1440x1080), and the game's 16:9 moves it back. An Output resolution of another shape shows that shape here. With the Handheld profile, Game's 16:9 or your monitor's shape alone, at the handheld size, and the Output resolution stays as it is (after a restart) | Your monitor's |
 | | Output resolution | Custom first, then the sizes, largest first: your screen's resolutions and the common ones of their shapes (2560x1440, 3840x2160 at 16:9; 1920x1200, 2560x1600 at 16:10; ...), and the common ultrawide ones whatever your screen (2560x1080, 3440x1440, 3840x1600, 5120x2160 at 21:9; 3840x1080, 5120x1440 at 32:9: on a narrower screen with bars above and below), each named by its size, the picture it draws, and its shape: "1920x1080 (16:9, Native)" your screen's own size, "2560x1440 (Game's)" the game's own, "2048x1152 (16:9)" its reduced size (80% of 2560x1440). A size of your monitor's shape sets the Aspect ratio to your monitor's shape and a 16:9 size to the game's 16:9 (on a 16:9 monitor, after another shape, to your monitor's shape, the same picture); a size of another shape draws that shape, and the Aspect ratio shows it (most changes apply after a restart) | 2560x1440, or your screen's size where that is smaller, in your screen's shape |
 | | Custom output size | A size of your own, typed as `<width>x<height>`; shown while the Output resolution is Custom (most changes apply after a restart) | None |
 | | Window scaling filter | Off, Catmull-Rom, Lanczos (shows "Not needed (window = output)" while the window is the Output resolution's size) | Off; a quality preset sets it |
@@ -107,7 +106,7 @@ preset.
 | | HDR contrast | 50% to 200% around mid grey, in steps of 5 (while HDR is on) | 100% |
 | | HDR tone mapper | Vanilla (the game's curve), PsychoV35 (RenoDX's; with HDR set to Native). Compatible DLSS/DLAA, FSR 4/native AA, shared-chain FSR 3.1 and Snapdragon GSR 2 upscaling run automatically. Off, MAKO Scaler and the spatial/FXAA TAAU replacement support PsychoV35 directly. FSR 3.1 FG remains separately opt-in and 2x only; legacy own-input FSR upscaling remains unsupported | Vanilla |
 | Graphics | Quality preset | Custom, Minimum (4GB), Low (6GB), Balanced (8GB), High (12GB), Ultra (16GB+), Auto (this PC), Handheld | Handheld on ARM Linux, Auto (this PC) elsewhere on a first start; Custom in an options file from before it |
-| | Profile | Docked, Handheld (after a restart) | Docked; a quality preset sets it (Minimum: Handheld) |
+| | Profile | Docked, Handheld: the console's handheld size (1536x864), at the Aspect ratio's Game's 16:9 or your monitor's shape; the Output resolution is docked only (after a restart) | Docked; a quality preset sets it (Minimum and Handheld use Handheld) |
 | | Game frame rate cap | Uncapped, 30, 40, 45, 48, 50, 60 (the console's), 72, 80, 90, 100, 120, 144, 165, 180, 240, Custom (changes at once) | 60 |
 | | Custom frame rate cap | 30 to 240 FPS, in steps of 1 (shown while Game frame rate cap is Custom; changes at once) | 45 FPS |
 | | FPS counter | Off, FPS, Frame time, Graph, Breakdown, Dev | Off |
@@ -117,10 +116,10 @@ preset.
 | | FSR 4 model | Auto (AMD's), Lite (INT8). Shown only on AMD GPUs that run FSR 4, on Windows with FSR SDK 2.4's upscaler DLL (the one the build fetches, checked by its SHA-256). On a GPU AMD lists no FSR 4 model for, Lite stands in and the row is not shown. Linux retains a saved Lite value but uses Auto. | Auto (AMD's) |
 | | DLAA before the bloom | Off, On: where NVIDIA DLAA smooths the picture, after the game's bloom and tone map or before them (shown with DLAA only, that is NVIDIA DLSS at Render resolution 100%; changes at once) | Off |
 | | Anti-aliasing | Game's own, Off: the game's smoothing of jagged edges, after its tone map. Off leaves it out for crisper detail and harder edges; an upscaler's own anti-aliasing is not affected. While NVIDIA DLSS or DLAA draws, it is left out either way, except with DLAA before the bloom, where Game's own keeps it (changes at once) | Game's own |
-| | Dynamic resolution | Off, On: lets the renderer adjust the 3D resolution dynamically between Dynamic res. min. (50% by default) and 100% to hold Dynamic res. target (92% with DLSS, FSR 4 and XeSS: their 100% is their Native AA, a choice of its own) (works with frame generation; shown unless the Upscaler fixes the render size; hides the fixed Render resolution slider while On) | On; a quality preset sets it |
+| | Dynamic resolution | Off, On: lets the renderer adjust the 3D resolution dynamically between Dynamic res. min. (50% by default) and 100% to hold Dynamic res. target across every upscaler (works with frame generation; hides the fixed Render resolution slider while On) | On; a quality preset sets it |
 | | Dynamic res. target | Auto, or 30, 40, 45, 48, 50, 60, 72, 80, 90, 100, 120, 144, 165, 180 or 240 FPS (the Game frame rate cap's rates), or Custom: any rate from 20 to 240 FPS: the frame rate Dynamic resolution holds, frame generation's frames not counted, and no higher than the Game frame rate cap. Auto: the Game frame rate cap; with V-Sync on, the display's refresh when that is lower; Uncapped, the display's refresh (shown while Dynamic resolution is On) | Auto |
-| | Dynamic res. min. | 33%, 42%, 50% (default), 58%, 67%, 75%, each with the size the 3D is drawn at for the Output resolution now (58% (2240x1260) at 3840x2160): lowest 3D render scale Dynamic resolution may step down to in heavy scenes; it moves through every share from there to 100% (92% with DLSS, FSR 4 and XeSS) (shown while Dynamic resolution is On; Game's own goes no lower than 50%; 42% is skipped on NVIDIA DLSS) | 50% (default) |
-| | Render resolution | Stepped slider of fixed render scales (shown while Dynamic resolution is Off), ordered from lowest to highest (use Dynamic resolution above for automatic scaling), each share with the size the 3D is drawn at for the Output resolution now (50% (1920x1080) at a 3840x2160 output; the size follows the Output resolution, the Aspect ratio, handheld and the Upscaler). Game's own: 50%, 67%, 75%, 100% (each with its size). With DLSS or FSR 4: Ultra Performance (33%), Performance (50%), Balanced (58%), Quality (67%), 75%, 83%, 92%, 100% (DLAA or FSR 4 Native AA: the 3D at full size). With Intel XeSS the same stops, named by the XeSS mode each runs under: Ultra Performance (33%), Balanced (50%, 58%), Ultra Quality (67%, 75%), Ultra Quality Plus (83%, 92%), 100% (XeSS Native AA). With FSR 3.1: 33% to 92%, 100% (its native AA). With Snapdragon GSR 2, MAKO Scaler and Off: the same stops as FSR 3.1. | Quality (67%) when Dynamic resolution is turned Off; a quality preset sets it |
+| | Dynamic res. min. | Filtered by the active Upscaler: 50% (default) to 75% on Game's own; 33%, 50% (default) to 75% on NVIDIA DLSS; all six stops (33%, 42%, 50% (default), 58%, 67%, 75%) on AMD FSR 4, AMD FSR 3.1, Intel XeSS, Snapdragon GSR 2, MAKO Scaler and Off, each with the size the 3D is drawn at for the Output resolution now (58% (2240x1260) at 3840x2160). Lowest 3D render scale Dynamic resolution may step down to in heavy scenes; it moves through every supported share from there to 100%. Switching to an upscaler that does not support your saved floor keeps your saved value on disk, runs at the nearest supported floor above it, and shows a hint explaining the active clamp until you switch back (shown while Dynamic resolution is On) | 50% (default) |
+| | Render resolution | Stepped slider of fixed render scales (shown while Dynamic resolution is Off), ordered from lowest to highest (use Dynamic resolution above for automatic scaling), each share with the size the 3D is drawn at for the Output resolution now (50% (1920x1080) at a 3840x2160 output; the size follows the Output resolution, the Aspect ratio, handheld and the Upscaler). Game's own: 50%, 67%, 75%, 83%, 100% (each with its size). With DLSS or FSR 4: Ultra Performance (33%), Performance (50%), Balanced (58%), Quality (67%), 75%, 83%, 92%, 100% (DLAA or FSR 4 Native AA: the 3D at full size). With Intel XeSS the same stops, named by the XeSS mode each runs under: Ultra Performance (33%), Balanced (50%, 58%), Ultra Quality (67%, 75%), Ultra Quality Plus (83%, 92%), 100% (XeSS Native AA). With FSR 3.1: 33% to 92%, 100% (at full size). With Snapdragon GSR 2, MAKO Scaler and Off: the same stops as FSR 3.1. | Quality (67%) when Dynamic resolution is turned Off; a quality preset sets it |
 | | Sharpness | 0 to 100%, in steps of 10 | 0%; a quality preset sets it |
 | | DLSS 5 | Off, On: NVIDIA's DLSS 5 model adds detail to faces, skin and surfaces after the upscaler, before the HUD (it costs a lot of GPU time). Shown only with NVIDIA's `nvngx_dlssnr.dll` in the game's `ngx` folder (or `%LOCALAPPDATA%\Longshot\ngx`; on Windows also the community FP16 one in that folder's `fp16` folder, which RTX 20, 30 and 40 cards run), on an NVIDIA GPU, with NVIDIA DLSS, DLAA or AMD FSR as the Upscaler; Longshot does not include or download either file ([DLSS 5](dlss5.md)). The DLSS 5 settings row shows while it is On | Off |
 | | DLSS 5 settings | Opens the DLSS 5 page (shown while DLSS 5 is On; [DLSS 5](dlss5.md) has every row): DLSS 5 preset (Default: our values for the rows below, tuned in the game; Custom: the values you last set there, kept while you try Default), Model resolution (25% to 100% of the picture), Detail strength and Colour strength (0 to 2), Style (Standard, Natural, Cinematic), Model strengths (As in OptiScaler, Model defaults, Applied: whether the next four reach the model), Intensity, Local structure, Local tone (0 to 2), Skin structure (Follows local structure, 0 to 2), Automatic skin mask (Off, On), Highlight guard (1.0x to 8.0x), and DLSS 5 model (Auto, NVIDIA, FP16: which file runs DLSS 5; only on an RTX 50 card with both DLSS 5 files, Windows; a change to it waits for the game to start again) | Default: Default, 65%, 1.64, 1.26, Cinematic, Applied, 1.62, 1.22, 1.14, 0.74, On, 1.7x, Auto |
@@ -147,8 +146,8 @@ preset.
 | | Customize HUD Placement | Opens the Customize HUD Placement page: the hearts and magic, the item buttons and the minimap, each moved and sized on its own, and Reset HUD placement (shown while HUD layout is Middle 16:9 or Custom) | — |
 | | Ultrawide menus | Full width; Centred, blurred sides; Centred, black bars; Extended (with the Aspect ratio at the monitor's shape) | Centred, blurred sides |
 | | Fill title screen | Off, On: on a screen wider than 16:9, with the Aspect ratio at the monitor's shape, the title screen's movies are zoomed to the screen's width, a little of their top and bottom cut off; Off keeps them in the middle 16:9 like the story movies (changes at once) | On |
-| | Menu size | Small, Medium, Large: how large the menu, the FPS counter and the start-up screen are drawn. The Progress window keeps one size at Small and Medium; at Large it fills the screen, its text a third larger, for a TV across the room | Medium |
-| | Compact menu | Off, On: the menu small at the bottom left, so more of the game shows (the Compact menu key, or a controller's Y, switches it too) | Off |
+| | Menu size | Small, Medium, Large: how large the menu, the FPS counter and the start-up screen are drawn. The Progress window fills the screen at each; at Large its text is a fifth larger, for a TV across the room | Medium |
+| | Compact menu | Off, On: the menu small at the bottom left, so more of the game shows (the Compact menu key or the displayed Compact / Full size controller prompt switches it too) | Off |
 | | Menu theme | Modern dark (the launcher's browns), Modern blue (slate greys and blue), Classic (the game's own tan and gold), then any [themes your mods add](../modding/themes.md); the menu, the FPS counter and the start-up screen. If a mod's theme cannot be read, open the menu and press F10 (or Y on a controller five times) to get Modern dark back | Modern dark |
 | | Game language | The game's 16 languages, each by its own name (after a restart) | The language your version was built in, else English (US) |
 | | Menu language | Auto (the game's language), or English, Português (Brasil), Español (Latinoamérica), Español (España), Français, Deutsch, Italiano, Nederlands, Polski, Русский, 日本語, 한국어, 简体中文, 繁體中文 | Auto |
@@ -165,10 +164,11 @@ preset.
 | | Discord status | Opens the Discord status page ([Discord status](#discord-status)): Status text, Picture, Picture's text, Discord application id, Let mods set my Discord status (Off, On) | |
 | | Bug report | Saves a report into a new folder in `diagnostics/bug-reports` (`bug-reports` before 4.0) | |
 | | Open the Progress window | Any key: select it, press the key (Delete there clears it: no key; Delete on the row puts F2 back). Opens what the save being played has done and what is left, area by area; Esc, B or its close box closes it. A controller's chord (both stick presses, LS+RS) is rebound on the mod's page of the Mods tab | F2 |
-| | Side panel | Off, On entering an area, Always (at the right of the screen while you play: the lines you pinned in the Progress window first, then what you can get now in the area you are in, and the story's next step; the pause menu's Progress page lists the same) | Off |
+| | Side panel | Off, On entering an area, Always (at the right of the screen while you play: the lines you pinned in the Progress window first, then what you can get now in the area you are in, and the story's next step) | Off |
 | | Side panel auto-scroll | Off, Slow, Fast (when the area has more lines than the side panel holds, its pages turn on their own: every 8 seconds, or 4; Off, they turn at Side panel: next page) | Off |
 | | Side panel: next page | A key and a controller button or chord, each in its own box: select one, press the key or the buttons (Delete there clears it). Shows the side panel's next page while it shows, then the first again, and keeps it 8 seconds from the press | No key |
 | | Side panel: show/hide | A key and a controller button or chord, each in its own box: select one, press the key or the buttons (Delete there clears it). Hides the side panel until pressed again or the Side panel row changes; pressed while it is off or gone, shows it for the area you are in | No key |
+| | In Select menu | Off, List, Counters, Map, Full: a Progress tab in the Select (Minus) menu, after the Map (R or ZR on the Map opens it, a dungeon's map too), in that layout. List: your area and its kinds of secrets, what is within reach and the story's next step. Counters: found / total for each kind, and the nearest within reach. Map: your area's map with its secrets. X in these opens the Progress window. Full: everything the Progress window has; Y turns between its list and its map, A marks the line chosen | Off |
 | | Labels over chests and Skulltulas | Off, On (a label floating over each chest, Piece of Heart and Gold Skulltula you can get now, near you; paler behind a wall) | Off |
 | | Label distance | 10 to 100 m (how far from the camera those labels show; shown while Labels over chests and Skulltulas is On) | 40 m |
 | | Hearts and magic X | From −15% to +15% of the picture's width (used with HUD layout set to Custom; listed from Middle 16:9 on) | 0% |
@@ -195,6 +195,8 @@ preset.
 | | Button prompts | Auto, Switch, Xbox, PlayStation 4, PlayStation 5, Steam Deck, Keyboard (on the Bindings page; changes at once where the game allows it, else after a restart) | Auto |
 | | Reset to defaults | an action, on the Bindings page: puts the game's controls and the shortcuts back to their defaults, after asking first (mods' keybinds stay) | — |
 | | Camera speed | 50% to 400%, in steps of 25 | 100% |
+| | Menu confirm button | Follow bindings, Bottom, Right, Left or Top | Follow bindings |
+| | Menu back button | Follow bindings, Bottom, Right, Left or Top | Follow bindings |
 | | Disable camera centering | Off, On | Off |
 | | Sprint | Off, On (a press of <kbd>Shift</kbd> or the left stick pressed in makes your character run, without rolling, until they stop or do something else; the Bindings page's Sprint: Toggle, on by default, turns off to sprint only while you hold it; turning Sprint on moves Shift and the left stick's press to Sprint) | Off |
 | | Controller in background | Off, On; off, and locked, while Pause in background (Gameplay) is on | Off |
@@ -214,7 +216,7 @@ preset.
 | | Touchpad opens Map and Pause | Off, On | Off |
 | | Hookshot: squeeze to fire | Off, On | Off |
 | | Hookshot: let go to cancel | Off, On | Off |
-| | Motion | Opens the Motion page: Motion controls (Off, On; On), Motion sensitivity X (10% to 600%) and Y (10% to 300%, in steps of 10; 100%), Invert motion X and Y (Off, On; Off), Motion deadzone (Low, Standard, High; Standard), Aim hand (Off, Left, Right; Right: shown with VR Headset on, [Headset](advanced.md#headset)) | |
+| | Motion | Opens the Motion page: Motion controls (Off, On; On), Motion sensitivity X (10% to 600%) and Y (10% to 300%, in steps of 10; 100%), Invert motion X and Y (Off, On; Off), Motion deadzone (Low, Standard, High; Standard), Aim hand (Off, Left, Right; Right: shown with VR Headset on, [Headset](advanced.md#headset)), Recalibrate gyro, and Motion style (Original, Custom; Original) | |
 | | DualSense: accent each note | Off, On | On |
 | | Lift weak rumble | 0% to 100%, in steps of 5 | 0% |
 | | Xbox direct rumble | Off, On | Off |
@@ -233,7 +235,7 @@ preset.
 | | Walk speed | 15% to 90%, in steps of 5 | 45% |
 | | Open menu | A key, and a controller's button or buttons pressed together (a chord, such as Minus + R3), that open and close the menu; F1 and Select + Start always do too. Buttons pressed together act as they are pressed; one button acts as it is let go, if no other was pressed while it was held (so a mod's shortcut can hold it with another: Start, then A). While the menu is open, a button it uses itself (a face button, the D-pad, the shoulder buttons or the triggers) keeps its job there. A profile from before had its Menu shortcut and Controller menu button here | Insert, Home |
 | | Esc opens the menu | Off, On: Esc opens it too, as a PC game's pause menu (open, Esc still goes back) | On |
-| | Compact menu key | A key (as it is let go with nothing else pressed) and a controller's button or chord (as it is pressed) that make the menu compact, and full again (a controller's Y does too). A key the menu already uses (Enter, Esc, Backspace, Tab, Space, Delete, the arrows, W, A, S, D, Q, E, Home, End, Page Up, Page Down, a left click) keeps its job in the menu and makes nothing compact | Right Shift |
+| | Compact menu key | A key (as it is let go with nothing else pressed) and a controller's button or chord (as it is pressed) that make the menu compact, and full again (the displayed Compact / Full size prompt does too). A key the menu already uses (Enter, Esc, Backspace, Tab, Space, Delete, the arrows, W, A, S, D, Q, R, Home, End, Page Up, Page Down, a left click) keeps its job in the menu and makes nothing compact | Right Shift |
 | | Command palette | A key and a controller's button or chord that open the menu at the command palette, the commands your mods offer, while you play | None |
 | | Fast-forward | A key and a controller's button or chord: fast-forward while held, or a press on and the next off with Fast-forward toggle (shown while Enable cheats is on; with it off there is no fast-forward; the game still gets the input: ZL and ZR also Z-target and use items). A profile from before keeps its Fast-forward trigger here (ZL, ZR, ZL + ZR or F3) | None |
 | | Your mods' keybinds | Each running mod's keybinds, the same as on its own page in the Mods tab: a change on one is a change on the other. One whose key or chord another binding uses says so in its help | |
@@ -263,6 +265,14 @@ preset.
 | | Input recording: Record input | Records your input from the game's next update until you press it again: the controller, motion, the mouse camera, and the cheats' teleports and switches. The file goes in your folder, `recordings/`. For tests and bug reports | |
 | | Input recording: Play recording | Opens a page: Stop playback while one plays, Last recording, then your recordings, newest first. your character is taken to a recording's age and map and put where it started; your controller does nothing for the game until it ends or you stop it, and the menu turns compact so you can watch | |
 | | Input recording: Drift correction | Off, Every update, Every second, Every 5 s: how often a replay puts your character and the camera back on the recording while they are within 1 m of it | Every update |
+
+For mouse-like motion aiming, set Motion style to Custom. Set Gyro active to Always or When the game allows, which activates
+custom gyro while aiming supported items. Gyro space sets how controller rotations map to camera movement. You can adjust
+horizontal and vertical sensitivity, the gyro dead zone and tightening, and pause by touching a supported controller's touchpad.
+Use Recalibrate gyro in either style. Set the controller down until the row says Done. Touchpad pause needs SDL to see the
+controller's touchpad: when motion comes from the HID fallback and SDL has no matching controller with touch data for it,
+touching the touchpad does not pause the gyro. That is expected on a Steam Deck started from Steam: its built-in gyro
+comes through the HID fallback, and Steam keeps SDL from opening the Deck's own controls, so its trackpads do not pause it.
 
 The menu opens on the **Display** tab: the **Screen** (with **HDR**, its tuning on the **Customize HDR** page, shown
 while HDR is on), the **Output** (with NVIDIA Reflex and AMD Anti-Lag 2), **Frame generation**, the CRT filter,
@@ -338,8 +348,8 @@ results.json` to keep them as JSON). It exits with 0 when the run finished.
 - **Quality preset** sets Render resolution, Window scaling filter, Sharpness, Frame pacing, Game speed, Profile and
   Shadow resolution for a card with that much memory. It leaves Frame generation as you chose it, and the Upscaler
   too, except that **Auto (this PC)** picks one. DLSS, FSR 4 and XeSS reach 100% only as DLAA or native AA, which a
-  preset does not choose, so one that asks for 100% gives them 92%. A DLAA or native AA already chosen stays at full size
-  on the presets other than **Auto (this PC)**, which picks the Upscaler itself.
+  preset does not choose, so Balanced, High and Ultra give them 92%; **Auto (this PC)** still picks an upscaled share
+  (at most 67% on DLSS, FSR 4 and XeSS).
   Changing most other rows yourself sets it to Custom.
 - **View Distance & Vegetation** opens the distance controls. Auto follows the graphics quality tier. Minimum uses
   Performance, Low and Balanced use Original, High uses High and Ultra uses Ultra. Extreme is manual only.
@@ -418,9 +428,11 @@ results.json` to keep them as JSON). It exits with 0 when the run finished.
   2048x1152 moves to 2752x1152 and back. Another shape moves it to a size of that shape at the same height, the
   listed one where there is one (4:3 from 1920x1080: 1440x1080, with bars at the sides on a 16:9 monitor; 21:9:
   2560x1080), and the game's 16:9 brings it back. Choosing a size of your monitor's shape sets the Aspect ratio to it,
-  a 16:9 size to the game's 16:9, and a size of another shape shows that shape. It is locked with the Handheld profile,
-  which draws the game's 16:9. From a size too tall for a 16:9 size the game draws at its height (4400x3304), the
-  game's 16:9 moves it to the largest listed 16:9 size under it.
+  a 16:9 size to the game's 16:9, and a size of another shape shows that shape. With the Handheld profile it offers
+  the game's 16:9 and your monitor's shape alone, drawn at the handheld size (1536x864) whatever the Output resolution,
+  which it leaves as it is (a shape saved before shows as your monitor's shape, which it draws). From a size too tall
+  for a 16:9 size the game draws at its height (4400x3304), the game's 16:9 moves it to the largest listed 16:9 size
+  under it.
   A settings file from before (an older Longshot's, a launcher's) with a 16:9 size and your monitor's shape keeps
   them: the game widens that size to the monitor it starts on (1920x1080 draws 2584x1080 on a 21:9 monitor and
   1920x1080 on a 16:9 one), and the closed Output resolution shows the picture drawn. Only your own change in the menu
@@ -485,7 +497,8 @@ results.json` to keep them as JSON). It exits with 0 when the run finished.
   Areas already below the limit keep their own resolution. Both settings start at Original and stay independent
   of distance presets and fog density profiles.
 - **Anisotropic filtering** keeps the ground sharp at a slant; 16x costs little on most cards, and Game's is the
-  console's own. **Shadow resolution** sets the sun's shadow maps: Auto picks by the card's memory (the game's 1600 up
+  console's own. Above Game's, a few effects can look grainy; Game's draws them as the console does.
+  **Shadow resolution** sets the sun's shadow maps: Auto picks by the card's memory (the game's 1600 up
   to 6 GB, High at 8 GB, Highest from 12 GB). Highest is 3072 pixels a side at 16:9, the game's own
   highest. On a picture wider than 16:9 the view covers more ground at the sides, so Highest grows with it (4512 at 21:9,
   5120 at 32:9) to keep the shadows as sharp as at 16:9. On Highest the nearest shadows shimmer less while the camera turns or
@@ -589,13 +602,16 @@ results.json` to keep them as JSON). It exits with 0 when the run finished.
   the start.
 - **Mouse camera:** Native turns the camera with the mouse one to one, as in a PC game: the camera that follows your character,
   and also the aim (the bow, the slingshot, the hookshot, first person), the aim while locked on, the lock-on's own turn,
-  riding the horse and the event and talk cameras you can turn. The aim starts at the pitch the view had. As the stick uses
-  the mouse in the right stick's place (<kbd>-</kbd> and <kbd>=</kbd> change the sensitivity in game); Off leaves the
-  mouse out. A controller's right stick keeps working beside either. **Mouse aim sensitivity** is how far the aims turn
-  for a mouse movement, in percent of Mouse sensitivity: at 100% they turn as far as the camera does. While an input
-  recording is made or played, the aims take the mouse as the stick, so a replay turns them as the recording did.
-  **Disable camera centering** stops the game turning the camera toward your movement; with Mouse camera on Native it
-  also keeps the aim's direction when you stop aiming, instead of swinging the camera back behind your character.
+  riding the horse and the event and talk cameras you can turn. A controller works beside it: whichever of the mouse and
+  the right stick turned the camera last has it. After the mouse, the view stays where you left it and the aim starts at
+  the pitch the view had; after the stick, the camera and the aim are the game's own until the mouse moves again. As the
+  stick uses the mouse in the right stick's place (<kbd>-</kbd> and <kbd>=</kbd> change the sensitivity in game); Off
+  leaves the mouse out. The controller's right stick turns the camera with every choice. **Mouse aim sensitivity** is how
+  far the aims turn for a mouse movement, in percent of Mouse sensitivity: at 100% they turn as far as the camera does.
+  While an input recording is made or played, the aims take the mouse as the stick, so a replay turns them as the
+  recording did.
+  **Disable camera centering** stops the game turning the camera toward your movement, and keeps the aim's
+  direction when you stop aiming, instead of swinging the camera back behind your character.
 - **Camera speed** is how fast the right stick and the camera keys turn the camera, in percent of the game's own.
 - **Stick dead zone:** how far a stick moves before it counts. Lower it for a precise stick, raise it for one that
   drifts. Any whole percent from 0% to 50%, 20% by default (it was 24% before: a dead zone you chose keeps its
@@ -606,7 +622,8 @@ results.json` to keep them as JSON). It exits with 0 when the run finished.
   The default, 95%, counts a push that close as a full tilt; if your character still runs, lower it to 90%. 100% passes the stick on as the controller reports it.
 - **Vibration:** Auto plays the best each controller can (a DualSense its voice coils, on a cable or over Bluetooth;
   an Xbox One or Series controller all four motors; a Switch Pro Controller its HD rumble; a Steam Controller (2026) its
-  grips, still experimental; any other its two motors); Basic plays the two motors on every controller.
+  grips, still experimental; a Steam Deck the actuators behind its trackpads, each side at the game's own pitch, in
+  place of Steam's own rumble there; any other its two motors); Basic plays the two motors on every controller.
   **Test vibration** says what plays the controller you used last. **DualSense HD Haptics** (on) adds the DualSense's
   speaker and its L2/R2 to that: soft taps from the speaker, and a kick in a trigger you hold when something hits.
   **DualSense game-aware triggers** (on) makes R2 follow what your character holds on ZR: the bow and slingshot draw as you pull,
@@ -785,3 +802,7 @@ holds Sprint instead, on by default).
 
 When something looks or runs wrong, change a single setting and compare the same place in the game. To report a
 performance problem, follow [Report slow performance](performance-report.md).
+
+### Insert menu buttons
+
+Under **Controls**, set **Menu confirm button** and **Menu back button** independently. Follow bindings uses the game's A and B bindings. An explicit position takes priority over Follow bindings. If both choices select the same position, Confirm keeps it and Back uses a spare button. The saved choices remain unchanged. When both custom buttons are pressed together, Back wins. Reset to defaults on Controls → Bindings also returns both choices to Follow bindings after confirmation.

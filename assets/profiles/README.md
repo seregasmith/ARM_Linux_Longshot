@@ -10,13 +10,13 @@ addresses, a 64-bit hash of each function's instruction words, and counts.
 The guest profile (docs/dev/reference/builder.md, "The guest profile"): how often each of the game's functions, blocks
 and conditional branches ran, keyed by the function's entry and its code's hash, so a function whose code changed
 since (a game update, an ExeFS patch) takes none of its counts. Every build lifts with it: branch weights, the hottest
-functions in `lifted_hot_*` units at `-O2`, the ones it never saw run in `lifted_cold_*` units at `-O0`. Its text is
+functions in `lifted_hot_*` units at `-O2`, the ones it never saw run in `lifted_cold_*` units at `-O1`. Its text is
 `longshot-guest-profile 1 build <the game's main module's build id>`, then `f <entry> <code hash> <entries>`,
 `b <block> <count>` and `t <block> <taken count>` lines: addresses, hashes and counts only (each line checked against
-that form when committed). xz -9e: 2.8 MB, 13.8 MB of text; the lift and `longshot-builder dev profile --into` read it as it
+that form when committed). xz -9e: 3.4 MB, 16.3 MB of text; the lift and `longshot-builder dev profile --into` read it as it
 is. How to record it again: docs/dev/reference/build.md, "Record the guest profile".
 
-Recorded: 71,741 of the game's 294,518 functions ran in at least one of:
+Recorded: 84,695 of the game's 294,510 functions ran in at least one of:
 
 1. 2026-11-23, the new builder (`longshot-builder build --guest-profile generate`, #2286 at 851ee3f6), NVIDIA GeForce
    RTX 3090, Linux, Ryzen 9 7900X, headless: the six scenes of the old hot list, dev.py ab's hyrule-field,
@@ -24,12 +24,31 @@ Recorded: 71,741 of the game's 294,518 functions ran in at least one of:
    cleared once in play, then the teleport and 90 s in the scene. 43,333 functions ran.
 2. 2026-11-22, the same PC, an earlier build of the new lifter: the same six scenes, boot and loading included. 71,601
    functions ran; every one still matches this build's code.
+3. 2026-12-18, main 2843429f (`longshot-builder dev runtime --guest-profile generate`), AMD Radeon RX 9070 XT (driver
+   26.12.1), Windows 11, Ryzen 7 5700X3D, 1280x720: a scripted walk through the Debug tab's teleport places, 31 as
+   child and 32 as adult (the fields, the towns and each dungeon from its entrance), in seven starts from a save in
+   the Market, the counters cleared once in play; in each place 600 frames standing, then three walks with a turn of
+   the camera after each. 57,918 functions ran, 13,035 of them in neither recording before.
 
-- Measured with it: a first build 124 s against 183 s with the never-run functions at `-O1` (all 24 threads); in ten
-  areas, seven of them not in the recording, fps, 1 % lows and the game's CPU time a frame the same within 1 %.
-- Not yet: a Windows recording, the areas past the six scenes. A new area can spend a few % of its work in functions
-  the six scenes never ran (4 % for the Deku Tree, against the other five); they run at `-O0` until a recording
-  covers them.
+Of recordings 1 and 2's functions, 212 no longer matched the code the lift reads on main 2843429f (0.66 % of their
+counts; 14 of them among the 1,441 hottest). The walk ran 81 of them, which have its counts alone now; the other 131
+keep counts that no build uses (0.004 % of all counts).
+
+- Measured with it, the never-run functions at `-O0` then: a first build 124 s against 183 s with them at `-O1` (all
+  24 threads); in ten areas, seven of them not in the recording, fps, 1 % lows and the game's CPU time a frame the same
+  within 1 %. They are built at `-O1` since, in a form that is cheaper to compile
+  (docs/dev/reference/build.md, "Build times").
+- Measured with recording 3 added, against recordings 1 and 2 alone (main 2843429f, the PC of recording 3, 1280x720,
+  frame rate uncapped, three alternating pairs of 20 s with the camera turning): in the Market fps 103.2 to 104.3,
+  106.7 to 109.9 and 104.1 to 104.8, the game's CPU time a frame -4.0, -2.2 and +3.2 %; in the Lost Woods, which
+  recordings 1 and 2 did not reach, fps 165.0 to 165.7, 160.6 to 165.1 and 162.5 to 166.2, CPU time +5.0, -5.2 and
+  -4.1 %. Within the runs' spread, but for the Lost Woods' fps. In each of the walk's seven starts, 0.8 to 1.0 % of
+  the counted blocks ran in functions recordings 1 and 2 never saw and 7.5 to 8.8 % outside their 1,430 hottest
+  functions; with recording 3 the hottest are 1,661, the lifted units 402 for 386, and the executable 437.3 MB for
+  436.9 MB.
+- Not yet: Lake Hylia, and what a walk does not do: fights and bosses, cutscenes, the menus, houses and shops, a
+  dungeon past its entrance. Code a recording never ran is built as never-run code (`-O1`, apart from the code
+  that runs) until a recording covers it.
 
 ## longshot_vk.profdata.xz: the renderer's
 
@@ -38,53 +57,39 @@ compressed with xz. longshot-builder unpacks it into the work folder (`longshot_
 renderer's own files with it, unless `RX_VK_PGO` says otherwise (builder/crates/build-compile/src/vk_profile.rs). A
 compiler that can't read it builds the renderer without it.
 
-One profile for every build for now. It ages rather than breaks: a function changed since the recording is compiled as
+One profile serves every OS and GPU. It is made of one recording a PC, each a file of its own in
+`assets/profile_recordings/` (`SHA256SUMS` beside them says of which; no release carries them), and of nothing else: a new
+recording takes the place of its PC's old one, whose counts are gone with it (`merge-profile <dir> --publish <name>`;
+`--remake` after one was deleted). Functions that never ran are left out (`--sparse`): with a count of 0 they would be
+compiled as code that never runs, on GPUs that do run them too.
+
+The OS matters, as counts are found by a function's mangled name and many differ: a 64-bit integer is `y` on Windows and
+`m` on Linux, and the C++ library's types have other names. Of ten minutes of play on Windows, a profile recorded on Linux
+alone had counts for 45 % by weight; 27 % more it had under the Linux name. A profile of its own for a kind of GPU was
+measured on an RTX 4070 SUPER, a Steam Deck and an RX 580: no clear gain over a shared one with that GPU's recording in it.
+
+It ages rather than breaks: a function changed since the recording is compiled as
 if there were no profile, the rest keep theirs. Record it again before a release, and when the renderer has changed much.
 
-Recorded: a 2026-12-16 recording merged with the profile before it (below), `llvm-profdata merge` (LLVM 23.1.4; the
-build tools' LLVM 23.1.5 has none). As before, a function keeps a record for each shape it had.
+Recorded (7,131 functions have counts; compiler: LLVM 23.1.5's clang on each, llvm-mingw's on Windows):
 
-2026-12-16, main 07470d73 with the macOS port's follow-ups (the double mesh conversion, the draw shortcuts, the macOS-only
-paths compiled out, the turf binding, the store NaN guard's switch), NVIDIA GeForce RTX 3090, Linux: the same seven
-`dev.py ab` scenes as 2026-12-06, 1280x720, uncapped, each from the scene's save, the counters cleared after the warm-up
-and written every 15 s (~3 min a scene). The macOS port (#3976) had changed the hottest functions under the profile
-before it: with it, 63 of `vk_draw.cpp`'s functions, 30 of `vk_replay.cpp`'s and 46 of `vk_memory.cpp`'s had mismatched
-data; with this one, none. Measured, the Market, `dev.py ab`, 3 interleaved pairs of 60 s, the same code with the
-profile before it against this one: 720p 139.2 -> 146.1 fps (+5.0 %), ahead in each pair, 1 % low within the spread;
-4K 106.5 -> 107.8 fps (+1.2 %, within the spread).
+- **linux-rtx3090**: 2026-12-16, main 07470d73 with the macOS port's follow-ups (#4159, #4167, #4168, #4169, #4170), NVIDIA
+  GeForce RTX 3090 (driver 620.70.06, native mesh shaders), CachyOS: the seven `dev.py ab` scenes (market, hyrule-field,
+  kakariko, kokiri-forest, deku-tree, lake-hylia, lost-woods), 1280x720, uncapped, each from the scene's save, the counters
+  cleared after the warm-up and written every 15 s (~3 min a scene).
+- **windows-rtx4070-super**: 2026-12-16, NVIDIA GeForce RTX 4070 SUPER (driver 621.24), Windows 11, Ryzen 9 9900X, Threaded
+  rendering on, child Link, two recordings played by hand: main 2c0f02e6, 10 minutes at 3440x1440 with DLAA, DLSS and no
+  upscaler, ray tracing with all its effects, some and none, in the Market, Hyrule Field, Kakariko, Kokiri Forest, the
+  Deku Tree, Zora's Domain and Lake Hylia; main 73d9745b, 9.4 minutes at 2560x1440 with the same upscalers, no ray
+  tracing, the same places but Lake Hylia, and Death Mountain Trail, for what had changed between the two (`draw`,
+  `build_descriptors`, `replay`).
+- **steam-deck**: 2026-12-16, main bf188f41, Steam Deck (LCD), Van Gogh APU, Mesa RADV 26.2.0-devel (no VRAM mirrors, mesh
+  shaders as compute), SteamOS: the game's benchmark (the Market, Hyrule Field, Zora's Domain) at 1280x800, 10 passes, the
+  counters cleared when pass 2 started.
+- **linux-rx580**: 2026-12-17, main bf188f41, AMD Radeon RX 580 8 GB (RADV POLARIS10, Mesa 26.2.6, no mesh shaders: the
+  compute fallback), CachyOS, i7-9700K: the same benchmark with its 1080p preset, 10 passes, the counters cleared when pass
+  2 started.
 
-The profile before it: the 2026-11-14 profile below merged with a 2026-12-06 one, `llvm-profdata merge` (LLVM 23.1.5). A function
-keeps a record for each shape it had, so the build takes the one that matches its code: the new recording's for what
-changed since, the old one's for what did not (the compute fallback's draw path among them). One record of the old
-(`fg_start`, vk_dlss.cpp) conflicted and was left out.
-
-2026-12-06, main 7a014436, NVIDIA GeForce RTX 3090, Linux, Ryzen 9 7900X: seven `dev.py ab` scenes (market,
-hyrule-field, kakariko, kokiri-forest, deku-tree, lake-hylia, lost-woods), 1280x720 native, uncapped, each from the
-scene's save after the warm-up, 60 s measured, the counters written every 15 s (~3 min a scene). Against the 2026-11-14
-profile alone, the renderer of that day had changed under it: 410 functions' shapes differed, 4,709 had no record,
-31.6 % of the counted edges matched. Measured, the Market, `dev.py ab` A/B/A/B of 60 s against main: 720p 135.0 -> 143.0
-fps (+6.0 %), 1 % low +4.4 %; 4K 89.7 -> 93.9 fps (+4.7 %), 1 % low +4.5 %; the Fire Temple (not recorded), 720p, no
-difference (-0.1 %, within the spread).
-
-The 2026-11-14 profile: three sessions of an `RX_VK_PGO=gen` renderer; 1,744 of the renderer's functions ran in at least
-one of them:
-
-1. 2026-11-14, main 0caf0618, NVIDIA GeForce RTX 3090 (mesh shaders), Linux, Ryzen 9 7900X: one session, counters
-   cleared once Kokiri Forest had loaded and written at the end of the Market walk (Kokiri Forest standing, the
-   teleport, the Market walk). 1,660 functions ran.
-2. 2026-11-14, main 5d3ecc78, AMD Radeon RX 580 (RADV POLARIS10, no mesh shaders: the compute fallback), Linux,
-   i7-9700K: child Link from the opening through the debug teleport's overworld destinations, each loaded, a few
-   seconds standing, the camera turned, a short run (532 s; Hyrule Castle and Gerudo Fortress, adult only, did not
-   teleport). 1,573 functions ran.
-3. The same PC and build: the dungeons and Desert Colossus the same way (265 s; the Spirit Temple did not teleport).
-   1,581 functions ran.
-
-Recordings 2 and 3 add 76 functions recording 1 never ran, among them the compute fallback's draw path
-(`fallback_record`, `fallback_buffers`, `fallback_task_groups`, `fallback_pipelines_ready` in vk_draw.cpp).
-
-- Compiler: the Linux builder's clang (LLVM 23.1.5), so C++ standard library names are libstdc++'s: Windows builds
-  (llvm-mingw, libc++) match the renderer's own functions and leave the library's out
-- Not yet: a Windows recording, adult Link's areas, the pipeline tour's full route
-- Measured with recording 1 alone (the 3090, from the Market save, 3 sessions each, median frame): standing 13.53 /
-  13.49 / 13.70 ms without, 12.96 / 13.37 / 12.94 ms with; running in the square 15.89 / 16.13 / 15.73 ms without,
-  15.13 / 15.67 / 15.52 ms with: about -4 to -5 % standing and -3 % running. The merged profile is not measured yet.
+- Not yet: AMD and Intel GPUs on Windows, RDNA cards, FSR, XeSS, frame generation, adult Link's areas
+- The profile before it held recordings of 2026-11-14, 12-06 and 12-16 in one. What only the old ones had weighs 1.3 % of the
+  counts, and 3.5 % more were old shapes of functions recorded anew.

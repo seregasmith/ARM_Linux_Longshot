@@ -207,6 +207,12 @@ uint32_t hos_output_size(int height);
 uint64_t hos_rt_pool_size(uint64_t game);
 
 /* ---- the host's C site callbacks (a site's `Handler::C`): 1 when it made the call or took the branch, 0 not */
+/* Adds the controller's turn to the processed camera stick before its first store. */
+int hos_gyro_aim_camera(Ctx *c);
+/* Clears the camera's idle bit after a custom gyro turn. */
+int hos_gyro_aim_activity(Ctx *c);
+/* Lets the mouse target adopt the actual angles after a gyro stick turn. */
+int hos_gyro_aim_take_camera_turn(void);
 /* host/hos_zstd.c: `zstd.stream`'s decode on the host's libzstd (x0 its result when it did the call). */
 int hos_zstd_stream(Ctx *c);
 /* host/hos_zstd.c: `zstd.frames`' whole-buffer decode. */
@@ -295,10 +301,13 @@ int hos_zs_write(const char *path, const uint8_t *data, size_t n);
 int hos_fs_save_root(char *out, size_t cap);
 /* host/nn_fs.c: lets go of what `hos_fs_save_root` held. */
 void hos_fs_save_end(void);
-/* host/nn_fs.c: the game's saves by number, one for each progress.sav opened for writing: the latest opened, the latest
-   committed with its caption (0 none), and when that was (hos_now_ns). Returns 1 while a progress.sav writer is open
-   or the host is processing its close, else 0. */
-int hos_fs_save_progress(uint32_t *begun, uint32_t *done, int64_t *done_ns);
+/* host/nn_fs.c: the 32-character UID of the last writable account save mount, available during shutdown. */
+int hos_fs_save_user(char *out, size_t cap);
+/* host/nn_fs.c: the serial of the last writable account save mount, or zero before one is established. */
+uint64_t hos_fs_save_mount(void);
+/* host/nn_fs.c: the newest progress writer and the highest published write ID, with their physical slots and the
+   publication time (hos_now_ns). Zero means no write ID yet. Returns 1 while a progress writer is open or closing. */
+int hos_fs_save_progress(uint64_t *begun, int32_t *begun_slot, uint64_t *done, int32_t *done_slot, int64_t *done_ns);
 /* host/hos_mem.c: the class of guest memory `[addr, addr + size)` is wholly in (1 the image, 2 the system region,
    3 the heap, 4 an address region), 0 when it is not wholly mapped. */
 int hos_mem_region(uint64_t addr, uint64_t size);
@@ -715,6 +724,10 @@ int hos_pad_motion(float accel[3], float gyro[3]);
 /* (host/pad_sdl.c, any thread) Whether a controller with a gyroscope is connected, for the Motion controls row:
    2 one is, 1 the connected one has none, 0 no controller, -1 not known. */
 int hos_sdl_gyro_status(void);
+/* (host/pad_sdl.c, any thread) Ask the pad thread to relearn its resting rate. */
+void hos_sdl_gyro_recalibrate(void);
+/* (host/pad_sdl.c, any thread) 0 idle, 1 learning, 2 done, 3 no sensor reading, 4 motion disabled, 5 interrupted. */
+int hos_sdl_gyro_calibration(void);
 /* (host/prompts.c, any thread) The kind of controller the player plays with, `HOS_PROMPT_*`: 0 Switch, 1 Xbox,
    2 PlayStation 4, 3 PlayStation 5, 4 Steam Deck, 5 keyboard. */
 int hos_pad_device(void);

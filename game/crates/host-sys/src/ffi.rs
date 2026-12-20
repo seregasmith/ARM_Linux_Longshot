@@ -133,6 +133,12 @@ unsafe extern "C" {
     pub fn hos_rt_pool_size(game: u64) -> u64;
 
     // ---- the host's C site callbacks (a site's `Handler::C`): 1 when it made the call or took the branch, 0 not ----
+    /// Adds the controller's turn to the processed camera stick before its first store.
+    pub fn hos_gyro_aim_camera(c: *mut Ctx) -> c_int;
+    /// Clears the camera's idle bit after a custom gyro turn.
+    pub fn hos_gyro_aim_activity(c: *mut Ctx) -> c_int;
+    /// Lets the mouse target adopt the actual angles after a gyro stick turn.
+    pub fn hos_gyro_aim_take_camera_turn() -> c_int;
     /// host/hos_zstd.c: `zstd.stream`'s decode on the host's libzstd (x0 its result when it did the call).
     pub fn hos_zstd_stream(c: *mut Ctx) -> c_int;
     /// host/hos_zstd.c: `zstd.frames`' whole-buffer decode.
@@ -221,10 +227,13 @@ unsafe extern "C" {
     pub fn hos_fs_save_root(out: *mut c_char, cap: usize) -> c_int;
     /// host/nn_fs.c: lets go of what `hos_fs_save_root` held.
     pub fn hos_fs_save_end();
-    /// host/nn_fs.c: the game's saves by number, one for each progress.sav opened for writing: the latest opened, the latest
-    /// committed with its caption (0 none), and when that was (hos_now_ns). Returns 1 while a progress.sav writer is open
-    /// or the host is processing its close, else 0.
-    pub fn hos_fs_save_progress(begun: *mut u32, done: *mut u32, done_ns: *mut i64) -> c_int;
+    /// host/nn_fs.c: the 32-character UID of the last writable account save mount, available during shutdown.
+    pub fn hos_fs_save_user(out: *mut c_char, cap: usize) -> c_int;
+    /// host/nn_fs.c: the serial of the last writable account save mount, or zero before one is established.
+    pub fn hos_fs_save_mount() -> u64;
+    /// host/nn_fs.c: the newest progress writer and the highest published write ID, with their physical slots and the
+    /// publication time (hos_now_ns). Zero means no write ID yet. Returns 1 while a progress writer is open or closing.
+    pub fn hos_fs_save_progress(begun: *mut u64, begun_slot: *mut i32, done: *mut u64, done_slot: *mut i32, done_ns: *mut i64) -> c_int;
     /// host/hos_mem.c: the class of guest memory `[addr, addr + size)` is wholly in (1 the image, 2 the system region,
     /// 3 the heap, 4 an address region), 0 when it is not wholly mapped.
     pub fn hos_mem_region(addr: u64, size: u64) -> c_int;
@@ -628,6 +637,10 @@ unsafe extern "C" {
     /// (host/pad_sdl.c, any thread) Whether a controller with a gyroscope is connected, for the Motion controls row:
     /// 2 one is, 1 the connected one has none, 0 no controller, -1 not known.
     pub fn hos_sdl_gyro_status() -> c_int;
+    /// (host/pad_sdl.c, any thread) Ask the pad thread to relearn its resting rate.
+    pub fn hos_sdl_gyro_recalibrate();
+    /// (host/pad_sdl.c, any thread) 0 idle, 1 learning, 2 done, 3 no sensor reading, 4 motion disabled, 5 interrupted.
+    pub fn hos_sdl_gyro_calibration() -> c_int;
     /// (host/prompts.c, any thread) The kind of controller the player plays with, `HOS_PROMPT_*`: 0 Switch, 1 Xbox,
     /// 2 PlayStation 4, 3 PlayStation 5, 4 Steam Deck, 5 keyboard.
     pub fn hos_pad_device() -> c_int;
@@ -672,7 +685,8 @@ unsafe extern "C" {
     /// `out` is null or writable.
     pub fn game_binds_read(out: *mut GameBinds);
     /// A control's slot (0 or 1): `set` 0 the gamepad's input (-1 none), 1 the key (0 none); `set` 2, Sprint's layout
-    /// moves (`sprint_auto_bind`, button and slot unused). Any thread.
+    /// moves (button and slot unused); set 3 asks for the Insert menu's face positions, with Back, Confirm and Compact in
+    /// ascending nibbles, bit 12 when a custom choice is active, and face + 1 in bits 13–15. Any thread.
     pub fn game_binding(set: c_int, button: c_int, slot: c_int) -> c_int;
     /// A control's slot set as an edit sets it (-1 or 0 clears it).
     pub fn game_bind(set: c_int, button: c_int, slot: c_int, code: c_int);
@@ -737,6 +751,9 @@ pub(crate) mod stub {
     pub unsafe extern "C" fn hos_mod_screenshot_state(_: i64) -> c_int { 0 }
     pub unsafe extern "C" fn hos_output_size(_: c_int) -> u32 { 0 }
     pub unsafe extern "C" fn hos_rt_pool_size(_: u64) -> u64 { 0 }
+    pub unsafe extern "C" fn hos_gyro_aim_camera(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_gyro_aim_activity(_: *mut Ctx) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_gyro_aim_take_camera_turn() -> c_int { 0 }
     pub unsafe extern "C" fn hos_zstd_stream(_: *mut Ctx) -> c_int { 0 }
     pub unsafe extern "C" fn hos_zstd_frames(_: *mut Ctx) -> c_int { 0 }
     pub unsafe extern "C" fn hos_wait_bound() -> c_int { 0 }
@@ -766,7 +783,9 @@ pub(crate) mod stub {
     pub unsafe extern "C" fn hos_zs_write(_: *const c_char, _: *const u8, _: usize) -> c_int { 0 }
     pub unsafe extern "C" fn hos_fs_save_root(_: *mut c_char, _: usize) -> c_int { 0 }
     pub unsafe extern "C" fn hos_fs_save_end() {}
-    pub unsafe extern "C" fn hos_fs_save_progress(_: *mut u32, _: *mut u32, _: *mut i64) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_fs_save_user(_: *mut c_char, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_fs_save_mount() -> u64 { 0 }
+    pub unsafe extern "C" fn hos_fs_save_progress(_: *mut u64, _: *mut i32, _: *mut u64, _: *mut i32, _: *mut i64) -> c_int { 0 }
     pub unsafe extern "C" fn hos_mem_region(_: u64, _: u64) -> c_int { 0 }
     pub unsafe extern "C" fn hos_game_language() -> *const c_char { core::ptr::null() }
     pub unsafe extern "C" fn hos_game_language_id() -> *const c_char { core::ptr::null() }
@@ -905,6 +924,8 @@ pub(crate) mod stub {
     pub unsafe extern "C" fn hos_rumble_mod(_: c_double, _: c_int) {}
     pub unsafe extern "C" fn hos_pad_motion(_: *mut f32, _: *mut f32) -> c_int { 0 }
     pub unsafe extern "C" fn hos_sdl_gyro_status() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_sdl_gyro_recalibrate() {}
+    pub unsafe extern "C" fn hos_sdl_gyro_calibration() -> c_int { 0 }
     pub unsafe extern "C" fn hos_pad_device() -> c_int { 0 }
     pub unsafe extern "C" fn hos_sdl_pad_used_is_switch2_pro() -> c_int { 0 }
     pub unsafe extern "C" fn hos_switch_set(_: *const c_char, _: *const c_char) -> c_int { 0 }

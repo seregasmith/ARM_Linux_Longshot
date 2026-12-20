@@ -73,7 +73,7 @@ recording page's buttons (`api::services::recordings`).
 | `choiceHints` | a choice's hint for each of its values from `lo`, whatever the value is now (empty: none declared): what the menu's search reads |
 | `unit`, `displayScale` | a slider's unit and the factor its value is shown at; no unit when its values' texts are words (Native, Auto) |
 | `notPickable` | values shown but never picked (Layout preset's Custom), and each choice whose `choiceNeeds` capability this PC or build has not (an Upscaler or a frame generation maker that cannot run here): the list shows one only while it is the value, and a `set` of one is refused |
-| `shownOrder` | a choice's values in the order its list shows them (Render resolution's Auto, then lowest to highest); empty, as declared. Display only: the values, the saved settings, `hintWhen`'s `value`s and the renderer's steps keep their numbers, and Left and Right step through the order shown |
+| `shownOrder` | a choice's values in the order its list shows them (Grass quality's Auto, then Low to Extreme); empty, as declared. Display only: the values, the saved settings, `hintWhen`'s `value`s and the renderer's steps keep their numbers, and Left and Right step through the order shown |
 | `presets` | (slider) its named values, `{ label, value, hint }` each, in the order the menu lists them (empty: none): the row is a dropdown of them and Custom, the slider under it while the value is none of them |
 | `opens` | the page a link opens |
 | `verb`, `confirm` | what a press does, and the question asked first (Reset to defaults) |
@@ -85,8 +85,8 @@ recording page's buttons (`api::services::recordings`).
 A row's state (`rows`) is its value, `shown` (its own rule and what this PC can run), its value's text, its hint (a
 restart waiting, why an upscaler cannot run here) and `locked`, why it is locked: a locked row is drawn disabled. Its
 `set` rejects with `locked` when its mod locked the row (`settings.setLocked`, a native mod's `native_set_locked`); a
-lock of its declaration's `lockedWhen` only draws it so, and a `set` still takes (the Aspect ratio under the Handheld
-profile: its saved value stays the player's while the profile draws the game's 16:9).
+lock of its declaration's `lockedWhen` only draws it so, and a `set` still takes (the Aspect ratio while `HOS_ASPECT`
+is set: its saved value stays the player's while the switch chooses the run's picture).
 
 **A binding.** A control's inputs: two of the gamepad's (slots 0 and 1), two keys (2 and 3) and its toggle (4).
 `binding(key)` reads them from the host (`host_sys::bindings`). An input another control uses is never taken silently:
@@ -157,7 +157,7 @@ An expression: whole numbers, strings in quotes, names, `( )`, `!`, unary `-`, `
 - the computed facts, each with the names it reads (`settings::facts::COMPUTED`): `fg.running` (Frame generation as it
   runs while a change waits for a restart), `dlss.envPresetLetter`, `aspect.compare` (the monitor's shape against 16:9)
   and `output.compare` (a listed size against 16:9 or the screen), `dlss5.preset`, `dlss5.noCustom`, `simTurf.preset`,
-  and the text fact `upscalers.whyLine` (the row's own line with why DLSS, FSR 4 and XeSS are not offered).
+  and the text fact `upscalers.whyLine` (for Game's own, the row's hint or its fallback/software-multiplies hint when `LS_ROW_GAME_UPSCALE_FALLBACK` or `LS_ROW_GAME_UPSCALE_SOFTWARE` is set, followed by the reasons DLSS, FSR 4 and XeSS are unavailable).
 
 What stays code: a binding's inputs (by its kind), a device list's missing device (by its `choicesFrom`), the Play
 recording rows (`services::recordings`), and the computed facts above.

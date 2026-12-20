@@ -26,6 +26,8 @@ pub(crate) enum Fact {
     Vibration,
     /// Save my pipeline list's status.
     PipelineList,
+    /// Recalibrate gyro's status.
+    GyroCalibration,
     /// Frame generation's maker.
     FgMaker,
     /// Frame generation's makers not offered, and whether it was forced.
@@ -54,8 +56,8 @@ pub(crate) enum Fact {
     DlssEnvPreset,
     /// Whether the microphone test runs (`mic_state`'s low bit).
     MicTesting,
-    /// The 3D's size at each Render resolution value (a hash of `render_size`).
-    RenderSize,
+    /// The picture's whole output size (a hash of `picture_size`).
+    PictureSize,
     /// A map is loaded for the area fog profile.
     FogAreaLoaded,
     /// Dynamic resolution's run value.
@@ -94,6 +96,7 @@ fn fact_of(name: &str) -> Option<Fact> {
     Some(match name {
         "status.vibration" => Vibration,
         "status.pipelineList" => PipelineList,
+        "status.gyroCalibration" => GyroCalibration,
         "status.fgMaker" => FgMaker,
         "status.fgUnavailable" => FgUnavailable,
         "status.fgSkip" => FgSkip,
@@ -108,7 +111,7 @@ fn fact_of(name: &str) -> Option<Fact> {
         "status.rowBits" | "missing" => RowBits,
         "status.dlssEnvPreset" => DlssEnvPreset,
         "status.micTesting" => MicTesting,
-        "status.renderSize" => RenderSize,
+        "status.pictureSize" => PictureSize,
         "fog.areaLoaded" => FogAreaLoaded,
         "start.dynamicResolution" | "start.known" => DynamicResolution,
         "gyro" => Gyro,
@@ -326,6 +329,7 @@ const ALL: [Fact; FACTS] = {
     [
         Vibration,
         PipelineList,
+        GyroCalibration,
         FgMaker,
         FgUnavailable,
         FgSkip,
@@ -340,7 +344,7 @@ const ALL: [Fact; FACTS] = {
         RowBits,
         DlssEnvPreset,
         MicTesting,
-        RenderSize,
+        PictureSize,
         FogAreaLoaded,
         DynamicResolution,
         PromptFace,
@@ -362,6 +366,7 @@ pub(crate) fn status_facts(s: Option<&host_sys::settings_link::LsRendererStatus>
     let mut put = |fact: Fact, v: i64| f[fact as usize] = v;
     put(Vibration, i64::from(s.vibration));
     put(PipelineList, i64::from(s.pipeline_list));
+    put(GyroCalibration, i64::from(s.gyro_calibration));
     put(FgMaker, i64::from(s.fg_maker));
     put(FgUnavailable, i64::from(s.fg_unavailable));
     put(FgSkip, i64::from(s.fg_skip));
@@ -381,10 +386,11 @@ pub(crate) fn status_facts(s: Option<&host_sys::settings_link::LsRendererStatus>
     put(RowBits, i64::from(s.row_bits));
     put(DlssEnvPreset, i64::from(s.dlss_env_preset));
     put(MicTesting, i64::from(s.mic_state & 1));
-    put(RenderSize, {
+    put(PictureSize, {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        s.render_size.hash(&mut h);
+        s.picture_size.hash(&mut h);
+        s.running_upscaler.hash(&mut h);
         i64::from_ne_bytes(h.finish().to_ne_bytes())
     });
 }
@@ -698,5 +704,24 @@ mod tests {
             k.iter().map(|_| json!(1)).collect()
         });
         assert_eq!(out[&menu], [("vsync".to_owned(), json!(1))]);
+    }
+
+    #[test]
+    fn running_upscaler_change_invalidates_picture_size_fact() {
+        let status_a = host_sys::settings_link::LsRendererStatus {
+            picture_size: [3840, 2160],
+            running_upscaler: 1,
+            ..Default::default()
+        };
+        let status_b = host_sys::settings_link::LsRendererStatus { running_upscaler: 2, ..status_a.clone() };
+        let mut facts_a = [0; FACTS];
+        let mut facts_b = [0; FACTS];
+        status_facts(Some(&status_a), &mut facts_a);
+        status_facts(Some(&status_b), &mut facts_b);
+        assert_ne!(
+            facts_a[Fact::PictureSize as usize],
+            facts_b[Fact::PictureSize as usize],
+            "running_upscaler is hashed into Fact::PictureSize for drsMin.* and render.* invalidation"
+        );
     }
 }

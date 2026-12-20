@@ -538,7 +538,7 @@ it. A run that ended neither cleanly nor through its crash handler (killed, out 
 | `HOS_INPUT_VERIFY=1` | A playback started in a running game is Verify (the game's physics, corrected), not Follow (pinned to the recording by game time) |
 | `HOS_INPUT_ROUTE=1` | With `HOS_INPUT_RECORD`: a [route](reference/input.md#routes), no guest words or addresses; `HOS_INPUT_SAVE` names its save |
 | `HOS_INPUT_FROM=boot` | A recording starts at the game's first controller read, not the frame after Link's first update |
-| `RX_VK_MENU_SCRIPT=<s>:<key>,...` | Timed Insert-menu keys: `INS UP DOWN LEFT RIGHT ESC ENTER TABL TABR PADS PADE PADW PADN`, `TYPE:<text>`, and in a text field `HOME END BACK DEL`; the run counts as focused for the microphone test |
+| `RX_VK_MENU_SCRIPT=<s>:<key>,...` | Timed Insert-menu keys: `INS UP DOWN LEFT RIGHT ESC ENTER TABL TABR PADS PADE PADW PADN`, `TYPE:<text>`, and in a text field `HOME END BACK DEL`; the run counts as focused for the microphone test. On a hosted Insert page, `PADS PADE PADW PADN` are the physical bottom, right, left and top buttons and follow the active Confirm and Back mapping. Use `ENTER` and `ESC` to confirm and go back independently of that mapping. |
 | `RX_VK_UI_PROMPTS=pad` or `keys` | The menu's button prompts for a pad or keys (screenshots) |
 
 Presses are `<seconds>:<button>[+<button>...][/<ms>]`, comma-separated: `2:A,5.5:LUP/1500,9:ZL+R`. Buttons:
@@ -623,6 +623,10 @@ python -I scripts/dev.py ab --scenes                           # the named scene
 python -I scripts/dev.py ab --env RX_VK_ASYNC=0 --dry-run      # the plan, nothing run
 ```
 
+Ctrl+C stops it and ends the run's game with it; on Linux and macOS so do SIGTERM and closing the terminal. Killed outright
+(SIGKILL; on Windows also a closed console or an ended process) it can't: `dev.py queue cancel ab-<side><n>` ends the game
+it left.
+
 | Step | What `dev.py ab` does |
 |---|---|
 | Build | A change: `dev.py base` when missing, then `rt` and `rt --empty` when they are not current (each is kept while its base, the checkout's commit and sources and the build switches are the ones it was made from: `dev_packs.json`'s `head`; else refreshed in place, only what changed builds). A switch: no build, `rt-<checkout>` (else `rt-base`, or `--runtime`) |
@@ -688,6 +692,29 @@ route (each side the whole replay), a value `HOS_AB` refuses (a whole number fro
 other than to 0 against unset: the renderer takes `HOS_AB`'s bare number, which means what its environment's text does
 only there (`RX_VK_PIPE_FAST=3` is mode 1 from the environment, mode 2 from `HOS_AB`). An in-run comparison with no
 frames of a side (`HOS_AB` refused) is refused, not reported.
+
+### Measure temporal shimmer
+
+`dev.py shimmer analyze | compare | capture` scores temporal edge flicker on `RX_VK_SHOTS` PNG sequences (Rec.709 luma,
+optional `--roi x,y,w,h`):
+
+- `luma_mad`: mean absolute frame-to-frame luma difference.
+- `oscillation_index`: mean 3-frame sign-flip magnitude `min(|d1|, |d2|)` where `d1 * d2 < 0`. It rejects monotonic
+  changes at each pixel and can respond to moving edges.
+- `edge_variance`: mean per-pixel temporal variance of the 4-neighbour Laplacian response.
+
+`capture` launches one timing-mode queue job per run with `HOS_PRESENT_TRACE`, sets `RX_VK_SHOT_EVERY=999999` to
+suppress warmup shots, and triggers consecutive frame capture via the `RX_VK_SHOT_GO` file gate after warmup (waiting
+for detached PNG writers to finish publishing before stopping the game and trimming gate-pad frames):
+
+- Pass `--moving` for moving-camera captures; it only validates that host pacing stays enabled (`HOS_NO_PACING` off)
+  and `--fps-cap <= 30` (it sends no camera input). Drive repeatable camera motion separately (for example via a
+  recorded input movie / route or scripted bridge input), and note that matching FPS caps can still produce different
+  frame intervals if one side runs slower than the cap under readback (`presents.csv` step parity flags this).
+- Keep shader/pipeline caches warm and leave `--warmup` (default 60 frames) enabled so initial compilation or scene
+  settling does not enter the capture window.
+- Without NumPy and Pillow, the pure-Python Laplacian on 1280×720 × 60 frames takes minutes; install NumPy+Pillow or
+  pass `--roi` to crop.
 
 ### Benchmark the replay without the game
 
@@ -838,18 +865,30 @@ The zones and how to add one: [profiling](reference/profiling.md#tracy).
 
 ## Record the renderer's play profile
 
-Every build compiles the renderer with `assets/profiles/longshot_vk.profdata.xz`. Record a new one before a minor's
-stable when the renderer changed much, so the nightly testers play has it:
+Every build compiles the renderer with `assets/profiles/longshot_vk.profdata.xz`, one profile for every OS and GPU. It is
+made of the recordings in `assets/profile_recordings/`, one file a PC, and of nothing else; a build only reads the
+finished profile. Record again before a minor's stable when the renderer changed much, so the nightly testers play has it.
+A recording from an OS or a kind of GPU that has none helps the most: the functions' names differ between Windows and
+Linux, and a card without mesh shaders or VRAM mirrors runs other code.
 
 1. Build a counting renderer: `RX_VK_PGO=gen python -I scripts/dev.py rt`. It is slower: never
    measure it.
 2. Record: run the game with `RX_VK_PGO_FILE=<file>`; create `<file>.reset` once the place has loaded and `<file>.dump`
    when done. Or let the pipeline tour play the route: `pipeline_tour.py tour ... --vk-profile <dir>`
-   ([pipeline states](reference/pipeline-states.md#the-pipeline-tour)).
-3. Merge with the same compiler's `llvm-profdata merge`, or `python -I scripts/pipeline_tour.py merge-profile <dir>
-   [--publish]`.
-4. Ship it in a pull request: `assets/profiles/longshot_vk.profdata.xz` (xz -9e) and its note in
-   `assets/profiles/README.md`.
+   ([pipeline states](reference/pipeline-states.md#the-pipeline-tour)). Play with the settings to cover (upscalers, ray
+   tracing, frame generation) more than in many areas: the renderer's code is the same in each.
+3. Put the `.profraw` files in a folder and run `python -I scripts/pipeline_tour.py merge-profile <dir> --publish <name>`,
+   the name the PC's (`steam-deck`, `linux-rx580`). It keeps the recording as
+   `assets/profile_recordings/<name>.profdata.xz`, in place of the one that PC had, and makes the profile again of all of
+   them, so no count of an older recording stays. Without `--publish` it only writes `work/longshot_vk.profdata`, for a
+   test build with `RX_VK_PGO=<file>`. It takes the `llvm-profdata` of the build tools, or another with
+   `--llvm-profdata`: of the same LLVM version as the compiler that counted. llvm-mingw's cannot read a Linux recording
+   (it is built without zlib), so publish one on Linux.
+4. Measure it against main's, and ship it in a pull request: the recording, `SHA256SUMS` beside it, the profile made
+   again, and the recording's note in `assets/profiles/README.md`.
+
+To drop a PC's recording, delete its file and run `merge-profile --remake`. `tests/py/test_pipeline_tour.py` fails when
+the recordings and the profile do not belong together.
 
 A profile holds function names, shape hashes and branch counts of Longshot's own renderer code, nothing of the game.
 
@@ -904,6 +943,7 @@ The same steps for people and agents. Forge commands are Tooling's `forge.py`
 | `scripts/dev.py fake-headset build`, `env` | The fake OpenXR runtime: the headset's code run with no headset, Linux ([the fake headset](reference/fake-headset.md)) |
 | `scripts/dev.py disk` | What the development data uses on the disk; `--prune` what is safe to remove ([disk](#disk-what-uses-it-and-what-goes)) |
 | `scripts/dev.py ab` | A switch or this checkout's change against main in the game, written up ([measure a change](#measure-a-change)) |
+| `scripts/dev.py shimmer` | Temporal-shimmer metrics (`luma_mad`, `oscillation_index`, `edge_variance`), `presents.csv` parity, and A/A repeatability on `RX_VK_SHOTS` sequences ([measure temporal shimmer](#measure-temporal-shimmer)) |
 | `scripts/dev.py game-tests` | A mod's own tests in the game's test mode, through the queue ([run the game for a test](#run-the-game-for-a-test)) |
 | `scripts/dev.py queue` | The PC's job queue: `run`, `status`, `history`, `cancel` |
 | `scripts/dev.py update` | A game folder you play kept on main's newest commit, `--gui` in a window ([keep a game on main](#keep-a-game-on-main)) |

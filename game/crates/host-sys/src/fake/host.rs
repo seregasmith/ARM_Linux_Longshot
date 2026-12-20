@@ -418,6 +418,11 @@ pub(crate) unsafe fn hos_write_whole(path: *const c_char, data: *const c_void, s
     unsafe { keep_file(path, data.cast(), size) }
 }
 
+/// Game-free storage tests start with one writable mount.
+pub(crate) unsafe fn hos_fs_save_mount() -> u64 {
+    1
+}
+
 pub(crate) unsafe fn hos_fs_romfs_rel(path: *const c_char) -> *const c_char {
     said(super::romfs_rel(&text(path)))
 }
@@ -723,7 +728,8 @@ pub(crate) unsafe fn hos_sdl_gyro_status() -> c_int {
 }
 
 pub(crate) unsafe fn hos_pad_device() -> c_int {
-    with(|h| h.pad.device)
+    let (device, read) = with(|h| (h.pad.device, h.pad.device_read));
+    read.map_or(device, |read| read())
 }
 
 // ---- input recordings ----

@@ -21,16 +21,18 @@ use std::path::{Path, PathBuf};
 
 /// Each tool's system, name, and the variable that names its folder to the compile (build-compile's options.rs): the
 /// one table of them.
-pub const TOOLS: [(&str, &str, &str); 9] = [
+pub const TOOLS: [(&str, &str, &str); 11] = [
     ("linux-x64", "llvm", "LONGSHOT_LLVM"),
     ("linux-x64", "sysroot", "LONGSHOT_SYSROOT"),
     ("linux-x64", "headers", "LONGSHOT_HEADERS"),
     ("linux-x64", "ffmpeg", "LONGSHOT_FFMPEG"),
     ("linux-x64", "sdl", "LONGSHOT_SDL2"),
+    ("linux-x64", "openxr", "LONGSHOT_OPENXR"),
     ("windows-x64", "llvm-mingw", "LONGSHOT_MINGW"),
     ("windows-x64", "headers", "LONGSHOT_HEADERS"),
     ("windows-x64", "ffmpeg", "LONGSHOT_FFMPEG"),
     ("windows-x64", "sdl", "LONGSHOT_SDL_DIR"),
+    ("windows-x64", "openxr", "LONGSHOT_OPENXR"),
 ];
 
 /// The tools whose archives the compiler stamp is of, as the stamp names them: what compiles the renderer and its
@@ -45,7 +47,7 @@ pub fn compiler_tools(system: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-/// Whether the tool in `root`'s tools/ is `system`'s, as two systems' have the same folders (`ffmpeg`, `sdl`): by the stamp
+/// Whether the tool in `root`'s tools/ is `system`'s, as two systems' have the same folders (`ffmpeg`, `sdl`, `openxr`): by the stamp
 /// an install wrote beside it, the hash of that system's line of `root`'s tools.lock. A tree without one (a release's,
 /// unpacked for its own system) is taken as it is.
 fn of_system(root: &Path, name: &str, system: &str) -> bool {
@@ -153,6 +155,24 @@ pub fn stamps(root: &Path) -> Result<(String, String)> {
     Ok((compiler, translator))
 }
 
+/// Sources that define the HDR patch, encode its operations and pass it to the preparation renderer.
+const HDR_CURVE_SOURCES: [&str; 5] = [
+    "game/mods/hdr/src/lib.rs",
+    "game/mods/hdr/src/psychov35.rs",
+    "game/crates/api/src/services/curve.rs",
+    "game/crates/api/src/services/gfx_programs.rs",
+    "game/crates/longshot-game/src/programs.rs",
+];
+
+/// Use the game's source tree, which can differ from the one that built this builder.
+pub(crate) fn hdr_curve_stamp(root: &Path) -> Option<String> {
+    let mut key = build_base::key::Key::new();
+    for file in HDR_CURVE_SOURCES {
+        key.file(root, &root.join(file)).ok()?;
+    }
+    Some(key.hex())
+}
+
 /// The renderer's program cache format of the tree at `root` (`kProgramCacheFormat` in gpu/vk/vk_progcache.cpp): what,
 /// beside the translator stamp, says whether a program cache is good for it (a cache of another format is not read).
 /// `None` when the tree has no such line.
@@ -170,6 +190,22 @@ fn program_cache_format_in(text: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hdr_stamp_follows_the_built_games_curve_definition() {
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let root = crate::scratch("hdr-curve-stamp");
+        for file in HDR_CURVE_SOURCES {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(tree.join(file), path).unwrap();
+        }
+        let initial = hdr_curve_stamp(&root).unwrap();
+        assert_eq!(initial, hdr_curve_stamp(&tree).unwrap());
+        std::fs::write(root.join("game/mods/hdr/src/psychov35.rs"), b"changed curve").unwrap();
+        assert_ne!(initial, hdr_curve_stamp(&root).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_program_cache_format_is_the_renderer_s_constant() {

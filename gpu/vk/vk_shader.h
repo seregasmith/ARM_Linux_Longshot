@@ -48,6 +48,16 @@ struct Stage {
     // above: 1, 0, or -1 while its SPIR-V has not been seen, a compute program read from the cache without its code until its first
     // dispatch reads it (program_cache_read_light). vk_draw.cpp layout_pushes, MoltenVK's set_for_lengths
     mutable int8_t array_length = -1;
+    // (longshot) its SPIR-V's size in 32-bit words, noted with phis above: what a slow compile's line gives and the precompile's
+    // order sorts by where Metal's compiler service compiles (precompile_handoff.h); 0 while its SPIR-V has not been seen
+    mutable uint32_t words = 0;
+    // (longshot, MetalScratch) with RX_VK_LMEM_LOG=1, its SPIR-V's Private and Function bytes a thread (private_memory.h), noted
+    // with phis above; 0 with the switch unset or while its SPIR-V has not been seen. vk_draw.cpp names first binds by it
+    mutable uint32_t private_bytes = 0;
+    // (longshot, GiantCompile2) for SPIR-V of more than 100,000 words, its local memory's weight (private_memory.h
+    // local_weight: the largest Private or Function array's access chains times its words), noted with phis above: the precompile
+    // compiles a heavy one alone (heavy_compile). 0 for smaller modules, off macOS, and while its SPIR-V has not been seen
+    mutable uint64_t local_weight = 0;
 };
 
 /// A texture handle the stage reads from a storage buffer: its handle program (Shader::Info::handle_programs, Eden's
@@ -121,6 +131,7 @@ struct Program {
     bool rt_gi = false;
     uint8_t rt_refl = 0;   // (the descriptor set of the traced reflection lookup, 0 none; not written to the program cache)
     bool mesh_cap = false;   // (longshot, #1449: the mesh capture's patched copy, its set 1 vk_temporal.h's; not cached)
+    bool wmma16_software = false;   // (kept network whose WMMA16 fit failed during translation: remembered on save, not serialized)
     // (its lit variants once made, by rows wanted (vk_rt_lit.cpp): a draw finds one without the variants' lock and table)
     std::atomic<Program*> rt_lit[4]{};
     // (longshot) the GPU has no mesh shaders: the task and mesh stages are compute pipelines, and a generated vertex
@@ -280,6 +291,10 @@ const Program* seed_variant_of(const uint64_t code[3], bool mesh, const uint32_t
 /// (longshot) The variant nothing bound makes (each texture as its instruction declares it), kept the same way: what a state list
 /// record with variant 0 and no answers or questions stands for (one converted from records that hold no texture answers)
 const Program* seed_plain_of(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8]);
+/// A second program for a portable state when the draw reads an actor grass pool or matches a curve patch.
+const Program* seed_draw_variant(const Program& stock, const uint64_t code[3], bool mesh, const uint32_t attributes[16],
+                                 const uint8_t color_types[8], const program_hooks::Table* hooks);
+uint64_t turf_program_key(uint64_t stock_key, bool actor_turf);
 /// (longshot) That variant if it is loaded and ready: every slot answering the type its instruction declares. Its own variant is
 /// the hash of those answers, not 0, so program_find_portable(key, 0) does not find it (state_list_prepare looks here first)
 const Program* program_find_plain(uint64_t key);
@@ -327,6 +342,16 @@ CreatedProgram program_created_read(const nvn_prog& prog);   // (the game's thre
 uint64_t program_created_key(uint64_t serial, const uint32_t vattr[16], const uint8_t color_types[8]);
 void program_created_forget(uint64_t serial);
 int64_t shader_translated();   // (programs translated so far, by any thread)
+/// (longshot) Cached network-gate flags for `key` from `longshot_left_out_*.bin` (read under one lock in vk_shader.cpp)
+struct ProgramUpscaleFlags {
+    bool left_out = false;
+    bool software = false;
+};
+ProgramUpscaleFlags program_upscale_flags(uint64_t key);
+/// (longshot) Whether `key` is in this device's cached left-out network list (`longshot_left_out_*.bin`, vk_shader.cpp)
+bool program_left_out_known(uint64_t key);
+/// (longshot) Whether key's kept network runs the software multiplies for a failed WMMA16 fit, in this run or an earlier one (the same file)
+bool program_software_known(uint64_t key);
 
 /// (longshot) Texel codecs (texel_codec.h, reports/2026-11-14-texel-formats-design.md section 4) on this GPU: Profile::support_texel_codecs.
 /// On macOS when the GPU's format query gives one of the formats a carrier codec reads no texel buffer view (MoltenVK 1.4.2:

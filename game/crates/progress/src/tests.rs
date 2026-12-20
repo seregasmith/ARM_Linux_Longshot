@@ -50,7 +50,7 @@ fn the_built_in_catalogue_reads() {
     assert!(c.hashes.len() > 300 && c.keys.len() > 200, "{} flags, {} keys", c.hashes.len(), c.keys.len());
 }
 
-/// Every line, chapter, area, kind and reward has its name in English and in French; English has every key French has.
+/// Every line, chapter, area, kind and reward has its name in each language; every language has every English key, non-empty.
 #[test]
 fn every_text_of_the_built_in_catalogue_is_written() {
     let c = shipped();
@@ -69,9 +69,13 @@ fn every_text_of_the_built_in_catalogue_is_written() {
             assert!(STRINGS[n].get(&k).is_some_and(|t| !t.is_empty()), "{k} in {l}");
         }
     }
-    assert!(STRINGS[1].keys().all(|k| STRINGS[0].contains_key(k)), "a French key English lacks");
+    for (n, l) in LANGUAGES.iter().enumerate().skip(1) {
+        assert!(STRINGS[n].keys().all(|k| STRINGS[0].contains_key(k)), "a {l} key English lacks");
+        assert!(STRINGS[0].keys().all(|k| STRINGS[n].get(k).is_some_and(|t| !t.is_empty())), "a {l} text is missing");
+    }
     let id = &c.items[0].id;
     assert_eq!(text("fr-CA", id), text("fr", id), "a language's part before -");
+    assert_eq!(text("es-419", id), text("es", id), "a language's part before -");
     assert_eq!(text("ja", id), text("en", id), "a language without its texts: English");
     assert_eq!(text("en", "no.such.key"), None);
 }
@@ -98,7 +102,7 @@ fn a_heart_line_has_a_reward_text_when_it_is_a_heart_container() {
 #[test]
 fn the_short_names_never_repeat_their_kinds_word() {
     let c = shipped();
-    let (en, fr) = (&STRINGS[0], &STRINGS[1]);
+    let en = &STRINGS[0];
     for i in &c.items {
         let house = i.kind == "quest" && i.id.split('.').nth(2).is_some_and(|n| n.starts_with("skulltula_house"));
         let named = if house {
@@ -108,8 +112,13 @@ fn the_short_names_never_repeat_their_kinds_word() {
         } else {
             &i.kind
         };
-        let Some(word_en) = en.get(&format!("named.{named}")) else { continue };
-        for (strings, word, l) in [(en, word_en, "en"), (fr, &fr[&format!("named.{named}")], "fr")] {
+        let key = format!("named.{named}");
+        if !en.contains_key(&key) {
+            continue;
+        }
+        for (n, l) in LANGUAGES.iter().enumerate() {
+            let strings = &STRINGS[n];
+            let word = &strings[&key];
             let name = strings[&i.id].to_lowercase();
             assert!(!name.starts_with(&word.to_lowercase()), "{} in {l}: {name:?} says its kind ({word})", i.id);
             assert!(
@@ -120,7 +129,8 @@ fn the_short_names_never_repeat_their_kinds_word() {
         }
     }
     for k in ["chest", "boss", "heart", "fairy", "bean", "skulltula", "skulltula_house", "trade"] {
-        assert!(en.contains_key(&format!("named.{k}")) && fr.contains_key(&format!("named.{k}")), "named.{k}");
+        let key = format!("named.{k}");
+        assert!(STRINGS.iter().all(|s| s.contains_key(&key)), "{key}");
     }
 }
 
@@ -132,11 +142,11 @@ fn the_short_names_never_repeat_their_kinds_word() {
 /// say where, never its name again.
 #[test]
 fn a_name_and_its_detail_never_say_its_area_or_its_name_again() {
-    // (an area's short forms, English then French, as names said them)
-    const SHORT: [(&str, [&str; 2]); 3] = [
-        ("KakarikoVillage", ["kakariko", "cocorico"]),
-        ("Market", ["castle town", "citadelle"]),
-        ("HountedWasteland", ["haunted wasteland", "désert hanté"]),
+    // (an area's short forms, in each language, as names said them)
+    const SHORT: [(&str, [&str; 3]); 3] = [
+        ("KakarikoVillage", ["kakariko", "cocorico", "kakariko"]),
+        ("Market", ["castle town", "citadelle", "ciudadela"]),
+        ("HountedWasteland", ["haunted wasteland", "désert hanté", "desierto encantado"]),
     ];
     let c = shipped();
     for i in &c.items {
@@ -153,7 +163,11 @@ fn a_name_and_its_detail_never_say_its_area_or_its_name_again() {
             let detail = s.get(&format!("{}.detail", i.id)).map(|d| d.to_lowercase()).unwrap_or_default();
             for said in std::iter::once(&name).chain(area.as_ref()) {
                 let again = detail.strip_prefix(said.as_str()).map(str::trim_start);
-                assert!(!again.is_some_and(|r| r.starts_with([',', ':', ';'])), "{} in {l}: its detail says {said:?} again", i.id);
+                assert!(
+                    !again.is_some_and(|r| r.starts_with([',', ':', ';'])),
+                    "{} in {l}: its detail says {said:?} again",
+                    i.id
+                );
             }
         }
     }
@@ -213,6 +227,8 @@ fn the_kinds_rewards_and_areas_keep_their_order_and_names() {
     );
     assert_eq!(names("reward", &rewards, "fr")[7], "Tout le reste");
     assert_eq!(text("fr", "needs.or"), Some("ou"));
+    assert_eq!(names("reward", &rewards, "es")[7], "Todo lo demás");
+    assert_eq!(text("es", "needs.or"), Some("o"));
     assert!(text("en", "needs.adult_only").is_some_and(|w| w.split('|').any(|i| i == "hookshot")));
 }
 
@@ -251,6 +267,58 @@ fn the_built_in_ids_are_named_and_stable() {
     for i in &c.items {
         assert!(i.id.starts_with(&format!("{}.", i.kind)), "{}", i.id);
     }
+}
+
+/// Gerudo Valley's Song of Storms grotto is in both ages' maps, its invisible chest with a flag in each, but past the
+/// bridge a child cannot cross: one line, its needs the adult's, done by either age's flag. Two lines, the child's stayed
+/// feasible once the chest was opened as an adult, and could never be done.
+#[test]
+fn the_gerudo_valley_storms_grotto_invisible_chest_is_one_line_done_by_either_ages_flag() {
+    let c = shipped();
+    let id = "chest.gerudo_valley.song_of_storms_grotto_invisible_chest";
+    assert!(c.items.iter().all(|i| i.id != format!("{id}_child")), "a line of its own for the child's chest");
+    let i = c.items.iter().find(|i| i.id == format!("{id}_adult")).unwrap();
+    // each age's chest flag from the placements, not from the line itself
+    let placements = test_placements(SOURCE);
+    let flag = |map: &str| {
+        let ids = &placements[&(map.to_owned(), "Obj_TBox_GlassTruth_A_01".to_owned())];
+        assert_eq!(ids.len(), 1, "{map}");
+        hash(format!("IsTreasureBoxOpen.{}", ids[0]).as_bytes())
+    };
+    let (adult, child) = (flag("GerudoValley_Adult"), flag("GerudoValley_Child"));
+    assert_ne!(adult, child);
+    for (age, f) in [("adult", adult), ("child", child)] {
+        assert!(i.done(&Save::read(&save(&[(f, 1)], &[], &[])).unwrap()), "opened as {age}: {}", i.test_text);
+    }
+    assert!(!i.done(&Save::read(&save(&[], &[], &[])).unwrap()), "not opened");
+}
+
+/// The last two story lines on a save that finished the game: the game keeps `IsGameClear` but not always their steps
+/// (a save written after the credits can have them back before Complete), so each is done by its step or by the game
+/// finished. Reported on a finished save, the tapestry whole, that showed both left.
+#[test]
+fn the_last_story_lines_are_done_on_a_save_that_finished_the_game() {
+    let c = shipped();
+    let clear = hash(b"IsGameClear");
+    for (id, step) in [
+        ("story.inside_ganon_castle.light_and_darkness", "Step_Defeat_Ganon"),
+        ("story.inside_ganon_castle.escaping_ganondorfs_collapsing_castle", "Step_EscapeFromCrumblingGanonCastle"),
+    ] {
+        let i = c.line(id).unwrap().1;
+        assert!(i.done(&Save::read(&save(&[(clear, 1)], &[], &[])).unwrap()), "game finished: {}", i.test_text);
+        let complete = save(&[], &[(hash(step.as_bytes()), hash(b"Complete"))], &[]);
+        assert!(i.done(&Save::read(&complete).unwrap()), "its step complete: {}", i.test_text);
+        assert!(!i.done(&Save::read(&save(&[(clear, 0)], &[], &[])).unwrap()), "neither: {}", i.test_text);
+    }
+}
+
+/// The Hall of Fallen Foes' rest room chests close again each time the trials start, and the save keeps nothing of
+/// one opened before: a line for them could only be done during a run. No line, and the Hall keeps its quest.
+#[test]
+fn the_hall_of_fallen_foes_rest_room_chests_have_no_line() {
+    let c = shipped();
+    assert!(c.items.iter().all(|i| !i.id.starts_with("chest.boss_rush.")), "a rest room chest's line");
+    assert!(c.items.iter().any(|i| i.area == "BossRush"), "the Hall's quest gone");
 }
 
 #[test]
@@ -854,7 +922,7 @@ fn each_step_of_biggorons_sword_waits_for_the_one_before_and_says_so() {
         let with = |more: &[(u32, u32)]| Save::read(&save(&[&rest[..], more].concat(), &[], &[])).unwrap();
         assert!(!l.feasible(&with(&[])), "step {}: without the step before's item", n + 2);
         assert!(l.feasible(&with(&[(got(item), 1)])), "step {}: with it", n + 2);
-        for lang in ["en", "fr"] {
+        for lang in ["en", "fr", "es"] {
             let (name, needs) =
                 (text(lang, &format!("trade.{before}")).unwrap(), text(lang, &format!("trade.{id}.needs")));
             assert!(
@@ -869,7 +937,7 @@ fn each_step_of_biggorons_sword_waits_for_the_one_before_and_says_so() {
     let with = |more: &[(u32, u32)]| Save::read(&save(&[&rest[..], more].concat(), &[], &[])).unwrap();
     assert!(!quest.feasible(&with(&[(got("Item_PocketCucco"), 1)])), "the quest: with the Pocket Cucco");
     assert!(quest.feasible(&with(&[(got("Item_ClaimCheck"), 1)])), "the quest: with the receipt");
-    for lang in ["en", "fr"] {
+    for lang in ["en", "fr", "es"] {
         let receipt = text(lang, "trade.death_mountain_trail.trade_11_of_12_biggoron_receipt").unwrap().to_lowercase();
         let needs = text(lang, "quest.kakariko_village.from_a_pocket_egg_comes.needs").unwrap().to_lowercase();
         assert!(needs.contains(&receipt), "{lang}: the quest names {receipt}");
@@ -878,6 +946,16 @@ fn each_step_of_biggorons_sword_waits_for_the_one_before_and_says_so() {
         let detail = |id: &str| text(lang, &format!("trade.kakariko_village.{id}.detail")).unwrap();
         assert!(detail("trade_3_of_12_cojiro").contains("Talon"), "{lang}: Cojiro says to wake Talon");
         assert!(!detail("trade_2_of_12_pocket_cucco").contains("Talon"), "{lang}: the Pocket Cucco hatches by itself");
+    }
+}
+
+#[test]
+fn the_boss_rush_says_to_start_it_from_the_gold_statue() {
+    // (Npc_Dream_BossRush_Cleared is set only at the end of the run the gold statue starts: a player who beat each boss on
+    // its own didn't get the line, its detail saying only to face them one after another)
+    for (lang, statue) in [("en", "gold statue"), ("fr", "statue dorée"), ("es", "estatua dorada")] {
+        let detail = text(lang, "quest.boss_rush.facing_all_the_bosses.detail").unwrap();
+        assert!(detail.contains(statue), "{lang}: the Boss Rush names the {statue}: {detail}");
     }
 }
 
@@ -1362,7 +1440,7 @@ fn a_chest_of_a_one_of_a_kind_item_counts_with_the_item_and_a_trapped_one_once_b
         .filter(|l| l.contains("@") && l.contains(":Obj_TBox_A_04"))
         .map(|l| l.split('\t').next().unwrap())
     {
-        for (lang, word) in [("en", "once broken"), ("fr", "une fois cassé")] {
+        for (lang, word) in [("en", "once broken"), ("fr", "une fois cassé"), ("es", "cuenta una vez roto")] {
             let detail = text(lang, &format!("{id}.detail")).unwrap();
             assert!(detail.contains(word), "{lang}: {id} says it counts {word}: {detail}");
         }

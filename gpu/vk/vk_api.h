@@ -40,6 +40,10 @@ static inline int mkw_vk_key_press_counts(int taken, int focused) {
    the interface never conflict on one. A change of meaning with no change of a header (a protocol, an order of calls)
    says so in a comment here, which makes it a new version too. It is a hash: compare it with == and != only, never in
    order (tests/repo/tests/mkwvk_api_version.rs). Without the builder (the game-free checks) it is 0 on both sides. */
+/* Semantic contract: LsSettings.resolution and LsCapabilities.auto_resolution carry monotonic twelfths (0, 4..=12);
+   LsSettings.dlss, LsCapabilities.auto_upscaler, and LsRendererStatus.running_upscaler use dense Upscaler enum 0..=7
+   with 100% Native AA unified on resolution=12; LsRendererStatus.picture_size[2] replaces render_size[10][2], and
+   running_upscaler is active upscaler ID + 1 (0 unknown). */
 #ifndef MKWVK_API_VERSION
 #define MKWVK_API_VERSION 0u
 #endif
@@ -108,8 +112,10 @@ enum { HOS_PAD_ART_N = HOS_PAD_RTRIGGER + 1 };
    of the inputs the Controls page binds */
 enum { HOS_PAD_TOUCHPAD = 31 };
 /* The sets of the controls' inputs (MkwVkHost.binding; game.h game_binding, game_bind, game_rebind_control):
-   HOS_BIND_SPRINT_AUTO reads what Sprint's layout moved (button and slot unused; game/crates/binds). */
-enum { HOS_BIND_PAD, HOS_BIND_KEY, HOS_BIND_SPRINT_AUTO };
+   HOS_BIND_SPRINT_AUTO reads what Sprint's layout moved (button and slot unused; game/crates/binds).
+   HOS_BIND_MENU_PAD returns Insert face positions (button and slot unused): Back, Confirm and Compact in ascending
+   nibbles, custom in bit 12, and face + 1 in bits 13-15. */
+enum { HOS_BIND_PAD, HOS_BIND_KEY, HOS_BIND_SPRINT_AUTO, HOS_BIND_MENU_PAD };
 /* game_rebind_control's approved flags, above every row's bit: a rebind applies only if the conflicting rows match
    approved; on a conflict it returns 0 and reports a bit per affected HOS_KEY_* or HOS_SW_* row. HOS_REBIND_PROBE: only
    report the conflicts (1 none, 0 some), change nothing. HOS_REBIND_SWAP: each conflicting row gets the slot's old input
@@ -240,7 +246,8 @@ typedef struct MkwVkHost {
     uint32_t (*pad_raw)(void);
     /* (longshot) the controls' inputs, the game's (game/crates/binds), read for the Insert menu's own keys. button: the
        Switch's, HOS_SW_*, or HOS_KEY_*; set HOS_BIND_PAD: the gamepad inputs that press it (HOS_PAD_* positions, -1 none;
-       slots 0 and 1); set HOS_BIND_KEY: the keys that do (Windows key codes, 0 none; slots 0 and 1) */
+       slots 0 and 1); set HOS_BIND_KEY: the keys that do (Windows key codes, 0 none; slots 0 and 1);
+       HOS_BIND_MENU_PAD: the packed Insert face positions (button and slot unused) */
     int (*binding)(int set, int button, int slot);
     /// Display aspect of the presented picture, after crop: the camera aspect applied at startup.
     /// Zero means no override; the renderer then fits the cropped texture's pixel aspect.
@@ -483,6 +490,9 @@ typedef struct MkwVkHost {
     /* (macOS, version 109) A number for guest offsets [lo, hi) that changes whenever the host replaces pages there or
        changes their protection (host/posix/darwin_guest_mem.c): a refused import is asked again only once it changed. */
     uint64_t (*guest_backing_generation)(uint64_t lo, uint64_t hi);
+    /* (macOS, version 110) RX_VK_METAL_CACHE_DIR: the host asked Metal for that folder at its start, before anything used Metal
+       (host/posix/darwin_metal_cache.h); called once the device is made, it logs whether Metal took it */
+    void (*metal_cache_check)(void);
 #endif
 } MkwVkHost;
 
@@ -637,10 +647,16 @@ typedef int (*mkwvk_texture_decode_fn)(uint32_t format, uint32_t width, uint32_t
 
 /* (longshot) The headset's controllers (gpu/vk/vk_headset_controls.cpp, docs/dev/reference/headset.md#the-controllers), looked up
    by name as mkwvk_texture_decode is: mkwvk_headset_pad and mkwvk_headset_rumble. A hand's buttons: MKWVK_HAND_* bits, each the
-   button a controller has in that place (headset_controls.h's profiles) */
-enum { MKWVK_HAND_LOWER = 1, MKWVK_HAND_UPPER = 2, MKWVK_HAND_STICK = 4, MKWVK_HAND_MENU = 8 };
+   button a controller has in that place (headset_controls.h's profiles). A gamepad-like controller's (the Steam Frame's): its
+   shoulder button, the right hand's left and top face buttons (X, Y), the D-pad and View, new bits in the same word */
+enum { MKWVK_HAND_LOWER = 1, MKWVK_HAND_UPPER = 2, MKWVK_HAND_STICK = 4, MKWVK_HAND_MENU = 8, MKWVK_HAND_SHOULDER = 16,
+       MKWVK_HAND_WEST = 32, MKWVK_HAND_NORTH = 64, MKWVK_HAND_UP = 128, MKWVK_HAND_RIGHT = 256, MKWVK_HAND_DOWN = 512,
+       MKWVK_HAND_LEFT = 1024, MKWVK_HAND_VIEW = 2048 };
+/* A hand's active word: a controller there, its buttons read; and with it, whether its profile lays it out as a gamepad
+   (the Steam Frame's), its face buttons named as an Xbox pad's. A host that only tests the word for zero reads both */
+enum { MKWVK_ACTIVE_CONTROLLER = 1, MKWVK_ACTIVE_GAMEPAD = 2 };
 typedef struct MkwVkHeadsetHand {
-    uint32_t active;     /* a controller in this hand, its buttons read */
+    uint32_t active;     /* 0 none, else MKWVK_ACTIVE_* */
     uint32_t aimed;      /* its aim pose located (aim valid) */
     uint32_t buttons;    /* MKWVK_HAND_* */
     float trigger, squeeze;   /* 0 to 1 */

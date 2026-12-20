@@ -383,13 +383,52 @@ static int64_t collect_sum(const uint64_t (*ranges)[2], int nranges, uint32_t **
         uint64_t p0 = ranges[r][0] >> 12, p1 = (hi + 4095) >> 12;
         if (p1 > A64_DIRTY_PAGES) p1 = A64_DIRTY_PAGES;
         uint64_t next = p0;   /* (the first page of the range not yet given a part) */
-        for (uint64_t c = p0 ? (p0 - 1) >> A64_DIRTY_SUM_SHIFT : 0; p0 < p1 && c << A64_DIRTY_SUM_SHIFT < p1; c++) {
+        const uint64_t c_end = p0 < p1 ? ((p1 - 1) >> A64_DIRTY_SUM_SHIFT) + 1 : 0;
+        for (uint64_t c = p0 ? (p0 - 1) >> A64_DIRTY_SUM_SHIFT : 0; c < c_end; c++) {
             /* (a group before the last one taken was decided for the range before, which shares a page with this one: in
                order, the ranges meet such a group's window only at that page, which the range before walked if it was taken) */
             if (ntaken && c < last) continue;
             if (!ntaken || c != last) {
                 uint8_t *s = &A64_DIRTY[A64_DIRTY_PAGES + c];
-                if (!__atomic_load_n(s, __ATOMIC_RELAXED) || !__atomic_fetch_and(s, 0, __ATOMIC_ACQUIRE)) continue;
+                if (!__atomic_load_n(s, __ATOMIC_RELAXED)) {
+                    uint64_t k = c + 1;
+#if HOS_MARKS_VECTOR && defined(__AVX2__)
+                    const __m256i z = _mm256_setzero_si256();
+                    while (k + 32 <= c_end) {
+                        const __m256i v = marks_load32(&A64_DIRTY[A64_DIRTY_PAGES + k]);
+                        if (!_mm256_testz_si256(v, v)) {
+                            const uint32_t nz = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, z));
+                            k += (uint64_t)__builtin_ctz(nz);
+                            break;
+                        }
+                        k += 32;
+                    }
+#elif HOS_MARKS_VECTOR
+                    while (k + 64 <= c_end) {
+                        const uint64_t m = marks_set64(&A64_DIRTY[A64_DIRTY_PAGES + k]);
+                        if (m) {
+                            k += (uint64_t)__builtin_ctzll(m);
+                            break;
+                        }
+                        k += 64;
+                    }
+#else
+                    while (k + 8 <= c_end) {
+                        uint64_t w;
+                        memcpy(&w, &A64_DIRTY[A64_DIRTY_PAGES + k], sizeof w);
+                        if (w) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                            k += (uint64_t)(__builtin_ctzll(w) >> 3);
+#endif
+                            break;
+                        }
+                        k += 8;
+                    }
+#endif
+                    c = k - 1;
+                    continue;
+                }
+                if (!__atomic_fetch_and(s, 0, __ATOMIC_ACQUIRE)) continue;
                 if (ntaken == taken_cap)
                     taken = hos_xrealloc(taken, (taken_cap = taken_cap ? 2 * taken_cap : 1024) * sizeof *taken, "mem: the marks' summary");
                 taken[ntaken++] = last = c;
@@ -479,7 +518,8 @@ static int host_screen_size(int *width, int *height) {
     return hos_sdl_desktop_size(width, height);
 #endif
 }
-/* (MkwVkHost.output_picture) the picture the run started with: the Handheld profile's 1536 x 864; the game's own
+/* (MkwVkHost.output_picture) the picture the run started with: the Handheld profile's 1536 x 864 (its frame: at another
+   shape only its cameras take it, and the presenter fits the frame to that shape, hos_main.c); the game's own
    2048 x 1152, which keeps its 16:9 for a screen (hos_main.c); else the widescreen picture hos_main.c made where an output
    is chosen or for a headset (hos_wide_reported), or the Output resolution's size widened here where it made none: not
    run yet (--prepare-shaders), or the picture is 16:9 and this leaves it so. The shape is the start's: HOS_ASPECT's
@@ -540,6 +580,19 @@ void hos_vk_note_bridge_key_press(unsigned key) {
     if (key < sizeof menu_key_press) __atomic_fetch_or(&menu_key_press[key], MKW_VK_KEY_PRESS_BRIDGE, __ATOMIC_RELAXED);
     if (key < sizeof game_key_press) __atomic_store_n(&game_key_press[key], 1, __ATOMIC_RELAXED);
 }
+/* (the wheel turned in play, not over the UI: each notch (120, as Windows counts it; a touchpad's fractions added up,
+   a turn back starting again) a press of the game's latch alone, under the codes key_names gives the wheel's two ways
+   (WheelUp 0x0E, WheelDown 0x0F, unassigned by Windows): a mod's action may be bound to one. Never the menu's latch:
+   the Insert menu has the wheel as itself. Several notches between two frames are one press. The window's thread only) */
+void hos_vk_note_wheel(int delta) {
+    static int rest;
+    if ((rest > 0 && delta < 0) || (rest < 0 && delta > 0)) rest = 0;
+    rest += delta;
+    if (rest >= 120 || rest <= -120) {
+        __atomic_store_n(&game_key_press[rest > 0 ? 0x0E : 0x0F], 1, __ATOMIC_RELAXED);
+        rest %= 120;
+    }
+}
 void hos_key_take_presses(uint8_t out[32]) {
     memset(out, 0, 32);
     for (unsigned vk = 1; vk < sizeof game_key_press; vk++)
@@ -554,8 +607,9 @@ int hos_vk_take_key_press(int key) {
 
 /* (longshot) the FPS counter's Breakdown: this thread's sleeps so far (host/hos_thread.c) */
 extern _Thread_local int64_t hos_slept_ns[2];
-extern volatile int64_t hos_poll_slept_ns, hos_acquire_slept_ns;
+extern volatile int64_t hos_acquire_slept_ns;
 extern volatile int hos_fps_timing;
+int64_t hos_poll_asleep_ns(void);   /* (the present poll's sleeps, the one it is in included: PerfInstr) */
 static void host_fps_timing(int on) { __atomic_store_n(&hos_fps_timing, on != 0, __ATOMIC_RELAXED); }
 int hos_thread_times_of(const char *name, int64_t out[3]);   /* (hos_thread.c) */
 extern volatile int64_t hos_acquire_cpu_ns;   /* (nn_vi.c: the acquire phase's CPU time) */
@@ -566,7 +620,7 @@ static int host_main_thread_times(int64_t out[4]) {
 /* (version 28) the renderer's C++ allocations that its new_handler gave up on: the size is not known there */
 static void host_out_of_memory(const char *what) { hos_alloc_gave_up(0, what); }
 static void host_slept_ns(int64_t out[2]) {
-    out[0] = __atomic_load_n(&hos_poll_slept_ns, __ATOMIC_RELAXED);
+    out[0] = hos_poll_asleep_ns();
     out[1] = hos_slept_ns[1] + __atomic_load_n(&hos_acquire_slept_ns, __ATOMIC_RELAXED);
 }
 
@@ -839,6 +893,7 @@ static const MkwVkHost vk_host = {
     .guest_import_pin = hos_posix_guest_import_pin,
     .guest_import_unpin = hos_posix_guest_import_unpin,
     .guest_backing_generation = hos_posix_guest_backing_generation,
+    .metal_cache_check = hos_darwin_metal_cache_check,
 #endif
 };
 
@@ -1122,7 +1177,8 @@ const LsRendererStatus *rx_status(void) {
     const int64_t now = hos_now_ns();
     if (at && now - at >= 0 && now - at < 1000000) return have ? &kept : NULL;
     at = now;
-    have = rx_renderer_status(&kept) == 1 && kept.layout == LS_CAPS_LAYOUT;
+    kept.size = (uint32_t)sizeof(kept);
+    have = rx_renderer_status(&kept) == 1 && kept.layout == LS_CAPS_LAYOUT && kept.size == (uint32_t)sizeof(kept);
     return have ? &kept : NULL;
 }
 

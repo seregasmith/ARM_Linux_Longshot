@@ -193,6 +193,12 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling);
 /// light. The host's announcements: a texture the game made, and one it released (any thread)
 void texture_ahead_made(const nvn_tex* t);
 void texture_ahead_gone(const nvn_tex* t);
+/// (longshot, RX_VK_TEX_STREAM_QUEUE) Priority-2 proactive notification when a texture is registered into the NVN pool
+void texture_stream_registered(const nvn_tex* t);
+/// (longshot, RX_VK_TEX_STREAM_QUEUE) Previous frame duration in ms so proactive P2 yields when frames are heavy
+void texture_stream_frame_ms(double ms);
+/// (longshot, RX_VK_TEX_STREAM_QUEUE) True if `gpu` was intentionally deferred to P1 DemandQueue by the most recent texture_get()
+bool texture_was_deferred(uint64_t gpu);
 /// Once a game frame, with the frame's draws: the next frame's allowance, and the list of textures drawn kept
 void texture_ahead_frame(int64_t draws);
 /// In a submission's recording (its uploads have their command buffer), before its commands: what the allowance lets through
@@ -319,7 +325,7 @@ Texture* texture_for_present(const nvn_tex* t);
 void texture_complete_writes(uint64_t completed);
 /// Ages the cache by one present; images nothing used for a while go, after the work that last read them
 void texture_frame(uint64_t completed_value);
-/// (longshot, #1879: vk_replay.cpp submit_give_back, any thread) The driver refused a submit for want of memory: the next
+/// (longshot, #1879: vk_replay.cpp submit_refused_tell, any thread) The driver refused a submit for want of memory: the next
 /// texture_frame frees every idle staging arena and the reaper's whole queue
 void texture_memory_refused();
 /// (RX_VK_TEX_BTREE_GET_FAST=check) Logs the dual-shadow parity summary when the window closes.
@@ -355,6 +361,28 @@ int64_t stage_barriers_made();
 bool barrier_cmd_is(VkCommandBuffer cmd);
 uint64_t barrier_last_epoch();
 bool barrier_or_frag_clean(VkCommandBuffer cmd);
+/// (longshot) The barrier before a dispatch of the game's: a full one, left out after nothing but dispatches of the game's since
+/// the last full barrier (RX_VK_DISPATCH_WAIT=1: never left out)
+void dispatch_start_barrier(VkCommandBuffer cmd);
+/// Around the one command that is the game's dispatch: it goes on such a run
+struct GameDispatch {
+    const bool run;
+    explicit GameDispatch(VkCommandBuffer cmd);
+    ~GameDispatch();
+};
+/// dispatch()'s way out, whichever it takes: nothing is owed past it (vk_work.h dispatch_barrier_owed)
+struct DispatchOwedEnd {
+    ~DispatchOwedEnd();
+};
+/// Around the renderer's copy of an indirect dispatch's grid: it reads the 12 bytes the dispatch itself reads, so what holds for
+/// the dispatch holds for it, and no barrier is owed to it
+struct DispatchArgsRead {
+    const bool owed;
+    DispatchArgsRead();
+    ~DispatchArgsRead();
+};
+/// The left-out dispatch barriers recorded after all, before work of the renderer's own, since the start
+int64_t dispatch_barriers_owed();
 /// Marks cmd clean for pass_start_barrier (clears other_work_since_barrier and syncs last_frag_epoch to work_epoch) after
 /// self-contained fallback/meshconv work that ran after a full_barrier and only wrote private buffers already synced by stage_barrier.
 void note_pass_start_clean(VkCommandBuffer cmd);

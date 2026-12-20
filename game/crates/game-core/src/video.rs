@@ -821,10 +821,11 @@ impl NoteWait {
 pub const KIND_SONG_LESSON: i32 = 2;
 
 /// Whether an input kind's wait is for the note buttons: 1 and 3 the field ocarina, 2 a song lesson, 7 the Lost Woods
-/// skull kids' songs, 10 the scarecrow's recording, 11 its recall; 13, a dialogue's, stays the game's.
+/// skull kids' songs, 9 the Zora's River frogs' note game (the game handles it as it does 1), 10 the scarecrow's
+/// recording, 11 its recall; 13, a dialogue's, stays the game's.
 #[must_use]
 pub fn kind_uses_buttons(kind: i32) -> bool {
-    matches!(kind, 1 | 2 | 3 | 7 | 10 | 11)
+    matches!(kind, 1 | 2 | 3 | 7 | 9 | 10 | 11)
 }
 
 /// Whether the note controls only add to the game's note buttons in a wait of `kind` (the song lesson), rather than
@@ -838,6 +839,9 @@ static NOTE_WAIT: AtomicU8 = AtomicU8::new(0);
 static NOTE_KIND: AtomicI32 = AtomicI32::new(0);
 /// Stamped at each tick of the wait's action: a wait nobody ticks is not a wait.
 static NOTE_BEAT: AtomicU32 = AtomicU32::new(0);
+/// Counts the waits begun ([`note_wait_start`]): what the prompts' note lines found are kept for
+/// (`crate::prompts::note_box`), since a wait's hint may be another's memory in the next.
+static NOTE_WAITS: AtomicU32 = AtomicU32::new(0);
 
 fn note_arm(kind: i32) {
     let wait = if kind_uses_buttons(kind) { NoteWait::Buttons } else { NoteWait::Other };
@@ -865,16 +869,30 @@ pub fn note_kind() -> i32 {
 /// (`w1`).
 pub fn note_wait_start(g: &GuestCtx<'_>) {
     let kind = g.w(1) as i32;
+    NOTE_WAITS.fetch_add(1, Ordering::Relaxed);
     NOTE_KIND.store(kind, Ordering::Release);
     note_arm(kind);
     // (a new try at a song: crate::ocarina tells how it is played)
     crate::ocarina::try_started();
 }
 
+/// The wait the ocarina is in now, `None` with none on: its count among the waits begun ([`note_wait_start`]).
+#[must_use]
+pub fn note_wait_now() -> Option<u32> {
+    (note_wait() != NoteWait::Off).then(|| NOTE_WAITS.load(Ordering::Relaxed))
+}
+
 /// The note wait set as a site would (the ocarina's tests).
 #[cfg(test)]
 pub(crate) fn force_note_wait_for_tests(w: NoteWait) {
     NOTE_WAIT.store(w as u8, Ordering::Release);
+}
+
+/// A new wait for the note buttons begun, as [`note_wait_start`] does (the prompts' tests).
+#[cfg(test)]
+pub(crate) fn start_note_wait_for_tests() {
+    NOTE_WAITS.fetch_add(1, Ordering::Relaxed);
+    NOTE_WAIT.store(NoteWait::Buttons as u8, Ordering::Release);
 }
 
 /// `ocarina.waitStart`.
@@ -1577,7 +1595,7 @@ mod tests {
 
     #[test]
     fn note_kinds_say_which_waits_are_the_buttons() {
-        for k in [1, 2, 3, 7, 10, 11] {
+        for k in [1, 2, 3, 7, 9, 10, 11] {
             assert!(kind_uses_buttons(k), "{k}");
         }
         for k in [0, 4, 13] {

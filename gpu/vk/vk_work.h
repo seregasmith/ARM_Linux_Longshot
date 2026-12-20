@@ -20,8 +20,19 @@ extern thread_local uint64_t other_work_epoch;   // (RX_VK_PASS_BREAK_LOG: count
 /// copy, a fill or update, a blit or resolve, a clear of a whole image, a query pool's results copied. Draws, the passes'
 /// begins and ends, their attachments' clears and queries are the draw passes' own
 extern thread_local bool other_work_since_barrier;
-inline void note_work() { work_epoch++; }
-inline void note_other_work() { work_epoch++, other_work_epoch++, other_work_since_barrier = true; }
+/// (vk_texture.cpp dispatch_start_barrier) A dispatch of the game's whose barrier was left out, its own command not recorded yet.
+/// The game's barriers speak for the game's dispatches only: whatever the renderer records of its own before that command (a
+/// stand-in, an effect, a fill of its own buffers) gets the barrier first, here, before the command that counts
+extern thread_local bool dispatch_barrier_owed;
+void dispatch_owed_barrier();
+inline void note_work() {
+    if (dispatch_barrier_owed) dispatch_owed_barrier();
+    work_epoch++;
+}
+inline void note_other_work() {
+    if (dispatch_barrier_owed) dispatch_owed_barrier();
+    work_epoch++, other_work_epoch++, other_work_since_barrier = true;
+}
 /// (vk_gprof.cpp, RX_VK_PASS_TIMING=3: diag) A command recorded outside every named span of the GPU profile is timed as a
 /// span of its own, "glue: <command>", from its recording to the end of the statement: what the profile's spans leave out
 /// (the time between them) by what was recorded there. Nothing when the level is lower: one load of a static
@@ -67,6 +78,8 @@ struct GprofGlue {
 #define vkCmdUpdateBuffer(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdUpdateBuffer", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdUpdateBuffer(__VA_ARGS__))
 #define vkCmdBeginQuery(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdBeginQuery(__VA_ARGS__))
 #define vkCmdEndQuery(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdEndQuery(__VA_ARGS__))
+#define vkCmdBeginTransformFeedbackEXT(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdBeginTransformFeedbackEXT(__VA_ARGS__))
+#define vkCmdEndTransformFeedbackEXT(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdEndTransformFeedbackEXT(__VA_ARGS__))
 #define vkCmdExecuteCommands(...) (::mkwvk::note_work(), ::mkwvk::rec::rx_vkCmdExecuteCommands(__VA_ARGS__))
 #define vkCmdCopyQueryPoolResults(...) (::mkwvk::note_other_work(), MKWVK_GLUE("vkCmdCopyQueryPoolResults", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdCopyQueryPoolResults(__VA_ARGS__))
 #define vkCmdResetQueryPool(...) (MKWVK_GLUE("vkCmdResetQueryPool", __VA_ARGS__), ::mkwvk::rec::rx_vkCmdResetQueryPool(__VA_ARGS__))
@@ -93,6 +106,7 @@ inline void call_count(int k) {
 #define vkCmdPushConstants(...) (::mkwvk::call_count(::mkwvk::CK_PushConstants), ::mkwvk::rec::rx_vkCmdPushConstants(__VA_ARGS__))
 #define vkCmdBindDescriptorSets(...) (::mkwvk::call_count(::mkwvk::CK_BindDescriptorSets), ::mkwvk::rec::rx_vkCmdBindDescriptorSets(__VA_ARGS__))
 #define vkCmdBindVertexBuffers2(...) (::mkwvk::call_count(::mkwvk::CK_BindVertexBuffers2), ::mkwvk::rec::rx_vkCmdBindVertexBuffers2(__VA_ARGS__))
+#define vkCmdBindTransformFeedbackBuffersEXT(...) (::mkwvk::rec::rx_vkCmdBindTransformFeedbackBuffersEXT(__VA_ARGS__))
 #define vkCmdBindIndexBuffer(...) (::mkwvk::call_count(::mkwvk::CK_BindIndexBuffer), ::mkwvk::rec::rx_vkCmdBindIndexBuffer(__VA_ARGS__))
 #define vkCmdSetViewportWithCount(...) (::mkwvk::call_count(::mkwvk::CK_SetViewportWithCount), ::mkwvk::rec::rx_vkCmdSetViewportWithCount(__VA_ARGS__))
 #define vkCmdSetScissorWithCount(...) (::mkwvk::call_count(::mkwvk::CK_SetScissorWithCount), ::mkwvk::rec::rx_vkCmdSetScissorWithCount(__VA_ARGS__))

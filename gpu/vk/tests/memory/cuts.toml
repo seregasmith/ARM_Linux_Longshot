@@ -103,7 +103,7 @@ block = "struct SpanMemoTable {"
 
 [dw_span_fns]
 source = "gpu/vk/vk_memory.cpp"
-parts = [{between = ["struct U8BigDirect {", "uint32_t generation = ~0u;"]}, {block = "void span_memo_flush("}, {block = "bool span_memo_hit("}, {block = "void span_memo_store("}, {block = "void note_direct_write("}, {block = "void shadow_forget(Pool& p, uint64_t at, uint64_t len) {"}]
+parts = [{between = ["struct U8BigDirect {", "uint32_t generation = ~0u;"]}, {block = "void span_memo_flush("}, {block = "[[gnu::always_inline]] inline void pool_note_heat("}, {block = "bool span_memo_hit("}, {block = "void span_memo_store("}, {block = "[[gnu::always_inline]] inline void span_memo_store_if_uma("}, {block = "void note_direct_write("}, {block = "void shadow_forget(Pool& p, uint64_t at, uint64_t len) {"}]
 
 [dw_sparse]
 source = "gpu/vk/vk_memory.cpp"
@@ -112,6 +112,10 @@ parts = [{block = "uint64_t sparse_block("}, {block = "bool block_has("}, {block
 [dw_guest_pool]
 source = "gpu/vk/vk_memory.cpp"
 block = "struct GuestPool {"
+
+[dw_tail]
+source = "gpu/vk/vk_memory.cpp"
+parts = [{block = "void tail_rebind() {"}, {block = "void memory_tail_begin() {"}, {block = "bool memory_tail_end() {"}]
 
 [dw_bind]
 source = "gpu/vk/vk_memory.cpp"
@@ -351,9 +355,26 @@ replace = [["#ifdef __linux__", "#if TEST_DMA_FALLBACK"]]
 source = "gpu/vk/vk_memory.cpp"
 between = ["void import_evict(std::map<uint64_t, Pool>::iterator it, bool wait) {", "void imports_give_back() {"]
 
+[[import_dead_code.mutant]]
+name = "a refusal does not press the imports outside every game pool"
+replace = [["import_heap_pressed || submit_refused_lately() ||", "import_heap_pressed ||"]]
+
+[[import_dead_code.mutant]]
+name = "the capture spares trimmed at every refusal"
+replace = [["    if (!refused_run_began.exchange(false, std::memory_order_relaxed)) return 0;", ""]]
+
 [import_dead_grace]
 source = "gpu/vk/vk_memory.cpp"
 between = ["    const bool grace = retired_mode() != retired_give_back::Mode::AT_ONCE;", "    static uint64_t calls = 0;\n    if (high <= 0"]
+
+# (import_dead: what a submit the driver refused for want of memory does before it is made again, vk_replay.cpp)
+[submit_give_back]
+source = "gpu/vk/vk_replay.cpp"
+parts = [{block = "static void submit_refused_tell() {"}, {block = "void submit_give_back(int tried, VkResult res) {"}]
+
+[[submit_give_back.mutant]]
+name = "a refused submit does not tell the import valves"
+replace = [["    memory_submit_refused();\n", ""]]
 
 # (page_table_flush: the replay's page-table transfers)
 [memory_table_flush]

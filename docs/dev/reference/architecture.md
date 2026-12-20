@@ -220,7 +220,12 @@ retranslate evicted ones as needed. Normal launches don't perform the compaction
 
 - `host/nvn_native.c` implements NVN2 over guest memory in place: objects live wherever the game puts them. Command
   buffers record an op stream (`gpu/render/rx_nvn.h`), and queue submits hand that stream to the back end.
-- `gpu/vk` replays it on Vulkan 1.3. Guest pools are imported as host memory and mirrored in VRAM. SM86 programs go
+- `gpu/vk` replays it on Vulkan 1.3. Guest pools are imported as host memory: host pointers, or on Linux dma-bufs of
+  the guest window where `/dev/udmabuf` opens and the driver takes them (NVIDIA's does not). By default a discrete
+  card's buffer pools are also mirrored in VRAM and an integrated GPU's are not (`mirrors` in `device_policy.h`;
+  `buffer_mirrors` On or Off overrides that on either). A pool without a mirror is read from its import itself: every
+  pool where mirrors are off, and on a discrete card a pool whose mirror could not be made or was over the mirrors'
+  budget (`mirror_make` in `vk_memory.cpp`). SM86 programs go
   through Eden's recompiler to SPIR-V, and mesh and task programs use `VK_EXT_mesh_shader` or a compute fallback
   (`RX_VK_MESH_SHADERS`). NVN wrote those programs for 32-lane warps. Where a compute stage can be held to 32 lanes, the
   fallback's warp is the subgroup's, and on RADV it stays the subgroup's on GCN too (RX 400/500 and Vega, 64 lanes
@@ -239,10 +244,11 @@ retranslate evicted ones as needed. Normal launches don't perform the compaction
   (its scene captures each draw's records as they are made): those draw one by one whatever the switch says. A slot's
   payload is retired, then destroyed once its last recording completed, when it is outgrown or its thread ends. On an RX 580 (RADV) in Zora's River, the switch on against off within each run: the fallback
   went from 10.3 to about 4.7 ms a frame, +14.9 % fps at 1080p and +20 % at 1440p upscaled from 1080p.
-- Its threads: the game's own; a render thread that replays every command buffer (under Auto from 4 cores with mirrored
-  buffer pools, otherwise the game's submitting thread replays); a recorder thread, wherever Auto's mode is safe, that
-  makes the driver's calls for the replay and ends and submits each part it hands over; and a presenter thread
-  ([threads.md](threads.md)).
+- Its threads: the game's own; a render thread that replays every command buffer (under Auto where its mode is safe,
+  from 4 cores with mirrored buffer pools or on the Steam Deck's APU on Linux; otherwise the game's submitting thread
+  replays); a recorder thread,
+  wherever Auto's mode is safe, that makes the driver's calls for the replay and ends and submits each part it hands
+  over; and a presenter thread ([threads.md](threads.md)).
 - `gpu/vk` is the only renderer. Without a usable Vulkan nothing is drawn, and the log says "no renderer".
 - The interface between the host and the renderer is `MkwVkHost` / `MkwVkRenderer` in
   [`gpu/vk/vk_api.h`](../../../gpu/vk/vk_api.h). Its version, `MKWVK_API_VERSION`, is a hash of that header and every
@@ -265,7 +271,10 @@ retranslate evicted ones as needed. Normal launches don't perform the compaction
 
 Why Vulkan: the game draws its detailed geometry with NVN2 task and mesh programs, which `VK_EXT_mesh_shader` runs as
 they are. `VK_EXT_external_memory_host` lets the GPU use the game's pools in place instead of through copies, SPIR-V
-comes straight from Eden's IR, and descriptors are bindless like NVN's own pools. The renderer is a library of its own
+comes straight from Eden's IR, and a program's own descriptors are one set, pushed at the draw
+(`VK_KHR_push_descriptor`, `bind_descriptors` in `vk_draw.cpp`; a set from a pool where `layout_pushes` says the set
+cannot be pushed). The ray tracing terms and the mesh capture add a set of their own each. Nothing is bindless. The
+renderer is a library of its own
 (`longshot_vk.dll`, `longshot_vk.so`), loaded by `host/rx_backend.c`. Where its code comes from is in
 [`gpu/PROVENANCE.md`](../../../gpu/PROVENANCE.md).
 
@@ -447,9 +456,14 @@ driver allows while VRAM as a whole stood at 1.9 of 7.8 GB, and the driver refus
   buffer can use (system memory) when that heap is full, and makes it as before where no heap has room
   (`RX_VK_BUFFER_BUDGET=0`: as before). The `vk: memory heaps:` line shows each heap's use and budget.
 - A submit the driver refuses for want of memory is made again, up to three tries, after the GPU's earlier work has
-  finished, and the next present frees the idle staging arenas and the image reaper's queue (`gpu/vk/submit_retry.h`,
-  `vk_replay.cpp`'s `submit_or_retry`; `RX_VK_SUBMIT_RETRY=0`: dropped, as before). Nothing is destroyed under the
-  queue's lock. `RX_VK_TEST_SUBMIT_REFUSE=<n>` refuses the first try of every n-th submit, so any card plays the path.
+  finished, and the next present frees the idle staging arenas and the image reaper's queue, and trims the capture
+  spares to 32 MB once a run of refusals (`gpu/vk/submit_retry.h`, `vk_replay.cpp`'s `submit_or_retry`;
+  `RX_VK_SUBMIT_RETRY=0`: dropped, as before).
+  For 10 s after a refusal, the last try's too, the system heap counts as past its watermark (`retired_give_back.h`
+  `kRefusedHoldMs`): imports outside every game pool and retired ones wait only their short wait, and no capture spare
+  is made ahead or kept from a worker. With `RX_VK_SUBMIT_RETRY=0` nothing of this happens.
+  Nothing is destroyed under the queue's lock. `RX_VK_TEST_SUBMIT_REFUSE=<n>` refuses the first try of every n-th
+  submit, so any card plays the path.
   The window's copy of a present is never dropped: its command buffer also holds the overlays' uploads, output images'
   first layouts and pop-out reads. Refused on every try (or once with `RX_VK_SUBMIT_RETRY=0`), the game ends with a
   report (`present_image_with_trial`).
@@ -468,7 +482,7 @@ you which rule broke and on which page.
 |---|---|
 | `take_open`, `collect_open` | A capture is taken, and written pages are collected, only between recordings |
 | `seq_mismatch` | Each submission takes the capture its own submit made (`takes not paired` counts paths the check does not cover) |
-| `live reads` | Nothing the replay reads comes from live guest memory ([rule 2](#rules-from-mkw)), broken down by why no capture had the page |
+| `live reads` | Nothing the replay reads comes from live guest memory ([rule 2](#rules-from-mkw)), broken down by why no capture had the page. It counts only the pages a mirror sync copies, on every GPU. A replay read that finds no capture for its page (`memory_read_as_submitted`, `vk_memory.cpp`) takes the live page without being counted here, and what the GPU reads from a pool without a mirror is not seen here either |
 | `gen_back` | The 64-bit page generation counter only goes up |
 | `sync_over_gpu`, `sync_over_gpu_only` | Candidates only: a mirror sync copied over a page the GPU wrote. The check reads the page back. `replaced` means a word went back to its previous value, which is either a loss or the CPU resetting a counter, and the bytes cannot tell those apart. `on a page no CPU write made dirty` is the certain part: a real loss |
 | `pages late at the replay` | Not a break. These are pages the replay found late (`RX_VK_LATE_AT_REPLAY`, on). Use `=0` to A/B against the behaviour without it |
@@ -570,6 +584,17 @@ read the rule before you simplify that code.
 2. **Nothing the replay reads comes from live guest memory.** Games write per-frame data ahead of the GPU. Every read
    comes from submit-time captures, and pools up to `capture_pool_mb` (64) are captured from their creation, not
    from their first GPU use (`vk_memory.cpp`). Check: `live reads` in the [memory check](#the-memory-check) stays near 0.
+   That counter sees only the syncs into the mirrors: a replay read that finds no capture for its page falls back to
+   the live page (`memory_read_as_submitted`) without being counted, so a near-0 count does not prove the rule for
+   those reads. The rule covers what the renderer copies: the syncs into the mirrors and the uploads. A pool without a
+   mirror (by default every pool of an integrated GPU, `!f.discrete()`; every pool with `buffer_mirrors=Off`; on a
+   discrete card a pool whose mirror could not be made or was over budget) is read by the GPU itself as it runs the frame,
+   by when the game may have written the next frame's data over them. For that, uniform buffers are copied as
+   submitted by default on Intel alone (`ub_snapshot` in `device_policy.h` and its row, `ub_snapshot_wanted` in
+   `vk_draw.cpp`; a range the GPU wrote earlier stays bound in place even there, where it can be). AMD's APUs, the
+   Steam Deck's among them, bind their uniform buffers in place by default, copying a range that cannot be bound
+   (unaligned, or outside the pools), one the command stream itself updated (`ub_overlay`) and one a mod's program hook
+   patches (`program_hooks.h`) as on every GPU, and the check above cannot see what the GPU reads in place.
 3. **Texture and sampler registrations are queued in order with the submits** (`register_texture_queued`), never
    applied out of band. Applied at once, a frame being replayed would sample the next frames' render targets, which
    have another size.
@@ -908,7 +933,7 @@ them (`gpu/vk/fx_list.h`), checks them against the template (`gpu/vk/fx_spirv.h`
 ## Program hooks
 
 What the mods ask of the renderer's handling of the game's own programs (`gfx.programs`, #2434: the game features that
-were the renderer's, such as the grass's reach, the shadows' bias, the menus' sides, move into system mods on these).
+were the renderer's, such as the shadows' bias, the menus' sides, move into system mods on these).
 The game side keeps the hooks (`api::services::gfx_programs`) and publishes them whole as `game_program_hooks`
 (`longshot-game::programs`, MkwVkHost version 72; the history blend 73; the world's composite 101); the renderer takes them into `gpu/vk/program_hooks.h`'s table
 (plain C++, no Vulkan, `tests/program_hooks_test.cpp`) once a present in `program_hooks_poll`, and the draw path asks it.
@@ -933,7 +958,7 @@ The game side keeps the hooks (`api::services::gfx_programs`) and publishes them
    renderer adds no shadow bias of its own (the Shadows system mod's are
    hooks by shape: the characters' maps, square and depth only up to 768; the sun's past 4096, or past 768 when set). A
    *constant* hook: one float word of a program's uniform buffer (3 to 18) scaled in the stream copy the GPU reads
-   (`uniform_range`, as the Grass distance row's), only where it is positive and finite. An *after-draw* effect is a
+   (`uniform_range`), only where it is positive and finite. An *after-draw* effect is a
    screen effect at `GAME_PASS_AFTER_DRAW` with its program (`GamePass.program`): at the end of each of that program's
    draws, the pass is ended and `fx_run_after` runs it on the draw's first colour target (level 0, layer 0), with the
    effects' own images (`img[2]`) and budget. A *history* hook: at the end of each of its program's draws, the draw's
@@ -1000,7 +1025,7 @@ the shapes, the mods' glTF models (rule 8).
    list names it; texts use the bundled Libertinus Sans Bold baked once by `stb_truetype` (`third_party/stb`, private to
    the file) into one R8 atlas, at the first list with a text. No shader of a mod's runs: the pipeline is the renderer's,
    one per picture format, blended where the format can be (`COLOR_ATTACHMENT_BLEND`, else not drawn, said once).
-6. **Caps.** 2,000 shapes and 16,384 primitives a mod (the game side's `LimitError`), 65,536 primitives a frame for every
+6. **Caps.** 16,384 shapes and 16,384 primitives a mod (the game side's `LimitError`), 65,536 primitives a frame for every
    mod together and 64 images a list (`world_list.h`; the rest left out), a text 128 bytes.
 7. **World roots drawn in the scene (`occlude="depth"`) are the UI's drawing in the world layer's pass, never a wait.** The
    thread that presents lays such a root out as any World root and draws it with the painter into its cell of one atlas
@@ -1091,14 +1116,15 @@ time, and the game's and the control bridge's threads read it or ask it to hold 
 - **The game hands its values over as a typed snapshot** (`LsSettings`, [`game/settings_abi.h`](../../../game/settings_abi.h),
   generated from the declarations; a keybind is two fields, its key's virtual-key code `<name>` and its controller chord
   `<name>_pad`, a bit `1 << HOS_PAD_*` each of the controller's own inputs, the chord's `a`, `b`, `x` and `y` where the
-  game's faces are bound). The host reads a field per use (`HOS_SETTING(field, otherwise)`,
-  `host/game_settings.h`; `HOS_SETTING_START` for one read once for the run). The renderer reads them where they are
-  used: `settings_now().<field>`, or `settings_start().<field>` for one that takes a restart or is read once for the run
-  (`gpu/vk/settings/settings.h`). A feature's file of `gpu/vk/settings/` registers an applier (`ON_SETTINGS`) only for an
-  effect run when a value moves, or a value the renderer holds itself (`take_setting`, into `settings/options.h`'s
-  `Options`: a preview in trial, a lock); `apply_settings_snapshot` (`MkwVkRenderer.settings_apply`) runs them, and
-  `settings_init` runs every applier once first, taking the values with no effect (the start pass,
-  `settings_reg::starting()`).
+  game's faces are bound). The host reads a field per use (`HOS_SETTING(field, otherwise)`, `host/game_settings.h`;
+  `HOS_SETTING_START` for one read once for the run, which reads the settings file at its first ask and gives
+  `otherwise` to a host function the game calls on its way through that first read, the Auto layout's `hos_pad_device`).
+  The renderer reads them where they are used: `settings_now().<field>`, or `settings_start().<field>` for one that
+  takes a restart or is read once for the run (`gpu/vk/settings/settings.h`). A feature's file of `gpu/vk/settings/`
+  registers an applier (`ON_SETTINGS`) only for an effect run when a value moves, or a value the renderer holds itself
+  (`take_setting`, into `settings/options.h`'s `Options`: a preview in trial, a lock); `apply_settings_snapshot`
+  (`MkwVkRenderer.settings_apply`) runs them, and `settings_init` runs every applier once first, taking the values with
+  no effect (the start pass, `settings_reg::starting()`).
 - **Settings flow one way.** The game makes every rule (`longshot-game` `engine_rules.rs`: the Quality presets, Custom,
   Auto (this PC)'s choice at a start, its Render resolution for the upscaler that runs and its tuning in play, a
   low-spec first start, a new install's Output resolution) and keeps every line of the file, the

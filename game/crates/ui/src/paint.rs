@@ -9,8 +9,10 @@ use std::collections::HashMap;
 
 use crate::anim::{Look, NodeAnim, prop};
 use crate::atlas::Atlas;
+use crate::canvas::CanvasCache;
 use crate::doc::ModDoc;
 use crate::draw::{DrawList, Quad, Texture, Transform, quad};
+use crate::input::PromptIcons;
 use crate::layout::{Laid, RootLayout, TAB_STRIP, TITLE_BAR, TextCache};
 use crate::ops::{Action, Fit, Kind, NodeProps, want};
 use crate::scroll::ScrollMotion;
@@ -160,6 +162,8 @@ pub struct PaintCx<'a> {
     pub atlas: &'a mut Atlas,
     /// The Texts' layouts.
     pub texts: &'a mut TextCache,
+    /// Cached painted Canvas draw-list fragments.
+    pub canvases: &'a mut CanvasCache,
     /// Target px per virtual px.
     pub scale: f32,
     /// Where the root's top-left is, target px.
@@ -179,6 +183,8 @@ pub struct PaintCx<'a> {
     pub caret_on: bool,
     /// The controller's glyphs (`MkwUiInput.glyphs`).
     pub glyphs: u32,
+    /// The game's icons of the controls, for the `gameIcon` ButtonPrompts ([`game_icons`]; none yet: their caps).
+    pub prompt_icons: Option<&'a PromptIcons>,
     /// The window's title (its mod's name with the window's), when the root is a window.
     pub title: Option<String>,
     /// The window's box left of its close box, while its host can pop windows out ([`crate::input::flag::POPOUTS`]):
@@ -212,10 +218,8 @@ pub struct PaintCx<'a> {
 /// A map root's map as painting reads it: everything in target px.
 #[derive(Debug, Clone, Copy)]
 pub struct MapPaint<'a> {
-    /// The map's visible area: what the root draws is cut to it, its rounded corners `radii`.
+    /// The map's visible area: what the root draws is cut to it.
     pub clip: [f32; 4],
-    /// [`crate::map::clip_radii`].
-    pub radii: [f32; 4],
     /// Each `MapAnchor` shown, by its id: its spot's point. One not here is hidden.
     pub anchors: &'a HashMap<u32, [f32; 2]>,
     /// The screen's size, for a `MapSide`'s room.
@@ -1048,9 +1052,13 @@ impl P<'_, '_> {
                 }
             }
             Kind::ButtonPrompt => {
+                let game = props.game_icon.then_some(self.cx.prompt_icons).flatten().and_then(|icons| {
+                    let shown = game_icons(props.action, props.key_name.as_deref(), self.cx.glyphs, icons)?;
+                    Some((&icons.font, game_icon_row(&icons.font, shown)?))
+                });
                 // (its style's cap when it gives a fill (drawn above with its box), its text in its ink at its size; else a
-                //  light cap of its own: a sunken fill and a fine edge)
-                let size = if fill[3] > 0.0 {
+                //  light cap of its own: a sunken fill and a fine edge; none under the game's own icons)
+                let size = if fill[3] > 0.0 || game.is_some() {
                     inh.font_size
                 } else {
                     let cap = col(ColorToken::SurfaceSunken);
@@ -1058,7 +1066,26 @@ impl P<'_, '_> {
                     self.shape(r, cap, [(r[3] - r[1]) * 0.25; 4], ([1.0f32.max(s); 4], edge), clip);
                     inh.font_size * 0.8
                 };
-                if let Some(button) = playstation_button(props.action, self.cx.glyphs) {
+                if let Some((font, ((first, second), width))) = game {
+                    // (their ink as tall as the prompt, or less where its width is too narrow for them)
+                    let h = (r[3] - r[1]).min((r[2] - r[0]) / width);
+                    let left = (r[0] + r[2] - width * h) * 0.5;
+                    let middle = (r[1] + r[3]) * 0.5;
+                    for icon in std::iter::once(first).chain(second) {
+                        let pen = [left + icon.x * h, middle + icon.baseline * h];
+                        // (the atlas keeps no glyph over GLYPH_MAX a side: a larger icon is drawn from a smaller one,
+                        //  its quad scaled up about the pen before the list culls it by its clip)
+                        let fit = (GAME_ICON_RASTER / (h * icon.wide.max(1.0))).min(1.0);
+                        let size = icon.em * h * fit;
+                        let drawn = text::glyph_quad_of(self.cx.atlas, font, &[], false, size, icon.id, pen, ink, clip);
+                        if let Some((mut q, page)) = drawn {
+                            let [x0, y0, x1, y1] = q.rect;
+                            let grow = |v: f32, p: f32| p + (v - p) / fit;
+                            q.rect = [grow(x0, pen[0]), grow(y0, pen[1]), grow(x1, pen[0]), grow(y1, pen[1])];
+                            self.out.list.quad(q, page);
+                        }
+                    }
+                } else if let Some(button) = playstation_button(props.action, self.cx.glyphs) {
                     let side = (size * 1.3 * s).min(r[2] - r[0]).min(r[3] - r[1]);
                     let x = (r[0] + r[2] - side) * 0.5;
                     let y = (r[1] + r[3] - side) * 0.5;
@@ -1079,7 +1106,7 @@ impl P<'_, '_> {
                     let cut = self.out.list.clip(clip, r, radii);
                     let images = &self.doc.images;
                     let image = |src: &str| images.get(src).map(|i| (i.id, i.width, i.height));
-                    crate::canvas::paint(
+                    self.cx.canvases.paint(
                         &d,
                         [r[0], r[1]],
                         s,
@@ -1160,13 +1187,14 @@ impl P<'_, '_> {
                     Some((c, _)) => c,
                     None => {
                         let prev = self.cx.widgets.tab_off.get(&key).copied().unwrap_or(0.0);
+                        let span = tab_span(&props, [inside[0], inside[2]], s, self.cx.glyphs);
                         let (cells, off) = tab_cells(
                             self.cx.fonts,
                             &props.options,
                             sel,
-                            [inside[0], inside[2]],
+                            span,
                             s,
-                            false,
+                            if props.titles_end { 1.0 } else { 0.0 },
                             rtl,
                             prev,
                             theme.text_scale(),
@@ -1175,8 +1203,34 @@ impl P<'_, '_> {
                         cells
                     }
                 };
+                // (a window's Tabs with `prompts`: the tab keys' caps either side of its titles, as the banner's)
+                let span = if bar.is_none() {
+                    tab_span(&props, [inside[0], inside[2]], s, self.cx.glyphs)
+                } else {
+                    [inside[0], inside[2]]
+                };
+                if bar.is_none() && props.prompts && !cells.is_empty() {
+                    let x0 = cells.iter().map(|c| c[0]).fold(f32::INFINITY, f32::min).max(span[0]);
+                    let x1 = cells.iter().map(|c| c[1]).fold(f32::NEG_INFINITY, f32::max).min(span[1]);
+                    let (caps, _) = tab_keys(self.cx.glyphs);
+                    let h = TAB_CAP_H * s;
+                    let w = tab_cap_width(self.cx.glyphs) * s;
+                    let my = inside[1] + strip * 0.5;
+                    for (i, cap) in caps.into_iter().enumerate() {
+                        let x = if i == 0 { x0 - TAB_CAP_GAP * s - w } else { x1 + TAB_CAP_GAP * s };
+                        let r = rect(x, my - h * 0.5, x + w, my + h * 0.5);
+                        self.shape(
+                            r,
+                            col(ColorToken::SurfaceSunken),
+                            [6.0 * s; 4],
+                            ([1.0f32.max(s); 4], col(ColorToken::Border)),
+                            clip,
+                        );
+                        self.label(cap, r, 16.0, 700.0, ink, TextAlign::Center, clip);
+                    }
+                }
                 // (cut to their strip: a group wider than it scrolls, the selected title in view)
-                let clip = self.out.list.clip(clip, rect(inside[0], inside[1], inside[2], inside[1] + strip), [0.0; 4]);
+                let clip = self.out.list.clip(clip, rect(span[0], inside[1], span[1], inside[1] + strip), [0.0; 4]);
                 let rr = [theme.size(crate::style::SizeToken::RadiusTab) * s; 4];
                 // A wheel turn can move the titles under a still pointer during this paint.
                 let hovered =
@@ -1197,7 +1251,10 @@ impl P<'_, '_> {
                     //  give each a fill, so each reads as a button: the selected one the lighter, raised one, the others
                     //  the surface's; the banner's stay bare but the selected one)
                     let panel = bar.is_none();
-                    let fill = if on && panel {
+                    let own = props.prompts || props.titles_end;
+                    let fill = if on && panel && own {
+                        col(ColorToken::Active) // (a page's own tabs: the fill of what is chosen on it)
+                    } else if on && panel {
                         col(ColorToken::SurfaceRaised)
                     } else if on {
                         col(ColorToken::Tab)
@@ -1210,6 +1267,11 @@ impl P<'_, '_> {
                     };
                     let ring = if on && focused { 4.0 * s } else { 0.0 };
                     self.shape(cell, fill, rr, ([ring; 4], col(ColorToken::Focus)), clip);
+                    if on && panel && own {
+                        // (its mark, as the launcher's tabs': a line under the title)
+                        let line = rect(cell[0] + 8.0 * s, cell[3] - 3.0 * s, cell[2] - 8.0 * s, cell[3]);
+                        self.shape(line, col(ColorToken::Selected), [1.5 * s; 4], ([0.0; 4], [0.0; 4]), clip);
+                    }
                     let tc = col(if on { ColorToken::Ink } else { ColorToken::Sand });
                     self.label_in(
                         t,
@@ -1414,31 +1476,39 @@ pub fn slider_text(p: &NodeProps, value: f64) -> Option<String> {
     Some(if unit.is_empty() { n } else { format!("{n} {unit}") })
 }
 
+/// Where an action's face button is, as its `HOS_PAD_*` (south, east, west or north): the position the glyphs select,
+/// else the family's own (the Switch's A east, B south and Y west; the others' A south, B east and Y north). None for
+/// an action of no face button.
+fn face_position(a: Action, glyphs: u32) -> Option<usize> {
+    let switch = glyphs & 0xff == 3;
+    let (shift, default) = match a {
+        Action::Confirm => (8, usize::from(switch)),
+        Action::Back => (12, usize::from(!switch)),
+        Action::Compact => (16, if switch { 2 } else { 3 }),
+        _ => return None,
+    };
+    let chosen = ((glyphs >> shift) & 0xf).wrapping_sub(1) as usize;
+    Some(if chosen < 4 { chosen } else { default })
+}
+
 /// A face symbol uses the same selected position as the displayed prompt. Its shape comes from the built-in icons.
 pub(crate) fn playstation_button(a: Action, glyphs: u32) -> Option<crate::icons::PlayStationButton> {
     use crate::icons::PlayStationButton::{Circle, Cross, Square, Triangle};
     if glyphs & 0xff != 2 {
         return None;
     }
-    let (shift, default) = match a {
-        Action::Confirm => (8, Cross),
-        Action::Back => (12, Circle),
-        Action::Compact => (16, Triangle),
-        _ => return None,
-    };
-    Some(match (glyphs >> shift) & 0xf {
-        1 => Cross,
-        2 => Circle,
-        3 => Square,
-        4 => Triangle,
-        _ => default,
+    Some(match face_position(a, glyphs)? {
+        0 => Cross,
+        1 => Circle,
+        2 => Square,
+        _ => Triangle,
     })
 }
 
 /// Both the tab header's pair of caps and the combined Tabs hint.
 fn tab_keys(glyphs: u32) -> ([&'static str; 2], &'static str) {
     match glyphs & 0xff {
-        0 => (["Q", "E"], "Q E"),
+        0 => (["Q", "R"], "Q R"),
         2 => (["L1", "R1"], "L1 R1"),
         _ => (["LB", "RB"], "LB RB"),
     }
@@ -1456,19 +1526,121 @@ pub fn prompt_text(a: Action, key: Option<&str>, glyphs: u32) -> &str {
             Triangle => "\u{25B3}",
         };
     }
-    let pad = glyphs & 0xff != 0;
+    let family = glyphs & 0xff;
+    if family != 0
+        && let Some(p) = face_position(a, glyphs)
+    {
+        return if family == 3 { ["B", "A", "Y", "X"] } else { ["A", "B", "X", "Y"] }[p];
+    }
     match a {
-        Action::Confirm if pad => "A",
-        Action::Back if pad => "B",
-        Action::Compact if pad => "Y",
-        Action::Confirm => "Enter",
-        Action::Back => "Esc",
+        Action::Confirm => key.unwrap_or("Enter"),
+        Action::Back => key.unwrap_or("Esc"),
         Action::UpDown => "\u{2195}",
         Action::LeftRight => "\u{2194}",
         Action::Tabs => tab_keys(glyphs).1,
         Action::Compact => key.unwrap_or("Right Shift"),
         Action::Key => key.unwrap_or("?"),
     }
+}
+
+/// The shoulders' pad inputs (`HOS_PAD_*`): the tabs' pair of the game's icons.
+const PAD_SHOULDERS: [usize; 2] = [9, 10];
+
+/// The room between a pair of the game's icons, a part of the prompt's height.
+const GAME_ICON_GAP: f32 = 0.15;
+
+/// The largest ink side a game's icon is rasterised at, pixels: under the atlas's [`crate::atlas::GLYPH_MAX`] with
+/// room for the antialiased edge.
+#[allow(clippy::cast_precision_loss, reason = "a small whole number")]
+const GAME_ICON_RASTER: f32 = (crate::atlas::GLYPH_MAX - 4) as f32;
+
+/// The game's own icons a `gameIcon` ButtonPrompt shows for the controls the glyphs say are in use, as [`prompt_text`]
+/// names them: one, or two for a pair (the tab keys or the shoulders, the arrow keys of two ways). None where the game
+/// has no icon for one of them.
+pub(crate) fn game_icons(
+    a: Action,
+    key: Option<&str>,
+    glyphs: u32,
+    icons: &PromptIcons,
+) -> Option<(char, Option<char>)> {
+    use crate::input::vk;
+    let pad = |input: usize| icons.pad.get(input).copied().flatten();
+    let code = |vk: u16| icons.keys.get(usize::from(vk)).copied().flatten();
+    let named = |name: &str| key_names::vk(name).and_then(code);
+    let pair = |[first, second]: [Option<char>; 2]| Some((first?, Some(second?)));
+    if a == Action::Key {
+        return Some((named(key?)?, None));
+    }
+    if glyphs & 0xff != 0 {
+        return match a {
+            Action::Tabs => pair(PAD_SHOULDERS.map(pad)),
+            Action::UpDown => Some((icons.dpad[0]?, None)),
+            Action::LeftRight => Some((icons.dpad[1]?, None)),
+            _ => Some((pad(face_position(a, glyphs)?)?, None)),
+        };
+    }
+    let one = |default: Option<char>| Some((key.map_or(default, named)?, None));
+    match a {
+        Action::Confirm => one(code(vk::RETURN)),
+        Action::Back => one(code(vk::ESCAPE)),
+        Action::Compact => one(named("RShift")),
+        Action::Tabs => pair(tab_keys(glyphs).0.map(named)),
+        Action::UpDown => pair([vk::UP, vk::DOWN].map(code)),
+        Action::LeftRight => pair([vk::LEFT, vk::RIGHT].map(code)),
+        Action::Key => None,
+    }
+}
+
+/// One of the game's icons laid out in a prompt one unit tall.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlacedIcon {
+    /// Its glyph in the game's font.
+    pub id: u32,
+    /// Its size (the font's em): its ink as tall as the prompt.
+    pub em: f32,
+    /// Its pen's place from the left of the icons.
+    pub x: f32,
+    /// Its baseline below the prompt's middle: its ink centred.
+    pub baseline: f32,
+    /// Its ink's width over its height.
+    pub wide: f32,
+}
+
+/// `icons` in the game's font laid out in a prompt one unit tall, side by side [`GAME_ICON_GAP`] apart, and how wide
+/// they are together. None where the font has no ink for one of them.
+pub(crate) fn game_icon_row(
+    font: &parley::FontData,
+    icons: (char, Option<char>),
+) -> Option<((PlacedIcon, Option<PlacedIcon>), f32)> {
+    use skrifa::MetadataProvider;
+    use skrifa::instance::{LocationRef, Size};
+    let f = skrifa::FontRef::from_index(font.data.data(), font.index).ok()?;
+    let (charmap, metrics) = (f.charmap(), f.glyph_metrics(Size::unscaled(), LocationRef::default()));
+    let units = f32::from(f.metrics(Size::unscaled(), LocationRef::default()).units_per_em);
+    let mut x = 0.0;
+    let mut place = |c: char| {
+        let id = charmap.map(c)?;
+        let ink = metrics.bounds(id)?;
+        let tall = ink.y_max - ink.y_min;
+        if tall <= 0.0 {
+            return None;
+        }
+        let icon = PlacedIcon {
+            id: id.to_u32(),
+            em: units / tall,
+            x,
+            baseline: (ink.y_min + ink.y_max) * 0.5 / tall,
+            wide: (ink.x_max - ink.x_min) / tall,
+        };
+        x += metrics.advance_width(id)? / tall + GAME_ICON_GAP;
+        Some(icon)
+    };
+    let first = place(icons.0)?;
+    let second = match icons.1 {
+        Some(c) => Some(place(c)?),
+        None => None,
+    };
+    Some(((first, second), x - GAME_ICON_GAP))
 }
 
 /// Fade only the visible ink of a cut title, from its inner end to the prompt.
@@ -1521,6 +1693,22 @@ fn paint_edge_caption(glyphs: &DrawList, left: f32, right: f32, out: &mut DrawLi
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn button_prompts_take_the_navigating_face_positions() {
+    let nintendo_positions = (2 << 8) | (1 << 12);
+    let pc_positions = (1 << 8) | (2 << 12);
+    assert_eq!(prompt_text(Action::Confirm, None, 2 | nintendo_positions), "\u{25CB}");
+    assert_eq!(prompt_text(Action::Back, None, 2 | nintendo_positions), "\u{2715}");
+    assert_eq!(prompt_text(Action::Confirm, None, 2 | pc_positions), "\u{2715}");
+    assert_eq!(prompt_text(Action::Back, None, 2 | pc_positions), "\u{25CB}");
+    assert_eq!(prompt_text(Action::Confirm, None, 3 | pc_positions), "B");
+    assert_eq!(prompt_text(Action::Back, None, 3 | pc_positions), "A");
+    assert_eq!(prompt_text(Action::Confirm, None, 0), "Enter");
+    assert_eq!(prompt_text(Action::Back, None, 0), "Esc");
+    assert_eq!(prompt_text(Action::Compact, None, 2 | (3 << 16)), "\u{25A1}");
 }
 
 /// A tab title's text size and the room either side of it (virtual px), at most and at least.
@@ -1718,6 +1906,23 @@ fn tab_text_widths(fonts: &mut Fonts, titles: &[Arc<str>], s: f32, scale: f32) -
         .collect()
 }
 
+/// A window's Tabs' caps of the tab keys (`prompts`): how high, how wide one of two letters is, and the gap to the titles.
+const TAB_CAP_H: f32 = 28.0;
+const TAB_CAP_W: f32 = 40.0;
+const TAB_CAP_GAP: f32 = 10.0;
+
+/// How wide one of the caps is: a key's letter in a square, two letters (LB, ZR) in a wider one.
+fn tab_cap_width(glyphs: u32) -> f32 {
+    if tab_keys(glyphs).0[0].chars().count() == 1 { TAB_CAP_H } else { TAB_CAP_W }
+}
+
+/// Where a Tabs' titles go along its strip `span` (target px): all of it, less the caps' room either side with `prompts`.
+#[must_use]
+pub fn tab_span(props: &NodeProps, span: [f32; 2], s: f32, glyphs: u32) -> [f32; 2] {
+    let side = if props.prompts { (tab_cap_width(glyphs) + TAB_CAP_GAP) * s } else { 0.0 };
+    [span[0] + side, (span[1] - side).max(span[0] + side)]
+}
+
 fn pad_tabs(texts: &mut [f32], span: [f32; 2], s: f32) {
     let room = (span[1] - span[0]).max(0.0);
     let text: f32 = texts.iter().sum();
@@ -1743,7 +1948,7 @@ fn place_tabs(widths: &[f32], span: [f32; 2], rtl: bool, start: f32) -> Vec<[f32
 
 /// Each tab title's cell along `span` (target px, x0..x1), and the group's scroll (virtual px): its text's width (bold,
 /// as it shows selected, so a cell keeps its width) and even room either side, less room (down to [`TAB_PAD_MIN`])
-/// when they would pass the strip. The group centred when `centre` and it fits, else from the strip's start; when it
+/// when they would pass the strip. The group at `at` of the room it leaves when it fits (0 its start, 0.5 its middle, 1 its end); when it
 /// still passes the strip, scrolled by `prev` (the last paint's) while the `selected` title shows whole there, else as
 /// little more as shows it whole: no title moves as the tab changes, unless it must. Right to left: from the end.
 #[allow(clippy::too_many_arguments)] // (the titles, their strip and its place: one call for the paint and the pointer)
@@ -1753,7 +1958,7 @@ pub fn tab_cells(
     selected: usize,
     span: [f32; 2],
     s: f32,
-    centre: bool,
+    at: f32,
     rtl: bool,
     prev: f32,
     scale: f32,
@@ -1764,7 +1969,7 @@ pub fn tab_cells(
     let total: f32 = widths.iter().sum();
     let mut off = 0.0;
     let start = if total <= room + 0.01 {
-        if centre { ((room - total) * 0.5).max(0.0) } else { 0.0 }
+        ((room - total) * at).max(0.0)
     } else {
         let before: f32 = widths.iter().take(selected).sum();
         let end = before + widths.get(selected).copied().unwrap_or(0.0);
@@ -1798,7 +2003,7 @@ pub fn paint_root(lay: &RootLayout, doc: &ModDoc, cx: &mut PaintCx<'_>) -> Paint
     };
     // (a map root: everything it draws cut to the map, its sides apart)
     if let Some(m) = p.cx.map {
-        p.map_clip = p.out.list.clip(0, m.clip, m.radii);
+        p.map_clip = p.out.list.clip(0, m.clip, [0.0; 4]);
     }
     if !lay.nodes.is_empty() {
         let clip = p.map_clip;

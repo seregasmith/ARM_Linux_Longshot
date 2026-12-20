@@ -16,8 +16,9 @@ ts_types = """
 export type MapMarkerAt =
   | { readonly page: string; readonly pos: Vec3 }
   | { readonly page: string; readonly xz: readonly [number, number] };
-/** A marker's picture: one of the game's map icons by its texture's name (`{ game: "MapIconTreasure_00" }`, as
- *  `<Icon mapIcon>` names one), or a PNG of the mod's folder (`{ file: "icons/note.png" }`: a larger one made smaller
+/** A marker's picture: one of the game's common UI textures by its name, any of them (`{ game: "MapIconTreasure_00" }`,
+ *  one of the map's icons, or `{ game: "OcarinaMelodyIcon_00" }`, a picture of its menus), drawn as its file holds it
+ *  in the place icon's square; or a PNG of the mod's folder (`{ file: "icons/note.png" }`: a larger one made smaller
  *  to fit 256 pixels a side, centred on a square, its shadow drawn from its outline). */
 export type MapIcon = { readonly game: string } | { readonly file: string };
 /** One marker of a layer. */
@@ -42,6 +43,8 @@ export interface MapMarkerSpec {
   /** The game's prize-heart badges on it (at most 2): one ticked heart drawn for each done badge, none for a badge not
    *  done (the game's own look), on the pause map only. Left out, none. */
   readonly badges?: readonly { readonly done: boolean }[];
+  /** Its picture's shadow drawn under it, a pale glow around the picture; `false`, none. Left out, true. */
+  readonly shadow?: boolean;
   /** Anything of the mod's (JSON's data, at most 1 KiB), handed back with the marker by `markerAt`, `focused` and
    *  `chosen`. */
   readonly data?: Value;
@@ -122,9 +125,10 @@ since = "0.1"
 permission = "state.read"
 contexts = ["mod"]
 doc = """The game's own icons on a page: its chests, Gold Skulltulas' signs, hearts, boss room, tablets and \
-facilities, with their placements, where they are, and whether the game shows them now and draws them done. As the \
-page was last loaded into a map screen: empty for a page not loaded yet this session (open the pause map on it, or \
-walk into its area)."""
+facilities, with their placements, where they are, and whether the game shows them now (a facility only once \
+found; one of no name, or whose name names no flag the save has, at once) and draws them done. As the page was last \
+loaded into a map screen: empty for a page not loaded yet this session (open the pause map on it, or walk into its \
+area)."""
 params = [{ name = "page", type = "string", doc = "The page, as `MapScreen.page` names it." }]
 returns = { type = "list<GameIcon>", doc = "Its icons, in the game's order." }
 
@@ -137,11 +141,12 @@ doc = """Shows or hides the game's own icons, or forces their done look, whateve
 kind (`"chest"`), or one placement's (`{ placement: "<16 hex digits>" }`); or with `"counters"` and `{ totals }`, \
 whether the area's counters show the totals there are. An override stands until the mod changes it (`show: \
 "game"` with no `done` lets it go) or stops; a placement's stands over its kind's. What the game cannot draw is an \
-ArgumentError: a chest's show and done; a Gold Skulltula's sign's, a heart's and a boss's show; a tablet's show by \
-its kind only; nothing of a facility's or another icon's (a placement's checked by its icon's kind once a page the \
-game loaded has it). Only one mod changes the game's \
-icons: the mod's manifest names the claim `map.game-icons` in its `claims` (a ClaimError otherwise, or when another \
-mod holds it). Reading them (`gameIcons`) needs no claim."""
+ArgumentError: a chest's show and done; a Gold Skulltula's sign's, a heart's, a boss's and a facility's show; a \
+tablet's show by its kind only; nothing of another icon's (a placement's checked by its icon's kind once a page the \
+game loaded has it). A Gold Skulltula's sign or a heart is drawn only once it is taken, whatever its override: the \
+game draws none not taken. A facility shown always is drawn found or not. Only one mod changes the game's icons: \
+the mod's manifest names the claim `map.game-icons` in its `claims` (a ClaimError otherwise, or when another mod \
+holds it). Reading them (`gameIcons`) needs no claim."""
 ts = "override(select: MapOverrideSelect, options: MapOverrideOptions): void"
 params = [
   { name = "select", type = "value", doc = "A `GameIconKind`, `{ placement }`, or `\"counters\"`." },

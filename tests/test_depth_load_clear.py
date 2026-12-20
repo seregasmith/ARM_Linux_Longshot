@@ -32,7 +32,11 @@ def main():
 namespace draw_overhead_lean = mkwvk::draw_overhead_lean;
 #include <string>
 #include <vector>
+#include "perf_lines.h"
+bool perf_timeline_on() { return false; }
+void perf_span_begin(VkCommandBuffer, const perf_lines::Shape&) {}
 struct Texture {
+    uint64_t gpu = 0;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
     uint32_t levels = 1, layers = 1, width = 768, height = 432;
 };
@@ -63,6 +67,8 @@ void widen8_before_pass(VkCommandBuffer, uint64_t) {}   // (Widen8: MoltenVK onl
 struct MeshBatchSt { bool open = false; void draw(int, uint16_t, bool) {} void split() {} };
 struct MeshBp { std::vector<VkCommandBuffer> segs; MeshBatchSt st; };   // (MeshBatch: no batch opens here)
 VkCommandBuffer mesh_batch_cmd(VkCommandBuffer cmd) { return cmd; }
+bool turnip_clear_discard = false;
+bool mesh_bp_open() { return false; }
 MeshBp& mesh_bp() { static MeshBp b; return b; }
 template <class T, class R> bool mesh_batch_open(VkCommandBuffer, const T&, const R&) { return false; }
 uint64_t other_work_epoch;
@@ -95,7 +101,7 @@ void vkCmdClearAttachments(VkCommandBuffer, uint32_t, const VkClearAttachment* a
     for marker in ["void mark_depth_target(", "void count_pass_resume("]:
         fixture += block(source, marker) + "\n"
     fixture += between(source, "std::atomic<uint64_t> color_stores_omitted", "/// The dynamic state a draw sets")
-    for marker in ["void trace_depth_clear_packet(", "VkRect2D clear_rect(", "void clear_after_draws(", "void clear_depth_stencil("]:
+    for marker in ["void perf_cleared(", "void trace_depth_clear_packet(", "VkRect2D clear_rect(", "void clear_after_draws(", "void clear_depth_stencil("]:
         fixture += block(source, marker) + "\n"
     fixture += """
 int main() {

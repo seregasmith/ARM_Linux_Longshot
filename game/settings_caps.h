@@ -8,50 +8,46 @@
 #pragma once
 #include <stdint.h>
 
-#define LS_CAPS_LAYOUT 24u   /* moves on with any change below: a mirror of another is refused */
+#define LS_CAPS_LAYOUT 27u   /* moves on with any change below: a mirror of another is refused */
 
 /* (each a bit of LsCapabilities.has, in api::settings::decl::CAPABILITIES' order) */
 enum {
     LS_CAP_DLSS = 1u << 0,
-    LS_CAP_DLAA = 1u << 1,
-    LS_CAP_FSR3 = 1u << 2,
-    LS_CAP_FSR4 = 1u << 3,
-    LS_CAP_FSR4_AA = 1u << 4,
-    LS_CAP_XESS = 1u << 5,
-    LS_CAP_XESS_AA = 1u << 6,
-    LS_CAP_DLSS_FG = 1u << 7,
-    LS_CAP_BUILTIN_FG = 1u << 8,
-    LS_CAP_FSR3_FG = 1u << 9,
-    LS_CAP_FRAMEGEN = 1u << 10,
-    LS_CAP_HDR = 1u << 11,
-    LS_CAP_REFLEX = 1u << 12,
-    LS_CAP_ANTI_LAG = 1u << 13,
-    LS_CAP_INTEL = 1u << 14,
-    LS_CAP_PRESENT_QUEUE = 1u << 15,
-    LS_CAP_GYRO = 1u << 16,
-    LS_CAP_NFC = 1u << 17,
-    LS_CAP_MICROPHONE = 1u << 18,
-    LS_CAP_LAPTOP = 1u << 19,
+    LS_CAP_FSR3 = 1u << 1,
+    LS_CAP_FSR4 = 1u << 2,
+    LS_CAP_XESS = 1u << 3,
+    LS_CAP_DLSS_FG = 1u << 4,
+    LS_CAP_BUILTIN_FG = 1u << 5,
+    LS_CAP_FSR3_FG = 1u << 6,
+    LS_CAP_FRAMEGEN = 1u << 7,
+    LS_CAP_HDR = 1u << 8,
+    LS_CAP_REFLEX = 1u << 9,
+    LS_CAP_ANTI_LAG = 1u << 10,
+    LS_CAP_INTEL = 1u << 11,
+    LS_CAP_PRESENT_QUEUE = 1u << 12,
+    LS_CAP_GYRO = 1u << 13,
+    LS_CAP_NFC = 1u << 14,
+    LS_CAP_MICROPHONE = 1u << 15,
+    LS_CAP_LAPTOP = 1u << 16,
     /* (FSR 4's Lite network runs here: the FSR 4 model setting has a choice) */
-    LS_CAP_FSR4_LITE = 1u << 20,
+    LS_CAP_FSR4_LITE = 1u << 17,
     /* (DLSS 5 runs here: NVIDIA's nvngx_dlssnr.dll found, an NVIDIA GPU, a build with DLSS: gpu/vk/settings/dlss5.cpp) */
-    LS_CAP_DLSS5 = 1u << 21,
+    LS_CAP_DLSS5 = 1u << 18,
     /* (the DLSS 5 model has a choice: an RTX 50 with both files, NVIDIA's and the FP16 one) */
-    LS_CAP_DLSS5_MODEL = 1u << 22,
+    LS_CAP_DLSS5_MODEL = 1u << 19,
     /* (the renderer's simulated turf around Link can run: push descriptors and the turf's pools, gpu/vk/settings/sim_turf.cpp) */
-    LS_CAP_SIM_TURF = 1u << 23,
+    LS_CAP_SIM_TURF = 1u << 20,
     /* (Snapdragon GSR 2 runs here: gpu/vk/vk_sgsr2.h) */
-    LS_CAP_SGSR2 = 1u << 24,
+    LS_CAP_SGSR2 = 1u << 21,
     /* (the Ray tracing rows are offered: the device traces (acceleration structures and ray queries enabled), and it is not an
        NVIDIA GTX card, whose driver traces in software: gpu/vk/rt_offered.h) */
-    LS_CAP_RAY_TRACING = 1u << 25,
+    LS_CAP_RAY_TRACING = 1u << 22,
 };
 
 #define LS_CAPS_SIZES 64     /* output sizes, at most */
 #define LS_CAPS_NAMES 8      /* monitors, GPUs, at most */
 #define LS_CAPS_NAME_BYTES 128
 #define LS_CAPS_ID_BYTES 512   /* a device\'s id, its NUL included (LS_SETTINGS_ID_BYTES): a longer one is not listed */
-#define LS_RES_VALUES 10      /* the Render resolution row's values (gpu/vk/upscaler_rows.h kValues) */
 #define LS_STATUS_TEXT_BYTES 256   /* a status line's text (a device's id or name), its NUL included */
 
 typedef struct LsSize {
@@ -185,7 +181,8 @@ typedef struct LsRendererStatus {
     uint8_t dlss_why;         /* why DLSS does not run here: vk_dlss.h DlssWhy */
     uint8_t hdr_sdr_why;      /* why the picture stays SDR with HDR on: vk_internal.h HdrSdrWhy, 0 it does not */
     uint8_t nfc_scan;         /* the NFC Scan row's scan: host/nn_nfp.c SCAN_* (0 none ... 6 not read or not written) */
-    uint8_t reserved5;
+    uint8_t gyro_calibration; /* 0 idle, 1 learning, 2 done, 3 no sensor reading, 4 motion disabled, 5 interrupted */
+    uint8_t running_upscaler; /* the exact resolved upscaler that runs now (upscaler() + 1; 0 not known) */
     char nfc_scan_name[LS_STATUS_TEXT_BYTES];   /* the scanned tag's file name (nfc_scan 2: saved), cut */
     uint32_t row_bits;        /* LS_ROW_*: the rows' state the game words (a device not connected, the filter not needed) */
     uint8_t dlss_env_preset;  /* RX_VK_DLSS_PRESET for the DLSS model now: 0 not set, '0' NVIDIA's default, else its letter */
@@ -194,9 +191,8 @@ typedef struct LsRendererStatus {
                                  start's while a change waits for a restart */
     uint8_t fg_through;       /* what the DLSS FG through row shows: gpu/vk/dlssg_rules.h ThroughRow (0 hidden, 1 RX_VK_DLSSG=0,
                                  2 Frame generation's Auto, 3 an Upscaler Streamline is not started with, 4 the choice) */
-    uint16_t render_size[LS_RES_VALUES][2];   /* the 3D's width and height at each Render resolution value under the
-                                 Upscaler now, at the picture shown (gpu/vk/upscaler_rows.h render_size); at Auto (0), the
-                                 picture's whole size, which Dynamic res. min.'s notes cut their shares from */
+    uint16_t picture_size[2]; /* the picture's whole output size (w, h), from which Rust facts.rs computes fixed twelfth
+                                 and Dynamic res. min. render sizes */
 } LsRendererStatus;
 /* (LsRendererStatus.fg_bits) */
 enum {
@@ -228,7 +224,9 @@ enum {
                                                 game's program while DLSS FG can run on an RTX 20 or 30, whose own DLSS FG
                                                 makes no frames: the Frame gen. multiplier's 2x and up are tagged
                                                 experimental (mfg_unlocker_rules.h experimental_from) */
-    LS_ROW_MFG_UNLOCKER_FROM_3X = 1u << 9    /* the same on an RTX 40, whose own DLSS FG makes 2x: 3x and up are tagged */
+    LS_ROW_MFG_UNLOCKER_FROM_3X = 1u << 9,   /* the same on an RTX 40, whose own DLSS FG makes 2x: 3x and up are tagged */
+    LS_ROW_GAME_UPSCALE_FALLBACK = 1u << 10, /* Game's own upscaler runs fallback upscaling on this GPU (vk_shader.cpp, vk_draw.cpp) */
+    LS_ROW_GAME_UPSCALE_SOFTWARE = 1u << 11  /* Game's own upscaler runs software matrix multiplies on this GPU (vk_coopmat.cpp, vk_shader.cpp) */
 };
 
 /* (LsRendererAction.kind) what the game asks the renderer to do: typed, never a key with a prefix */
@@ -383,9 +381,9 @@ LS_CAPS_ASSERT(sizeof(LsCapabilities) == 33880, "LsCapabilities");
 LS_CAPS_ASSERT(offsetof(LsCapabilities, sizes) == 44, "LsCapabilities.sizes");
 LS_CAPS_ASSERT(offsetof(LsCapabilities, nfc_tags) == 19528, "LsCapabilities.nfc_tags");
 LS_CAPS_ASSERT(offsetof(LsCapabilities, auto_fingerprint) == 21576, "LsCapabilities.auto_fingerprint");
-LS_CAPS_ASSERT(sizeof(LsRendererStatus) == 392, "LsRendererStatus");
+LS_CAPS_ASSERT(sizeof(LsRendererStatus) == 360, "LsRendererStatus");
 LS_CAPS_ASSERT(offsetof(LsRendererStatus, mic_levels) == 48, "LsRendererStatus.mic_levels");
-LS_CAPS_ASSERT(offsetof(LsRendererStatus, nfc_scan_name) == 88, "LsRendererStatus.nfc_scan_name");
+LS_CAPS_ASSERT(offsetof(LsRendererStatus, nfc_scan_name) == 89, "LsRendererStatus.nfc_scan_name");
 LS_CAPS_ASSERT(sizeof(LsRendererAction) == 32, "LsRendererAction (64-bit targets alone)");
 LS_CAPS_ASSERT(offsetof(LsRendererAction, key) == 24, "LsRendererAction.key");
 LS_CAPS_ASSERT(sizeof(LsEffectStatus) == 136, "LsEffectStatus");

@@ -6,6 +6,7 @@
 
 import * as host from "longshot/mods-host";
 import type { ModsHostMod, ModsHostTab } from "longshot/mods-host";
+import { namedLabel } from "./view.ts";
 
 /** A page of the Mods tab (system/mods-tab's own names). */
 export type ModsPage =
@@ -41,6 +42,8 @@ export interface ModsEntry {
   readonly row?: string;
   /** One of Longshot's own mods' settings: most are rows of the menu, so listed only once every page is searched. */
   readonly late?: boolean;
+  /** A setting the game's search found: its rank there, as searchRanks ranks (it read the whole label and help). */
+  readonly rank?: number;
 }
 
 type Say = (english: string, vars?: Record<string, string>) => string;
@@ -66,13 +69,14 @@ export function settingEntries(tab: ModsHostTab, query: string, most: number, sk
   const { found, more } = host.find(query, most, skip, system);
   const entries = found.map((f): ModsEntry => {
     const r = rows.get(f.id);
+    const owner = r ? nameOf(r) : f.id;
     const row = `${f.page}:${f.setting}`;
     const to: ModsPlace = { page: { kind: "mod", id: f.id }, focus: `@setting:${f.setting}` };
     if (f.keybind && keys.has(row))
-      return { id: `@mods:keybind:${row}`, label: `${r ? nameOf(r) : f.id}: ${f.label}`, help: f.help,
-        keywords: words(f.setting), path: `${mods} › ${r ? nameOf(r) : f.id}`, to, row, late: f.system };
+      return { id: `@mods:keybind:${row}`, label: namedLabel(owner, `: ${f.label}`), help: f.help,
+        keywords: `${owner} ${words(f.setting)}`, path: `${mods} › ${owner}`, to, row, late: f.system, rank: f.rank };
     return { id: `@mods:setting:${f.id}:${f.setting}`, label: f.label, help: f.help, keywords: words(f.setting),
-      path: `${mods} › ${r ? nameOf(r) : f.id}`, to, row, late: f.system };
+      path: `${mods} › ${owner}`, to, row, late: f.system, rank: f.rank };
   });
   return { entries, more };
 }
@@ -111,8 +115,9 @@ export function* modEntries(tab: ModsHostTab, say: Say): Generator<ModsEntry, vo
     const r = rows.get(k.modId);
     // (a mod's keybind setting is rebound on its page (and the Bindings page); any other key is only shown: its mod)
     const page: ModsPage = { kind: "mod", id: r?.id ?? k.modId };
-    yield { id: `@mods:keybind:${row}`, label: `${owner(k.modId)}: ${k.label}`, help: "",
-      keywords: `${words(k.modId)} ${words(k.action)} ${k.key ?? ""} ${k.pad ?? ""}`, path: under(owner(k.modId)),
+    const name = owner(k.modId);
+    yield { id: `@mods:keybind:${row}`, label: namedLabel(name, `: ${k.label}`), help: "",
+      keywords: `${name} ${words(k.modId)} ${words(k.action)} ${k.key ?? ""} ${k.pad ?? ""}`, path: under(name),
       to: { page, focus: k.setting ? `@setting:${k.action}` : "@switch" }, row, late: r?.system ?? false };
   }
   for (let i = 0; i < tab.commands.length; i++) {

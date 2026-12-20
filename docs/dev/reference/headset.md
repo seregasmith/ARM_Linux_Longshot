@@ -13,9 +13,8 @@ instance is made, so a change takes a restart. A run with no window starts the h
 
 ## The start
 
-1. Before the instance: the OpenXR loader (`openxr_loader.dll` in the executable's folder or the game folder,
-   `libopenxr_loader.so.1` of the system: [the player's](../../user/advanced.md#headset), never shipped) is opened by name,
-   then the active runtime, then its headset. The instance extensions it asks for are added.
+1. Before the instance: the OpenXR loader is opened ([the loader](#the-loader)), then the active runtime, then its
+   headset. The instance extensions it asks for are added.
 2. Before the device: the GPU it drives must be the game's, and the device has every extension it asks for. With more than
    one GPU the player chooses the headset's in **GPU device**: the game does not move to it by itself.
 3. `start`: the session on the replay's own device, on a queue of its own, then the thread.
@@ -26,6 +25,27 @@ and, for Monado and WiVRn, its socket; another runtime spoken to through a socke
 confined) may not be reached with it on, and then looks like no runtime. With the sandbox on, quit and start the game
 after turning the row on: a restart from the Insert menu keeps the sandbox's rules of the run before. On Windows the
 sandbox gives a headset nothing yet: leave it off (the default).
+
+## The loader
+
+A build whose builder carries the tool (every release's) puts Khronos' OpenXR loader, of the version of `third_party/openxr`'s headers, beside the game's executable:
+tools.lock's `openxr` (`openxr_loader.dll`, Khronos' own x64 build; `libopenxr_loader.so.1`, built from OpenXR-SDK by
+`builder/tools/linux-x64/openxr.sh`), which the compile copies from `LONGSHOT_OPENXR` ([the build](build.md#build-switches))
+and the finish installs with its notices in `data/licenses/openxr/` (`third_party/openxr/PROVENANCE.md` says where each
+comes from). A builder without the tool, a developer's own, puts none there, and takes out one an earlier build put there
+(a player's own copy stays).
+
+The game looks for it only when the row is on, in `headset_rules.h`'s `loader_places` order, and takes the first that
+opens and gives `xrGetInstanceProcAddr` (`first_loader`: a library of that name without it is closed and the search goes
+on):
+
+- **Windows:** `openxr_loader.dll` by the system's search, which starts in the executable's folder (the one the build put
+  there), then the game folder's.
+- **Linux:** `libopenxr_loader.so.1` by the system's search first (a distribution's package, the loader the runtimes
+  there are set up with: Monado, WiVRn, SteamVR's), then the game folder's, only when the system has none that works. The
+  [sandbox](sandbox.md) maps a shared object beside the executable, so it opens confined too.
+
+The log's `vk: headset: the OpenXR loader <file>` line names the file it took.
 
 ## The picture
 
@@ -49,7 +69,9 @@ the headset on there is no HDR surface (`hdr_sdr_headset`), no frame generation,
 The headset's controllers are one more controller, beside the pads SDL and XInput read. `gpu/vk/vk_headset_controls.cpp`
 makes one action set on the session: each hand's aim pose, trigger, grip, stick, stick click, the two face buttons and the
 left Menu button, and its vibration, with bindings suggested for every controller `gpu/vk/headset_controls.h` lists (Touch,
-Touch Plus and Pro, Index, Vive, Cosmos, Focus 3, Windows Mixed Reality, Reverb G2, Odyssey, Pico 4, the simple controller).
+Touch Plus and Pro, Index, Vive, Cosmos, Focus 3, Windows Mixed Reality, Reverb G2, Odyssey, Pico 4, the Steam Frame, the
+simple controller). The Steam Frame's controllers are laid out as a gamepad, so its profile binds a pad's buttons too: the
+bumpers, the right hand's X and Y, the left D-pad and View.
 A profile an extension brings is turned on at the instance's start only where the runtime lists that extension. The
 runtime binds the one in the player's hands; the log names it (`vk: headset: controllers: the left hand's is ...`). The
 thread reads them at each frame it runs and keeps a copy; with no frame for 200 ms (the headset taken off) there are none.
@@ -66,9 +88,27 @@ thread reads them at each frame it runs and keeps a copy; with no frame for 200 
 | Sticks, their clicks | sticks, their clicks | the sticks |
 | Left Menu | Start | Plus |
 
-The sticks take the Controls page's Stick dead zone, Stick range and Invert camera as a pad's do. They give no Back
-(Minus) and no D-pad, so not the Insert menu's Back and Start pair either: the Bindings page puts the game's Minus
-or D-pad on one of their buttons, and the menu opens from the keyboard. While they are there the pads count with the
+The Steam Frame (`XR_VALVE_frame_controller_interaction`) has a gamepad's buttons, each where a pad has them. Without that
+extension, SteamVR offers the Frame as Touch and lays Touch's bindings over it. Its letters are an Xbox pad's, so with no
+other pad there, Auto layout takes the Frame as one (`host/prompts.c hos_pad_device`, from the renderer's
+`MKWVK_ACTIVE_GAMEPAD`) and its A B X Y are the game's A B X Y. The Frame's own inputs have actions only where the runtime
+offers its profile: on another runtime the frames read nothing more than before.
+
+| Steam Frame | Pad | The game, by default |
+|---|---|---|
+| Right A, B, X, Y | bottom, right, left, top face button | A, B, X, Y |
+| Left D-pad | D-pad | D-pad |
+| Bumpers | shoulders | L, R |
+| Triggers | triggers | ZL, ZR |
+| Sticks, their clicks | sticks, their clicks | the sticks |
+| Right Menu, left View | Start, Back | Plus, Minus |
+| Grips | (unbound: a hand holding the controller presses them) | |
+
+The sticks take the Controls page's Stick dead zone, Stick range and Invert camera as a pad's do. Touch-style
+controllers give no Back (Minus) and no D-pad, so not the Insert menu's Back and Start pair either: the Bindings page puts
+the game's Minus or D-pad on one of their buttons, and the menu opens from the keyboard. The Steam Frame's give both,
+but the pair opens the menu only with the game's window in front: the menu reads no pad behind another window, and in
+the headset another window is usually in front. While they are there the pads count with the
 game's window behind another one (unless `HOS_INPUT_BACKGROUND` says otherwise): the player is in the headset. The
 ocarina's note rows then play from the pads there too, the keyboard's not (`oc_pad_word`). The right trigger's pull is a
 pad's R2 for the Hookshot's Squeeze to fire and Let go to cancel (`hos_headset_hookshot`), the deeper of it and the

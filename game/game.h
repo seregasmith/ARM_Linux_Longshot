@@ -288,6 +288,18 @@ struct MkwUiOutput;
 // The ints a `bind` holds: each Switch button's pad input, then its first key, then the movement keys' first keys.
 #define GAME_PROMPTS_BINDS 36
 
+// The host opened `progress.sav` for writing.
+#define GAME_SAVE_WRITE_STARTED 1
+
+// The host wrote and closed `progress.sav` successfully.
+#define GAME_SAVE_WRITE_STAGED 2
+
+// The host published matching progress and caption files.
+#define GAME_SAVE_WRITE_PUBLISHED 3
+
+// The host discarded a write or could no longer pair its files.
+#define GAME_SAVE_WRITE_DISCARDED 4
+
 // The largest side a pack's image is given at (`game_texture_replacement_image`'s `max_side` 0).
 #define GAME_TEXTURE_PACK_MAX_SIDE 8192
 
@@ -673,7 +685,8 @@ uint32_t game_binds_generation(void);
 void game_binds_read(struct GameBinds *out);
 
 // A control's slot (0 or 1): `set` 0 the gamepad's input (-1 none), 1 the key (0 none); `set` 2, Sprint's layout
-// moves (`sprint_auto_bind`, button and slot unused). Any thread.
+// moves (button and slot unused); set 3 asks for the Insert menu's face positions, with Back, Confirm and Compact in
+// ascending nibbles, bit 12 when a custom choice is active, and face + 1 in bits 13–15. Any thread.
 int game_binding(int set, int button, int slot);
 
 // A control's slot set as an edit sets it (-1 or 0 clears it).
@@ -901,6 +914,15 @@ int game_builder_pad_hid_write(void *pad, const void *data, int size);
 
 // game/game.h `game_builder_pad_hid_close`: the builder's HID handle to the pad closed, after the writes before.
 void game_builder_pad_hid_close(void *pad);
+
+// game/game.h `game_builder_pad_deck_haptics`: the game's vibration on a Steam Deck's own trackpad actuators, for the
+// pad that is its built-in controls (or Steam Input's stand-in for them): `values` each side's
+// `{amp_low, freq_low, amp_high, freq_high}` (left, then right), `percent` the Vibration strength (0 to 200). 1 when
+// the builder found the Deck's controls to play it, 0 when not (yet), -1 refused or no answer.
+//
+// # Safety
+// `values` points at eight floats, or is null.
+int game_builder_pad_deck_haptics(void *pad, const float *values, int percent);
 
 // game/game.h `game_builder_pad_headphones`: a DualSense's headphone jack, read by the builder: 1 in, 0 out, -1 not
 // known.
@@ -1596,14 +1618,32 @@ int hos_mods_dir_extras(const char *rel, int all, GameDirVisit visit, void *arg_
 // `guest` null or NUL-terminated; `path` NUL-terminated and writable for `cap` bytes.
 int hos_stand_in_damaged(const char *guest, char *path, size_t cap);
 
-// game/game.h `game_save_note`: the host's file system saw the game do `kind` ([`READ`], [`WRITTEN`], [`CREATED`],
-// [`DELETED`], [`COMMITTED`]) to `rel`, a path under the save mount (`slot_03/progress.sav`; ignored for a Commit).
-// Any thread; cheap (queued, acted on at the next frame). Paths that are no slot's are ignored.
+// Record a writable mount in the same order as the writes that cross a change of account.
 //
 // # Safety
 //
-// `rel` is null or a NUL-terminated string.
-void game_save_note(int kind, const char *rel);
+// `uid` is null or a NUL-terminated account identifier valid until this call returns.
+void game_save_mount(uint64_t mount, const char *uid);
+
+// Remove mod data for a deleted slot on an inactive account.
+//
+// # Safety
+//
+// `uid` is null or a NUL-terminated account identifier valid until this call returns.
+void game_save_slot_deleted(const char *uid, int slot, uint64_t mount);
+
+// Record the opening name and the active generation that can supply its snapshot, or zero if unrelated.
+void game_save_write_started(uint64_t write, int slot, uint64_t mount, int64_t at_ns, uint64_t active_mount);
+
+// Queue a load or directory change on its original mount. Writes take the identified path below.
+//
+// # Safety
+//
+// `rel` must point to a NUL-terminated path for the duration of this call, or be null.
+void game_save_note(int kind, const char *rel, uint64_t mount);
+
+// Queue an identified write. The host clock records the phase even if the next frame is late.
+void game_save_write_note(int kind, uint64_t write, int slot, uint64_t mount, int64_t at_ns);
 
 // The game's settings as the host reads them: the latest snapshot, NULL before `game_init`. A snapshot handed out stays
 // valid for the run (never freed); read the pointer again for the values now. Any thread.
@@ -1611,8 +1651,11 @@ const LsSettings *game_settings(void);
 
 // The settings as this run started with them (a setting that applies at the next start is read from it): the host's
 // start-time reads, and the renderer's with [`game_settings`] when the host loads it. The settings file is read now
-// when nothing read it yet (a host read before `game_init`: the Aspect ratio at boot), so it is never NULL in a run.
-// Valid for the run. Any thread.
+// when nothing read it yet (a host read before `game_init`: the Aspect ratio at boot), so it is never NULL in a run,
+// but from inside that first read itself: a host function [`open`] calls on its way (the controller the Auto layout
+// asks for, `hos_pad_device`, reads the start's Headset row while no pad has been read yet, as at the open) gets the
+// start's settings where they are made already, else NULL, each setting its default, instead of waiting on the open it
+// is part of. Valid for the run. Any thread.
 const LsSettings *game_settings_at_start(void);
 
 // First controller's mapped buttons before Toggle. Save a new choice only on a completed hold.

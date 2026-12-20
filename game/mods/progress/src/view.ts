@@ -292,6 +292,61 @@ export function nearestArea(c: Catalogue, positions: ReadonlyMap<string, [number
   return area ?? (seen ? "HyruleField" : null);
 }
 
+/** `lines` the nearest first: those placed in the map Link is in (`positions`, the map's) by their distance from `at`
+ *  (his last place seen); the others after, `area`'s first, then in the catalogue's order. `near`: the first one's
+ *  distance is known (the order then the nearest first; else, `area`'s first) */
+export function nearestFirst(c: Catalogue, lines: readonly number[], positions: ReadonlyMap<string, [number, number, number]>,
+  at: [number, number, number] | null, area: string): { lines: number[]; near: boolean } {
+  const far = (i: number): number => {
+    let d = Infinity;
+    for (const id of at ? c.lines[i].placements : []) {
+      const p = positions.get(id);
+      if (p && at)
+        d = Math.min(d, (p[0] - at[0]) ** 2 + (p[1] - at[1]) ** 2 + (p[2] - at[2]) ** 2);
+    }
+    return d;
+  };
+  const ranked = lines.map((i) => ({ i, d: far(i), here: c.lines[i].area === area }))
+    .sort((a, b) => (a.d === b.d ? 0 : a.d - b.d) || Number(b.here) - Number(a.here) || a.i - b.i);
+  return { lines: ranked.map((r) => r.i), near: ranked.length > 0 && ranked[0].d < Infinity };
+}
+
+/** Reads kept by key as they come, each asked once until `clear`: the pause menu's Map layout keeps its area's maps
+ *  so, one where a fallback map's read failed too (shared.ts's caches leave it out; the window's map tab keeps it in
+ *  its state alike). A read that failed keeps nothing and is asked again after the next `clear` (the page's next
+ *  visit), not at each drawing; `came`, after each read, kept or failed */
+export class KeptReads<T> {
+  /** Each key's entry, its read's value once come; a read keeps only into its own entry, while it is the key's */
+  private readonly got = new Map<string, { v?: { v: T } }>();
+  constructor(private readonly came: () => void) {}
+
+  /** The key's read if it came (undefined: not yet, or it failed), `read` asked the first time; a read asked before a
+   *  `clear` and come after it is let go (the next visit asks its own) */
+  of(key: string, read: () => Promise<T>): T | undefined {
+    let entry = this.got.get(key);
+    if (!entry) {
+      const mine: { v?: { v: T } } = {};
+      entry = mine;
+      this.got.set(key, mine);
+      const mineStill = (): boolean => this.got.get(key) === mine;
+      read().then((v) => {
+        if (mineStill()) {
+          mine.v = { v };
+          this.came();
+        }
+      }, () => {
+        if (mineStill())
+          this.came();
+      });
+    }
+    return entry.v?.v;
+  }
+
+  clear(): void {
+    this.got.clear();
+  }
+}
+
 // ---- the map tab ----
 
 /** The area whose maps hold an area's places: Hyrule Field's for the lake and the ranch, which lie in it */
@@ -315,15 +370,33 @@ export interface MapPoint {
   spot?: number;
 }
 
-/** The Big Poes on the map: the save tells how many were sold (the Poe Collector's points), never which of the spawns
- *  their Poes were caught at, so while one is left each spawn of its area shows, all of them for the next one (`line`,
- *  the first of `lines` not done; `from`, the lines whose placements are the spawns). Null with none of `lines` left */
-export function poeSpots(c: Catalogue, states: readonly State[], lines: readonly number[]): { line: number; from: number[] } | null {
+/** The Hyrule Field Big Poes' spots caught (1 to 10, a placement's `PoeBig_FenceID`), from the save's
+ *  `PoeBigInfoData` arrays, one slot a Big Poe met: its spot (`FenceId`, written once it appears) counts once its Poe is
+ *  in a bottle (`BottleType`) or sold (`IsCompleted`). Null when an array is not read */
+export function poesCaught(spots: readonly number[] | null, sold: readonly number[] | null,
+  bottles: readonly (string | null)[] | null): Set<number> | null {
+  if (!spots || !sold || !bottles)
+    return null;
+  const out = new Set<number>();
+  spots.forEach((spot, i) => {
+    if (spot > 0 && (sold[i] === 1 || (bottles[i] ?? "Empty") !== "Empty"))
+      out.add(spot);
+  });
+  return out;
+}
+
+/** The Big Poes on the map: their lines count the Poes sold (the Poe Collector's points), not where they were caught,
+ *  so while one is left the spawns of its area show for the next one (`line`, the first of `lines` not done; `of`, the
+ *  lines whose placements are the spawns; `from`, those shown). `caught` (a line's spawn caught, poesCaught's) leaves
+ *  those out; without it (the save's arrays not read) every spawn shows. Null with none of `lines` left */
+export function poeSpots(c: Catalogue, states: readonly State[], lines: readonly number[],
+  caught: ((line: number) => boolean) | null = null): { line: number; of: number[]; from: number[] } | null {
   const left = lines.filter((i) => c.lines[i].kind === "poe" && states[i] !== "done");
   if (!left.length)
     return null;
   const line = Math.min(...left), area = c.lines[line].area;
-  return { line, from: c.lines.flatMap((l, i) => (l.kind === "poe" && l.area === area ? [i] : [])) };
+  const of = c.lines.flatMap((l, i) => (l.kind === "poe" && l.area === area ? [i] : []));
+  return { line, of, from: caught ? of.filter((i) => !caught(i)) : of };
 }
 
 /** The spawn a line's mark on the spot is at, for a line shown at several (a Big Poe: poeSpots): marked from the List,
@@ -516,10 +589,10 @@ export function placeIn<P extends { map: string }>(l: Line, places: ReadonlyMap<
 }
 
 /** The points of `lines` with a place (`at`, placeIn's) on the frame's picture; top to bottom, then left to right.
- *  With `spots` (poeSpots'), the Big Poes' lines show at no place of their own: each spawn shows for the next one */
+ *  With `spots` (poeSpots'), the Big Poes' lines show at no place of their own: each spawn shown shows for the next one */
 export function mapPoints(c: Catalogue, lines: readonly number[],
   at: (l: Line) => readonly [number, number, number] | undefined, f: Frame,
-  spots: { line: number; from: readonly number[] } | null = null): MapPoint[] {
+  spots: { line: number; of: readonly number[]; from: readonly number[] } | null = null): MapPoint[] {
   const out: MapPoint[] = [];
   const put = (line: number, of: number, spot?: number): void => {
     const p = at(c.lines[of]);
@@ -530,7 +603,7 @@ export function mapPoints(c: Catalogue, lines: readonly number[],
       out.push(spot === undefined ? { line, x, y } : { line, x, y, spot });
   };
   for (const line of lines)
-    if (!spots?.from.includes(line))
+    if (!spots?.of.includes(line))
       put(line, line);
   for (const of of spots?.from ?? [])
     put(spots!.line, of, of);
@@ -653,7 +726,7 @@ export function headingOn(f: Frame, w: number, h: number, dx: number, dz: number
 /** The least the window is (virtual px, its title bar in it) when the player resizes its system window, popped out:
  *  the header's figures and buttons on one line, the left column whole with the List and Map tabs beside it, and a few
  *  rows over the line shown in full and the controller bar */
-export const WINDOW_LEAST = { width: 960, height: 620 };
+export const WINDOW_LEAST = { width: 1240, height: 690 };
 
 /** The room left round a map in its box (pixels): its points' icons fit at its edges */
 export const MAP_MARGIN = 12;

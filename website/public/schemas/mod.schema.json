@@ -1660,6 +1660,8 @@
                             "Backspace",
                             "Tab",
                             "Enter",
+                            "WheelUp",
+                            "WheelDown",
                             "Shift",
                             "Ctrl",
                             "Alt",
@@ -1722,6 +1724,8 @@
                                     "Backspace",
                                     "Tab",
                                     "Enter",
+                                    "WheelUp",
+                                    "WheelDown",
                                     "Shift",
                                     "Ctrl",
                                     "Alt",
@@ -1897,12 +1901,9 @@
               "enum": [
                 "",
                 "dlss",
-                "dlaa",
                 "fsr3",
                 "fsr4",
-                "fsr4Aa",
                 "xess",
-                "xessAa",
                 "dlssFg",
                 "builtinFg",
                 "fsr3Fg",
@@ -1968,7 +1969,9 @@
               "language",
               "outputText",
               "preset",
-              "theme"
+              "theme",
+              "resolution",
+              "upscaler"
             ]
           },
           "commitOnRelease": {
@@ -2228,12 +2231,9 @@
             "description": "(Longshot's own area mods only) a capability of this PC its row needs to be shown at all",
             "enum": [
               "dlss",
-              "dlaa",
               "fsr3",
               "fsr4",
-              "fsr4Aa",
               "xess",
-              "xessAa",
               "dlssFg",
               "builtinFg",
               "fsr3Fg",

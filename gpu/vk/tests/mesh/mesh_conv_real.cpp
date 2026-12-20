@@ -82,6 +82,7 @@ int mesh_mode = 2;
 std::atomic<bool> mesh_ring_filled{true};
 std::atomic<uint64_t> mesh_ring_pos{0};
 mesh_conv::Batch mesh_batch;
+bool mesh_carried_holds(const mesh_conv::Entry&) { return true; }   // (no part's end here: every count holds)
 enum { kMcOne, kMcBatched, kMcStale, kMcFallback, kMcNoMesh, kMcCount };
 std::atomic<int64_t> st_mc[kMcCount];
 bool mesh_args_rewrite() { return false; }
@@ -91,6 +92,10 @@ BufferRef gpu_buffer_bind(uint64_t, uint64_t, bool) { return ++binds, BufferRef{
 bool mesh_ring_slot(uint32_t, uint64_t* off, uint64_t* start) { *off = 48; *start = 48; return true; }
 void end_pass(VkCommandBuffer, const char* = "renderer work", int64_t = -1) {}
 
+namespace perf_lines {
+enum class PassEnd : uint8_t { Unnamed, MeshArgs, MeshFallback };
+inline void why(PassEnd) {}
+}
 
 struct SpanPiece { VkBuffer buffer = VK_NULL_HANDLE; uint64_t offset = 0, size = 0; };
 struct SpanRef {
@@ -158,6 +163,7 @@ uint64_t mesh_convert_bytes(const DrawArgs& d) {
 }
 uint64_t mesh_census_row(const Program&) { return 0; }
 void cmd_update_buffer(VkCommandBuffer, VkBuffer, uint64_t, uint64_t, const void*) {}
+void private_memory_bound(int, const Program&, bool, int = -1) {}
 bool fallback_record_count(VkCommandBuffer, Program&, const DrawArgs&, FallbackBuffers&, const FallbackRotation&) { return false; }
 uint32_t fallback_draw_id = 0;
 uint64_t fallback_draw_offset = 0;

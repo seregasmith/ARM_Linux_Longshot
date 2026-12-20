@@ -21,16 +21,21 @@ static std::vector<std::string> numbers(const std::string& t) {
 TEST_CASE("the game's share and the builder's agree, with the menu's names") {
     const std::string mine = read_repo_file("game/crates/longshot-game/src/pipeline_share.rs"),
                       theirs = read_repo_file("builder/crates/build-assets/src/share.rs");
-    for (const auto& [a, b] : {std::pair{"ISSUE_URL", "ISSUE_URL"}, {"LIST_NAME", "LIST"}, {"REPORT_NAME", "REPORT"}, {"FIELDS", "FIELDS"},
-                               {"UPSCALERS", "UPSCALERS"}})
+    for (const auto& [a, b] : {std::pair{"ISSUE_URL", "ISSUE_URL"}, {"LIST_NAME", "LIST"}, {"REPORT_NAME", "REPORT"}, {"FIELDS", "FIELDS"}})
         CHECK_MESSAGE(toml_strings(rust_const(mine, a)) == toml_strings(rust_const(theirs, b)), a);
-    const auto percent = numbers(rust_const(theirs, "PERCENT"));
-    CHECK(numbers(rust_const(mine, "PERCENT")) == percent);
-    const std::string rows = read_repo_file("gpu/vk/upscaler_rows.h");
-    const size_t kp = src_at(rows, "constexpr int kPercent[] = {");
-    CHECK(numbers(rows.substr(kp, rows.find('}', kp) - kp)) == percent);
+    // (the game names the upscalers and shares the Render resolution from upscaler_spec and scale_twelfth, not its own tables;
+    // the builder's PERCENT stays in the legacy disk order, which the codec's legacy-ID-to-twelfth table decodes)
+    CHECK(src_has(mine, "upscaler_spec::"));
+    CHECK(src_has(mine, "scale_twelfth::percent_of_twelfth"));
+    CHECK(src_has(theirs, "include_str!(\"../../../../game/upscalers.toml\")"));
+    const std::string codec = read_repo_file("game/crates/host-sys/src/upscaler_legacy_codec.rs");
+    const auto builder_twelfths = numbers(rust_const(theirs, "LEGACY_RES_TO_TWELFTH"));
+    std::smatch cm;
+    REQUIRE_MESSAGE(std::regex_search(codec, cm, std::regex("LEGACY_RESOLUTION_TO_TWELFTH: \\[u8;[^\\]]*\\]\\s*=\\s*\\[([^\\]]*)\\]")),
+                    "upscaler_legacy_codec.rs has no LEGACY_RESOLUTION_TO_TWELFTH");
+    CHECK_MESSAGE(numbers(cm[1]) == builder_twelfths, "the Render resolution's legacy shares differ");
+    CHECK(src_has(read_repo_file("gpu/vk/scale_twelfth.h"), "percent_of_twelfth"));
     const std::string graphics = read_repo_file("game/mods/graphics/mod.toml"), hdr = read_repo_file("game/mods/hdr/mod.toml");
-    CHECK(toml_options(mod_setting(graphics, "dlss")) == toml_strings(rust_const(theirs, "UPSCALERS")));
     std::vector<std::string> fg = toml_options(mod_setting(graphics, "frame_generation"));
     const std::string mult = mod_setting(graphics, "frame_generation_multiplier");
     REQUIRE(fg.size() == 3);
@@ -92,20 +97,12 @@ TEST_CASE("only pipelines draw() made reach the list") {
     const std::string d = src_block(draw, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {");
     CHECK((src_count(d, "graphics_pipeline(*variant, ") == 1 && src_count(d, "graphics_pipeline(") == 4));   // (longshot: the segmented variant's and the retry's too)
     CHECK(calls_of(draw, "graphics_pipeline") - src_count(draw, "PipeEntry* graphics_pipeline(") == 4);
-    int six = 0;   // (pipeline_note with the draw's colour types, a 6th argument: graphics_pipeline's alone)
-    for (size_t at = draw.find("pipeline_note("); at != std::string::npos; at = draw.find("pipeline_note(", at + 1)) {
-        size_t i = at + 14, args = 1;
-        for (int depth = 0; i < draw.size() && (depth || draw[i] != ')'); i++) {
-            depth += (draw[i] == '(' || draw[i] == '[' || draw[i] == '{') - (draw[i] == ')' || draw[i] == ']' || draw[i] == '}');
-            args += !depth && draw[i] == ',';
-        }
-        const std::string call = draw.substr(at, i + 1 - at);
-        if (args >= 6 && !src_has(call, "uint64_t key")) {
-            six++;
-            CHECK(src_has(gp, call));
-        }
-    }
-    CHECK(six == 1);
+    // (one definition, play and both preparation calls: only play supplies colour types)
+    CHECK(src_count(draw, "pipeline_note(") == 4);
+    CHECK(src_count(gp, "pipeline_note(key, p, s, at, topo, color_types)") == 1);
+    const std::string prep = src_block(draw, "void state_list_prepare(");
+    CHECK(src_count(prep, "pipeline_note(pipeline_key(*p, *s, at, topo), *p, *s, at, topo, nullptr, psycho ? &recorded : nullptr)") == 1);
+    CHECK(src_count(prep, "pipeline_note(pipeline_key(*alt, *s, at, alt_topo), *alt, *s, at, alt_topo, nullptr, &kept)") == 1);
     for (const char* fn : {"void precompile_run(", "void state_list_prepare("})
         if (src_has(draw, fn)) CHECK((!src_has(src_block(draw, fn), "state_record(") && !src_has(src_block(draw, fn), "graphics_pipeline(")));
     const std::string writers = src_block(draw, "\nvoid state_record(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, const uint8_t color_types[8]) {") + src_block(draw, "\nvoid state_open_locked() {") +

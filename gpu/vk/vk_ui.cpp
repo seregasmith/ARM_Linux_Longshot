@@ -169,19 +169,33 @@ paint::Texture* texture_of(uint32_t code) {
 
 /// A linear premultiplied colour as the painter's (sRGB-encoded, straight alpha), times k
 Col col_of(const float c[4], float k = 1.0f) {
+    const float ak = c[3] * k;
+    if (!(ak > 0.0f) || !(c[3] > 0.0f)) return 0;
     // (the last one asked again, bit for bit, is the last answer: a text's glyphs, a mesh's points share theirs)
     static float last[5];
     static Col last_col = 0;
     static bool known = false;
     const float in[5] = {c[0], c[1], c[2], c[3], k};
     if (known && std::memcmp(in, last, sizeof in) == 0) return last_col;
-    const float a = std::clamp(c[3] * k, 0.0f, 1.0f);
-    auto enc = [&](float v) {
-        const float s = std::clamp(v / c[3], 0.0f, 1.0f);
-        const float e = s <= 0.0031308f ? s * 12.92f : 1.055f * std::pow(s, 1.0f / 2.4f) - 0.055f;
-        return (int)(e * 255.0f + 0.5f);
+    struct SrgbLut { uint8_t t[4096]; };
+    static const SrgbLut srgb_lut = [] {
+        SrgbLut l{};
+        for (int i = 0; i < 4096; i++) {
+            const float s = (float)i / 4095.0f;
+            const float e = s <= 0.0031308f ? s * 12.92f : 1.055f * std::pow(s, 1.0f / 2.4f) - 0.055f;
+            l.t[i] = (uint8_t)(e * 255.0f + 0.5f);
+        }
+        return l;
+    }();
+    const float a = ak < 1.0f ? ak : 1.0f;
+    const float inv_a = 1.0f / c[3];
+    auto enc = [&](float v) -> int {
+        const float raw = v * inv_a;
+        const float s = raw > 0.0f ? (raw < 1.0f ? raw : 1.0f) : 0.0f;
+        if (s <= 0.0031308f) return (int)(s * (12.92f * 255.0f) + 0.5f);
+        return (int)srgb_lut.t[(int)(s * 4095.0f + 0.5f)];
     };
-    const Col col = a <= 0.0f ? 0 : paint::rgba(enc(c[0]), enc(c[1]), enc(c[2]), (int)(a * 255.0f + 0.5f));
+    const Col col = paint::rgba(enc(c[0]), enc(c[1]), enc(c[2]), (int)(a * 255.0f + 0.5f));
     std::memcpy(last, in, sizeof in), last_col = col, known = true;
     return col;
 }
@@ -552,6 +566,42 @@ void draw_quad(paint::List* dl, const MkwUiFrame& f, const MkwUiQuad& q, paint::
 /// A mesh's triangles, each with its own colours, on the white texel; each cut to the clip's rounded rect when it
 /// reaches a corner of it
 void draw_mesh(paint::List* dl, const MkwUiFrame& f, const MkwUiBatch& b) {
+    const bool has_round_clip =
+        b.clip != 0 && b.clip < f.nclips &&
+        (f.clips[b.clip].radii[0] > 0 || f.clips[b.clip].radii[1] > 0 || f.clips[b.clip].radii[2] > 0 ||
+         f.clips[b.clip].radii[3] > 0);
+    if (!has_round_clip && b.first < f.nindices) {
+        const uint32_t avail = std::min(b.count, f.nindices - b.first);
+        const uint32_t nidx = (avail / 3u) * 3u;
+        if (!nidx) return;
+        const Vec2 white = paint::white_uv();
+        uint32_t lo = UINT32_MAX, hi = 0;
+        for (uint32_t i = 0; i < nidx; i++) {
+            const uint32_t vi = f.indices[b.first + i];
+            if (vi < lo) lo = vi;
+            if (vi > hi) hi = vi;
+        }
+        if (lo <= hi && hi < f.nvertices && (uint64_t)(hi - lo) + 1ull <= nidx) {
+            const uint32_t nv = hi - lo + 1u;
+            dl->PrimReserve((int)nidx, (int)nv);
+            const uint32_t base = (uint32_t)dl->_VtxCurrentIdx;
+            for (uint32_t vi = lo; vi <= hi; vi++) {
+                const MkwUiVertex& v = f.vertices[vi];
+                dl->PrimWriteVtx(Vec2(v.pos[0], v.pos[1]), white, col_of(v.color));
+            }
+            for (uint32_t i = 0; i < nidx; i++) dl->PrimWriteIdx(base + (f.indices[b.first + i] - lo));
+            return;
+        }
+        dl->PrimReserve((int)nidx, (int)nidx);
+        const uint32_t base = (uint32_t)dl->_VtxCurrentIdx;
+        for (uint32_t i = 0; i < nidx; i++) {
+            const uint32_t vi = f.indices[b.first + i];
+            const MkwUiVertex v = vi < f.nvertices ? f.vertices[vi] : MkwUiVertex{};
+            dl->PrimWriteVtx(Vec2(v.pos[0], v.pos[1]), white, col_of(v.color));
+            dl->PrimWriteIdx(base + i);
+        }
+        return;
+    }
     static Poly tri;
     for (uint32_t i = 0; i + 2 < b.count; i += 3) {
         const uint32_t at = b.first + i;
@@ -677,7 +727,7 @@ static void put_key(MkwUiInput& in, std::vector<uint16_t>& keys, int vk) {
     case VK_RETURN: in.nav |= MKW_UI_NAV_CONFIRM; break;
     case VK_ESCAPE: in.nav |= MKW_UI_NAV_BACK; break;
     case VK_DELETE: in.nav |= MKW_UI_NAV_RESET; break;
-    // (Q and E, Home and End, the menu's tab keys, W, A, S and D (Core::menu_keys), Page Up and Page Down
+    // (Q and R, Home and End, the menu's tab keys, W, A, S and D (Core::menu_keys), Page Up and Page Down
     //  (Core::page_keys): UI's own, not while a text field is typed into or a Keybind listens)
     default: break;
     }
@@ -832,9 +882,9 @@ void ui_tick() {
     std::string typed;
     char compose[256];
     int compose_caret = -1, ncompose = 0;
-    const auto glyphs = [] {
+    const auto glyphs = [](int face) {
         if (!pad_last) return 0u;
-        switch (host->prompt_face ? host->prompt_face() : -1) {
+        switch (face) {
         case HOS_PROMPT_XBOX: return 1u;
         case HOS_PROMPT_PS4: case HOS_PROMPT_PS5: return 2u;
         case HOS_PROMPT_SWITCH: return 3u;
@@ -850,6 +900,16 @@ void ui_tick() {
     // (the game's page, while it asks one: the input's then, and its hosting is the game's to say (game_ui_present))
     hosted_asked = modal || debug;
     const bool hosting = hosted_asked && ui_hosted();
+    const bool insert_visible = modal && hosting;
+    const auto menu_pair = [] { return host->binding(HOS_BIND_MENU_PAD, 0, 0); };
+    const auto game_binding = [](int b) { return host->binding(HOS_BIND_PAD, b ? HOS_SW_B : HOS_SW_A, 0); };
+    const auto insert_prompts = host->binding && insert_visible
+        ? ui_keys::face_buttons(true, menu_pair, game_binding) : ui_keys::FaceButtons{};
+    const auto navigation = ui_keys::insert_face_route(modal, hosting, pop_focus != nullptr)
+        ? insert_prompts : host->binding && (hosting || (last & MKW_UI_OUT_FOCUS) || pop_focus)
+            ? ui_keys::face_buttons(false, menu_pair, game_binding) : ui_keys::FaceButtons{};
+    const int confirm = navigation.confirm, back = navigation.back;
+    const bool custom = navigation.custom;
     if (dev.offscreen) {
         // (headless: no window, no input; the UI laid out at the shots' size, drawn into each by record_image; the
         //  control bridge's menu_key presses come through the window's queue)
@@ -909,16 +969,15 @@ void ui_tick() {
         const uint32_t way_press = menu_ways.tick(raw, modal, &ways);
         if (ours && !pass) {
             // the controller: its D-pad, and its left stick in the Insert menu (held: repeated as the menu's), the buttons
-            // A and B are bound to, the shoulders
-            int confirm = ui_keys::kSouth, back = ui_keys::kEast;
-            if (host->binding) ui_keys::confirm_back(host->binding(HOS_BIND_PAD, HOS_SW_A, 0), host->binding(HOS_BIND_PAD, HOS_SW_B, 0), &confirm, &back);
+            // chosen for Confirm and Back, and the shoulders
             const uint32_t dirs[4] = {MKW_UI_NAV_UP, MKW_UI_NAV_DOWN, MKW_UI_NAV_LEFT, MKW_UI_NAV_RIGHT};
             for (int i = 0; i < 4; i++) {
                 const bool pressed = (way_press >> i & 1) != 0;
                 if (pad_repeats[i].tick(pressed, (ways >> i & 1) != 0, now) || pressed) in.nav |= dirs[i];
             }
-            if (press >> confirm & 1) in.nav |= MKW_UI_NAV_CONFIRM;
-            if (press >> back & 1) in.nav |= MKW_UI_NAV_BACK;
+            const uint32_t face_press = ui_keys::menu_face_presses(press, confirm, back, custom);
+            if (face_press >> confirm & 1) in.nav |= MKW_UI_NAV_CONFIRM;
+            if (face_press >> back & 1) in.nav |= MKW_UI_NAV_BACK;
             if (press >> HOS_PAD_LSHOULDER & 1) in.nav |= MKW_UI_NAV_TAB_PREV;
             if (press >> HOS_PAD_RSHOULDER & 1) in.nav |= MKW_UI_NAV_TAB_NEXT;
             if (press) pad_last = true;
@@ -965,7 +1024,13 @@ void ui_tick() {
     if (pop_host && host->popouts_able()) in.flags |= MKW_UI_IN_POPOUTS;
     in.popouts = npop_in ? pop_in : nullptr, in.npopouts = npop_in;
     in.focus_in = pop_focus ? pop_focus->key : 0;
-    in.glyphs = glyphs();
+    // Pop-out focus changes navigation only. The main Insert page keeps its own prompts.
+    in.glyphs = glyphs(insert_visible ? insert_prompts.face : host->prompt_face ? host->prompt_face() : -1);
+    if (in.glyphs && insert_visible) {
+        in.glyphs |= (static_cast<uint32_t>(insert_prompts.confirm + 1) << 8) |
+                     (static_cast<uint32_t>(insert_prompts.back + 1) << 12) |
+                     (static_cast<uint32_t>(insert_prompts.compact + 1) << 16);
+    }
     in.keys = keys.data(), in.nkeys = (uint32_t)keys.size();
     in.text = (const uint8_t*)typed.data(), in.ntext = (uint32_t)typed.size();
     in.compose = ncompose > 0 ? (const uint8_t*)compose : nullptr, in.ncompose = (uint32_t)std::max(ncompose, 0);

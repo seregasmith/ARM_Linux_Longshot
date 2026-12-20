@@ -131,6 +131,30 @@ builds.e0f3ccfa = { fn = "f_82ea2220" }
 
 # Native mouse look (game_core::camera::mouse).
 [[site]]
+name = "camera.gyroStick"
+doc = "The processed right stick is in s1 and s0 before its first store, inversion and idle test"
+engine = "hos_gyro_aim_camera"
+at = "before"
+shape = "filter"
+thread = "serial"
+args = ["x20:ptr:camera", "w21:u32:cameraFlags", "s1:f32:stickX", "s0:f32:stickY"]
+signature_offset = 0x154
+signature = "1e2acc20 1e29cc21 bd053a81 bd053e80"
+builds.e0f3ccfa = { fn = "f_8039c300", offset = 0x15c }
+
+[[site]]
+name = "camera.gyroActivity"
+doc = "The processed stick idle bit is in w8 before the final flags store of this path"
+engine = "hos_gyro_aim_activity"
+at = "before"
+shape = "filter"
+thread = "serial"
+args = ["w8:u32:flags"]
+signature_offset = 0x1ec
+signature = "321d0108 6d4123e9 b9053288 91152280"
+builds.e0f3ccfa = { fn = "f_8039c300", offset = 0x1f4 }
+
+[[site]]
 name = "camera.update"
 engine = "hos_site_mouse_camera"
 doc = "The player camera's update is about to run (x0 the camera)"
@@ -158,6 +182,21 @@ args = ["x0:ptr:node"]
 signature_offset = 0x28
 signature = "910303fd aa0103f5 aa0003f3 94000000/fc000000 f9401276 aa1303e0 94000000/fc000000 911492c8"   # (add x29, sp, #0xc0; mov x21, x1; mov x19, x0; bl *; ldr x22, [x19, #0x20]; mov x0, x19; bl *; add x8, x22, #0x524)
 builds.e0f3ccfa = { fn = "f_827c0470" }
+
+[[site]]
+name = "camera.aimed"
+engine = "hos_site_mouse_aimed"
+doc = "The aiming node's update has worked out the view's angles (x0 at them: the pitch at +4, the yaw at +8; x19 the node)"
+at = "before"
+shape = "data"
+thread = "worker"
+args = ["x0:ptr:angles", "x19:ptr:node"]
+# e0f3ccfa: the same update, f_827c0470, at the call that makes the view's direction of its angles (f_82ba93f0, x0 at
+# them in its frame): the stick's or the gyroscope's turn, the blend at +0x198 and the limits are in them, and every path
+# of the update comes by here. The follow camera starts from them when an aim ends (game_core::camera::mouse).
+signature_offset = 0x730
+signature = "d10143a0 94000000/fc000000 9100d3e1 2d0687e0 bd003fe2 aa1303e0"   # (sub x0, x29, #0x50; bl *; add x1, sp, #0x34; stp s0, s1, [sp, #0x34]; str s2, [sp, #0x3c]; mov x0, x19)
+builds.e0f3ccfa = { fn = "f_827c0470", offset = 0x734 }   # (bl f_82ba93f0)
 
 [[site]]
 name = "camera.turnYaw"
@@ -532,6 +571,25 @@ args = ["x19:ptr:icons", "w8:u32:pause"]
 signature_offset = 0x68
 signature = "39517268 34000008/ff00001f b941c268 f940e669"   # (ldrb w8, [x19, #0x45c]; cbz w8, *; ldr w8, [x19, #0x1c0]; ldr x9, [x19, #0x1c8])
 builds.e0f3ccfa = { fn = "f_80229040", offset = 0x68 }
+
+[[site]]
+name = "map.placeShown"
+engine = "hos_site_map_place_shown"
+doc = "A map's place icon of a name is about to be tested for its flag (x19 the icons, x24 its index): non-zero draws it as one of no name, its flag not read"
+at = "jump"
+shape = "data"
+thread = "worker"
+args = ["x19:ptr:icons", "x24:u64:index"]
+# e0f3ccfa: f_80222cf0, the place icons' update, each place in turn: a name whose first byte is 0 draws the place at
+# once (cbz w8 to the drawn path); a place of a name is drawn only once found, the Bool its name names set (and, for
+# the carpenters' types, an Int). The site is that test's first instruction; its jump goes where the cbz goes, the
+# drawn path, whose start the guard checks.
+signature_offset = 0xb0
+signature = "381ff13f f9401108 39400108 34000008/ff00001f b941e268 f940f669 2a1f03e1 6b18011f"   # (sturb wzr, [x9, #-1]; ldr x8, [x8, #0x20]; ldrb w8, [x8]; cbz w8, *; ldr w8, [x19, #0x1e0]; ldr x9, [x19, #0x1e8]; mov w1, wzr; cmp w8, w24)
+guards = [
+    { offset = 0x548, signature = "b940e268 f9407669 eb08031f 9a9f3308 f8687920 f9402e61 52801817 94000000/fc000000" },   # (ldr w8, [x19, #0xe0]; ldr x9, [x19, #0xe8]; cmp x24, x8; csel x8, x24, xzr, lo; ldr x0, [x9, x8, lsl #3]; ldr x1, [x19, #0x58]; mov w23, #0xc0; bl *: the slot attached to the icons' pane)
+]
+builds.e0f3ccfa = { fn = "f_80222cf0", offset = 0xc0, to = 0x548 }   # (ldr w8, [x19, #0x1e0], after the cbz) # (the drawn path)
 
 [[site]]
 name = "map.placeBadges"
@@ -1909,10 +1967,11 @@ args = ["w1:u32:kind"]
 # e0f3ccfa: The ocarina's note controls (host/nn_hid.c: the five notes swapped for the host's own controls while the game waits
 # for notes). The note-wait action (ExecuteWaitOcarinaInputCommon: its start f_828a9190, its tick f_828a9280) tells the
 # host: the start decides from the input kind (1 and 3 the field ocarina, 2 a song lesson, 7 the Lost Woods skull kids'
-# songs, 10 the scarecrow's recording, 11 its recall: the note buttons; 13 a dialogue's, which stays the game's), every
-# running tick re-arms it (the input resets between note windows end one wait without ending the action) and stamps the
-# beat; the not-running branch, the tick's three gates when they refuse (the mode check, the input context, the wait's
-# owner: say a dialogue took the buttons), the done store and the input reset clear it.
+# songs, 9 the Zora's River frogs' note game, 10 the scarecrow's recording, 11 its recall: the note buttons; 13 a
+# dialogue's, which stays the game's), every running tick re-arms it (the input resets between note windows end one wait
+# without ending the action) and stamps the beat; the not-running branch, the tick's three gates when they refuse (the
+# mode check, the input context, the wait's owner: say a dialogue took the buttons), the done store and the input reset
+# clear it.
 signature_offset = 0x48
 signature = "b9402261 aa0003f4 94000000/fc000000 f9401a68"   # (ldr w1, [x19, #0x20]; mov x20, x0; bl *; ldr x8, [x19, #0x30])
 builds.e0f3ccfa = { fn = "f_828a9190", offset = 0x48 }
@@ -4531,6 +4590,18 @@ builds.e0f3ccfa = { data = 0x84c0f4a0 }
 [[location]]
 name = "present.framework"        # (the slot of the game's framework, whose +0xd8 is its graphics: the preview's swap)
 builds.e0f3ccfa = { data = 0x84ea2de0 }
+
+[[location]]
+name = "camera.gyroActorManager"
+builds.e0f3ccfa = { data = 0x84c9e0d0 }
+
+[[location]]
+name = "camera.gyroLinkClass"
+builds.e0f3ccfa = { data = 0x84b6dfc0 }
+
+[[location]]
+name = "camera.gyroGlobalStep"
+builds.e0f3ccfa = { data = 0x84d61fc8 }
 
 # The values the data rules read (a rule site's `value`): each a C variable of the host's, volatile, defined by the
 # host's feature that owns it (`symbol`, of the C type `type`). game-sites' build.rs declares each; the lift's rule code

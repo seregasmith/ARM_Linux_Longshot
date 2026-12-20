@@ -27,7 +27,8 @@ TEST_CASE("RX_VK_MESH_CONV in vk_draw.cpp and vk_replay.cpp") {
     const size_t rescan = src_at(loop, "if (p == mesh_rescan_at) mesh_conv_at_barrier(cmd, p + h.size, end, true);");
     CHECK((rescan > src_at(loop, "switch (h.op) {") && rescan > src_at(loop, "early_split(cmd);")));
     const size_t m = src_at(replay, "        case NOP_DRAW_MESH: {");
-    CHECK(src_has(replay.substr(m, replay.find("        case NOP_DISPATCH: {", m) - m), "da.op = p;"));
+    CHECK(src_has(replay.substr(m, replay.find("        case NOP_DISPATCH: {", m) - m), "DrawArgs da = mesh_draw_args(d, p);"));
+    CHECK(src_has(src_block(replay, "DrawArgs mesh_draw_args("), "args.op = op;"));
 }
 
 TEST_CASE("the statistics pool asks for task and mesh counts only with meshShaderQueries") {

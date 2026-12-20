@@ -151,6 +151,7 @@ extern std::atomic<uint32_t> g_table_check_unchecked;
 #include "draw_overhead_lean.h"   // (RX_VK_DRAW_OVERHEAD_LEAN: inline draw/descriptor/pass lean guards)
 #include "vk_draw_quirks.h"
 #include "vk_draw_mesh_batch.h"
+#include "perf_lines.h"   // (the bench's B arm: perf_lines::bench_b)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
@@ -177,9 +178,11 @@ int mesh_batch_members() {
 #if LS_MAC_PATHS || (defined(__linux__) && defined(__aarch64__))
 bool mesh_batch_on() {
     if (!dev.policy.mesh_batch && dev.driver_id != VK_DRIVER_ID_MESA_TURNIP) return false;
-    if (!mesh_batch_members()) return false;
+    if (dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && !mesh_batch_members()) return false;
     static const bool tools = probe_on() || getenv("RX_VK_DRAW_STATS") || env_on("RX_VK_BARRIER_EVERY_DRAW");
-    return !tools && !dump_on() && !rec::on();
+    if (tools || dump_on() || rec::on()) return false;
+    // (the bench's B arm asked last: only where it turns batching on, perf_lines::bench_b's count)
+    return mesh_batch_members() || perf_lines::bench_b("mesh_batch");
 }
 #endif
 /// The members a batch may hold

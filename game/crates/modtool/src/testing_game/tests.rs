@@ -432,6 +432,122 @@ export default {
     );
 }
 
+/// `actors.attach` then `detach`, more times than the game has bind slots ([`game_core::attach::SLOTS`]), with no
+/// actor gone meanwhile and with one gone each time: each ended attachment gives its slot back, so every attach still
+/// takes one (none refused for want of a slot, none over the mods' limit). And one the game ends itself (its own bind
+/// of the child, made before the mod's) gives its slot back too, never detached: more than a mod's 16 at once, each a
+/// pot of its own that stays, are all taken. A mod at its limit attaches another in the very update where `attached`
+/// first says false of one the game ended: the end is seen there, not a frame later. Each attach is checked bound by
+/// the game, and each detach true and cleared by it.
+#[test]
+fn an_ended_attachment_gives_its_slot_back() {
+    let s = Scratch::new("attach-again");
+    s.write(
+        "mod.toml",
+        crate::testing::toml_of(
+            r#"{ "id": "local/attach-again", "name": "A", "version": "0.1.0", "api": "0.1", "runtime": "js",
+  "entry": "src/main.js", "multiplayer": "all", "permissions": ["actors.read", "actors.write", "state.read"] }"#,
+        ),
+    );
+    s.write("src/main.js", "");
+    s.write(
+        "test/t.test.js",
+        format!(
+            r#"import actors from "longshot/actors";
+import {{ update }} from "longshot/game";
+const past = async (game, assert, gone) => {{
+    game.enterMap("test-field").setPlayer({{ life: 12, position: {{ x: 0, y: 0, z: 0 }} }})
+      .setActor("link", {{ type: "Player", life: 12, maxLife: 12, position: {{ x: 0, y: 0, z: 0 }} }})
+      .setActor("pot", {{ type: "Pot", file: "Obj_Pot_A_01", position: {{ x: 1, y: 0, z: 0 }} }});
+    await game.frames(1);
+    const [link] = actors.list({{ type: "Player", limit: 1 }});
+    const [pot] = actors.list({{ file: "Obj_Pot_A_01", limit: 1 }});
+    const refused = [];
+    for (let i = 0; i < {n}; i++) {{
+      let made;
+      try {{ made = actors.attach(pot.actor, link.actor, {{ bone: "Head", offset: {{ x: 0, y: 0.5, z: 0 }} }}); }}
+      catch (e) {{ made = String(e?.message ?? e); }}
+      if (made !== true) refused.push([i, made]);
+      await game.frames(2);
+      // (the game made the bind, and clears it at the detach)
+      if (!game.attached.live.some((a) => a.child === "pot")) refused.push([i, "not bound"]);
+      const cleared = game.attached.ended.length;
+      if (actors.detach(pot.actor) !== true) refused.push([i, "detach false"]);
+      if (gone) game.setActor("rock" + i, {{ type: "Rock", file: "Obj_Rock_01", position: {{ x: 5, y: 0, z: 0 }} }});
+      await game.frames(2);
+      if (game.attached.ended.length !== cleared + 1) refused.push([i, "not cleared"]);
+      if (gone) game.removeActor("rock" + i);
+      await game.frames(1);
+      // (no attach since: only the frame's sweep can have given the slot back)
+      if (game.attachSlotsBusy !== 0) refused.push([i, "slot kept: " + game.attachSlotsBusy]);
+    }}
+    assert.deepEqual(refused, [], "every attach took a slot: " + JSON.stringify(refused.slice(0, 2)));
+    assert.equal(game.attached.live.length, 0, "none left bound");
+}};
+export default {{
+  "attached and detached past the slots": (game, assert) => past(game, assert, false),
+  "the same with an actor gone each time": (game, assert) => past(game, assert, true),
+  "the game's own bind of each, never detached": async (game, assert) => {{
+    game.enterMap("test-field").setPlayer({{ life: 12, position: {{ x: 0, y: 0, z: 0 }} }})
+      .setActor("link", {{ type: "Player", life: 12, maxLife: 12, position: {{ x: 0, y: 0, z: 0 }} }});
+    for (let i = 0; i < 20; i++)
+      game.setActor("pot" + i, {{ type: "Pot", file: "Obj_Test_" + i, position: {{ x: 1 + i, y: 0, z: 0 }} }});
+    await game.frames(1);
+    const [link] = actors.list({{ type: "Player", limit: 1 }});
+    const refused = [];
+    for (let i = 0; i < 20; i++) {{
+      const [pot] = actors.list({{ file: "Obj_Test_" + i, limit: 1 }});
+      let made;
+      try {{ made = actors.attach(pot.actor, link.actor, {{ bone: "Head" }}); }}
+      catch (e) {{ made = String(e?.message ?? e); }}
+      if (made !== true) refused.push([i, made]);
+      game.holdActor("pot" + i);
+      await game.frames(2);
+      if (actors.attached(pot.actor)) refused.push([i, "still attached"]);
+    }}
+    assert.deepEqual(refused, [], "every attach took a slot: " + JSON.stringify(refused.slice(0, 2)));
+  }},
+  "a mod at its 16 attaches another in the update that sees one ended by the game": async (game, assert) => {{
+    game.enterMap("test-field").setPlayer({{ life: 12, position: {{ x: 0, y: 0, z: 0 }} }})
+      .setActor("link", {{ type: "Player", life: 12, maxLife: 12, position: {{ x: 0, y: 0, z: 0 }} }});
+    for (let i = 0; i < 17; i++)
+      game.setActor("pot" + i, {{ type: "Pot", file: "Obj_Test_" + i, position: {{ x: 1 + i, y: 0, z: 0 }} }});
+    await game.frames(1);
+    const [link] = actors.list({{ type: "Player", limit: 1 }});
+    const pot = (i) => actors.list({{ file: "Obj_Test_" + i, limit: 1 }})[0].actor;
+    for (let i = 0; i < 16; i++)
+      assert.equal(actors.attach(pot(i), link.actor, {{ bone: "Head" }}), true, "pot " + i);
+    await game.frames(2);
+    assert.equal(game.attached.live.length, 16, "all 16 bound");
+    const first = pot(0), next = pot(16);
+    let got = null;
+    const sub = update.on(() => {{
+      if (got === null && !actors.attached(first)) {{
+        try {{ got = actors.attach(next, link.actor, {{ bone: "Head" }}); }}
+        catch (e) {{ got = String(e?.message ?? e); }}
+      }}
+    }});
+    game.holdActor("pot0");
+    await game.frames(3);
+    sub.off();
+    assert.equal(got, true, "the attach in that update: " + got);
+    assert.ok(game.attached.live.some((a) => a.child === "pot16"), "and the game made its bind");
+  }},
+}};"#,
+            n = game_core::attach::SLOTS + 16
+        ),
+    );
+    let r = run_dir(&s, None);
+    assert_eq!(status_of(&r, "attached and detached past the slots").status, Status::Passed, "{r:#?}");
+    assert_eq!(status_of(&r, "the same with an actor gone each time").status, Status::Passed, "{r:#?}");
+    assert_eq!(status_of(&r, "the game's own bind of each, never detached").status, Status::Passed, "{r:#?}");
+    assert_eq!(
+        status_of(&r, "a mod at its 16 attaches another in the update that sees one ended by the game").status,
+        Status::Passed,
+        "{r:#?}"
+    );
+}
+
 /// `actors.sounds` and `actors.playSound` through the script API: the fake game's sound events (`setSounds`) read in
 /// the table's order; a key played at the actor's next update as a write of its own (each one recorded), an unknown
 /// key ArgumentError, at most 8 a second a mod, and nothing outside play or for an actor with no sound events.
@@ -2229,6 +2345,53 @@ update.on(() => log.info(`exp ${flags.evaluate("Door_IsAfter_Step01_Exp")} ${fla
 }
 
 #[test]
+fn array_flags_by_name() {
+    let s = a_mod(
+        "arrays",
+        "",
+        r#"import { has } from "longshot";
+import { flags } from "longshot/game";
+export default {
+  "arrays": async (game, assert) => {
+    const spots = "PoeBigInfoData.FenceId", sold = "PoeBigInfoData.IsCompleted", bottles = "PoeBigInfoData.BottleType";
+    // (40 switches: past a word of the game's 32)
+    const many = Array.from({ length: 40 }, (_, i) => i % 3 === 0);
+    game.setGameDataList({ enumArrays: { [bottles]: ["Empty", "BottleA", "BottleB"] } });
+    game.enterMap("test-field")
+      .setFlag(spots, [1, 6, -1], { kind: "intarray" })
+      .setFlag(sold, many, { kind: "boolarray" })
+      .setFlag(bottles, ["Empty", "BottleB", "Gone"], { kind: "enumarray" })
+      .setFlag("Counts", [7, 4294967295], { kind: "uintarray" })
+      .setFlag("PlayerStatus.Life", 12, { kind: "int" });
+    await game.frames(1);
+    assert.ok(has("game.flags.getArray") && has("game.flags.enumArray"));
+    assert.deepEqual(flags.getArray(spots), [1, 6, -1]);
+    assert.deepEqual(flags.getArray(sold), many.map(Number));
+    assert.deepEqual(flags.getArray("Counts"), [7, 4294967295]);
+    assert.deepEqual(flags.enumArray(bottles), ["Empty", "BottleB", null]);
+    assert.deepEqual(flags.enumValues(bottles), ["Empty", "BottleA", "BottleB"]);
+    assert.deepEqual([spots, sold, "Counts", bottles].map((n) => flags.kind(n)),
+      ["integerArray", "booleanArray", "naturalArray", "enumerationArray"]);
+    assert.ok(flags.exists(spots));
+    assert.equal(flags.has(spots), false);
+    assert.deepEqual(flags.getMany([spots]), [null]);
+    assert.throws(() => flags.get(spots), { name: "UnknownNameError" });
+    for (const name of ["PlayerStatus.Life", "MissingArray"]) {
+      assert.throws(() => flags.getArray(name), { name: "UnknownNameError", list: "flags", value: name });
+    }
+    assert.throws(() => flags.enumArray(spots), { name: "UnknownNameError", list: "flags", value: spots });
+    assert.throws(() => flags.enumValue(bottles), { name: "UnknownNameError", list: "flags", value: bottles });
+    game.setFlag(spots, [1, 6, 5], { kind: "intarray" });
+    await game.frames(1);
+    assert.deepEqual(flags.getArray(spots), [1, 6, 5]);
+  },
+};"#,
+    );
+    let r = run_dir(&s, None);
+    assert_eq!(status_of(&r, "arrays").status, Status::Passed, "{r:#?}");
+}
+
+#[test]
 fn float_flags_by_name() {
     let s = a_mod(
         "float",
@@ -2498,6 +2661,56 @@ export default {
     s.write("mod.toml", crate::testing::toml_of(&MANIFEST.replace("ui.hud", "ui.pausemenu")));
     let r = run_dir(&s, None);
     assert_eq!(status_of(&r, "runner body").status, Status::Passed, "{r:#?}");
+}
+
+#[test]
+fn a_page_after_the_map_is_the_minus_menus_with_its_body_and_footer() {
+    let s = a_mod(
+        "minus-page",
+        r#"import { createPausePage, Pressable, h } from "longshot/ui";
+import log from "longshot/log";
+const page = createPausePage({ id: "notes", label: "Notes" }, { after: "map" });
+page.mount(h(Pressable, { style: { size: { width: 180, height: 44 } }, label: "Read", onPress: () => log.info("body") }));
+page.addFooterButton({ label: "Open", button: "x" }).pressed.on(() => log.info("footer"));
+page.onEnter.on(() => log.info("enter"));
+page.onExit.on(() => log.info("exit"));"#,
+        r#"export default {
+  "minus page": async (game, assert) => {
+    game.enterMap("test-field");
+    await game.frames(2);
+    const events = () => game.logs.map(l => l.text);
+    assert.ok(!game.menu.pausePages.some(p => p.id === "notes"), "not a tab of the pause menu");
+    game.menu.openPause("map");
+    await game.frames(2);
+    assert.equal(game.menu.activePage, "map");
+    assert.deepEqual(events(), [], "the Map shows, not the page");
+    game.menu.selectPage({ id: "notes" });
+    await game.frames(2);
+    assert.equal(game.menu.activePage.id, "notes");
+    game.ui.click(game.ui.find({ kind: "Pressable", label: "Read" }));
+    await game.frames(1);
+    assert.deepEqual(game.menu.pauseFooter, [{ label: "Open", button: "x", enabled: true }]);
+    game.menu.pressFooterButton("x");
+    await game.frames(1);
+    assert.deepEqual(events(), ["enter", "body", "footer"]);
+    game.menu.closePause();
+    await game.frames(1);
+    assert.equal(game.menu.activePage, null);
+    game.menu.openPause({ id: "notes" });
+    await game.frames(1);
+    assert.equal(game.menu.activePage.id, "notes", "opened on it");
+    assert.deepEqual(events(), ["enter", "body", "footer", "exit", "enter"]);
+    game.menu.openPause("items");
+    await game.frames(1);
+    assert.equal(game.menu.activePage, "items", "the pause menu opened from the Minus menu's page is the pause menu");
+    assert.deepEqual(events(), ["enter", "body", "footer", "exit", "enter", "exit"]);
+    game.menu.closePause();
+  },
+};"#,
+    );
+    s.write("mod.toml", crate::testing::toml_of(&MANIFEST.replace("ui.hud", "ui.pausemenu")));
+    let r = run_dir(&s, None);
+    assert_eq!(status_of(&r, "minus page").status, Status::Passed, "{r:#?}");
 }
 
 #[test]
@@ -3673,6 +3886,31 @@ globalThis.b = mount(one(20), { surface: "map", map: "pause" });"#,
     assert_eq!(status_of(&r, "own anchors").status, Status::Passed, "{r:#?}");
 }
 
+/// The fake game's minimap is a rectangle, as the game's are: an anchor in its corner shows.
+#[test]
+fn an_anchor_in_the_minimaps_corner_shows() {
+    let s = a_mod(
+        "minimap-corner",
+        r#"import { Box, MapAnchor, Text, mount } from "longshot/ui";
+import { jsx } from "longshot/ui/jsx-runtime";
+const at = (xz) => jsx(MapAnchor, { at: { page: "Field", xz }, children: jsx(Text, { children: "a" }) });
+globalThis.root = mount(jsx(Box, { children: [at([0, 0]), at([-380, -380])] }), { surface: "map", map: "minimap" });"#,
+        r#"export default {
+  "its corner": async (game, assert) => {
+    game.map.minimap("Field");
+    await game.frames(2);
+    const m = game.ui.maps();
+    assert.ok(m.minimap, `the minimap up: ${JSON.stringify(m.minimap)}`);
+    assert.strictEqual(m.minimap.round, false, "a rectangle");
+    const at = m.roots[0].anchors.map((a) => [Math.round(a.x), Math.round(a.y)]).sort();
+    assert.deepEqual(at, [[1085, 45], [1180, 140]], `its top-left corner and its middle: ${JSON.stringify(m.roots)}`);
+  },
+};"#,
+    );
+    let r = run_dir(&s, None);
+    assert_eq!(status_of(&r, "its corner").status, Status::Passed, "{r:#?}");
+}
+
 /// #4048: a map root that is itself a `MapAnchor` or a `MapSide` is drawn as one inside a Box is: the anchor centred
 /// on its spot, the side docked inside the map's area, each as large as what it holds; `game.ui.maps()` gives the box
 /// each is drawn in.
@@ -3703,6 +3941,122 @@ mount(jsx(MapSide, { children: jsx(Text, { children: "side" }) }), { surface: "m
     );
     let r = run_dir(&s, None);
     assert_eq!(status_of(&r, "drawn where the map puts it").status, Status::Passed, "{r:#?}");
+}
+
+/// `gameIcons` answers as the open screen draws the page, as the game's: the minimap before a pause map closed on it,
+/// and the minimap draws none of the game's Skulltulas and hearts but those an override shows always. An icon is drawn
+/// at its `drawn` point, where `markerAt` and the cursor find it, and the cursor stays on it as it moves.
+#[test]
+fn game_icons_answer_as_the_open_screen_draws_them() {
+    let s = a_mod(
+        "game-icons-screen",
+        r#"import { cursor, focused, override } from "longshot/map";
+import log from "longshot/log";
+cursor.enable();
+focused.on((t) => log.info(`focused ${t.target}`));
+override("skull", { show: "always", screen: "minimap" });
+override({ placement: "00000000000000a1" }, { show: "never" });
+override({ placement: "00000000000000a1" }, { show: "game", screen: "minimap" });"#,
+        r#"import { gameIcons, markerAt } from "longshot/map";
+export default {
+  "as the open screen": async (game, assert) => {
+    game.map.page("Field", { icons: [{ kind: "skull", xz: [0, 0], done: true },
+      { kind: "heart", xz: [4, 0], done: true }] });
+    game.map.open("Field");
+    game.map.close();
+    game.map.minimap("Field");
+    await game.frames(1);
+    const shown = () => gameIcons("Field").map((i) => i.shown);
+    assert.deepEqual(shown(), [true, false], "the minimap's: the heart not drawn, the Skulltula shown always there");
+    game.map.open("Field");
+    await game.frames(1);
+    assert.deepEqual(shown(), [true, true], "the pause map open: its own");
+  },
+  "a placement's rule over its kind's": async (game, assert) => {
+    game.map.page("Lake", { icons: [{ kind: "skull", xz: [0, 0], placement: "00000000000000a1", done: true },
+      { kind: "skull", xz: [4, 0], done: true }] });
+    game.map.minimap("Lake");
+    await game.frames(1);
+    assert.deepEqual(gameIcons("Lake").map((i) => i.shown), [false, true],
+      "its placement's rule (the game's on the minimap: no tick) over its kind's always; the other the kind's");
+  },
+  "where it is drawn": async (game, assert) => {
+    game.map.page("Field", { icons: [{ kind: "chest", xz: [0, 0], drawn: [10, 0] },
+      { kind: "chest", xz: [40, 0], shown: false }] });
+    game.map.open("Field");
+    await game.frames(1);
+    assert.deepEqual(gameIcons("Field").map((i) => i.drawnAt?.xz ?? null), [[10, 0], null], "the one not shown: none");
+    assert.equal(markerAt({ x: 650, y: 360 })?.target, "game", "at its drawn point (640 + 10)");
+    assert.notEqual(markerAt({ x: 640, y: 360 }, { radius: 4 })?.target, "game", "not at its spot");
+    assert.notEqual(markerAt({ x: 680, y: 360 }, { radius: 4 })?.target, "game", "nor the one not drawn");
+    game.map.moveCursor({ x: 650, y: 360 });
+    await game.frames(1);
+    game.map.page("Field", { icons: [{ kind: "chest", xz: [0, 0], drawn: [11, 0] }] });
+    game.map.moveCursor({ x: 651, y: 360 });
+    await game.frames(1);
+    assert.deepEqual(game.logs.map((l) => l.text), ["focused game"], "the same icon, moved: focused once");
+  },
+};"#,
+    );
+    // (an override needs map.draw and the claim)
+    let manifest = MANIFEST.replace("ui.hud\"]", r#"map.draw"], "claims": ["map.game-icons"]"#);
+    s.write("mod.toml", crate::testing::toml_of(&manifest));
+    let r = run_dir(&s, None);
+    assert_eq!(status_of(&r, "as the open screen").status, Status::Passed, "{r:#?}");
+    assert_eq!(status_of(&r, "a placement's rule over its kind's").status, Status::Passed, "{r:#?}");
+    assert_eq!(status_of(&r, "where it is drawn").status, Status::Passed, "{r:#?}");
+}
+
+/// The game draws a Skulltula's or a heart's tick only once it is taken (`done`): the fake's `gameIcons` gives one not
+/// taken not shown, on the pause map and shown always too, nor done by a placement's `done`.
+#[test]
+fn game_icons_show_a_tick_only_once_taken() {
+    let s = a_mod(
+        "game-icons-taken",
+        r#"import { override } from "longshot/map";
+override("heart", { show: "always" });
+override({ placement: "00000000000000b4" }, { show: "always", done: true });"#,
+        r#"import { gameIcons } from "longshot/map";
+export default {
+  "only once taken": async (game, assert) => {
+    game.map.page("Field", { icons: [{ kind: "skull", xz: [0, 0], done: true }, { kind: "skull", xz: [4, 0] },
+      { kind: "heart", xz: [8, 0], done: true }, { kind: "heart", xz: [12, 0], placement: "00000000000000b4" }] });
+    game.map.open("Field");
+    await game.frames(1);
+    assert.deepEqual(gameIcons("Field").map((i) => [i.shown, i.done]), [[true, true], [false, false], [true, true],
+      [false, false]], "the taken ones; a heart not taken neither shown always nor done by its placement's override");
+  },
+};"#,
+    );
+    let manifest = MANIFEST.replace("ui.hud\"]", r#"map.draw"], "claims": ["map.game-icons"]"#);
+    s.write("mod.toml", crate::testing::toml_of(&manifest));
+    let r = run_dir(&s, None);
+    assert_eq!(status_of(&r, "only once taken").status, Status::Passed, "{r:#?}");
+}
+
+/// The game draws a place only once it is found, and one an override shows always found or not: the fake's
+/// `gameIcons` gives a place not found (`shown: false`) shown once a mod shows the places always.
+#[test]
+fn game_icons_show_a_place_not_found_once_shown_always() {
+    let s = a_mod(
+        "game-icons-places",
+        r#"import { override } from "longshot/map";
+override("facility", { show: "always" });"#,
+        r#"import { gameIcons } from "longshot/map";
+export default {
+  "shown always": async (game, assert) => {
+    game.map.page("Field", { icons: [{ kind: "facility", xz: [0, 0] },
+      { kind: "facility", xz: [4, 0], shown: false }] });
+    game.map.open("Field");
+    await game.frames(1);
+    assert.deepEqual(gameIcons("Field").map((i) => i.shown), [true, true], "the place not found too");
+  },
+};"#,
+    );
+    let manifest = MANIFEST.replace("ui.hud\"]", r#"map.draw"], "claims": ["map.game-icons"]"#);
+    s.write("mod.toml", crate::testing::toml_of(&manifest));
+    let r = run_dir(&s, None);
+    assert_eq!(status_of(&r, "shown always").status, Status::Passed, "{r:#?}");
 }
 
 /// A map root (`surface: "map"`) mounts with `ui.hud`, its MapAnchors' props checked as they render, and shows on the
@@ -3741,7 +4095,8 @@ export default {
     game.map.open("Field");
     await game.frames(2);
     const up = game.ui.maps();
-    assert.ok(up.pause && !up.pause.round, "the pause map up");
+    assert.ok(up.pause, "the pause map up");
+    assert.strictEqual(up.pause.round, false, "kept for the tests that read it: no map is round");
     assert.equal(up.roots[0].on, "pause");
     const at = up.roots[0].anchors.map((a) => [Math.round(a.x), Math.round(a.y)]).sort();
     assert.deepEqual(at, [[641, 363], [650, 356]], `each on its spot: ${JSON.stringify(up.roots[0].anchors)}`);
@@ -3759,6 +4114,26 @@ export default {
     );
     let r = run_dir(&s, None);
     assert_eq!(status_of(&r, "the map root").status, Status::Passed, "{r:#?}");
+}
+
+/// A marker's shadow reaches the fake game as the mod gave it: `shadow: false` taken; left out, the shadow drawn.
+#[test]
+fn a_markers_shadow_is_listed_as_the_mod_gave_it() {
+    let s = a_mod(
+        "marker-shadow",
+        r#"import { layer } from "longshot/map";
+const at = { page: "Field", xz: [0, 0] }, icon = { game: "MapIconTreasure_00" };
+layer("notes").set([{ id: "off", at, icon, shadow: false }, { id: "on", at, icon }]);"#,
+        r#"export default {
+  "its shadow": async (game, assert) => {
+    await game.frames(1);
+    assert.deepEqual(game.map.markers.map((m) => [m.id, m.shadow]), [["off", false], ["on", true]]);
+  },
+};"#,
+    );
+    s.write("mod.toml", crate::testing::toml_of(&MANIFEST.replace("ui.hud", "map.draw")));
+    let r = run_dir(&s, None);
+    assert_eq!(status_of(&r, "its shadow").status, Status::Passed, "{r:#?}");
 }
 
 /// `game.ui.wheel` turns the mouse wheel as the renderer gives it to the UI: over a node it scrolls the Scroll under
@@ -6831,6 +7206,67 @@ parent.message.on(async ({ mine }) => {
     );
     let r = run_dir(&s, None);
     assert_eq!(status_of(&r, "the worker's reads come back").status, Status::Passed, "{r:#?}");
+}
+
+/// `read.actorName` names an actor with no name of its own as the game's reader does: as the actor its ActorInfo row
+/// names (`ActorName`: an adult as the child it was).
+#[test]
+fn an_actor_with_no_name_of_its_own_is_named_as_its_row_says() {
+    let s = a_mod(
+        "actor-name-row",
+        r#"import { update } from "longshot/game";
+import { read } from "longshot/content";
+import log from "longshot/log";
+let n = 0;
+update.on(async () => {
+  if (++n !== 2) return;
+  const names = [];
+  for (const actor of ["Npc_Test_Adult", "Npc_Test_Own", "Npc_Own", "Npc_NoRow", "Npc_Test_Staged", "Npc_Test_Big"]) {
+    names.push(await read.actorName(actor));
+  }
+  log.info(`names ${JSON.stringify(names)}`);
+});"#,
+        r#"export default {
+  "named as the game names them": async (game, assert) => {
+    game.contentData({
+      tables: { ActorInfo: [
+        { __RowId: "Npc_Test_Adult", ActorName: "Npc_Test_Child" },
+        { __RowId: "Npc_Test_Child", ActorName: "Npc_Test_Child" },
+        { __RowId: "Npc_Test_Own", ActorName: "Npc_Test_Child" },
+        { __RowId: "Npc_Own" },
+        { __RowId: "Npc_Test_Staged", ActorName: "Npc_Test_Child" },
+        { __RowId: "Npc_Test_Big", ActorName: "Npc_Test_Child", Notes: "x".repeat(256 * 1024 + 1) },
+      ] },
+      texts: { USen: { "ActorMsg/Npc.msbt": {
+        Npc_Test_Child_Name: "Tester", Npc_Test_Own_Name: "Own", Npc_Own_Name: "Owner", Npc_Test_Other_Name: "Other",
+      } } },
+      language: "en-US",
+    });
+    game.enterMap("test-field");
+    await game.waitFor(() => game.logs.some((l) => l.text.startsWith("names ")), 60);
+    const read = game.logs.find((l) => l.text.startsWith("names ")).text;
+    assert.equal(read, 'names ["Tester","Own","Owner",null,"Other","Tester"]',
+      "the adult as the child; its own name first; a row that names none: its own; the content stage's row over " +
+      `the test's; a row past the JSON limit (read: ${read})`);
+  },
+};"#,
+    );
+    s.write(
+        "mod.toml",
+        crate::testing::toml_of(
+            &MANIFEST
+                .replace("\"ui.hud\"", "\"content.add\", \"content.read\"")
+                .replace("\"settings\":", "\"content\": \"src/content.js\", \"multiplayer\": \"all\", \"settings\":"),
+        ),
+    );
+    s.write(
+        "src/content.js",
+        r#"import { changeActor } from "longshot/content";
+changeActor({ actor: "Npc_Test_Staged", rows: { ActorInfo: { ActorName: "Npc_Test_Other" } } });"#,
+    );
+    let r = run_dir(&s, None);
+    let t = status_of(&r, "named as the game names them");
+    assert_eq!(t.status, Status::Passed, "{t:?}");
 }
 
 /// A worker reads under its mod's grant: a mod without `content.read` has a worker that is refused, as it would be.

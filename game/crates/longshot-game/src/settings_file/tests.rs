@@ -154,6 +154,10 @@ fn the_quality_presets_rows_are_a_layer_under_the_file() {
     assert_eq!(back.doc.value_text("sharpness"), Some("30"), "the preset's, read back");
     let custom = write(&lines("quality_preset=2\nsharpness=45\n"), &s, &BTreeMap::new());
     assert!(custom.contains("sharpness = 45"), "the player's own over the preset's\n{custom}");
+    let back_default = write(&lines("quality_preset=2\nsharpness=0\n"), &s, &BTreeMap::new());
+    assert!(back_default.contains("sharpness = 0"), "explicit default kept over preset fill\n{back_default}");
+    let reloaded = read(&back_default, &s).expect("read");
+    assert_eq!(reloaded.doc.value_text("sharpness"), Some("0"), "explicit default survives reload over preset fill");
 }
 
 #[test]
@@ -293,4 +297,147 @@ fn the_menu_theme_is_named_and_a_mods_theme_not_there_is_kept() {
     assert_eq!(values["menu_theme"], crate::options_store::Saved::Int(0));
     crate::options_store::write_values(&mut doc, &decls, &values);
     assert_eq!(doc.value_text("menu_theme"), Some("me/gone:theme"));
+}
+
+#[test]
+fn resolution_reads_percent_strings_and_round_trips_legacy_ids() {
+    let s = schema();
+    let r = read("[\"system/graphics\"]\nresolution = \"67%\"\n", &s).expect("TOML");
+    assert!(r.dropped.is_empty(), "{:?}", r.dropped);
+    assert_eq!(r.doc.value_text("resolution"), Some("8"), "67% decodes to canonical 8/12");
+    let written = write(&r.doc, &s, &BTreeMap::new());
+    let t: Table = written.parse().expect("TOML");
+    assert_eq!(t["system/graphics"]["resolution"].as_integer(), Some(3), "writes legacy disk id 3\n{written}");
+
+    let mut bad = Vec::new();
+    let (cli_pct, _) = crate::run_set::parse("system/graphics:resolution=67%");
+    let o_pct = overrides(&s, &cli_pct, &[], &BTreeMap::new(), &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(o_pct, vec![("resolution".to_owned(), "8".to_owned())]);
+
+    let (cli_legacy, _) = crate::run_set::parse("system/graphics:resolution=3");
+    let o_legacy = overrides(&s, &cli_legacy, &[], &BTreeMap::new(), &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(o_legacy, vec![("resolution".to_owned(), "8".to_owned())]);
+
+    // Exhaustive 0..=9 legacy TOML round-trip -> canonical twelfth -> legacy TOML.
+    for legacy in 1..host_sys::upscaler_legacy_codec::LEGACY_RES_COUNT as i64 {
+        let twelfth = host_sys::upscaler_legacy_codec::twelfth_from_legacy_resolution(legacy);
+        let toml_in = format!("[\"system/graphics\"]\nresolution = {legacy}\n");
+        let parsed = read(&toml_in, &s).expect("TOML");
+        assert!(parsed.dropped.is_empty(), "{legacy}: {:?}", parsed.dropped);
+        assert_eq!(parsed.doc.value_text("resolution"), Some(twelfth.to_string().as_str()));
+        let toml_out = write(&parsed.doc, &s, &BTreeMap::new());
+        let tbl: Table = toml_out.parse().expect("TOML");
+        assert_eq!(tbl["system/graphics"]["resolution"].as_integer(), Some(legacy), "round-trip {legacy}");
+    }
+    // Auto (0) is default and omitted when written back without a preset overriding it.
+    let auto = read("[\"system/graphics\"]\nresolution = \"auto\"\n", &s).expect("TOML");
+    assert_eq!(auto.doc.value_text("resolution"), Some("0"));
+    assert!(!write(&auto.doc, &s, &BTreeMap::new()).contains("resolution"));
+
+    // With a preset that fills a fixed scale (Balanced -> 100%), an explicit Auto (0) must survive save + reload.
+    let preset_auto =
+        read("[\"system/graphics\"]\nquality_preset = \"balanced-8gb\"\nresolution = \"auto\"\nsharpness = 45\n", &s)
+            .expect("TOML");
+    assert!(preset_auto.dropped.is_empty(), "{:?}", preset_auto.dropped);
+    assert_eq!(preset_auto.doc.value_text("resolution"), Some("0"));
+    let saved = write(&preset_auto.doc, &s, &BTreeMap::new());
+    let tbl: Table = saved.parse().expect("TOML");
+    assert_eq!(tbl["system/graphics"]["resolution"].as_integer(), Some(0), "explicit auto kept under preset: {saved}");
+    let reloaded = read(&saved, &s).expect("TOML");
+    assert_eq!(reloaded.doc.value_text("resolution"), Some("0"), "reloaded resolution stays Dynamic (0)");
+}
+
+#[test]
+fn upscaler_coupled_native_aa_round_trips_toml_overrides_and_presets() {
+    let s = schema();
+
+    // 1. Legacy Native AA TOML name + stale resolution -> canonical (engine, 12).
+    for (name, engine) in [("nvidia-dlaa", "1"), ("amd-fsr-4-native-aa", "3"), ("intel-xess-native-aa", "4")] {
+        let toml_in = format!("[\"system/graphics\"]\ndlss = \"{name}\"\nresolution = 3\n");
+        let parsed = read(&toml_in, &s).expect("TOML");
+        assert!(parsed.dropped.is_empty(), "{name}: {:?}", parsed.dropped);
+        assert_eq!(parsed.doc.value_text("dlss"), Some(engine), "{name} engine");
+        assert_eq!(parsed.doc.value_text("resolution"), Some("12"), "{name} forces 12/12");
+
+        // Writing back emits the legacy Native AA name (coupled serialization).
+        let toml_out = write(&parsed.doc, &s, &BTreeMap::new());
+        let tbl: Table = toml_out.parse().expect("TOML");
+        assert_eq!(tbl["system/graphics"]["dlss"].as_str(), Some(name), "{toml_out}");
+    }
+
+    // 2. Under Balanced preset (quality_preset = 2), selecting (Dlss, 12) must still emit dlss = "nvidia-dlaa".
+    let balanced_dlaa = lines("quality_preset=2\ndlss=1\nresolution=12\n");
+    let balanced_toml = write(&balanced_dlaa, &s, &BTreeMap::new());
+    let tbl: Table = balanced_toml.parse().expect("TOML");
+    assert_eq!(tbl["system/graphics"]["dlss"].as_str(), Some("nvidia-dlaa"), "{balanced_toml}");
+
+    // 3. Mutating resolution away from 12 in-memory never traps the user in Native AA.
+    let mut doc = lines("dlss=1\nresolution=12\n");
+    doc.set("resolution", "8");
+    let scaled_toml = write(&doc, &s, &BTreeMap::new());
+    let scaled_tbl: Table = scaled_toml.parse().expect("TOML");
+    assert_eq!(scaled_tbl["system/graphics"]["dlss"].as_str(), Some("nvidia-dlss"), "{scaled_toml}");
+    assert_eq!(scaled_tbl["system/graphics"]["resolution"].as_integer(), Some(3), "{scaled_toml}");
+
+    // 4. --set legacy numeric id 6 (Off) maps to dense runtime Off = 7, and legacy 5 (DLAA) sets (1, 12) unless explicit resolution wins.
+    let mut bad = Vec::new();
+    let (cli_off, _) = crate::run_set::parse("system/graphics:dlss=6");
+    let o_off = overrides(&s, &cli_off, &[], &BTreeMap::new(), &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(o_off, vec![("dlss".to_owned(), "7".to_owned())]);
+
+    let (cli_dlaa, _) = crate::run_set::parse("system/graphics:dlss=2");
+    let o_dlaa = overrides(&s, &cli_dlaa, &[], &BTreeMap::new(), &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert!(o_dlaa.contains(&("dlss".to_owned(), "1".to_owned())), "{o_dlaa:?}");
+    assert!(o_dlaa.contains(&("resolution".to_owned(), "12".to_owned())), "{o_dlaa:?}");
+
+    let (cli_fsr4_aa, _) = crate::run_set::parse("system/graphics:dlss=5");
+    let o_fsr4_aa = overrides(&s, &cli_fsr4_aa, &[], &BTreeMap::new(), &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert!(o_fsr4_aa.contains(&("dlss".to_owned(), "3".to_owned())), "{o_fsr4_aa:?}");
+    assert!(o_fsr4_aa.contains(&("resolution".to_owned(), "12".to_owned())), "{o_fsr4_aa:?}");
+
+    let (cli_dlaa_res, _) = crate::run_set::parse("system/graphics:dlss=nvidia-dlaa,system/graphics:resolution=67%");
+    let o_dlaa_res = overrides(&s, &cli_dlaa_res, &[], &BTreeMap::new(), &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert!(o_dlaa_res.contains(&("dlss".to_owned(), "1".to_owned())), "{o_dlaa_res:?}");
+    assert!(o_dlaa_res.contains(&("resolution".to_owned(), "8".to_owned())), "{o_dlaa_res:?}");
+
+    // F4: Lower-priority Native AA override (LONGSHOT_SET or --settings file) must NOT emit implied resolution=12
+    // when a higher-priority --set overrides dlss.
+    let (env_dlaa, _) = crate::run_set::parse("system/graphics:dlss=nvidia-dlaa");
+    let o_cli_wins = overrides(&s, &cli_off, &[], &env_dlaa, &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(o_cli_wins, vec![("dlss".to_owned(), "7".to_owned())], "losing env Native AA must not force 100%");
+
+    let tmp_settings = std::env::temp_dir().join(format!("longshot-f4-override-{}.toml", std::process::id()));
+    std::fs::write(&tmp_settings, "[\"system/graphics\"]\ndlss = \"nvidia-dlaa\"\n").expect("tmp settings");
+    let files = vec![tmp_settings.to_string_lossy().into_owned()];
+    let o_file_loses = overrides(&s, &cli_off, &files, &BTreeMap::new(), &mut bad);
+    let _ = std::fs::remove_file(&tmp_settings);
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(
+        o_file_loses,
+        vec![("dlss".to_owned(), "7".to_owned())],
+        "losing --settings Native AA must not force 100%"
+    );
+
+    // F15: Last-occurrence rule for shadowed tables: an earlier nvidia-dlaa shadowed by a later nvidia-dlss
+    // must not force 100%, while a later nvidia-dlaa must.
+    let shadowed_off =
+        read("[lines]\ndlss = \"nvidia-dlaa\"\n\n[\"system/graphics\"]\ndlss = \"nvidia-dlss\"\nresolution = 3\n", &s)
+            .expect("TOML");
+    assert!(!shadowed_off.forced_native_aa);
+    assert_eq!(shadowed_off.doc.value_text("dlss"), Some("1"));
+    assert_eq!(shadowed_off.doc.value_text("resolution"), Some("8"));
+
+    let shadowed_on =
+        read("[lines]\ndlss = \"nvidia-dlss\"\nresolution = 3\n\n[\"system/graphics\"]\ndlss = \"nvidia-dlaa\"\n", &s)
+            .expect("TOML");
+    assert!(shadowed_on.forced_native_aa);
+    assert_eq!(shadowed_on.doc.value_text("dlss"), Some("1"));
+    assert_eq!(shadowed_on.doc.value_text("resolution"), Some("12"));
 }

@@ -740,8 +740,10 @@ export function Slider(p: InputProps & { value: number; min: number; max: number
 
 /** A key (or with `pad`, a controller's button) the player binds: its name; A or a click waits for the next key
  *  ("Press a key", "Press a button": the controller's own buttons, held together for a chord; five seconds with none
- *  pressed stops it), Delete clears it. Its look is the kit's, over longshot/ui's KeybindBase */
-export function Keybind(p: InputProps & { value: string; pad?: boolean | "one"; onChange?: (key: string) => void }): UiNode {
+ *  pressed stops it), Delete clears it; with `wheel`, a notch of the wheel is a key too (`WheelUp`, `WheelDown`: an
+ *  action's, never a key read held). Its look is the kit's, over longshot/ui's KeybindBase */
+export function Keybind(p: InputProps & { value: string; pad?: boolean | "one"; wheel?: boolean;
+  onChange?: (key: string) => void }): UiNode {
   return (
     <KeybindBase {...p} style={withStyle(s.keybind, p.style)}><KeybindFace name={p.value === "" ? "-" : p.value} pad={p.pad} /></KeybindBase>
   );
@@ -751,10 +753,11 @@ export function Keybind(p: InputProps & { value: string; pad?: boolean | "one"; 
  *  controller's button or chord (`pad: "one"`: one input, a game control's), and with onMore a … button that opens
  *  the rest of it (a second key, a Toggle, Reset). Each cell listens as a Keybind does; Delete on one clears it, or
  *  with onReset puts the default back. Its focus keys are `focusKey` (the key's cell), `<focusKey>:pad` and
- *  `<focusKey>:more`; `keyOff` or `padOff` shows that cell's value, not focusable (a binding with no such input). */
+ *  `<focusKey>:more`; `keyOff` or `padOff` shows that cell's value, not focusable (a binding with no such input);
+ *  `wheel` lets the key's cell take a notch of the wheel (a mod's action's keybind). */
 export function BindingRow(p: { label: string; focusKey: string; help?: string; disabled?: boolean; autoFocus?: boolean;
-  keyValue: string; padValue: string; pad?: true | "one"; keyOff?: boolean; padOff?: boolean; moreLabel?: string;
-  warn?: boolean; onKey?: (key: string) => void; onPad?: (pad: string) => void; onReset?: () => void;
+  keyValue: string; padValue: string; pad?: true | "one"; wheel?: boolean; keyOff?: boolean; padOff?: boolean;
+  moreLabel?: string; warn?: boolean; onKey?: (key: string) => void; onPad?: (pad: string) => void; onReset?: () => void;
   onMore?: () => void; style?: StyleRef }): UiNode {
   // (a cell with no Keybind: its value read-only, in the warning colour with warn, as it has no focus to show its help)
   const off = (value: string) => (
@@ -768,7 +771,7 @@ export function BindingRow(p: { label: string; focusKey: string; help?: string; 
       <Box style={s.bindCells}>
         {p.keyOff ? off(p.keyValue) : (
           <Keybind label={p.label} focusKey={p.focusKey} help={p.help} disabled={p.disabled} autoFocus={p.autoFocus}
-            style={s.bindCell} value={p.keyValue} onChange={p.onKey} onReset={p.onReset} />
+            style={s.bindCell} wheel={p.wheel} value={p.keyValue} onChange={p.onKey} onReset={p.onReset} />
         )}
         {p.padOff ? off(chordLabel(p.padValue)) : (
           <Keybind label={p.label} focusKey={`${p.focusKey}:pad`} help={p.help} disabled={p.disabled}
@@ -1013,7 +1016,7 @@ export function SettingRow(p: { id: string; style?: StyleRef }): UiNode {
   }
 }
 
-/** One value of a few, each a button of its own across the page: `options`, under `headings` (each a title before the
+/** One value of a few, each a row of its own that is pressed whole: `options`, under `headings` (each a title before the
  *  option whose value is its `first`), the one whose value is `value` checked and focused as the list opens; A or a click
  *  calls onPick. `focusKey`: each button's is `<focusKey>:<value>`; `help`: shown for each. A picker page is a SubPage
  *  holding one */
@@ -1041,13 +1044,11 @@ export function PickList(p: {
     }
     const chosen = o.value === p.value;
     rows.push(
-      <Field key={o.value}>
-        <Button variant="secondary" label={o.label} help={p.help} disabled={p.disabled} autoFocus={chosen || undefined}
-          focusKey={p.focusKey === undefined ? undefined : `${p.focusKey}:${o.value}`} onPress={() => p.onPick?.(o.value)}>
-          <Text style={s.pickName}>{o.label}</Text>
-          {chosen ? <Icon name="check" style={s.pickMark} /> : null}
-        </Button>
-      </Field>,
+      <Button key={o.value} variant="row" label={o.label} help={p.help} disabled={p.disabled} autoFocus={chosen || undefined}
+        focusKey={p.focusKey === undefined ? undefined : `${p.focusKey}:${o.value}`} onPress={() => p.onPick?.(o.value)}>
+        <Text style={s.pickName}>{o.label}</Text>
+        {chosen ? <Icon name="check" style={s.pickMark} /> : null}
+      </Button>,
     );
   }
   flush();
@@ -1238,11 +1239,18 @@ function foldedItem(item: { readonly label: string; readonly keywords?: string; 
  *  items as good keep their order */
 export function searchItems<T extends { readonly label: string; readonly keywords?: string; readonly help?: string }>(
   query: string, items: readonly T[]): T[] {
+  return searchRanks(query, items).flat();
+}
+
+/** What searchItems finds, by rank: the four lists it joins, in its order (label starting with it, label, label and
+ *  `keywords`, with `help`) */
+export function searchRanks<T extends { readonly label: string; readonly keywords?: string; readonly help?: string }>(
+  query: string, items: readonly T[]): T[][] {
+  const ranks: T[][] = [[], [], [], []];
   const whole = folded(query).trim();
   const words = whole.split(/\s+/).filter((w) => w !== "");
   if (!words.length)
-    return [];
-  const ranks: T[][] = [[], [], [], []];
+    return ranks;
   const has = (text: string) => {
     for (const w of words)
       if (!text.includes(w))
@@ -1255,7 +1263,7 @@ export function searchItems<T extends { readonly label: string; readonly keyword
     if (has(all))
       ranks[label.startsWith(whole) ? 0 : has(label) ? 1 : has(named) ? 2 : 3]!.push(item);
   }
-  return ranks.flat();
+  return ranks;
 }
 
 // (a handle's six dots)

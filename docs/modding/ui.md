@@ -62,7 +62,7 @@ A slot uses `mod` and `name` for the slot's owner and name. A map root uses `map
 |---|---|
 | `Box` | a flex (or grid) container; everything a box looks like is its style |
 | `Text` | text (its children), shaped by the game: complex scripts, bidirectional text, emoji; `maxLines` cuts it with an ellipsis |
-| `Image`, `Icon` | a PNG of the mod's folder (`src`, `fit`, `tint`) or the game's map picture of an area (`map`); a built-in icon (`name`) in the text's colour and size, the game's picture of an item (`item`: `"Item_Bomb"`) or one of its map icons (`mapIcon`, `mapIconFrame`, `grey`), `tint` any's |
+| `Image`, `Icon` | a PNG of the mod's folder (`src`, `fit`, `tint`) or the game's map picture of an area (`map`); a built-in icon (`name`) in the text's colour and size, the game's picture of an item (`item`: `"Item_Bomb"`) or one of its map icons or another of its small common UI textures (`mapIcon`, `mapIconFrame`, `grey`), `tint` any's |
 | `Pressable` | what the focus reaches and the player presses (`onPress`), with any children; its states are its styles' |
 | `List` | a virtualised list: `items` (or `count`), `itemSize`, `render(item, index)`, `keyOf`, `selected`, `onPress`, `onChange`, `onRange`, `clickSelectsFirst` |
 | `ChoiceBase` | a Choice's behaviour with no look of its own: Left and Right step through `options`, A or a click opens them as a list over everything; a direct Text child with `part: "value"` makes the areas beside it step through options. A Box with `part: "step"` mirrors its horizontal chevron in right-to-left layouts |
@@ -71,7 +71,7 @@ A slot uses `mod` and `name` for the slot's owner and name. A map root uses `map
 | `TextInputBase` | a text field: the engine types into it (the IME's composition too) and draws its text, caret and selection; its box is its style's |
 | `Scroll` | its children scrolled (`axis`: `"block"`, `"inline"`, `"both"`; `follow: "end"` for a log) |
 | `Canvas` | free drawing, `onDraw(d)` as [below](#free-drawing-canvas), its colours tokens too (`"$accent"`) |
-| `ButtonPrompt` | the player's controller's glyph for an action, or a key cap (`action`, `keyName`) |
+| `ButtonPrompt` | the player's controller's glyph for an action, or a key cap (`action`, `keyName`, `gameIcon`: [below](#button-prompts)) |
 | `Window` | a window: `title`, `x`, `y`, `width`, `height`, `resizable`, `dock` (`"top"`, `"bottom"`, `"start"`, `"end"`), `passInput`, `closeOn`, `titleBar`, `popOut`, `popOutOnTop`, `onClose`, `onMove`, `onResize` |
 | `TabsBase` | the kit's `Tabs`, for now drawn by the engine: use the kit's |
 | `World` | a label over a point of the world: `at` (a point, or an actor the game follows), `offset`, `maxDistance`, `fade`, `occlude` (`"hide"`, `"fade"`, `"none"`, `"depth"`: drawn in the scene), `metres`; display only |
@@ -83,7 +83,10 @@ A slot uses `mod` and `name` for the slot's owner and name. A map root uses `map
 Every input is controlled (`value`, `onChange`) and takes `disabled`, `label`, `help`, `focusKey`, `autoFocus`,
 `onFocus`, `onBlur` and `onReset`. Disabled, every kit input is dimmed as a disabled Button is. The `*Base` primitives are what the kit's controls are made of: a mod takes its
 controls from the kit ([below](#the-kit)), and a `*Base` only to build a control of its own look. A `Slider` shows its value at its end: its own text of the step (`options`: `"Native"`, `"Auto"`) or the number and its
-`unit`. A `Window` with `fullscreen` fills the screen and is never dragged. A `Scroll` keeps its `selected` child (an
+`unit`. A `Window` with `fullscreen` fills the screen and is never dragged (popped out, with `popOut`, it has its `width`
+and `height`). A `List`'s row takes its root's `hover` style under the pointer and its `focus` style while it is the
+selected row of a List with the focus (the keys' and the pad's mode), as a `Pressable` does. `headings` names the
+rows that are titles of the others: the selection passes them over. A `Scroll` keeps its `selected` child (an
 index) in view, and a `Scroll` or a `List` with `follow: "end"` stays at its end until the player scrolls back from it.
 
 The game does the behaviour of each in Rust, with as little look of its own as it can: hovering and pressing, the
@@ -138,7 +141,7 @@ const s = styles({
   style each frame, which costs a definition sent and resolved each time.
 - **Tokens.** A colour is `"#rrggbb"`, `"#rrggbbaa"`, `"transparent"` or a theme token: `$ink`, `$inkBright`, `$muted`, `$accent`,
   `$accentInk`, `$danger`, `$warn`, `$good`, `$surface`, `$surfaceRaised`, `$surfaceSunken`, `$border`, `$focus`, `$shade`, `$selected`,
-  `$hover`, `$card` and `$cardCompact` (a card over the live game, 90% and 70% opaque: the Insert menu's), `$sand` (soft ink: a tab's title, a Choice's chevrons, a key cap) and `$sandInk` (text on it), `$shadow` (a raised box's soft shadow), `$tab` and `$tabHover` (the selected tab's fill and one under the pointer), `$backdrop`,
+  `$hover`, `$card` and `$cardCompact` (a card over the live game, 90% and 70% opaque: the Insert menu's), `$sand` (soft ink: a tab's title, a Choice's chevrons, a key cap) and `$sandInk` (text on it), `$shadow` (a raised box's soft shadow), `$tab` and `$tabHover` (the selected tab's fill and one under the pointer), `$active` (what is chosen on a page: a row, a button) and `$rowAlt` (every other row of a striped list), `$backdrop`,
   `$backdropGlow`, `$wordmark` (the last three the start-up screen's). A length is virtual px of
   the 1920 x 1080 screen, `"n%"`, `"auto"` or a size token: `$text.small`, `$text.body`, `$text.large`, `$text.title`,
   `$space.0` to `$space.8`, `$radius`, `$radius.small` (a checkbox's corners), `$radius.pill` (round ends; small corners in Classic), `$radius.card` and `$radius.tab` (a card's over the game and a tab's; every radius is the same in Modern dark and Modern blue, and smaller in Classic), `$row`, `$tab` (a header tab's height), `$icon` (a control's icon: a chevron, a check). Tokens are
@@ -312,8 +315,8 @@ Field's control one width, 55% of the row and at least 280, its label the rest o
 across the row, from the labels' start to the controls' end; `behind`: what is drawn behind the row's label and control, [below](#a-fill-behind-a-row)), `Link` (a link to another page or a row's own action: a
 well across the row, its label, an optional muted `value` and a chevron; `inline` for a row
 the mod lays out itself), `Page` and `PageBody` (a page whole, and its rows scrolling in the room left; `page`: its name, its place kept by it), `Pages` (pages shown one at a time, each whole from its first frame), `SubPage` (a page a link opened: a small Back button before its title, then its rows), `Note` (a line of plain text: `tone` muted or danger, `small`) and `Fact` (a label and its value), both from where the rows' labels start, and
-`PickList` (one value of a few, each a button of its own under headings, the current one checked and focused:
-a picker page), `SearchField`, `ScreenKeyboard` and `searchItems` ([a search](#a-search)), `Checklist` (what a player has, a row each under headings: a checkbox, a count's slider or a level's
+`PickList` (one value of a few, each a row of its own under headings, the current one checked and focused:
+a picker page), `SearchField`, `ScreenKeyboard`, `searchItems` and `searchRanks` ([a search](#a-search)), `Checklist` (what a player has, a row each under headings: a checkbox, a count's slider or a level's
 `Choice`; [below](#picker-pages-and-checklists)),
 `ReorderList` (a list the player puts in order, [below](#a-list-the-player-puts-in-order)),
 `HintBar` (a window's controller bar at its foot, as the Insert menu's own looks: each hint's key cap or button glyph, by the input the player uses, and its label; a hint's `also`, a second glyph for the same label),
@@ -432,11 +435,12 @@ function Camp({ open, setOpen }: { open: boolean; setOpen: (open: boolean) => vo
 A long menu wants a search. `SearchField` is its text field, with a button (**ABC**) that shows a `ScreenKeyboard`
 under it, so a controller types too; `searchItems(query, items)` gives the items it finds, the best first: by `label`,
 then with `keywords` (put English names there, so they are found in any language), then with `help`, case, accents and
-hyphens aside. A field whose `focusKey` starts `@search` (the default) is not where a page's focus starts, and Down from a tab
-bar passes it: Up from the first row reaches it. Put it first in the page's `PageBody`, so it scrolls away with the
-rows, and draw the results under it in the same `PageBody` (hide the rows, `display: "none"`): the field stays the same
-control, so it keeps the focus and the typing as the results come. Show the results as rows, and give the one the player
-picks `autoFocus` where it is; a `Section` with `reveal` opens if shut.
+hyphens aside; `searchRanks(query, items)` gives the same, as four lists (a rank each), to merge results found
+elsewhere by the same rule in their place. A field whose `focusKey` starts `@search` (the default) is not where a page's
+focus starts, and Down from a tab bar passes it: Up from the first row reaches it. Put it first in the page's
+`PageBody`, so it scrolls away with the rows, and draw the results under it in the same `PageBody` (hide the rows,
+`display: "none"`): the field stays the same control, so it keeps the focus and the typing as the results come. Show the
+results as rows, and give the one the player picks `autoFocus` where it is; a `Section` with `reveal` opens if shut.
 
 ```tsx
 import { useState } from "longshot/ui";
@@ -530,7 +534,9 @@ What each part gives, and where it lives:
   Without that part a click anywhere opens the list.
 - **Tabs** (engine): each title as wide as its label, the bar scrolling when they do not fit; Left and Right on the bar
   change the tab and keep the focus there; a click changes it and leaves the focus on the bar (with no ring, as a
-  browser's); Down, or the tab keys and shoulder buttons, go to the tab's first control.
+  browser's); Down, or the tab keys and shoulder buttons, go to the tab's first control. `titlesAt="end"` puts the titles
+  at the end of their strip, beside a title of yours at its start; `prompts` shows the tab keys' caps either side of
+  them, as the Insert menu's header does (the controller's shoulders, or Q and R, which then turn a window's tabs too).
 - **The highlight** (engine): one look for every control, a 2 px edge in `$focus`. With the keys and the pad the
   focus lights its whole row (a Box with `focusRow`, as every labelled `Field` is: label and control together), or
   the control when it has no row. The pointer adds a fill without an outline to the target under it.
@@ -551,9 +557,9 @@ What each part gives, and where it lives:
 - **Page Up and Page Down** (engine): the previous and the next `Section`: its title comes to the top of the view (as far
   as the page scrolls) and has the focus, so the arrows go on from it. A shut section counts, and stays shut; the rows
   before the first title are one too. A page with no sections scrolls by a view. **Home and End** are the previous and
-  the next tab, as Q and E. Not while a text field is typed into, a `Keybind` listens or a dropdown is open.
-- **Keys on a hosted page** (engine): W, A, S and D are the arrows, Q and E the tab keys, Space is Enter, by the
-  keys' places (AZERTY's Z, Q, S, D and A, E), except while a text field is typed into or a Keybind listens.
+  the next tab, as Q and R. Not while a text field is typed into, a `Keybind` listens or a dropdown is open.
+- **Keys on a hosted page** (engine): W, A, S and D are the arrows, Q and R the tab keys, Space is Enter, by the
+  keys' places (AZERTY's Z, Q, S, D and A, R), except while a text field is typed into or a Keybind listens.
 - **The frame** (host): a page hosted in the Insert menu (`surface: "settings"`; a mod's page in the Mods tab is a
   `ModPage` of it) sits in the menu's card (`$card` over the live game, two fifths of the screen wide), with a help card
   beside it showing the focused control's `label` and `help` (while the pointer is the last input, those of the row under it, a disabled one's too; hovering moves no focus), and a controller bar of hints in the keys'
@@ -562,7 +568,8 @@ What each part gives, and where it lives:
   scroll takes that room). These are the host's, drawn by the engine around whatever page it hosts: a mod gets them by
   giving its controls a `label` and a `help`, and by being hosted. A page adds its own hints to the bar with
   `hints` on any node (`Page` takes it too): `[{ action: "confirm", label: "Change" }, { action: "key", keyName: "R",
-  label: "Reset all" }]`, the focused control's nearest `hints` winning. They show first, with the right glyphs or
+  label: "Reset all" }]` (a `keyName` on `confirm`, `back` or `compact` is the key it shows with the keys, as a
+  [ButtonPrompt's](#button-prompts)), the focused control's nearest `hints` winning. They show first, with the right glyphs or
   key caps for the input's mode; the bar's own hints of other actions follow. `game.ui.hints()` reads them in a test. A floating `Window` has no card, help card or bar: a `HelpLine` in it shows its controls' help.
   The player's Compact menu key (Right Shift unless they bind another) or a pad's Y makes the menu **compact** (a setting, the Gameplay tab's Compact menu; it stays so the next time): the page in a card a
   quarter of the screen wide and half as high at the bottom left, everything in it at a density of 0.625. A page needs nothing for it: on a
@@ -648,9 +655,9 @@ again when you draw.
 
 ## The focus: the controller's navigation
 
-There is one focus model, the Insert menu's: the arrows and the D-pad move the focus to the nearest control that way on
-the screen (a `List` row by row), Enter and A press, Left and Right change a `Slider` or a `Choice`, the shoulders and
-Home and End switch a window's `Tabs`, Page Up and Page Down go by its page's sections, Back closes what is open inside before the window. A tab the player
+There is one focus model, the Insert menu's: the arrows (W, A, S and D too) and the D-pad move the focus to the nearest control that way on
+the screen (a `List` row by row; Left and Right in a tab to its own controls first, Up and Down not to one beside), Enter and A press, Left and Right change a `Slider` or a `Choice`, the shoulders and
+Home and End (Q and R too, for a `Tabs` with `prompts`) switch a window's `Tabs`, Page Up and Page Down go by its page's sections, Back closes what is open inside before the window. A tab the player
 switches to gives the focus to its panel's first control (not the `Tabs`) once the mod shows that panel. The mouse
 hovers and clicks; typing goes to the text field with the focus. A mod hints with `focusKey` and `autoFocus`; it cannot
 break the order, which is the layout's.
@@ -674,6 +681,26 @@ break the order, which is the layout's.
   touchpad's or a high-resolution wheel's fine deltas move it 1:1, then it glides. It never goes past an end: a
   glide stops there at once. Each step is the motion's exact solution over the present's real time, the same at 30 and 240 fps.
   The tunables are named constants in game/crates/ui/src/scroll.rs; there is no reduced-motion setting yet.
+
+### Button prompts
+
+`<ButtonPrompt action>` names the control for an action as the player uses it now: the controller's button, or with the
+keys and the mouse a key's cap. `keyName` is the key of `action="key"`, and the key `"confirm"`, `"back"` and
+`"compact"` show with the keys in place of their own (Enter, Esc, Right Shift): a cap shows it as it is written, and
+`gameIcon` finds its icon by a Keybind's name (`"Space"`, `"MouseLeft"`).
+
+`gameIcon` draws **the game's own icon** of the button or key its cap names, from the icons of the player's Button
+prompts, with no cap: the controller's face buttons, shoulders and D-pad, the keys and the mouse's buttons (two icons
+for `"tabs"`, and for `"updown"` and `"leftright"` with the keys). The icons' ink is as tall as the prompt's box (1.5 em
+unless its style sizes it), less where the box is too narrow for them; the prompt is as wide as the icons, and the
+text's colour tints them. Where the game has no icon for it (a key with none; until the game has drawn one of its
+button icons, soon after its start; in `mod test`, whose fake game has no font of the game's) the prompt is its cap.
+Feature `ui.buttonPrompt.gameIcon` (a build without it refuses the prop):
+
+```tsx
+// Confirm's button on a controller, the left mouse button with the keys and the mouse
+<ButtonPrompt action="confirm" keyName="MouseLeft" gameIcon />
+```
 
 ## Testing it: game.ui
 
@@ -700,7 +727,7 @@ break the order, which is the layout's.
 | `windows()`, `window(title)` | the windows open, back to front, each `{ mod, root, title, open, focused, x, y, width, height }` (target px), and one by its title (open or closed by the player) |
 | `close(window)`, `move(window, dx, dy)`, `resize(window, dx, dy)`, `clickOutside()` | the player presses a window's close box, drags its title bar or its grip, clicks where no window is (the input back to the game) |
 | `worlds()` | each World root and where the game placed it this frame (`visible`, `x`, `y`, `depth`, `alpha`, `point`), through the fake camera |
-| `maps()` | the map screens up (`pause`, `minimap`: `{ clip, round, alpha, cursor }`, target px; null while down) and each map root: the map it shows on now (`on`: `"pause"`, `"minimap"`, null), its anchors shown (`{ node, x, y, box }`: `x` and `y` its spot's point, `box` `{ x, y, width, height }` where the anchor is drawn; one not listed is hidden) and its sides drawn (`{ node, box }`), all target px |
+| `maps()` | the map screens up (`pause`, `minimap`: `{ clip, round, alpha, cursor }`, target px, `round` always false (no map is round); null while down) and each map root: the map it shows on now (`on`: `"pause"`, `"minimap"`, null), its anchors shown (`{ node, x, y, box }`: `x` and `y` its spot's point, `box` `{ x, y, width, height }` where the anchor is drawn; one not listed is hidden) and its sides drawn (`{ node, box }`), all target px |
 | `canvas(target?)` | a Canvas's draw list as the game keeps it, a command an object (`{ op: "circle", x, y, r, fill, ... }`), its colours as `color()` gives them |
 | `image(target?)` | an image as the game has it: `{ src, state, width, height, bytes, why }` (`"ready"`, `"failed"` with the game's reason, `"loading"`) |
 | `host(mod, surface?, window?)`, `menu()`, `help()`, `openDebug(mod?)`, `closeDebug()`, `debugPage()`, `setDebugKey(key)`, `pressDebugKey()` | a page hosted as the Insert menu hosts one (a settings page, its top Tabs' titles on the banner; in a window of a size of its own), the Insert menu round it (`{ compact, density, card, help, banner, tabs, hints }`, pixels), the player opening and closing the debug page, and the debug page mounted (`{ root, title, open }`) |
@@ -723,13 +750,18 @@ arrows, `check`, `cross`, `plus`, `minus`, `gear`, `star`, `map-pin`, `info`, `w
 `chevron-left`, `chevron-right`, `chevron-up`, `chevron-down` (a `Choice`'s arrows are these). `<Icon item>` is **the game's
 own icon of an item** (`item="Item_Bomb"`, as `items.held()` and `content.read` name it), read from the game's files:
 the mod never sees its pixels; tinted only when `tint` is given; it counts among the mod's images. `<Icon mapIcon>` is
-**one of the game's map screen's icons** (`mapIcon="MapIconTreasure_00"`: `MapIcon`, then letters, digits and `_`),
-the same way: the game reads its common UI textures for them once a run, at the first one shown (a large file: the
-first icon takes a moment), and keeps the icons alone. Each is cut to its drawn part (the box of its pixels with alpha
-above 32), since the game draws them to different sizes in squares of one size; the Icon's box then shows it whole,
-centred, its longer side the box's, so icons of one box size look alike. `mapIconFrame` names a second icon whose
-drawn part the cut takes in too: give an icon and its taken variant (the same picture with the game's check mark in a
-corner) each other as frame, and both are cut to one box, so the picture stays put when it is taken:
+**one of the game's map screen's icons** (`mapIcon="MapIconTreasure_00"`), or another of its common UI textures as
+small, 256 px a side at most, by the name a map marker's `{ game }` picture takes (a song's note,
+`OcarinaMelodyIcon_00`; a medallion, `DataFileImportantIcon_03`; feature `ui.icon.commonTexture`, a build without it
+refuses a name not starting `MapIcon`): letters, digits and `_`, 1 to 63 bytes. It is read the same way: the game reads
+its common UI textures for them once a run, at the first one shown (a large file: the first icon takes a moment), and
+keeps the icons alone (a larger texture, a menu's background or the world map, fails as a name the game has not). A
+one-channel texture, a mask, comes white, its grey the alpha, for `tint` to colour, as a Canvas's `uiTexture:` draws it.
+Each is cut to its drawn part (the box of its pixels with alpha above 32), since the game draws them to different sizes
+in squares of one size; the Icon's box then shows it whole, centred, its longer side the box's, so icons of one box size
+look alike. `mapIconFrame` names a second icon whose drawn part the cut takes in too: give an icon and its taken variant
+(the same picture with the game's check mark in a corner) each other as frame, and both are cut to one box, so the
+picture stays put when it is taken:
 
 ```tsx
 const [icon, other] = opened ? ["MapIconTreasure_01", "MapIconTreasure_00"] : ["MapIconTreasure_00", "MapIconTreasure_01"];
@@ -747,6 +779,21 @@ game's files as an item's icon is. The game's pictures are larger than an image 
 x 2 pixels averaged) until it fits the caps above, so its pixels' size is not the file's; its proportions stay, and
 `fit` places it in its box as a PNG's. A Canvas's `d.image` takes `"map:" + name` and `"mapIcon:" + name` too
 (`"mapIcon:" + name + "/" + frame` for a `mapIconFrame`, then `"?grey"` for a `grey` one).
+
+A Canvas's `d.image` also draws the game's own UI textures, so a page can be dressed as the game's menus:
+`"uiTexture:" + name`, the texture whole (never cut to its drawn part, so a frame's pieces stay in place), read from the
+player's game as the map icons are. A one-channel texture is a mask: it comes white, its grey the alpha, for `tint` to
+colour as the game's layouts do. The names a mod draws are these (`UI_TEXTURES` in
+`game/crates/api/src/services/images.rs`); any other is refused:
+
+| Name | What it is |
+|---|---|
+| `NextActionWinBg_00`, `NextActionWinBg_01`, `NextActionWinBg_02`, `NextActionWinDeco_00` | the objective box: its worn edge, fill, grain and the braid down its side |
+| `NextActionDot_00` | the diamond before a line |
+| `LocationDecoLine_01`, `OptionSeparateMark_00` | a title's rule end (diamond and curl), the separator's knot |
+| `ChallengeIndexBg_01`, `ChallengeSelect_00` | a list row's grain, the selected row's white bar |
+| `ValidItemBase_00`, `ValidItemBase_01`, `SelectItemBaseGlow_00` | a slot's fill, its frame, the selected slot's glow |
+| `CmnBtnCursorGlow_00`, `CmnBtnCursorLine_00` | the cursor's glow and line round a selected button |
 
 ### A live before and after
 
@@ -1037,7 +1084,7 @@ HUD roots in mount order (`#1`, `#2`, …). Fixed roots (`stack: false`) stay of
 toward that numbering. If you mount a fixed root first, the first stacked root still gets `#1` when it has no `id`.
 
 Give each stacked root a stable `id` so its saved position survives changes to the mount order. Use `title`
-for the label players see.
+for the label players see. The page lists your roots under your mod's name, so a label need not repeat it.
 
 ```tsx
 mount(<Tracker />, { surface: "hud", id: "tracker", title: "Item tracker", region: "top-right" });
@@ -1194,9 +1241,8 @@ loaded, or on a floor it does not show. A mod's map roots place 512 anchors at m
 top. The game's map runs right to its own controls, so there is no room beside it: the panel covers the map's edge, and
 is cut to the area less the gap, so it never reaches the controls. It does not show on the minimap.
 
-**What is cut**: everything else a map root draws is cut to the map's visible area: its rectangle, and on the minimap
-its circle (a round map's rectangle cut with corners half its shorter side, the circle itself for the minimap's square;
-an anchor's spot is tested against the ellipse exactly).
+**What is cut**: everything else a map root draws is cut to the map's visible area, its rectangle (on the minimap a
+dungeon's square or a field's area, to whose corners the game draws its icons).
 
 ### Over the game's map, under its controls
 
@@ -1216,24 +1262,23 @@ nothing, so no mod's anchor covers it.
 ### Clicks and the map's cursor
 
 A `Pressable` on a map root takes the pointer's clicks (`onPress` as the button is let go over it), and a `Canvas` with
-`onPointer` hears `"down"`, only on the map's visible shape: a control reaching past the minimap's circle takes no click
-there, and a press let go off the shape is no press. On the minimap the game and the UI test a click against the same
-strips of the control inside the circle, so a click is always one's or the other's; only a sliver at the circle's edge,
-inside it but between the strips, is the game's. Nothing on a map root takes the focus or the keys. While the game's
-built-in map cursor is on (a mod asked for it), the pointer over the pause map is the cursor's: the mouse moved there,
-the wheel (whole steps, a touchpad's small turn one step) and a click elsewhere than on a mod's control move and confirm
-the cursor, never the mouse button's own control in the game as well. A mouse resting over the map leaves the cursor to
-the stick until it moves or clicks again. No mod needs a window of its own over the map for it. With the cursor
-off, a click on the map is the game's, as before.
+`onPointer` hears `"down"`, only on the map's visible area: a control reaching past the map's edge takes no click there,
+and a press let go off the area is no press. The game and the UI test a click against the same part of the control, its
+part on the map, so a click is always one's or the other's. Nothing on a map root takes the focus or the keys. While the
+game's built-in map cursor is on (a mod asked for it), the pointer over the pause map is the cursor's: the mouse moved
+there, the wheel (whole steps, a touchpad's small turn one step) and a click elsewhere than on a mod's control move and
+confirm the cursor, never the mouse button's own control in the game as well. A mouse resting over the map leaves the
+cursor to the stick until it moves or clicks again. No mod needs a window of its own over the map for it. With the
+cursor off, a click on the map is the game's, as before.
 
 ### What a game run must confirm
 
 Game-free tests check the placing, the cutting, the fade, the hiding rules, the cursor's reticle and the clicks; only
 the game shows the map itself: that an anchor stays on its spot as the pause map scrolls, zooms and slides to another
-page, and as the floor changes; that it hides off the map and in the minimap's corners; that the root fades with the
-map; that the title and button hints are never covered; that the reticle sits on the cursor over every anchor; and
-that a click on the map moves the cursor. While a mod has UI, the log says each map's state as it changes (`mods: UI:
-the map surface: ...`): whether it is up, its area and the panes it was read from, or why it is not up.
+page, and as the floor changes; that it hides off the map and shows to the minimap's corners; that the root fades
+with the map; that the title and button hints are never covered; that the reticle sits on the cursor over every
+anchor; and that a click on the map moves the cursor. While a mod has UI, the log says each map's state as it changes
+(`mods: UI: the map surface: ...`): whether it is up, its area and the panes it was read from, or why it is not up.
 
 ## Slots: mods' UI together
 

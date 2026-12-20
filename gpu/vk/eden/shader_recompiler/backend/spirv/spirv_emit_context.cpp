@@ -669,9 +669,6 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
         mesh_info = program.mesh;
         DefineRescalingInputPushConstant();
     }
-    if (wants_draw_base && !draw_base_in_render_area) {   // (longshot, DrawBase)
-        DefineRescalingInputPushConstant();
-    }
     DefineMesh(program);
     DefineLocalMemory(program);
     DefineSharedMemory(program);
@@ -687,6 +684,12 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineAttributeMemAccess(program.info);
     DefineWriteStorageCasLoopFunction(program.info);
     DefineGlobalMemoryFunctions(program.info);
+    // (longshot, DrawBase) made after the global memory setup, which may ask for the page table's member: a vertex stage that
+    // loads DrawID and follows pointers gets both in its one push block (made earlier, the table's member was left out and its
+    // lookup read member 0)
+    if (wants_draw_base && !draw_base_in_render_area && rescaling_push_constants.value == 0) {
+        DefineRescalingInputPushConstant();
+    }
     DefineRescalingInput(program.info);
     // (longshot, NullShader) a stage that reads a presence bit has the push block that holds them, whatever else it reads: made
     // last, so that the members asked for above are in it (the render area's block holds them instead, DefineRenderArea)
@@ -2172,7 +2175,7 @@ void EmitContext::DefineRenderArea(const Info& info) {
         u32 member_index{0};
 
         members.push_back(F32[4]);
-        render_are_member_index = member_index++;
+        render_area_member_index = member_index++;
         if (draw_base_in_render_area) {   // (longshot, DrawBase)
             members.push_back(U32[1]);
             draw_base_member_index = member_index++;
@@ -2186,8 +2189,8 @@ void EmitContext::DefineRenderArea(const Info& info) {
         Decorate(push_constant_struct, spv::Decoration::Block);
         Name(push_constant_struct, "RenderAreaInfo");
 
-        MemberDecorate(push_constant_struct, render_are_member_index, spv::Decoration::Offset, 0);
-        MemberName(push_constant_struct, render_are_member_index, "render_area");
+        MemberDecorate(push_constant_struct, render_area_member_index, spv::Decoration::Offset, 0);
+        MemberName(push_constant_struct, render_area_member_index, "render_area");
         if (draw_base_in_render_area) {
             MemberDecorate(push_constant_struct, draw_base_member_index, spv::Decoration::Offset, DRAW_BASE_PUSH_OFFSET);
             MemberName(push_constant_struct, draw_base_member_index, "draw_base");

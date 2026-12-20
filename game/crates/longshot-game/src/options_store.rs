@@ -242,8 +242,28 @@ fn default_saved(d: &SettingDecl) -> Saved {
     match d.native.codec {
         Codec::Size => Saved::Size(0, 0),
         Codec::Preset => Saved::Preset(0, "off".to_owned()),
+        Codec::Resolution => Saved::Int(i64::from(host_sys::scale_twelfth::TWELFTH_DYNAMIC)),
         Codec::Device | Codec::Monitor | Codec::Mic | Codec::Gpu => Saved::Device(v, String::new()),
         _ => Saved::Int(v),
+    }
+}
+
+/// Translate legacy `.ini` `(dlss=0..10, resolution=0..9)` into canonical dense engines (`0..=7`) and monotonic
+/// twelfths (`0` or `4..=12`) in place. Called strictly once on legacy `.ini` ingestion (`DocOptions::from_text`).
+pub fn canonicalize_legacy_ini(doc: &mut OptionsDoc) {
+    let raw_dlss = doc.value_text("dlss").map(atoi);
+    let raw_res = doc.value_text("resolution").map(atoi);
+    if let Some(d) = raw_dlss {
+        let (engine, is_aa) = host_sys::upscaler_legacy_codec::decode_legacy_upscaler(d);
+        doc.set("dlss", &(engine as u8).to_string());
+        if is_aa {
+            doc.set("resolution", &host_sys::scale_twelfth::MAX_TWELFTH.to_string());
+            return;
+        }
+    }
+    if let Some(r) = raw_res {
+        let twelfth = host_sys::upscaler_legacy_codec::twelfth_from_legacy_resolution(r);
+        doc.set("resolution", &twelfth.to_string());
     }
 }
 
@@ -343,6 +363,12 @@ pub fn read_values(doc: &OptionsDoc, decls: &[SettingDecl]) -> BTreeMap<String, 
                     *n = api::themes::value_of(t);
                 }
             }
+            (Saved::Int(n), Codec::Resolution) => {
+                if let Some(t) = doc.value_text(line) {
+                    let v = atoi(t);
+                    *n = if host_sys::scale_twelfth::is_valid_twelfth(v) { v } else { 0 };
+                }
+            }
             (Saved::Int(n), _) => {
                 if let Some(t) = doc.value_text(line) {
                     *n = held(d, atoi(t));
@@ -439,7 +465,7 @@ pub fn migrate(doc: &OptionsDoc, values: &mut BTreeMap<String, Saved>, aspect: O
     if !has("resolution")
         && let Some(t) = doc.value_text("dynamic_resolution")
     {
-        set(values, "resolution", if atoi(t) != 0 { 0 } else { 1 });
+        set(values, "resolution", if atoi(t) != 0 { 0 } else { 12 });
     }
     // (Menu size's old 0, Auto: Medium)
     if doc.value_text("menu_size").is_some_and(|t| atoi(t) == 0) {
@@ -507,13 +533,14 @@ pub fn old_compact_menu_key(text: &str) -> Option<&'static str> {
         .then(|| if atoi(t) <= 0 { "RShift" } else { "RCtrl" })
 }
 
-/// A keybind's line read: its key's code (a name that is none: no key) and its chord's names (one that is no chord:
-/// none). The chord follows the `+` that ends the key's name (`Insert+home`, `+zl`, `F3`, `Num++l`:
-/// `key_names::split_keybind`).
+/// A keybind's line read: its key's code (a name that is none: no key; the wheel's, which an engine's key read held
+/// never is, none too) and its chord's names (one that is no chord: none). The chord follows the `+` that ends the
+/// key's name (`Insert+home`, `+zl`, `F3`, `Num++l`: `key_names::split_keybind`).
 #[must_use]
 pub fn keybind_of(text: &str) -> (u16, String) {
     let (k, p) = key_names::split_keybind(text);
-    (key_names::vk(k.trim()).unwrap_or(0), p.and_then(chord_text).unwrap_or_default())
+    let vk = key_names::vk(k.trim()).filter(|&v| !key_names::press_only(v)).unwrap_or(0);
+    (vk, p.and_then(chord_text).unwrap_or_default())
 }
 
 /// A keybind's line: its key's name, then `+` and its chord when it has one; empty for neither.
@@ -1108,6 +1135,14 @@ mod tests {
         let none = read_values(&OptionsDoc::parse("menu_shortcut=\ncompact_menu_key=Nope+q\n"), &decls);
         assert_eq!(none["menu_shortcut"], Saved::Key(0, String::new()), "an empty line: neither");
         assert_eq!(none["compact_menu_key"], Saved::Key(0, String::new()), "no key's name, no chord's");
+        let wheel = read_values(
+            &OptionsDoc::parse(
+                "menu_shortcut=WheelUp+l
+",
+            ),
+            &decls,
+        );
+        assert_eq!(wheel["menu_shortcut"], Saved::Key(0, "l".into()), "the wheel is no engine key's: its chord kept");
     }
 
     /// Num+'s name ends in the `+` a chord follows: the key is read whole, alone or with a chord, and written back.

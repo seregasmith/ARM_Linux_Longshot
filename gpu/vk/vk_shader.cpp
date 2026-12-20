@@ -36,6 +36,7 @@ extern char** environ;   // (translator_stamp's _environ: Darwin's <unistd.h> de
 #include <vector>
 
 #include "vk_new.h"   // (NewNothrow)
+#include "game_upscale_policy.h"   // (key_kept, network_left_out)
 #include "settings/sim_turf.h"
 #include "shader_recompiler/backend/spirv/mma_layout.h"
 #include "shader_recompiler/ir_opt/passes.h"
@@ -102,7 +103,9 @@ constexpr char network_left_out[] = "a network left out on this card";
 // away again. The preparation can fill this too. No key is hardcoded; any program that fails
 // with network_left_out is recorded.
 static std::mutex left_out_mu;
+static std::mutex left_out_io_mu;
 static std::unordered_set<uint64_t> left_out_keys;
+static std::unordered_set<uint64_t> wmma16_fit_checked;
 static bool left_out_loaded = false;
 static std::string left_out_path();
 static FILE* left_out_open(const std::string& path, bool append) {
@@ -130,15 +133,38 @@ static bool left_out_known(uint64_t key) {
     left_out_load();
     return left_out_keys.count(key) != 0;
 }
-static void left_out_remember(uint64_t key) {
+ProgramUpscaleFlags program_upscale_flags(uint64_t key) {
+    if (!dev.coopmat_ready.load(std::memory_order_acquire) || !dev.device || !dev.props.vendorID || !host) return {};
     std::lock_guard<std::mutex> lk(left_out_mu);
     left_out_load();
-    if (!left_out_keys.insert(key).second) return;
-    if (FILE* f = left_out_open(left_out_path(), true)) {
+    return {left_out_keys.count(key) != 0, left_out_keys.count(~key) != 0};
+}
+bool program_left_out_known(uint64_t key) {
+    if (!dev.coopmat_ready.load(std::memory_order_acquire) || !dev.device || !dev.props.vendorID || !host) return false;
+    return left_out_known(key);
+}
+static void left_out_remember(uint64_t key) {
+    std::string path;
+    {
+        std::lock_guard<std::mutex> lk(left_out_mu);
+        left_out_load();
+        if (!left_out_keys.insert(key).second) return;
+        path = left_out_path();
+    }
+    std::lock_guard<std::mutex> io_lk(left_out_io_mu);
+    if (FILE* f = left_out_open(path, true)) {
         fwrite(&key, sizeof key, 1, f);
         fclose(f);
     }
 }
+// (a kept network whose WMMA16 fit failed runs the software multiplies, and its program is cached like any other: a cache hit does not
+// pass the fit check again, so its key is remembered in this file as its complement, apart from the keys left out; if the key file
+// is absent for a seeded cache, program_note_loaded() checks compute cooperative-matrix programs once on cache load against Wmma16Fits)
+bool program_software_known(uint64_t key) {
+    if (!dev.coopmat_ready.load(std::memory_order_acquire) || !dev.device || !dev.props.vendorID || !host) return false;
+    return left_out_known(~key);
+}
+static void software_remember(uint64_t key) { left_out_remember(~key); }
 }
 namespace {
 bool ptr_diag_on() {
@@ -2262,7 +2288,8 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
         // (an allocation refused in the translation fails this program (NewNothrow), rather than wait 5 s in the renderer's
         // new_handler and stop the game: a bad shader can ask for a size no PC has)
         const NewNothrow nothrow;
-        if (!forced && left_out_known(p.key)) throw std::runtime_error(network_left_out);
+        const bool trial = forced && !forced->want.empty();   // (an answer seed_compute tries: it may well not translate)
+        if (!trial && left_out_known(p.key)) throw std::runtime_error(network_left_out);
         if (driver_faulted_program(p.key)) throw std::runtime_error("the driver faulted on this program before: not asked of it again");
         Shader::Backend::Bindings bindings{};
         int questions = 0;
@@ -2319,27 +2346,27 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
             // preceded by SMAA) and the 100% pass (9dc98871eb7fc101) from that policy. RX_VK_NETWORK_KEEP=<key prefixes>,
             // "all": exempt every network. Cooperative-matrix programs still require shader float16.
             if (t->program.info.uses_cooperative_matrix) {
-                static const std::string keep = getenv("RX_VK_NETWORK_KEEP") ? getenv("RX_VK_NETWORK_KEEP") : "fd029a317a9a4b94,9dc98871eb7fc101";   // (amd-fix: 9dc98871 resolves the dynamic-resolution scene to 2048x1152; left out, the 3D picture is black under the HUD)
-                char hex[24];
-                snprintf(hex, sizeof hex, "%016llx", (unsigned long long)p.key);
-                bool kept_one = keep == "all";
-                for (size_t at = 0; !kept_one && at < keep.size();) {
-                    const size_t e = keep.find(',', at);
-                    const std::string k = keep.substr(at, e == std::string::npos ? std::string::npos : e - at);
-                    kept_one = !k.empty() && !strncmp(hex, k.c_str(), k.size());
-                    at = e == std::string::npos ? keep.size() : e + 1;
-                }
+                static const char* keep_env = getenv("RX_VK_NETWORK_KEEP");   // (amd-fix: 9dc98871 resolves the dynamic-resolution scene to 2048x1152; left out, the 3D picture is black under the HUD)
+                const bool kept_one = game_upscale_policy::key_kept(p.key, keep_env);
                 // (device_policy.h networks_left_out: every vendor but NVIDIA; and where the multiplies run in software, whoever made the GPU;
                 // kept where the WMMA 16x16x16 tiles run them: Wmma16Fits, or EmitSPIRV would compile the software multiply)
                 const auto& wg = t->program.workgroup_size;
-                if ((!kept_one && (Shader::Backend::SPIRV::mma_software || (dev.policy.networks_left_out && !(Shader::Backend::SPIRV::mma_wmma16 && Shader::Backend::SPIRV::Wmma16Fits(profile_pinned(uint64_t(wg[0]) * wg[1] * wg[2]), t->program))))) || env_on("RX_VK_NO_F16") || !dev.vk12.shaderFloat16) {
+                game_upscale_policy::Inputs gate{};
+                gate.mma_software = Shader::Backend::SPIRV::mma_software;
+                gate.networks_left_out = dev.policy.networks_left_out;
+                gate.mma_wmma16 = Shader::Backend::SPIRV::mma_wmma16;
+                gate.wmma16_fits = !gate.mma_wmma16 || gate.mma_software ||
+                                   Shader::Backend::SPIRV::Wmma16Fits(profile_pinned(uint64_t(wg[0]) * wg[1] * wg[2]), t->program);
+                gate.no_f16 = env_on("RX_VK_NO_F16");
+                gate.shader_f16 = dev.vk12.shaderFloat16;
+                if (game_upscale_policy::network_left_out(kept_one, gate)) {
                     // (left out here rather than thrown: on macOS the renderer's C++ exceptions cross two libc++ images and the
                     // catch below does not match, so the worker's noexcept body took std::terminate. The same bookkeeping as the
                     // catch, then return: the movie upscaler falls back to a linear upscale)
                     p.failed = true;
                     const bool trial = forced && !forced->want.empty();
-                    if (!forced) left_out_remember(p.key);
                     if (!trial) {
+                        left_out_remember(p.key);
                         st_failed++;
                         if (st_left_out++ < kFailNamed)
                             logf_at(log_trace, "vk: program %016llx not translated: %s", (unsigned long long)p.key, network_left_out);
@@ -2348,6 +2375,8 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
                     p.ready.store(true, std::memory_order_release);
                     return;
                 }
+                // (kept on the software multiplies, and the program cache's hit skips this fit check: remember it when saved)
+                p.wmma16_software |= !gate.wmma16_fits;
             }
             // (pinned to 32 lanes only where 32-lane subgroups cover its workgroup, as its pipeline is: pin_subgroup, pins_32)
             const auto& wg = t->program.workgroup_size;
@@ -2494,14 +2523,17 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
                  "after%s (msl_scope.h; Metal takes 256 braces)", (unsigned long long)p.key, sb.deepest, sb.moved,
                  sb.deepest_after, sb.bounded ? "" : ": not bounded, no construct around it could be moved");
         if (seed_capture) *seed_capture = std::move(kept);
-        else spv_profile_lines(p, kept), program_cache_save(p, kept);   // (RX_VK_SPV_PROFILE: a seed trial's at seed_compute, kept)
+        else {
+            if (p.wmma16_software) software_remember(p.key);
+            spv_profile_lines(p, kept), program_cache_save(p, kept);   // (RX_VK_SPV_PROFILE: a seed trial's at seed_compute, kept)
+        }
     } catch (const std::exception& e) {
         p.failed = true;
         const bool trial = forced && !forced->want.empty();   // (an answer seed_compute tries: it may well not translate)
         if (!trial) st_failed++;
         // (a network left out on purpose is a trace line, counted apart: the dozen of them on every AMD card took the 30 lines a failure gets)
         if (!strcmp(e.what(), network_left_out)) {
-            if (!forced) left_out_remember(p.key);
+            if (!trial) left_out_remember(p.key);
             if (!trial && st_left_out++ < kFailNamed) logf_at(log_trace, "vk: program %016llx not translated: %s", (unsigned long long)p.key, e.what());
         } else if (!trial && st_not_translated++ < kFailNamed) logf("vk: program %016llx not translated: %s", (unsigned long long)p.key, e.what());
     } catch (...) {
@@ -2519,6 +2551,11 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
 }
 
 } // namespace
+
+// The two layouts can coexist in the same cache, independently of the current menu selection.
+uint64_t turf_program_key(uint64_t stock_key, bool actor_turf) {
+    return actor_turf ? hash_bytes("sim-turf-actor", 14, stock_key) : stock_key;
+}
 
 namespace {
 
@@ -2560,7 +2597,7 @@ int bank_stage(const Code& c) {
 }
 
 void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const Code& mesh, const Code* prim,
-                         const Code* fsc, const uint8_t color_types[8], bool actor_turf = false) {
+                         const Code* fsc, const uint8_t color_types[8], bool actor_turf = false, bool require_pool = false) {
     const auto t0 = std::chrono::steady_clock::now();
     QuestionsNoted noted{p};
     ptr_diag_reset();
@@ -2607,6 +2644,15 @@ void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const 
         menv.set_mesh(mesh_regs, prim ? prim->sph : mesh.has_primitive_header ? mesh.primitive_header : nullptr);
         auto mesh_t = translate(menv, true, true);
         sim_turf_pools(mesh_t->program, mesh.key, actor_turf);
+        // Only preparation probes before an indirect buffer identifies the layout. Leave unrelated meshes out
+        // before emission and cache_save. seed_variant_made releases any task module already made.
+        if (require_pool) {
+            const auto& buffers = mesh_t->program.info.storage_buffers_descriptors;
+            if (std::none_of(buffers.begin(), buffers.end(), [](const auto& d) { return Shader::IsSimTurfStorage(d); })) {
+                p.failed = true;
+                return;
+            }
+        }
         dump_ir(p, "mesh", mesh_t->program, mesh.key);
         {
             static std::atomic<int> told{0};
@@ -2769,11 +2815,6 @@ void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const 
 
 /// An NVN2 mesh program: the stages that write the internal stage buffer are its task (attribute writes only, when
 /// there are two) and mesh programs; a header-only stage, its per-primitive outputs (shader_lock held)
-// The two layouts can coexist in the same cache, independently of the current menu selection.
-uint64_t turf_program_key(uint64_t stock_key, bool actor_turf) {
-    return actor_turf ? hash_bytes("sim-turf-actor", 14, stock_key) : stock_key;
-}
-
 const Program* mesh_program_locked(const NvnState& s, const uint8_t color_types[8], bool actor_turf) {
     if (!dev.mesh_shader && !dev.mesh_fallback) return nullptr;
     const auto& cs = codes_head_of(s);
@@ -3615,6 +3656,7 @@ SeedVariants seed_compute(size_t i, size_t cap, const std::function<void(Program
     }
     r.capped = kept.size() >= cap;
     for (Try& t : kept) {
+        if (t.p->wmma16_software) software_remember(t.p->key);
         if (variants.insert(t.p->variant).second) {
             if (before_save && !before_save(*t.p)) r.failed = true;
             else {
@@ -3647,10 +3689,20 @@ std::unique_ptr<Program> seed_program_of(const uint64_t code[3], bool mesh, cons
     if (!by_stage[want[0]]) return nullptr;
     return seed_translate(by_stage, attributes, color_types, key_out);
 }
+// A repeat preparation can already have the alternate on disk. Match the same portable answers before translating.
+static const Program* seed_draw_kept(uint64_t key, const Program& stock) {
+    {
+        std::lock_guard lk(shader_mu);
+        program_cache_load(key, programs[key]);
+    }
+    return program_find_portable(key, portable_variant(stock));
+}
+
 /// (seed_variant_of, seed_plain_of) the variant translated with the questions and answers given, or with none: nothing bound, each
 /// slot answers what its instruction declares (as seed_translate's program), and the questions asked are noted
 static const Program* seed_variant_made(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
-                                        const std::vector<uint8_t>* questions, const std::vector<Program::Answer>* answers) {
+                                        const std::vector<uint8_t>* questions, const std::vector<Program::Answer>* answers,
+                                        const Program* stock = nullptr, std::shared_ptr<const program_hooks::Curve> curve = nullptr) {
     const SeedStage* by_stage[8]{};
     const int want[3] = {mesh ? 7 : 0, 1, mesh ? 6 : -1};
     for (int k = 0; k < 3; k++) {
@@ -3673,16 +3725,23 @@ static const Program* seed_variant_made(const uint64_t code[3], bool mesh, const
     blank->nvattr = 16;
     std::memcpy(blank->vattr, attributes, sizeof blank->vattr);
     auto p = std::make_unique<Program>();
-    if (!mesh) p->curve = curve_for(fs);
+    if (!mesh) p->curve = curve ? curve : curve_for(fs);
     p->key = mesh ? mesh_key(by_stage[6] ? &code_of[6] : nullptr, code_of[7], fs, nullptr, color_types)
                   : graphics_key(code_of[0], fs, attributes, color_types, p->curve.get());
+    const bool actor_turf = mesh && stock;
+    if (stock) {
+        if (actor_turf) p->key = turf_program_key(p->key, true);
+        if (p->key == stock->key) return nullptr;
+        if (const Program* kept = seed_draw_kept(p->key, *stock)) return kept;
+    }
     if (mesh && !dev.mesh_shader && !dev.mesh_fallback) return nullptr;
     p->fallback = mesh && dev.uses_mesh_fallback(by_stage[6] != nullptr);
     p->mesh = mesh && !p->fallback;
     p->codes[0] = code[0], p->codes[1] = code[1], p->codes[2] = code[2];
     if (questions) questions_in = questions, questions_at = 0, answers_in = answers;
     struct Reset { ~Reset() { questions_in = nullptr, answers_in = nullptr; } } reset;
-    if (mesh) translate_mesh_into(*p, *blank, by_stage[6] ? &code_of[6] : nullptr, code_of[7], nullptr, fs, color_types);
+    if (mesh) translate_mesh_into(*p, *blank, by_stage[6] ? &code_of[6] : nullptr, code_of[7], nullptr, fs, color_types,
+                                  actor_turf, actor_turf);
     else translate_into(*p, *blank, &code_of[0], fs, nullptr, color_types);
     if (p->failed) {
         for (Stage& st : p->stages)
@@ -3707,6 +3766,31 @@ const Program* seed_variant_of(const uint64_t code[3], bool mesh, const uint32_t
 }
 const Program* seed_plain_of(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8]) {
     return seed_variant_made(code, mesh, attributes, color_types, nullptr, nullptr);
+}
+
+const Program* seed_draw_variant(const Program& stock, const uint64_t code[3], bool mesh, const uint32_t attributes[16],
+                                 const uint8_t color_types[8], const program_hooks::Table* hooks) {
+    std::shared_ptr<const program_hooks::Curve> curve;
+    if (mesh) {
+        if (!sim_turf_pools_available()) return nullptr;
+        // Cheap necessary condition from PatchPoolReader. The IR pass itself decides before SPIR-V is made.
+        bool candidate = false;
+        for (const Stage& st : stock.stages)
+            if (st.nvn_stage == 7)
+                for (const auto& d : st.info.storage_buffers_descriptors)
+                    if (d.count == 1 && d.cbuf_index == 0) candidate = true;
+        if (!candidate) return nullptr;
+    } else {
+        if (!hooks || hooks->curves.empty() || !code[1]) return nullptr;
+        const auto it = seed.index.find(code[1]);
+        if (it == seed.index.end()) return nullptr;
+        const SeedStage& fs = seed.stages[it->second];
+        if (!fs.end || (fs.stage & 7) != 1) return nullptr;
+        curve = hooks->curve_for(program_hooks::Words::of(seed.blob.data() + fs.code, fs.end));
+        if (!curve) return nullptr;
+    }
+    const auto answers = answers_portable(stock);
+    return seed_variant_made(code, mesh, attributes, color_types, &stock.questions, &answers, &stock, curve);
 }
 
 const Program* program_find_portable(uint64_t key, uint64_t variant) {
@@ -3957,6 +4041,29 @@ uint64_t program_created_key(uint64_t serial, const uint32_t vattr[16], const ui
 void program_created_forget(uint64_t serial) {
     std::lock_guard lk(created_mu);
     created_codes.erase(serial);
+}
+// (longshot) When longshot_left_out_*.bin has no record for a kept network (e.g. a program cache seeded from the shader store
+// into a fresh game folder), check a compute cooperative-matrix program once on cache load against Wmma16Fits and remember it
+// if it runs in software. Checking on load keeps program_software_known() off shader_mu and allocation-free on repeat polls.
+void program_note_loaded(const Program& p) {
+    if (!dev.coopmat_ready.load(std::memory_order_acquire)) return;
+    if (!Shader::Backend::SPIRV::mma_wmma16 || Shader::Backend::SPIRV::mma_software) return;
+    if (p.failed || !p.compute || p.stages.empty()) return;
+    const Shader::Info& info = p.stages[0].info;
+    if (!info.uses_cooperative_matrix) return;
+    {
+        std::lock_guard<std::mutex> lk(left_out_mu);
+        left_out_load();
+        if (left_out_keys.count(~p.key) != 0 || !wmma16_fit_checked.insert(p.key).second) return;
+    }
+    Shader::IR::Program ir{};
+    ir.stage = Shader::Stage::Compute;
+    ir.workgroup_size = p.workgroup;
+    ir.shared_memory_size = p.shared_memory;
+    ir.info.uses_int8 = info.uses_int8;
+    ir.info.uses_int16 = info.uses_int16;
+    const uint64_t threads = uint64_t(p.workgroup[0]) * p.workgroup[1] * p.workgroup[2];
+    if (!Shader::Backend::SPIRV::Wmma16Fits(profile_pinned(threads), ir)) software_remember(p.key);
 }
 int64_t shader_translated() {
     return st_translated.load();

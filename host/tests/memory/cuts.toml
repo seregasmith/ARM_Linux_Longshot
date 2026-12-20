@@ -95,24 +95,68 @@ between = ["static int commit_wait(void *p, SIZE_T size)", "/* A crash nothing h
 source = "host/mkw_glue.c"
 between = ["    AddVectoredExceptionHandler(1, commit_on_touch);", "    AddVectoredExceptionHandler(0, report_fatal);"]
 
-# (batch 33-34: the render-target pool's size)
+# (batch 33-34: the render-target pool's size, and the console total grown past 900 MB, #4278)
 [memory_rt_pool]
 source = "host/nn_applet.c"
-block = "uint64_t hos_rt_pool_size(uint64_t game)"
+between = ["volatile uint32_t hos_shadow_res_granted;", "HLE(_ZN2nn2oe16GetOperationModeEv)"]
+
+[[memory_rt_pool.mutant]]
+name = "render-target pool capped at 900 MB above 4K"
+replace = [["unclamped > ceiling ? ceiling : unclamped", "unclamped > most ? most : unclamped"]]
+
+[[memory_rt_pool.mutant]]
+name = "explicit memory_mb leaves automatic pool unclamped"
+replace = [["mem_mb > 0 ? most + (room > extra ? room - extra : 0) : UINT64_MAX", "UINT64_MAX"]]
+
+[[memory_rt_pool.mutant]]
+name = "forced sun shadow room added on top of fixed memory_mb ceiling"
+replace = [["room > extra ? room - extra : 0", "room"]]
+
+[memory_hos_mem_init]
+source = "host/hos_mem.c"
+between = ["void hos_mem_init(uint64_t image_end) {", "uint64_t hos_region_floor(void)"]
+
+[[memory_hos_mem_init.mutant]]
+name = "console total left at 9809 MB past 900 MB"
+replace = [["HOS_SETTING_START(memory_mb, 0) <= 0 && pool > cap", "0"]]
+
+[[memory_hos_mem_init.mutant]]
+name = "odd-MB pool excess not rounded up to 2 MB"
+replace = [["((pool - cap) + 0x1FFFFFULL) & ~0x1FFFFFULL", "pool - cap"]]
+
+[memory_boot_total]
+source = "host/hos_main.c"
+between = ["            hos_aspect_ratio = hos_wide_ratio;\n        }\n    }\n", "    if (hos_game_module_path())"]
+
+[[memory_boot_total.mutant]]
+name = "boot skips growing console total for render-target pool"
+replace = [["if (!hos_game_is_mkw())", "if (0)"]]
 
 # (udmabuf: hos_main.c's /dev/udmabuf start-up check, issue 1135)
 [udmabuf_check]
 source = "host/hos_main.c"
-between = ['const int u = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);', "            if (!usable && !asked)"]
+block = "static int udmabuf_usable(int asked) {"
 replace = [['open("/dev/udmabuf", O_RDWR | O_CLOEXEC)', "fake_open()"]]
 
 [[udmabuf_check.mutant]]
 name = "the limit file must be read for a memfd window"
-replace = [["                usable = 1;\n", "                usable = f != NULL;\n"]]
+replace = [["        usable = 1;\n", "        usable = f != NULL;\n"]]
 
 [[udmabuf_check.mutant]]
 name = "the permission warning every time"
 replace = [["if (!warned) {", "if (1) {"]]
+
+[[udmabuf_check.mutant]]
+name = "a missing device is said without what loads it"
+replace = [["err == ENOENT ? ", "0 ? "]]
+
+[[udmabuf_check.mutant]]
+name = "the device that does not open is said without errno's reason"
+replace = [["cannot be opened (%s)%s\", strerror(err),", "cannot be opened%.0s%s\", strerror(err),"]]
+
+[[udmabuf_check.mutant]]
+name = "the line also when the row is On or Off"
+replace = [["if (!usable && !asked)", "if (!usable)"]]
 
 # (batch 33-34: svcQueryMemory, host/hos_svc.c)
 [memory_query]

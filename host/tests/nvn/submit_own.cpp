@@ -55,10 +55,25 @@ TEST_CASE("each submission replays its own binds") {
         {"inline", {}, true, nullptr, nullptr},
         {"inline", {{"HOS_NVN_PROG_COPY", "0"}}, true, nullptr, nullptr},
         {"draws", {}, true, nullptr, nullptr},
+        {"handover", {}, true, "handed over", nullptr},
+        {"handover", {{"HOS_NVN_REC_HANDOVER", "0"}}, true, "copied", "handed over"},
+        {"handover-grow", {}, true, "handed over", nullptr},
+        {"handover-grow", {{"HOS_NVN_REC_HANDOVER", "0"}}, true, "copied", "handed over"},
+        {"handover-progs", {}, true, "handed over", nullptr},
+        {"handover-progs", {{"HOS_NVN_REC_HANDOVER", "0"}}, true, "copied", "handed over"},
+        {"handover-quarter", {}, true, "handed over", nullptr},
+        {"handover-quarter", {{"HOS_NVN_REC_HANDOVER", "0"}}, true, "copied", "handed over"},
+        {"handover-small", {}, true, "copied", nullptr},
+        {"handover-tail", {}, true, "copied", "handed over"},
+        {"handover-tail", {{"HOS_NVN_REC_HANDOVER", "0"}}, true, "copied", "handed over"},
+        {"handover-node-fallback", {}, true, "handed over", nullptr},
+        {"handover-node-fallback", {{"HOS_NVN_REC_HANDOVER", "0"}}, true, "copied", "handed over"},
     };
     for (const Case& c : cases) {
         std::vector<std::unique_ptr<ScopedEnv>> env;
-        for (const char* s : {"HOS_NVN_DEFER_COPY", "HOS_NVN_HOLD", "HOS_NVN_PROG_COPY"}) env.push_back(std::make_unique<ScopedEnv>(s, nullptr));
+        for (const char* s : {"HOS_NVN_DEFER_COPY", "HOS_NVN_HOLD", "HOS_NVN_PROG_COPY", "HOS_NVN_PROG_KEEP",
+                              "HOS_NVN_REC_HANDOVER"})
+            env.push_back(std::make_unique<ScopedEnv>(s, nullptr));
         for (const auto& [k, v] : c.env) env.push_back(std::make_unique<ScopedEnv>(k, v));
         const SelfRun r = run_self(c.name);
         CAPTURE(c.name);
@@ -77,7 +92,7 @@ TEST_CASE("do_present calls release_rebound under the replay's lock") {
                                           "void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation = 0) {");
     const size_t lock = src_at(present, "{\n");
     size_t at = present.find("std::lock_guard lk(replay_mu);", lock);
-    for (const char* n : {"bench_frame(presents);", "SlowWatch slow(\"present\");", "frame_submits.clear();", "release_rebound();"}) {
+    for (const char* n : {"bench_frame(presents, t);", "SlowWatch slow(\"present\");", "frame_submits.clear();", "release_rebound();"}) {
         const size_t next = present.find(n, at);
         CHECK_MESSAGE((at != std::string::npos && next != std::string::npos && present.find('}', at) > next), n);
         at = next;

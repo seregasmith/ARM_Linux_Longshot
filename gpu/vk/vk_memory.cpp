@@ -87,6 +87,7 @@
 #endif
 #include "vk_draw.h"   // (extern_guarded_shader_module, extern_guarded_compute)
 #include "ubo_ssbo_fast.h"
+#include "vk_dlss.h"   // (async DLSS)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
@@ -2646,8 +2647,10 @@ std::mutex u8_writes_mu;
 std::vector<U8Write> u8_writes;   // (by lo, apart: merged where they meet, under the later value)
 std::atomic<size_t> u8_writes_n{0};
 uint64_t u8_writes_done = 0;   // (the GPU's progress the notes were last let go at: a note lets go again only past it)
+void tail_rebind();   // (below: memory_tail_begin)
 void memory_u8_writes_note(uint64_t guest, uint64_t size) {
-    if (dev.index_uint8 || !guest || !size || guest > UINT64_MAX - size) return;
+    if ((dev.index_uint8 && !memory_tail_copies()) || !guest || !size || guest > UINT64_MAX - size) return;
+    tail_rebind();   // (a copy the tail made of this range before the write is not bound again after it)
     uint64_t lo = guest, hi = guest + size, value = mem_rec_value;
     std::lock_guard lk(u8_writes_mu);
     if (const uint64_t done = mem_completed; done != u8_writes_done) {   // (the GPU's done ones let go first: in guest memory)
@@ -2763,6 +2766,7 @@ uint64_t memory_pages_collected() {
 // MKW writes some of a frame's data in place right after its submit (the console's GPU has read it by then). The
 // replay records a submit later, and the mirrors were filled from guest memory as it was then: a frame's terrain
 // tiles read the next one's constants and flashed as walls. The pages are now copied as they are at the submit.
+bool submit_refused_lately();   // (below, by the import valves: a submit refused for want of memory lately)
 namespace {
 struct Capture {
     std::vector<uint32_t> pages;     // (written since the last submit)
@@ -3075,14 +3079,14 @@ bool destroy_buffer_later(VkBuffer buffer, VmaAllocation alloc, uint64_t arena_b
     cap_gone_cv.notify_one();
     return true;
 }
-void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size, bool from_worker = false) {
+void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size, bool from_worker = false, bool use_ring = true) {
     if (cap_arena_owns(alloc)) {   // (RX_VK_CAP_ARENA_MB: back to its block; no memory freed)
         cap_note_arena(false);
         // (destroyed on the capture free thread, as a buffer past the spares: a buffer's destroy is a recorder boundary, and on the
         // replay's thread it waited for the recorder to run all it held, at ~4 retired a frame 0.8-1.0 ms a frame of waits on a
         // Steam Machine and ~0.5 ms a frame more of memory sync on an RX 580. Its room in the block comes back a moment later)
-        if (cap_free_async_on() && !cap_shutting_down.load() && destroy_buffer_later(buffer, alloc, size)) return;
-        destroy_buffer(buffer, alloc);
+        if (cap_free_async_on() && !cap_shutting_down.load() && destroy_buffer_later(buffer, alloc, size, use_ring ? UINT64_MAX : 0)) return;
+        { rec::RetiredCompleted retired(use_ring ? UINT64_MAX : 0); destroy_buffer(buffer, alloc); }
         // (under memory pressure, as the spares are held to 32 MB below: the blocks that hold no capture's buffer go)
         if (linux_pressure_shortfall()) memory_capture_arena_pressure();
         return;
@@ -3129,9 +3133,11 @@ void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size
                 cap_free.erase(cap_free.begin() + (ptrdiff_t)victim);
             }
         }
-        if (!(from_worker && pressure) && cap_spare_place(size, workers) && size <= (256ull << 20) &&
-            cap_free_bytes + size + pending <= limit) {
-            cap_free.push_back({buffer, alloc, map, size, rec::ring_mark()});
+        // (a spare made ahead is not kept under the RAM hold, nor for a while after a submit refused for want of memory: a
+        // worker already making one when the refusal came would refill the spares the present just trimmed. Returns are)
+        if (!(from_worker && (pressure || submit_refused_lately())) && cap_spare_place(size, workers) &&
+            size <= (256ull << 20) && cap_free_bytes + size + pending <= limit) {
+            cap_free.push_back({buffer, alloc, map, size, use_ring ? rec::ring_mark() : 0});
             cap_free_bytes += size;
             kept = true;
         }
@@ -3146,20 +3152,23 @@ void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size
     }
     if (kept) return;
     cap_note_let_go(size);
-    if (cap_free_async_on() && !cap_shutting_down.load() && destroy_buffer_later(buffer, alloc)) return;
-    destroy_buffer(buffer, alloc);
+    if (cap_free_async_on() && !cap_shutting_down.load() && destroy_buffer_later(buffer, alloc, 0, use_ring ? UINT64_MAX : 0)) return;
+    { rec::RetiredCompleted retired(use_ring ? UINT64_MAX : 0); destroy_buffer(buffer, alloc); }
 }
+bool mirror_on();   // (below)
 void cap_buf_retire(std::map<uint64_t, CapBuf>::iterator it) {
     cap_bytes -= it->second.size;
-    cap_buf_free(it->second.buffer, it->second.alloc, it->second.map, it->second.size);
+    cap_buf_free(it->second.buffer, it->second.alloc, it->second.map, it->second.size, false, mirror_on());
     cap_bufs.erase(it);
 }
 bool cap_trim_async_on() {
     static const bool on = env_on_or("RX_VK_CAP_TRIM_ASYNC", 1);
     return on;
 }
-void cap_free_trim(uint64_t keep_bytes) {
+/// The spares down to keep_bytes; returns the bytes let go
+uint64_t cap_free_trim(uint64_t keep_bytes) {
     const bool async = cap_trim_async_on() && cap_free_async_on() && !cap_shutting_down.load();
+    uint64_t trimmed = 0;
     for (;;) {
         FreeBuf victims[16];
         size_t n = 0;
@@ -3167,11 +3176,12 @@ void cap_free_trim(uint64_t keep_bytes) {
             std::lock_guard lk(cap_free_mu);
             while (n < 16 && !cap_free.empty() && cap_free_bytes > keep_bytes) {
                 victims[n++] = cap_free.back();
-                cap_free_bytes -= std::min(cap_free_bytes, cap_free.back().size);
+                const uint64_t size = std::min(cap_free_bytes, cap_free.back().size);
+                trimmed += size, cap_free_bytes -= size;
                 cap_free.pop_back();
             }
         }
-        if (!n) break;
+        if (!n) return trimmed;
         for (size_t i = 0; i < n; ++i) {
             const FreeBuf& f = victims[i];
             if (async && destroy_buffer_later(f.buffer, f.alloc, 0, f.ring)) continue;
@@ -3250,13 +3260,14 @@ void cap_spare_make(uint64_t size, int index) {
         // capture copying into fresh 128-256 MB buffers took ~100,000 of them in 10 s, in frames of 400-680 ms. One read a page maps
         // it, writable (a shared mapping): the capture's copy then faults on none of them
         static const bool prefault = env_on_or("RX_VK_CAP_PREFAULT", 1);
-        if (prefault) cap_pages_touch(m, size);
+        const bool touch = prefault && !submit_refused_lately();   // (refused since: let go below)
+        if (touch) cap_pages_touch(m, size);
         cap_note_made(false, size, 0);
         static std::atomic<int> told{0};
         if (told++ < 8)
             logf("vk: a %llu MB capture buffer made ahead in %.1f ms%s, off the game's thread", (unsigned long long)(size >> 20),
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
-                 prefault ? " (its pages touched, RX_VK_CAP_PREFAULT)" : "");
+                 touch ? " (its pages touched, RX_VK_CAP_PREFAULT)" : "");
         // (a spare, within the same limits as any other: past them it is let go. Not once the process is exiting: the list and the device
         // may be going, and the memory goes with the process)
         cap_buf_free(b, a, m, size, true);
@@ -3273,7 +3284,9 @@ void cap_spare_make(uint64_t size, int index) {
 void cap_prewarm_class(uint64_t size) {
     const int index = cap_prewarm_index(size);
     // (RX_VK_CAP_ARENA_MB: the arena is the spares; none made ahead beside it)
-    if (index < 0 || cap_arena_on() || cap_shutting_down.load() || linux_pressure_shortfall()) return;
+    // (nor while the RAM hold is short, or for a while after a submit refused for want of memory: the spares were just
+    // trimmed for it, memory_refused_spares, and one made ahead here would take their place in the same full heap)
+    if (index < 0 || cap_arena_on() || cap_shutting_down.load() || linux_pressure_shortfall() || submit_refused_lately()) return;
     static const uint64_t kCls[5] = {32, 64, 128, 192, 256};
     const uint64_t cls = kCls[index];
     const uint64_t bytes = cls << 20;
@@ -3552,10 +3565,10 @@ void shadow_drop_range(uint64_t lo, uint64_t hi) {   // (shadow_mu held)
 /// (the spans unused for 1800 presents dropped with their shadow pages; the rest published for the capture)
 void publish_tex_spans(uint64_t frame) {
     std::lock_guard lk(shadow_mu);
-    // (a span ages by the present: looked over once a present, not at each of its ~20 submissions, which walked
-    // the ~300 spans every time, 1 ms a frame on a Steam Deck)
+    // (a span ages by 1800 presents: sweep every 64 presents rather than walking the std::map every frame,
+    // while newly added or grown spans still publish immediately via tex_spans_changed)
     static uint64_t swept = ~0ull;
-    if (frame != swept) {
+    if (swept == ~0ull || frame < swept || frame - swept >= 64) {
         swept = frame;
         for (auto it = tex_spans.begin(); it != tex_spans.end();) {
             if (frame > it->second.second + 1800) {
@@ -4373,7 +4386,7 @@ std::unique_ptr<Capture> capture_make() {
     c->late_done = 0, c->late_reached = 0;
     c->replay_seq = u8_replay_write_seq.load(std::memory_order_acquire);
     c->late_new.clear();
-    if (c->map) cap_buf_free(c->buffer, c->alloc, c->map, c->bsize), c->buffer = VK_NULL_HANDLE, c->map = nullptr;
+    if (c->map) cap_buf_free(c->buffer, c->alloc, c->map, c->bsize, false, mirror_on()), c->buffer = VK_NULL_HANDLE, c->map = nullptr;
     stage_put(*c);
     // (only the pools mirrored in VRAM, the ones the mirrors are filled from, and only their part of the write marks:
     // every written page was taken at first (hundreds of MB a submit where the game streams its world), and the whole
@@ -6056,7 +6069,7 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     if (fixed) late_fix_kept(c->buffer == VK_NULL_HANDLE, value);   // (the buffer kept with the captures: else nothing reads the pages)
     cap_view_bump();
     stage_put(*c);   // (the shadow's copies from it are done: copy_pairs returned)
-    if (c->map) cap_buf_free(c->buffer, c->alloc, c->map, c->bsize), c->buffer = VK_NULL_HANDLE, c->map = nullptr;
+    if (c->map) cap_buf_free(c->buffer, c->alloc, c->map, c->bsize, false, mirror_on()), c->buffer = VK_NULL_HANDLE, c->map = nullptr;
     {
         std::lock_guard lk(cap_mu);
         if (spare.size() < 8) spare.push_back(std::move(c));
@@ -6930,8 +6943,9 @@ uint64_t mirror_small_cap() {
 }
 bool mirror_upload = false;   // (a submission is being recorded: its upload command buffer takes the syncs)
 bool mem_check_recording_open() { return mirror_upload; }   // (RX_VK_MEM_CHECK: read where a take or a collection begins)
+std::atomic<uint64_t> tail_stamp{0};   // (async DLSS: the frame's tail's own, 0 outside it: tail_rebind)
 inline uint64_t calc_bind_stamp() {
-    return pools_gen.load(std::memory_order_relaxed) ^ (mirror_epoch * 0x9E3779B97F4A7C15ull) ^
+    return tail_stamp.load(std::memory_order_relaxed) ^ pools_gen.load(std::memory_order_relaxed) ^ (mirror_epoch * 0x9E3779B97F4A7C15ull) ^
            (mirror_upload ? 0xD6E8FEB86659FD93ull : 0ull);
 }
 inline void update_bind_stamp_fast() {
@@ -7917,6 +7931,26 @@ void memory_note_readback(uint64_t guest, uint64_t size) {
     std::lock_guard lk(pools_mu);
     for (uint64_t pg = guest >> kPageShift; pg <= (guest + size - 1) >> kPageShift; pg++) rb_pages[(uint32_t)pg] = mirror_epoch;
 }
+/// (vk_draw.cpp, RX_VK_MESH_CONV=3) Whether a part's start copies over these bytes of a pool's mirror, or its first bind would,
+/// with no op of the game's stream: a page the sync takes for dirty (mirror_sync's own test), a page the game reads back
+/// (memory_rb_refresh). Bytes in no pool: yes. *mirror: the mirror they are in now; 0: none, the memory is read in place and
+/// nothing is copied
+bool memory_part_copies(uint64_t gpu, uint64_t size, uint64_t* mirror) {
+    if (mirror) *mirror = 0;
+    const uint64_t guest = gpu < (1ull << 40) ? gpu : host->gpu_guest(gpu);
+    if (!guest || !size) return true;
+    std::lock_guard lk(pools_mu);
+    auto pit = imported.upper_bound(guest);
+    if (pit == imported.begin()) return true;
+    --pit;
+    const Pool& p = pit->second;
+    if (guest < p.lo || guest + size > p.hi) return true;
+    if (p.mstate != Pool::MIRROR_ON || !p.mirror) return false;
+    if (mirror) *mirror = (uint64_t)p.mirror;
+    for (uint64_t pg = guest >> kPageShift; pg <= (guest + size - 1) >> kPageShift; pg++)
+        if (page_gen(pg) > p.synced_gen || rb_pages.count((uint32_t)pg)) return true;
+    return false;
+}
 void memory_note_gpu_write(uint64_t gpu, uint64_t size) {
     if (!size) return;
     uint64_t guest = gpu;
@@ -8151,6 +8185,58 @@ bool memory_rb_refresh(VkCommandBuffer up) {
     return true;
 }
 
+// ---- (longshot) Async DLSS: the frame's tail after the gameplay upscale, read from copies (vk_internal.h) ----
+// The tail runs on the GPU after the next frame's first recordings, whose uploads would change what it reads of guest memory (the
+// Market: ~100 ranges and ~19 KB a frame). So its reads are copied as they are bound. A range the GPU itself writes and has not done yet
+// has no bytes to copy, and one past kTailRange is not worth it: bound in place, and that tail goes in the queue's order. What the tail
+// writes in guest memory is bound in place as ever
+namespace {
+constexpr uint64_t kTailRange = 1u << 20, kTailBytes = 4u << 20;   // (a range's most, a tail's)
+bool tail_open = false, tail_clean = true;
+uint64_t tail_bytes = 0;
+BufferRef tail_copy(uint64_t gpu, uint64_t guest, uint64_t size) {
+    if (size > kTailRange || tail_bytes + size > kTailBytes) return memory_tail_in_place(TAIL_BIG, gpu, size), BufferRef{};
+    if (memory_u8_written(guest, size)) return memory_tail_in_place(TAIL_GPU_WRITTEN, gpu, size), BufferRef{};
+    static thread_local std::vector<uint8_t> bytes;
+    if (bytes.size() < size) bytes.resize(size);
+    BufferRef r;
+    if (memory_read_as_submitted(gpu, bytes.data(), size)) r = stream_copy(bytes.data(), size);
+    if (!r) return memory_tail_in_place(TAIL_NO_ROOM, gpu, size), BufferRef{};
+    tail_bytes += size;
+    return r;
+}
+} // namespace
+bool memory_tail_copies() { return g_dlss_async_live.load(std::memory_order_relaxed); }
+bool memory_tail_open() { return tail_open; }
+/// The bindings remembered from here on are the tail's own, copies, and those from before are not bound in it. By a stamp of its own:
+/// the pools are where they were, so the threads' pool caches (pools_gen) stay, and after the tail so do the bindings from before it
+void tail_rebind() {
+    if (!tail_open) return;
+    static uint64_t n = 0;
+    tail_stamp.store(++n * 0xA0761D6478BD642Full, std::memory_order_relaxed);
+    update_bind_stamp_fast();
+}
+void memory_tail_begin() {
+    tail_open = true, tail_clean = true, tail_bytes = 0;
+    tail_rebind();
+}
+bool memory_tail_end() {
+    if (!tail_open) return false;
+    tail_open = false;
+    tail_stamp.store(0, std::memory_order_relaxed);
+    update_bind_stamp_fast();
+    return tail_clean;
+}
+void memory_tail_in_place(TailMiss why, uint64_t at, uint64_t size) {
+    if (!tail_open) return;
+    tail_clean = false;
+    static int said[TAIL_MISS_COUNT];
+    if (said[why]++ < 4)
+        logf("vk: async DLSS: a frame's end reads %#llx +%#llx in place (%s): sent in order",
+             (unsigned long long)at, (unsigned long long)size, why == TAIL_BIG ? "too big to copy" : why == TAIL_GPU_WRITTEN ? "written by the GPU"
+             : why == TAIL_NO_ROOM ? "not copied" : why == TAIL_POOL ? "the pool itself" : "a program that follows the game's pointers");
+}
+
 BufferRef gpu_buffer(uint64_t gpu, uint64_t size) {
     uint64_t avail = 0;
     if (!host->gpu_ptr(gpu, &avail) || avail < size) return {};
@@ -8161,6 +8247,7 @@ BufferRef gpu_buffer(uint64_t gpu, uint64_t size) {
     big_note(guest, size, 2);   // (RX_VK_LOG_BIG_POOLS: a texture's read)
     if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;   // (in use: not given back under it, imports_give_back)
     note_in_place_read();   // (the pool itself, read by the GPU where the caller's work runs)
+    memory_tail_in_place(TAIL_POOL, gpu, size);
     return {p->buffer, guest - p->lo, size, p->address + (guest - p->lo)};
 }
 
@@ -8508,6 +8595,10 @@ void span_memo_flush(bool mu_held) {
     }
 }
 
+[[gnu::always_inline]] inline void pool_note_heat(Pool* p, uint64_t size) {
+    if (mirror_on()) __atomic_fetch_add(&p->heat, Pool::heat_of(size), __ATOMIC_RELAXED);
+}
+
 bool span_memo_hit(uint64_t guest, uint64_t size, uint64_t stamp, BufferRef& out) {
     if (!size || guest + size < guest) return false;
     if (span_memo_tbl.stamp != stamp) {
@@ -8522,14 +8613,18 @@ bool span_memo_hit(uint64_t guest, uint64_t size, uint64_t stamp, BufferRef& out
     for (uint32_t i = 0; i < n; i++) {
         SpanMemo& e = span_memo_tbl.entries[i];
         if (guest >= e.lo && end <= e.hi) {
-            const uint64_t h = Pool::heat_of(size);
-            const uint64_t total_heat = (uint64_t)e.pending_heat + h;
-            if (++e.hits >= 64 || total_heat > UINT32_MAX) {
-                __atomic_fetch_add(&e.p->heat, total_heat, __ATOMIC_RELAXED);
-                e.pending_heat = 0;
-                e.hits = 0;
+            if (mirror_on()) {
+                const uint64_t h = Pool::heat_of(size);
+                const uint64_t total_heat = (uint64_t)e.pending_heat + h;
+                if (++e.hits >= 64 || total_heat > UINT32_MAX) {
+                    __atomic_fetch_add(&e.p->heat, total_heat, __ATOMIC_RELAXED);
+                    e.pending_heat = 0;
+                    e.hits = 0;
+                } else {
+                    e.pending_heat = (uint32_t)total_heat;
+                }
             } else {
-                e.pending_heat = (uint32_t)total_heat;
+                note_in_place_read(!mirror_upload);
             }
             out = BufferRef{e.buf, guest - e.lo, size, 0};
             if (i > 0) std::swap(span_memo_tbl.entries[i], span_memo_tbl.entries[0]);
@@ -8540,7 +8635,10 @@ bool span_memo_hit(uint64_t guest, uint64_t size, uint64_t stamp, BufferRef& out
 }
 
 void span_memo_store(Pool* p, uint64_t stamp, bool mu_held = false) {
-    if (!p || p->sparse || p->mstate != Pool::MIRROR_ON || p->mirror == VK_NULL_HANDLE || p->lo >= p->hi) return;
+    if (!p || p->sparse || p->lo >= p->hi) return;
+    const bool mirrored = mirror_on();
+    const VkBuffer buf = mirrored ? ((p->mstate == Pool::MIRROR_ON) ? p->mirror : VK_NULL_HANDLE) : p->buffer;
+    if (buf == VK_NULL_HANDLE) return;
     if (span_memo_tbl.stamp != stamp) {
         span_memo_flush(mu_held);
         span_memo_tbl.stamp = stamp;
@@ -8552,7 +8650,7 @@ void span_memo_store(Pool* p, uint64_t stamp, bool mu_held = false) {
         if (span_memo_tbl.entries[i].p == p) {
             span_memo_tbl.entries[i].lo = p->lo;
             span_memo_tbl.entries[i].hi = p->hi;
-            span_memo_tbl.entries[i].buf = p->mirror;
+            span_memo_tbl.entries[i].buf = buf;
             if (i > 0) std::swap(span_memo_tbl.entries[i], span_memo_tbl.entries[0]);
             return;
         }
@@ -8566,13 +8664,17 @@ void span_memo_store(Pool* p, uint64_t stamp, bool mu_held = false) {
         slot = span_memo_tbl.evict_idx;
         if (slot == 0 || slot >= 8) slot = 7;
         span_memo_tbl.evict_idx = (slot == 1) ? 7 : (slot - 1);
-        if (span_memo_tbl.entries[slot].pending_heat) {
+        if (mirrored && span_memo_tbl.entries[slot].pending_heat) {
             __atomic_fetch_add(&span_memo_tbl.entries[slot].p->heat, span_memo_tbl.entries[slot].pending_heat,
                                __ATOMIC_RELAXED);
         }
     }
-    span_memo_tbl.entries[slot] = SpanMemo{p->lo, p->hi, p->mirror, p, 0, 0};
+    span_memo_tbl.entries[slot] = SpanMemo{p->lo, p->hi, buf, p, 0, 0};
     if (slot > 0) std::swap(span_memo_tbl.entries[slot], span_memo_tbl.entries[0]);
+}
+
+[[gnu::always_inline]] inline void span_memo_store_if_uma(Pool* p, bool written, bool mu_held) {
+    if (!written && !mirror_on() && desc_span_fast_on() && !p->sparse) span_memo_store(p, gpu_bind_stamp(), mu_held);
 }
 
 void note_direct_write(Pool& p, uint64_t off, uint64_t size) {   // (pools_mu held)
@@ -8602,6 +8704,7 @@ BufferRef gpu_buffer_bind_imported(uint64_t gpu, uint64_t size, uint64_t* to_end
     Pool& p = (--it)->second;
     if (!p.buffer || gpu < p.lo || gpu >= p.hi || size > p.hi - gpu) return {};
     if (mirror_on() && mirror_upload && p.mstate != Pool::MIRROR_REFUSED) return {};
+    memory_tail_in_place(TAIL_POOL, gpu, size);
     alias_dirty = true;   // (as pool_of: recorded work reaches it from here on, memory_admit)
     if (p.last_value < mem_rec_value) p.last_value = mem_rec_value;
     note_in_place_read(!mirror_upload);
@@ -8642,6 +8745,11 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
             }
         }
     }
+    if (tail_open && !written && size) {   // (async DLSS: the same range again in this tail, else its copy; else in place below)
+        const BindMemo& m = bind_memo[bind_slot(guest, size)];
+        if (bind_memo_hit(guest, size, gpu_bind_stamp(), m.guest, m.size, m.stamp, m.ref.buffer != VK_NULL_HANDLE)) return m.ref;
+        if (const BufferRef r = tail_copy(gpu, guest, size)) return remember(r);
+    }
     // (a read binding of a pool this thread found before and whose mirror is in use this submission or that has none,
     // without the lock (each draw binds several uniform buffers: the pool's lookup under the lock was ~8% of the replay's
     // time in a race); the rest under it, as below)
@@ -8651,10 +8759,11 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         Pool* p = tl.p;
         const uint64_t off = guest - p->lo;
         if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
-        __atomic_fetch_add(&p->heat, Pool::heat_of(size), __ATOMIC_RELAXED);   // (longshot: mirrors_by_heat)
+        pool_note_heat(p, size);   // (longshot: mirrors_by_heat)
         if (!mirror_on() || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED || p->mstate == Pool::MIRROR_WANTED) {
             maybe_populate_read_span(*p, gpu, off, size, p->buffer, false);
             note_in_place_read(!mirror_upload);
+            span_memo_store_if_uma(p, false, false);
             return remember({p->buffer, off, size, 0});
         }
         if (p->mstate == Pool::MIRROR_ON && p->synced_epoch == mirror_epoch &&
@@ -8684,7 +8793,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     if (!p) return {};
     tl = {p, pools_gen.load(std::memory_order_relaxed)};
     if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
-    __atomic_fetch_add(&p->heat, Pool::heat_of(size), __ATOMIC_RELAXED);   // (longshot: mirrors_by_heat)
+    pool_note_heat(p, size);   // (longshot: mirrors_by_heat)
     const uint64_t off = guest - p->lo;
     if (!mirror_on() || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED) {
         if (written) note_direct_write(*p, off, size);
@@ -8694,6 +8803,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         if (written) shadow_forget(*p, off, std::min(size, p->hi - p->lo - off));
         if (!written) maybe_populate_read_span(*p, gpu, off, size, p->buffer, false);
         note_in_place_read(!mirror_upload);
+        span_memo_store_if_uma(p, written, true);
         return remember({p->buffer, off, size, 0});
     }
     // (a pool's mirror is made at its first binding, in this part's uploads: bound in guest memory until the next
@@ -8945,13 +9055,7 @@ void account_publish(uint64_t live_bytes, uint64_t retired_bytes) {   // (pools_
     add({"capture spares", [](Report& r) { for (const auto l : {VRAM, RAM}) r.held[l] = r.reuse[l] = account.spares[l]; }, 1,
          [](const Ask& a) -> uint64_t {
              if (a.ledger != VRAM || !a.entered || !account.captures_in_vram) return 0;
-             const auto held = [] {
-                 std::lock_guard lk(cap_free_mu);
-                 return cap_free_bytes;
-             };
-             const uint64_t before = held();
-             cap_free_trim(32ull << 20);
-             return before - std::min(before, held());
+             return cap_free_trim(32ull << 20);
          }});
     add({"capture staging spares", [](Report& r) {
              std::lock_guard lk(stage_mu);
@@ -9006,6 +9110,13 @@ void retired_imports_give_back() {   // (pools_mu held)
             want = retired_give_back::want(retired_give_back::settled(used, dead_import_bytes), budget, high, low);
         if (calls % 16 == 0) import_heap_pressed = want > 0;
     }
+    // (longshot) A submit the driver refused for want of memory lately (retired_give_back.h kRefusedHoldMs) presses it too,
+    // whatever the probe said: every retired pool the GPU is past and retired for the short wait goes, not only the low
+    // watermark's worth, since the driver gave no figure. With the watermark valve off (RX_VK_IMPORT_HIGH=0), or where
+    // they go at once or are kept, nothing changes
+    const bool refused = mode == Mode::GRACE && high > 0 && submit_refused_lately();
+    uint64_t refused_bytes = 0;
+    size_t refused_n = 0;
     const int64_t now = mode == Mode::GRACE ? import_now_ms() : 0;
     uint64_t retired_bytes = 0;
     size_t retired_alive = 0;
@@ -9023,7 +9134,7 @@ void retired_imports_give_back() {   // (pools_mu held)
         // the more of them the fuller VRAM was when they were refused
         if ((p.mstate == Pool::MIRROR_NONE || p.mstate == Pool::MIRROR_REFUSED) && !p.inherit_pending &&
             p.retired_value <= mem_completed &&
-            p.last_value <= mem_completed && retired_give_back::due(mode, idle, idle_ms, floor_ms, want > 0)) {
+            p.last_value <= mem_completed && retired_give_back::due(mode, idle, idle_ms, floor_ms, want > 0 || refused)) {
             DeadImport& dead = dead_imports.emplace_back();   // A failed queue allocation leaves p's ownership intact.
             dead.buffer = p.buffer, dead.memory = p.memory, dead.value = std::max(mem_rec_value, p.last_value), dead.bytes = p.hi - p.lo;
             dead.lo = p.lo, dead.hi = p.hi, dead.alias_ref = p.alias_ref;
@@ -9036,10 +9147,17 @@ void retired_imports_give_back() {   // (pools_mu held)
             p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE, p.address = 0;
             pools_gen++;
             update_bind_stamp_fast();
+            if (refused && !want && idle < idle_ms) refused_n++, refused_bytes += p.hi - p.lo;   // (went for it)
             want -= std::min(want, p.hi - p.lo);   // (the short wait ends once the low watermark's worth is queued)
             continue;
         }
         retired_alive++, retired_bytes += p.hi - p.lo;
+    }
+    if (refused_n) {
+        static int logged;
+        if (logged++ < 40 || logged % 64 == 0)
+            logf("vk: %zu retired imports given back before their wait for a refused submit (%llu MB)", refused_n,
+                 (unsigned long long)(refused_bytes >> 20));
     }
     // (the budget line's copy, every 64th part: it is read every 600 presents, and the live pools are walked for it only then,
     // not at every part)
@@ -9214,9 +9332,33 @@ void imports_table_changed() {
 // 16th submission. RX_VK_DEAD_IMPORTS=0: off
 int64_t st_dead_imports = 0;
 uint64_t st_dead_import_bytes = 0;
-/// The memory pressure that shortens the waits of imports given back: the last system-heap probe's, or the RAM hold short
-/// (pools_mu held)
-bool imports_pressed() { return import_heap_pressed || linux_pressure_shortfall() != 0; }
+/// (longshot) When the driver last refused a submit for want of memory (memory_submit_refused), on import_now_ms's clock; 0
+/// never. Set under the queue's lock (vk_replay.cpp submit_give_back and submit_or_retry), read under pools_mu by the
+/// valves
+std::atomic<int64_t> submit_refused_ms{0};
+/// A run of refusals began (the first after kRefusedHoldMs without one), and the capture spares are not trimmed for it yet
+std::atomic<bool> refused_run_began{false};
+void memory_submit_refused() {
+    const int64_t now = std::max<int64_t>(1, import_now_ms());
+    const int64_t before = submit_refused_ms.exchange(now, std::memory_order_relaxed);
+    if (!retired_give_back::refused_lately(now, before)) refused_run_began.store(true, std::memory_order_relaxed);
+}
+uint64_t memory_refused_spares() {   // (texture_frame's thread)
+    // (once a run of refusals, as Linux's pressure trims them once an episode. Trimmed at every refusal, a run of them (a
+    // fake one every 40th submit) made 9 times main's capture buffers: each trim let go the spares the captures since had
+    // given back, and the next large ones were made again)
+    if (!refused_run_began.exchange(false, std::memory_order_relaxed)) return 0;
+    return cap_free_trim(32ull << 20);   // (as Linux's memory pressure leaves them; none made ahead during the hold)
+}
+/// A submit refused for want of memory in the last kRefusedHoldMs: the system heap counts as past its watermark
+/// (retired_give_back.h refused_lately). Never refused, the usual case: one load, no clock read
+bool submit_refused_lately() {
+    const int64_t at = submit_refused_ms.load(std::memory_order_relaxed);
+    return at && retired_give_back::refused_lately(import_now_ms(), at);
+}
+/// The memory pressure that shortens the waits of imports given back: the last system-heap probe's, a submit the driver
+/// refused for want of memory lately, or the RAM hold short (pools_mu held)
+bool imports_pressed() { return import_heap_pressed || submit_refused_lately() || linux_pressure_shortfall() != 0; }
 void imports_dead_give_back() {   // (pools_mu held)
     static const bool on = env_on_or("RX_VK_DEAD_IMPORTS", 1);
     static uint64_t calls = 0;

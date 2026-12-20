@@ -965,6 +965,10 @@ fn input_code(slot: i64, input: &Json) -> ApiResult<(u16, Option<u16>)> {
             let vk = host_sys::input::key_vk(&name)
                 .and_then(|v| u16::try_from(v).ok())
                 .ok_or_else(|| ApiError::argument(format!("{name:?} is no key's name (a Keybind's: \"F6\", \"A\")")))?;
+            // (the game reads its controls' keys held: the wheel's notches are only pressed, a mod's action's alone)
+            if key_names::press_only(vk) {
+                return Err(ApiError::argument(format!("{name:?}: a control's key is held, and the wheel never is")));
+            }
             Some(vk)
         }
         // (a gamepad's input by its place's name, as a one-input pad Keybind writes it: "south", "l", "gl")
@@ -1100,9 +1104,9 @@ fn service_state_json_in(
     // (an upscaler's choice this PC does not run: why, as the renderer says it)
     if let (Some(c), Some(need)) = (caps, usize::try_from(index).ok().and_then(|i| r.native.choice_needs.get(i))) {
         let vendor = match need.as_str() {
-            "dlss" | "dlaa" => Some(0),
-            "fsr3" | "fsr4" | "fsr4Aa" => Some(1),
-            "xess" | "xessAa" => Some(2),
+            "dlss" => Some(0),
+            "fsr3" | "fsr4" => Some(1),
+            "xess" => Some(2),
             _ => None,
         };
         if !need.is_empty()
@@ -1225,6 +1229,7 @@ pub fn status_json(s: Option<&host_sys::settings_link::LsRendererStatus>) -> J {
             "levels": s.map_or([0, 0], |s| [s.mic_levels[0].clamp(0, 1000), s.mic_levels[1].clamp(0, 1000)]),
         },
         "upscaler": s.and_then(|s| upscaler_id(s.upscaler)),
+        "runningUpscaler": s.and_then(|s| (s.running_upscaler > 0).then(|| s.running_upscaler - 1)),
         "menuOpen": host_sys::settings_link::menu_open(),
         // (the Command palette keybind's presses that opened the menu: at a new one it shows the palette)
         "palette": super::menu_input::palette_opened(),
@@ -1627,9 +1632,8 @@ impl Services {
         let Some(row) = self.service_row(key) else { return false };
         let value = match (&row.kind, &row.value) {
             (SettingKind::Text { .. }, _) => SettingValue::Text(text.to_owned()),
-            (SettingKind::Keybind, SettingValue::Keybind { pad, .. })
-                if text.is_empty() || key_names::is_name(text) =>
-            {
+            // (the engine's own keys are read held: never the wheel, which only a mod's action can take)
+            (SettingKind::Keybind, SettingValue::Keybind { pad, .. }) if key_names::is_held_name(text) => {
                 SettingValue::Keybind { key: (!text.is_empty()).then(|| text.to_owned()), pad: pad.clone() }
             }
             _ => return false,
@@ -1651,8 +1655,9 @@ impl Services {
     /// second's would put the first's field back.)
     fn put_service_keybind(&self, key: &str, name: &str, pad: &str) -> bool {
         let Some(row) = self.service_row(key) else { return false };
+        // (the engine's own keys are read held: never the wheel, as put_service)
         if !matches!((&row.kind, &row.value), (SettingKind::Keybind, SettingValue::Keybind { .. }))
-            || !(name.is_empty() || key_names::is_name(name))
+            || !key_names::is_held_name(name)
         {
             return false;
         }
@@ -2148,6 +2153,7 @@ impl SettingsHostApi for Services {
         } else if key == "bindings_reset" && self.hosts().at_start.as_ref().is_some_and(|a| a.reset_controls()) {
             // (the Controls page's Reset to defaults: the game owns the bindings)
             self.binds_moved();
+            self.refresh_menu_settings();
             promise.resolve(Value::Bool(true));
         } else if self.hosts().at_start.as_ref().is_some_and(|a| a.reset_view_distance(key) || a.reset_fog_layer(key)) {
             self.refresh_menu_settings();
@@ -2471,6 +2477,10 @@ mod tests {
         assert_eq!(options.line("menu_shortcut").as_deref(), Some("F6+home"));
         assert!(!services.put_service_keybind("menu_shortcut", "Nope", ""), "no key by that name");
         assert!(!services.put_service_keybind("menu_shortcut", "", "q"), "no button by that name");
+        // (the engine's keys are read held: the wheel's notches are a mod's action's alone, by every write)
+        assert!(!services.put_service_keybind("menu_shortcut", "WheelUp", ""), "putKeybind: no wheel");
+        assert!(!services.put_service("menu_shortcut", "WheelDown"), "putText: no wheel");
+        assert_eq!(options.line("menu_shortcut").as_deref(), Some("F6+home"), "as it was");
     }
 
     #[test]
@@ -2692,6 +2702,10 @@ mod tests {
         assert!(input_code(0, &j("\"F7\"")).is_err(), "a pad's input by its code");
         assert!(input_code(5, &j("1")).is_err(), "no slot 5");
         assert!(input_code(0, &j("65535")).is_err(), "the clear code is null's");
+        // (a control's key is read held: the wheel's notches, only pressed, are a mod's action's alone)
+        assert_eq!(input_code(2, &j("\"MouseMiddle\"")).expect("a mouse button"), (2, Some(0x04)));
+        assert!(input_code(2, &j("\"WheelUp\"")).is_err(), "the wheel is no control's key");
+        assert!(input_code(3, &j("\"WheelDown\"")).is_err(), "the wheel is no control's key");
     }
 
     /// A choice of the graphics area's, as the settings service gives its row.
@@ -2797,6 +2811,35 @@ mod tests {
         assert_eq!(texts(Some((1920, 1080))), ["Game's 16:9", "16:9 (monitor's)", "21:9", "32:9"]);
         assert_eq!(texts(Some((1600, 1200))), ["Game's 16:9", "4:3 (monitor's)", "21:9", "32:9"]);
         assert_eq!(texts(None), ["Game's 16:9", "Monitor's shape", "21:9", "32:9"], "the monitor's shape not known");
+    }
+
+    /// Under the Handheld profile (as the run started) the Aspect ratio offers the game's 16:9 and the monitor's shape
+    /// alone, as v4.1.0 did: its other shapes are Output resolutions of them, and the Handheld profile draws its own
+    /// size whatever the Output resolution.
+    #[test]
+    fn under_the_handheld_profile_the_aspect_ratio_offers_the_games_16_9_and_the_monitors_shape() {
+        use crate::services::output::{Output, Screens, Start};
+        let path = format!("{}/../../mods/graphics/mod.toml", env!("CARGO_MANIFEST_DIR"));
+        let man = crate::manifest::parse_toml(&std::fs::read(path).expect("mod.toml"), crate::manifest::Reader::System)
+            .expect("graphics");
+        let spec = man.settings.iter().find(|s| s.id == "ultrawide").expect("the Aspect ratio");
+        let crate::manifest::SettingType::Choice { options } = &spec.kind else { panic!("a choice") };
+        let own: Vec<&'static str> = options.iter().map(|o| &*Box::leak(o.clone().into_boxed_str())).collect();
+        let decl = |screen: Option<(u32, u32)>| {
+            let start = Start { handheld: true, ultrawide: true, size: (2560, 1440), ..Start::default() };
+            let o = Output::new(start, Screens { modes: Vec::new(), window: screen, main: screen });
+            let mut caps = LsCapabilities::default();
+            o.capabilities(&mut caps);
+            let r = choice("ultrawide", &own, spec.native.choices_from.as_deref(), 1);
+            service_decl_json(&r, Some(&caps))
+        };
+        let texts = |d: &J| d["choices"].as_array().expect("choices").iter().map(plain_text).collect::<Vec<_>>();
+        let wide = decl(Some((3440, 1440)));
+        assert_eq!(texts(&wide), ["Game's 16:9", "21:9 (monitor's)"]);
+        assert_eq!(wide["hi"], 1, "its two values");
+        assert_eq!(texts(&decl(Some((1920, 1080)))), ["Game's 16:9", "16:9 (monitor's)"]);
+        assert_eq!(texts(&decl(Some((1280, 800)))), ["Game's 16:9", "16:10 (monitor's)"]);
+        assert_eq!(texts(&decl(None)), ["Game's 16:9", "Monitor's shape"], "the monitor's shape not known");
     }
 
     /// The Output resolution's list: Custom first, then the most pixels first, of the sizes that make one picture the
@@ -3047,13 +3090,13 @@ mod tests {
 
     #[test]
     fn a_choice_this_pc_cannot_run_is_listed_only_while_it_is_the_value() {
-        let mut r = choice("dlss", &["Game's own", "NVIDIA DLSS", "NVIDIA DLAA", "AMD FSR 3.1"], None, 0);
-        r.native.choice_needs = vec![String::new(), "dlss".into(), "dlaa".into(), "fsr3".into()];
+        let mut r = choice("dlss", &["Game's own", "NVIDIA DLSS", "AMD FSR 4", "AMD FSR 3.1"], None, 0);
+        r.native.choice_needs = vec![String::new(), "dlss".into(), "fsr4".into(), "fsr3".into()];
         r.native.shown_order = vec![0, 3, 2, 1];
         let at = |c: &str| host_sys::settings_link::CAP_NAMES.iter().position(|n| *n == c).unwrap();
         let caps = LsCapabilities { has: 1 << at("fsr3"), ..LsCapabilities::default() };
         let d = service_decl_json(&r, Some(&caps));
-        assert_eq!(d["notPickable"], json!([1, 2]), "DLSS and DLAA do not run here: not offered");
+        assert_eq!(d["notPickable"], json!([1, 2]), "DLSS and FSR 4 do not run here: not offered");
         assert_eq!(d["choices"].as_array().map(Vec::len), Some(4), "the values keep their numbers");
         assert_eq!(d["shownOrder"], json!([0, 3, 2, 1]), "its list's order, by value");
         assert_eq!(service_decl_json(&r, None)["notPickable"], json!([]), "no capabilities yet: every one offered");
@@ -3164,7 +3207,7 @@ mod tests {
         let mut r = choice("nvidia_reflex", &["Off", "On"], None, 0);
         r.native.needs = Some("reflex".into());
         assert_eq!(service_state_json(&r, None, false)["shown"], false);
-        let caps = LsCapabilities { has: 1 << 12, ..LsCapabilities::default() };
+        let caps = LsCapabilities { has: 1 << 9, ..LsCapabilities::default() };
         assert_eq!(service_state_json(&r, Some(&caps), false)["shown"], true, "Reflex here");
     }
 

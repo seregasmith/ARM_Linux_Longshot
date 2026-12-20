@@ -57,6 +57,9 @@ export function failedLine(n: number): string {
 /** The most bytes of UTF-8 an input's `help` takes (the UI refuses more: `longshot/ui`'s create faults). */
 export const HELP_BYTES = 1024;
 
+/** The most bytes of UTF-8 an input's `label` takes (the UI refuses more: `longshot/ui`'s create faults). */
+const LABEL_BYTES = 256;
+
 /** `s`'s length in bytes of UTF-8, as the UI counts it. */
 export function utf8Bytes(s: string): number {
   let n = 0;
@@ -82,6 +85,28 @@ function cutTo(s: string, max: number): string {
   }
   const space = out.search(/\s\S*$/);
   return (space > out.length / 2 ? out.slice(0, space) : out).trimEnd() + "…";
+}
+
+/** The most bytes of UTF-8 an input's `focusKey` and a page's `page` take (the UI refuses more, as a longer label). */
+const KEY_BYTES = 128;
+
+/** `s` as an input's `label`: whole when it fits {@link LABEL_BYTES}, else cut on a character ({@link cutTo}). */
+export function fitLabel(s: string): string {
+  return cutTo(s, LABEL_BYTES);
+}
+
+/** `key` as an input's `focusKey` or a page's `page`, with room for `more` (what the kit adds to it: a Section's
+ *  `@section:` before its id): whole when it fits {@link KEY_BYTES}, else cut and ended with `#` and a hash of the
+ *  whole (FNV-1a), so a mod's long id or folder still keys its own line and page, the same each frame. */
+export function fitKey(key: string, more = ""): string {
+  const room = KEY_BYTES - utf8Bytes(more);
+  if (utf8Bytes(key) <= room)
+    return key;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < key.length; i++)
+    hash = Math.imul(hash ^ key.charCodeAt(i), 0x01000193);
+  const tag = `#${(hash >>> 0).toString(16).padStart(8, "0")}`;
+  return cutTo(key, room - tag.length) + tag;
 }
 
 /** A help box's text: the parts given (trimmed, the empty ones left out), each after a blank line, in
@@ -258,10 +283,27 @@ export function riskMark(risk: string): string {
   return risk === "high" ? t("High risk") : "";
 }
 
-/** A mod's name by its manifest id (its row's, else the id). */
-export function nameOf(tab: ModsHostTab, id: string): string {
+/** A mod's name by its manifest id (its row's, else the id), followed by the id, "Twins (owner/name)", where it could
+ *  be taken for another mod of the list's (as the mod inspector tells twins apart): another has the same name, or this
+ *  one ends with another's id in brackets. At most `room` bytes of UTF-8: the name cut, the id kept whole. */
+export function nameOf(tab: ModsHostTab, id: string, room = Infinity): string {
   const r = tab.mods.find((m) => m.page?.id === id);
-  return r ? modName(r) : id;
+  if (!r)
+    return id;
+  const name = modName(r);
+  const alike = tab.mods.some((m) => m !== r
+    && (modName(m) === name || (m.page !== null && name.endsWith(` (${m.page.id})`))));
+  if (!alike)
+    return cutTo(name, room);
+  const beside = ` (${id})`;
+  return cutTo(name, room - utf8Bytes(beside)) + beside;
+}
+
+/** A HUD row's control name: its mod's ({@link nameOf}), then its root's label, in {@link LABEL_BYTES}: the mod's name
+ *  cut to the room the rest leaves (a name of 128 bytes, the id beside it and a label of 64 can be 326 together). */
+export function hudLabel(tab: ModsHostTab, id: string, label: string): string {
+  const after = `: ${label}`;
+  return nameOf(tab, id, LABEL_BYTES - utf8Bytes(after)) + after;
 }
 
 /** The row id of a manifest id (what an edit names). */
@@ -288,4 +330,3 @@ export function hostWords(s: ModsHostSetting): ModsHostSetting {
 export function settingOfFocus(focus: string | undefined): string | null {
   return focus?.startsWith("@setting:") ? focus.slice("@setting:".length) : null;
 }
-

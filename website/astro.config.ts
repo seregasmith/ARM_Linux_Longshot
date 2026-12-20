@@ -70,12 +70,11 @@ export default defineConfig({
         { label: 'Steam Deck', slug: 'install/steam-deck' },
         { label: 'Settings', slug: 'settings' },
         { label: 'Updates & saves', slug: 'saves' },
-        { label: 'Mods', slug: 'mods' },
-        { label: 'Mod packs', slug: 'mod-packs' },
         { label: 'Advanced setup', slug: 'settings/advanced' },
       ] },
       { label: 'News', items: [
         { label: 'All news', slug: 'news' },
+        { label: 'Longshot 4.2', slug: 'news/longshot-4-2-0' },
         { label: 'Longshot 4.1', slug: 'news/longshot-4-1-0' },
         { label: 'Longshot 4.0', slug: 'news/longshot-4-0-0' },
       ] },
@@ -85,6 +84,10 @@ export default defineConfig({
         { label: 'Report slow performance', slug: 'help/performance' },
         { label: 'Antivirus warnings', slug: 'help/antivirus' },
         { label: 'Check a download', slug: 'help/verify' },
+      ] },
+      { label: 'Mods', items: [
+        { label: 'Mods', slug: 'mods' },
+        { label: 'Mod packs', slug: 'mod-packs' },
       ] },
       { label: 'Development', items: [
         { label: 'Contributing', slug: 'contributing' },

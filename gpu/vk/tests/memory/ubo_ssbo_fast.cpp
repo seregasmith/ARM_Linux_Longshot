@@ -418,7 +418,7 @@ TEST_CASE("wiring: the stamp kept wherever the pools or mirrors change; the enve
     }
     for (const char* fn : {"void imports_give_back() {", "void imports_dead_give_back() {"}) CHECK(src_has(src_block(mem, fn), "imports_table_changed();"));
     CHECK(src_has(replay, "g_ub_active.push("));
-    for (const char* fn : {"void ub_prune(uint64_t done) {", "void bench_frame(int64_t presents) {"})
+    for (const char* fn : {"void ub_prune(uint64_t done) {", "void bench_frame(int64_t presents, const nvn_tex* shown) {"})
         CHECK(src_has(src_block(replay, fn), "ub_active_recompute();"));
     CHECK(src_has(src_block(draw, "[[gnu::always_inline]] inline BufferRef fast_read_bind(uint64_t addr, uint64_t size) {"),
                   "tl_read_span_table.lookup(addr, size, stamp, cached, false)"));   // (check mode counts no heat twice)
@@ -426,9 +426,7 @@ TEST_CASE("wiring: the stamp kept wherever the pools or mirrors change; the enve
     std::string ur = src_block(draw, "VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_t index) {");
     src_has_all(ur, {"ub_prog_key ? program_hooks_now() : nullptr", "fast_read_bind(u.addr, n)"});
     CHECK(ur.find("ub_active_may_overlap(") < ur.rfind("ub_overlay("));
-    const std::string mod_note = "the grass system mod's Grass distance: game/mods/grass";
-    if (ur.find(mod_note) != std::string::npos) ur.erase(ur.find(mod_note), mod_note.size());
-    CHECK(!src_has(ur, "grass"));   // (Grass distance from the mods' constant hooks alone)
+    CHECK(!src_has(ur, "grass"));   // (no mod's feature of its own here: the mods' constant hooks alone)
     src_has_all(src_block(draw, "void build_descriptors(const NvnState& s, const Program& p) {"), {"storage_binding(s, st, d, k, salign, have_cached_addr_size ? cached_words : nullptr)", "fast_read_bind(base, n)"});
     CHECK(!src_has(src_block(draw, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {"), "fast_read_bind("));
 }

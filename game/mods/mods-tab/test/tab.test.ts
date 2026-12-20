@@ -201,6 +201,101 @@ export default {
     assert.deepEqual(game.modsTab.edits(), ["switch local/lib off"]);
   },
 
+  "a screen effect's player switch can be turned off and back on": async (game: Game, assert: Assert) => {
+    const mods = [{ id: "local/heart-log", name: "Heart Log", page: { effects: [{}] } }];
+    await start(game, { mods });
+    await press(game, "local/heart-log");
+    await press(game, "@effect:0");
+    assert.notEqual(key(game, "@effect:0").props.selected, true, "off after the press");
+    await press(game, "@effect:0");
+    assert.deepEqual(game.modsTab.edits(), ["effect local/heart-log 0 off", "effect local/heart-log 0 on"]);
+    assert.equal(key(game, "@effect:0").props.selected, true, "on again");
+  },
+
+  "a screen effect's player switch shows the renderer's value when its page is opened again": async (game: Game, assert: Assert) => {
+    const mods = [{ id: "local/heart-log", name: "Heart Log", page: { effects: [{}] } }];
+    await start(game, { mods });
+    await press(game, "local/heart-log");
+    await press(game, "@effect:0");
+    await press(game, "@back");
+    await press(game, "local/heart-log");
+    assert.notEqual(key(game, "@effect:0").props.selected, true, "still off on the reopened page");
+    await press(game, "@effect:0");
+    assert.deepEqual(game.modsTab.edits(), ["effect local/heart-log 0 off", "effect local/heart-log 0 on"]);
+  },
+
+  "a screen effect's switch shows the renderer's value when its section is shut and opened again": async (game: Game, assert: Assert) => {
+    const mods = [{ id: "local/heart-log", name: "Heart Log", page: { effects: [{}] } }];
+    await start(game, { mods });
+    await press(game, "local/heart-log");
+    await press(game, "@effect:0");
+    await press(game, "@section:Screen effects");
+    // (30 frames: the closing animation over. The fake game's layout does not end it, so the rows stay mounted here and
+    //  the box's remount is only to be seen in the game)
+    await game.frames(30);
+    await press(game, "@section:Screen effects");
+    assert.notEqual(key(game, "@effect:0").props.selected, true, "still off after the section is opened again");
+    await press(game, "@effect:0");
+    assert.deepEqual(game.modsTab.edits(), ["effect local/heart-log 0 off", "effect local/heart-log 0 on"]);
+  },
+
+  "a screen effect's switch shows a replacement effect's value with no other change": async (game: Game, assert: Assert) => {
+    const mods = [{ id: "local/heart-log", name: "Heart Log", page: { effects: [{}] } }];
+    await start(game, { mods });
+    await press(game, "local/heart-log");
+    await press(game, "@effect:0");
+    assert.notEqual(key(game, "@effect:0").props.selected, true, "off after the press");
+    await game.frames(10);   // (the reread after the press is over: only the periodic one can show the replacement)
+    // (the renderer's effect is replaced; the tab's other data is the same, and no event fires)
+    game.modsTab.put({ mods });
+    await game.frames(40);
+    assert.equal(key(game, "@effect:0").props.selected, true, "the new effect's own value");
+  },
+
+  "a screen effect's switch shows a replacement made after the mod had none for 40 frames": async (game: Game, assert: Assert) => {
+    const mods = [{ id: "local/heart-log", name: "Heart Log", page: { effects: [{}] } }];
+    await start(game, { mods });
+    await press(game, "local/heart-log");
+    await press(game, "@effect:0");
+    await game.frames(10);
+    game.modsTab.put({ mods: [{ ...mods[0], page: { effects: [] } }] });
+    await game.frames(40);
+    game.modsTab.put({ mods });
+    await game.frames(40);
+    assert.equal(key(game, "@effect:0").props.selected, true, "the new effect's own value");
+  },
+
+  "a screen effect's switch and its mod's switch are listed in the order they were pressed": async (game: Game, assert: Assert) => {
+    const mods = [{ id: "local/heart-log", name: "Heart Log", page: { effects: [{}] } }];
+    await start(game, { mods });
+    await press(game, "local/heart-log");
+    await press(game, "@effect:0");
+    await press(game, "@switch");
+    assert.deepEqual(game.modsTab.edits(), ["effect local/heart-log 0 off", "switch local/heart-log off"]);
+  },
+
+  "a screen effect that replaces another shows its own player switch": async (game: Game, assert: Assert) => {
+    const mods = [{ id: "local/heart-log", name: "Heart Log", page: { effects: [{}] } }];
+    await start(game, { mods });
+    await press(game, "local/heart-log");
+    await press(game, "@effect:0");
+    assert.notEqual(key(game, "@effect:0").props.selected, true, "off after the press");
+    // (the mod restarted: its state shows it, and its effect is a new one, on)
+    game.modsTab.put({ mods: mods.map((m) => ({ ...m, detail: "Started again." })) });
+    await drawn(game);
+    assert.equal(key(game, "@effect:0").props.selected, true, "the new effect's own value");
+    await press(game, "@effect:0");
+    assert.deepEqual(game.modsTab.edits(), ["effect local/heart-log 0 off", "effect local/heart-log 0 off"]);
+  },
+
+  "a screen effect the player switched off is waiting, not the mod's switch off": async (game: Game, assert: Assert) => {
+    const mods = [{ id: "local/heart-log", name: "Heart Log", page: { effects: [{ playerOn: false }] } }];
+    await start(game, { mods });
+    await press(game, "local/heart-log");
+    assert.notEqual(key(game, "@effect:0").props.selected, true, "off as the renderer has it");
+    assert.doesNotMatch(String(key(game, "@effect:0").props.help ?? ""), /The mod has it off/);
+  },
+
   "Restart now is the list's own line": async (game: Game, assert: Assert) => {
     await start(game, { mods: MODS, changed: 1, rebuild: ["local/heart-log"], builder: true });
     assert.equal(game.ui.text(key(game, "@restart")), "Build, then start");
@@ -372,6 +467,98 @@ export default {
     assert.equal(all(game, "local/fov:scale").length, 1, "what it names, under it");
   },
 
+  "HUD layout lists each mod's roots under its name, the id beside a name two mods share, each row its root's label":
+    async (game: Game, assert: Assert) => {
+    await start(game, { mods: [...MODS.slice(0, 1), { id: "mooki/a-long-mod-id", name: "Tracker" },
+      { id: "mooki/twin", name: "Twin" }, { id: "kiwi/twin", name: "Twin" }], hud: [
+      { modId: "mooki/a-long-mod-id", key: "pins", label: "Pin list" },
+      { modId: "mooki/a-long-mod-id", key: "notice", label: "Notices" },
+      { modId: "mooki/twin", key: "hud", label: "HUD" }, { modId: "kiwi/twin", key: "hud", label: "HUD" }] });
+    await press(game, "@hud");
+    const texts = all(game, { kind: "Text" }).map((n: any) => n.text);
+    assert.deepEqual(texts.slice(texts.indexOf("HUD layout") + 1).filter((x: string) => x !== "Its own place"),
+      ["Tracker", "Pin list", "Notices", "Twin (mooki/twin)", "HUD", "Twin (kiwi/twin)", "HUD"]);
+    assert.deepEqual([0, 1, 2, 3].map((k) => key(game, `@hud:${k}`).props.label),
+      ["Tracker: Pin list", "Tracker: Notices", "Twin (mooki/twin): HUD", "Twin (kiwi/twin): HUD"],
+      "each row's control named with its mod, as its help card says it");
+    game.ui.change(key(game, "@hud:3"), 1);
+    await drawn(game);
+    assert.deepEqual(game.modsTab.edits(), ["hud kiwi/twin hud top-left"], "the last row moves the last mod's root");
+  },
+
+  "HUD layout opens with the longest names two mods share: the name cut on a character, its id and label whole":
+    async (game: Game, assert: Assert) => {
+    // (a mod's name at its 128 bytes, ids of 128 and a root's label at its 64: a row's control named with them whole
+    //  would be 325 bytes, past the 256 the UI takes, and the UI would refuse the page)
+    const name = "𝄞".repeat(32);
+    const ids = ["a".repeat(63) + "/" + "b".repeat(64), "a".repeat(63) + "/" + "c".repeat(64)];
+    const label = "L".repeat(64);
+    await start(game, { mods: [...MODS.slice(0, 1), ...ids.map((id) => ({ id, name }))],
+      hud: ids.map((modId) => ({ modId, key: "hud", label })) });
+    await press(game, "@hud");
+    assert.deepEqual(game.faults, [], "the page drawn, no fault");
+    const texts = all(game, { kind: "Text" }).map((n: any) => n.text);
+    assert.ok(ids.every((id) => texts.includes(`${name} (${id})`)), "each heading the whole name and its id");
+    // (the name cut to the 59 bytes its id and the label leave: 14 of its characters and "…", 256 bytes in all)
+    const cut = "𝄞".repeat(14) + "…";
+    assert.deepEqual([0, 1].map((k) => key(game, `@hud:${k}`).props.label), ids.map((id) => `${cut} (${id}): ${label}`),
+      "each row's control named with the name cut on a character, its id and the label whole");
+  },
+
+  "HUD layout gives its id to a mod whose name ends in another's id, so its heading and rows don't read as that mod's":
+    async (game: Game, assert: Assert) => {
+    const ids = ["alpha/twin", "beta/twin", "gamma/x"];
+    await start(game, { mods: [...MODS.slice(0, 1), { id: ids[0], name: "Twin" }, { id: ids[1], name: "Twin" },
+      { id: ids[2], name: "Twin (alpha/twin)" }], hud: ids.map((modId) => ({ modId, key: "hud", label: "HUD" })) });
+    await press(game, "@hud");
+    const texts = all(game, { kind: "Text" }).map((n: any) => n.text);
+    assert.deepEqual(texts.slice(texts.indexOf("HUD layout") + 1).filter((x: string) => x !== "Its own place"),
+      ["Twin (alpha/twin)", "HUD", "Twin (beta/twin)", "HUD", "Twin (alpha/twin) (gamma/x)", "HUD"]);
+    assert.deepEqual([0, 1, 2].map((k) => key(game, `@hud:${k}`).props.label),
+      ["Twin (alpha/twin): HUD", "Twin (beta/twin): HUD", "Twin (alpha/twin) (gamma/x): HUD"]);
+  },
+
+  "long ids, folders and cheats are listed, and each long id's page, own page and permissions open: none refused":
+    async (game: Game, assert: Assert) => {
+    // (ids at their 129 bytes, alike but for the last letter; folders and a cheat of 300 bytes: as a line's focus key
+    //  (128 bytes at most), a page's (128), a section's (`@section:` and its title), a mod page's `of` and a label
+    //  (256) the UI refused the list or the page whole)
+    const ids = ["a".repeat(64) + "/" + "b".repeat(63) + "c", "a".repeat(64) + "/" + "b".repeat(63) + "d"];
+    const folder = "Ж".repeat(150), loose = "Ф".repeat(150), cheat = "Ч".repeat(150);
+    await start(game, { mods: [...MODS.slice(0, 1), ...ids.map((id, i) => ({ id, name: `Long ${i}`, page: {
+      permissions: [{ name: "storage", optional: true }, { name: "ui.settings", granted: true }] } })),
+      { id: `local/${folder}`, folder, page: null }], cheats: [{ name: cheat, folder: loose, kind: 1 }] });
+    assert.deepEqual(game.faults, [], "the list drawn, no fault");
+    const labelled = (f: (label: string) => boolean) => game.ui.nodes("slot")
+      .filter((n: any) => typeof n.props?.focusKey === "string" && f(String(n.props.label ?? "")));
+    const keys = ["Long 0", "Long 1"].map((l) => labelled((x) => x === l).map((n: any) => n.props.focusKey));
+    assert.ok(keys.every((k) => k.length === 1) && keys[0]![0] !== keys[1]![0], `a line and a key each: ${keys}`);
+    for (const cut of [/^Ж+…$/, /^Ч+…$/, /^Cheats: Ф+…$/])
+      assert.equal(labelled((x) => cut.test(x)).length, 1, `the folder's line, the cheat's, the loose cheats': ${cut}`);
+    for (const [i, label] of ["Long 0", "Long 1"].entries()) {
+      game.ui.activate(labelled((x) => x === label)[0]);
+      await drawn(game);
+      assert.ok(key(game, "@switch") && all(game, { kind: "Slot" }).length === 1,
+        `${ids[i]}'s page, its own page in it`);
+      await press(game, "@permissions");
+      assert.ok(key(game, "@perm:0"), `${ids[i]}'s permissions`);
+      await press(game, "@back");
+      await press(game, "@back");
+    }
+    assert.deepEqual(game.faults, [], "no fault");
+  },
+
+  "a permission prompt of a mod of a long name is drawn, Allow and Deny under its name": async (game: Game,
+    assert: Assert) => {
+    // (a name at its 128 bytes: its section's focus key, `@section:` before its name and version, past 128 bytes)
+    const name = "Ж".repeat(64);
+    await start(game, { mods: MODS.slice(0, 1),
+      prompt: { modId: "local/asker", modName: name, version: "1.0.0", asked: ["storage"] } });
+    assert.deepEqual(game.faults, [], "the prompt drawn, no fault");
+    assert.ok(all(game, `${name} 1.0.0`).length >= 1, "its name and version over it");
+    assert.ok(key(game, "@yes") && key(game, "@no"), "Allow and Deny");
+  },
+
   "a long list is shown whole or not at all, the mod's names once each": async (game: Game, assert: Assert) => {
     const many = Array.from({ length: 40 }, (_, i) => ({ id: `local/m${i}`, name: `Mod ${i}` }));
     game.modsTab.put({ mods: many });
@@ -507,6 +694,24 @@ export default {
       "read with options(): the tab holds none");
     await press(game, "@part-next");
     assert.deepEqual(shown(), ["@setting:c"]);
+  },
+
+  "a setting's label and options as its mod's strings translate them, past the UI's bytes, are drawn cut: none refused":
+    async (game: Game, assert: Assert) => {
+    // (a translation is not held to a manifest's 128 bytes: a label past 256 bytes or an option past 128 made the UI
+    //  refuse the page)
+    const label = "Ж".repeat(200), option = "Д".repeat(100);
+    await start(game, { mods: [{ id: "local/words", name: "Words", page: { settings: [
+      { kind: "choice", key: "style", label: "Style", choices: ["Dot", "Ring"],
+        translated: { label, options: [option, "Кольцо"] } },
+      { kind: "toggle", key: "show", label: "Show", translated: { label } }] } }] });
+    await press(game, "local/words");
+    assert.deepEqual(game.faults, [], "the page drawn, no fault");
+    const style = key(game, "@setting:style");
+    assert.match(style.props.label, /^Ж+…$/, "its label cut");
+    assert.match(style.props.options[0], /^Д+…$/, "its option cut");
+    assert.equal(style.props.options[1], "Кольцо", "an option that fits, whole");
+    assert.match(key(game, "@setting:show").props.label, /^Ж+…$/);
   },
 
   "mods that did not load are told once, in one notice of ten seconds, as play begins": async (game: Game, assert: Assert) => {

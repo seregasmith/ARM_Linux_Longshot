@@ -9,9 +9,7 @@
 use crate::settings_abi::LsSettings;
 
 /// `LS_CAPS_LAYOUT`: moves on with any change of [`LsCapabilities`] or [`LsRendererStatus`].
-pub const CAPS_LAYOUT: u32 = 24;
-/// `LS_RES_VALUES`: the Render resolution row's values, each with its 3D size in [`LsRendererStatus::render_size`].
-pub const RES_VALUES: usize = 10;
+pub const CAPS_LAYOUT: u32 = 27;
 /// `LS_CAPS_SIZES`: the output sizes, at most.
 pub const CAPS_SIZES: usize = 64;
 /// `LS_CAPS_NAMES`: the monitors and the GPUs, at most.
@@ -52,14 +50,11 @@ pub const STATUS_TEXT_BYTES: usize = 256;
 pub const FX_WHY_BYTES: usize = 128;
 
 /// The capabilities' bits, `LS_CAP_*`, by name: the names `api::settings::decl::CAPABILITIES` lists, in its order.
-pub const CAP_NAMES: [&str; 26] = [
+pub const CAP_NAMES: [&str; 23] = [
     "dlss",
-    "dlaa",
     "fsr3",
     "fsr4",
-    "fsr4Aa",
     "xess",
-    "xessAa",
     "dlssFg",
     "builtinFg",
     "fsr3Fg",
@@ -124,6 +119,10 @@ pub const ROW_REFLEX_FG: u32 = 1 << 7;
 pub const ROW_MFG_UNLOCKER_FROM_2X: u32 = 1 << 8;
 /// The same on an RTX 40, whose own DLSS FG makes 2x: its 3x and up are tagged experimental.
 pub const ROW_MFG_UNLOCKER_FROM_3X: u32 = 1 << 9;
+/// `Game's own` upscaler runs fallback upscaling on this GPU (`vk_shader.cpp`, `vk_draw.cpp`).
+pub const ROW_GAME_UPSCALE_FALLBACK: u32 = 1 << 10;
+/// `Game's own` upscaler runs software matrix multiplies on this GPU (`vk_coopmat.cpp`, `vk_shader.cpp`).
+pub const ROW_GAME_UPSCALE_SOFTWARE: u32 = 1 << 11;
 
 /// `LsCapabilities` (`game/settings_caps.h`): what this PC can run.
 #[repr(C)]
@@ -392,14 +391,15 @@ pub struct LsRendererStatus {
     pub dlss_why: u8,
     pub hdr_sdr_why: u8,
     pub nfc_scan: u8,
-    pub reserved5: u8,
+    pub gyro_calibration: u8,
+    pub running_upscaler: u8,
     pub nfc_scan_name: [u8; STATUS_TEXT_BYTES],
     pub row_bits: u32,
     pub dlss_env_preset: u8,
     pub fg_bits: u8,
     pub fg_running: u8,
     pub fg_through: u8,
-    pub render_size: [[u16; 2]; RES_VALUES],
+    pub picture_size: [u16; 2],
 }
 
 /// `LsRendererStatus.fg_bits`'s (`game/settings_caps.h` `LS_FG_*`).
@@ -468,14 +468,15 @@ impl Default for LsRendererStatus {
             dlss_why: 0,
             hdr_sdr_why: 0,
             nfc_scan: 0,
-            reserved5: 0,
+            gyro_calibration: 0,
+            running_upscaler: 0,
             nfc_scan_name: [0; STATUS_TEXT_BYTES],
             row_bits: 0,
             dlss_env_preset: 0,
             fg_bits: 0,
             fg_running: 0,
             fg_through: 0,
-            render_size: [[0; 2]; RES_VALUES],
+            picture_size: [0; 2],
         }
     }
 }
@@ -572,10 +573,11 @@ fn with_status<R>(f: impl FnOnce(Option<&LsRendererStatus>) -> R) -> R {
         KEPT.with(|k| k.borrow().as_ref().is_some_and(|(at, made, _)| *at == present && now - *made < STATUS_KEPT_NS));
     if !fresh {
         // (made with the cell let go: the game's part runs the game's code)
-        let mut out = LsRendererStatus::default();
+        let expected_size = u32::try_from(std::mem::size_of::<LsRendererStatus>()).unwrap_or(0);
+        let mut out = LsRendererStatus { size: expected_size, ..LsRendererStatus::default() };
         // SAFETY: out is a whole LsRendererStatus the renderer fills.
         let ok = unsafe { crate::ffi::rx_renderer_status(&raw mut out) } == 1;
-        let s = (ok && out.layout == CAPS_LAYOUT).then(|| {
+        let s = (ok && out.layout == CAPS_LAYOUT && out.size == expected_size).then(|| {
             if let Some(part) = GAME_PART.get() {
                 (part.status)(&mut out);
             }
@@ -1036,6 +1038,15 @@ pub fn action(a: Action<'_>) -> i32 {
     #[cfg(feature = "fake")]
     {
         let _ = raw;
+        if let Action::Effect { mod_id, index, on } = a {
+            // (the renderer keeps the player's switch of the mod's `index`th effect; it runs while both switches are on)
+            let mut list = fake::lock(&fake::EFFECTS);
+            let at = usize::try_from(index).ok();
+            if let Some((_, e)) = list.iter_mut().filter(|(m, _)| m == mod_id).nth(at.unwrap_or(usize::MAX)) {
+                e.player_on = u8::from(on);
+                e.state = if e.on != 0 && on { 1 } else { 0 };
+            }
+        }
         fake::lock(&fake::ACTIONS).push(format!("{a:?}"));
         1
     }
@@ -1334,14 +1345,15 @@ mod tests {
                 "dlss_why",
                 "hdr_sdr_why",
                 "nfc_scan",
-                "reserved5",
+                "gyro_calibration",
+                "running_upscaler",
                 "nfc_scan_name",
                 "row_bits",
                 "dlss_env_preset",
                 "fg_bits",
                 "fg_running",
                 "fg_through",
-                "render_size"
+                "picture_size"
             ]
         );
         assert_eq!(std::mem::size_of::<LsSize>(), 12);
@@ -1359,8 +1371,7 @@ mod tests {
                 + 3 * CAPS_NAMES * CAPS_ID_BYTES,
             "no padding: a multiple of 8"
         );
-        assert_eq!(std::mem::size_of::<LsRendererStatus>(), 96 + STATUS_TEXT_BYTES + 4 * RES_VALUES);
-        assert!(CAPS_H.contains(&format!("#define LS_RES_VALUES {RES_VALUES} ")));
+        assert_eq!(std::mem::size_of::<LsRendererStatus>(), 100 + STATUS_TEXT_BYTES + 4);
         assert!(CAPS_H.contains(&format!("#define LS_STATUS_TEXT_BYTES {STATUS_TEXT_BYTES} ")));
         assert_eq!(names(c_fields("LsRendererAction")), ["size", "layout", "kind", "value", "on", "reserved", "key"]);
         assert_eq!(names(c_fields("LsEffectStatus")), ["point", "on", "player_on", "state", "gpu_us", "why"]);
@@ -1442,6 +1453,8 @@ mod tests {
             ("LS_ROW_REFLEX_FG", ROW_REFLEX_FG),
             ("LS_ROW_MFG_UNLOCKER_FROM_2X", ROW_MFG_UNLOCKER_FROM_2X),
             ("LS_ROW_MFG_UNLOCKER_FROM_3X", ROW_MFG_UNLOCKER_FROM_3X),
+            ("LS_ROW_GAME_UPSCALE_FALLBACK", ROW_GAME_UPSCALE_FALLBACK),
+            ("LS_ROW_GAME_UPSCALE_SOFTWARE", ROW_GAME_UPSCALE_SOFTWARE),
         ] {
             assert!(CAPS_H.contains(&format!("{name} = 1u << {}", bit.trailing_zeros())), "{name}: the header's bit");
         }
@@ -1464,7 +1477,7 @@ mod tests {
                 .collect();
             assert!(line.starts_with(&format!("{c} ")), "{line}: {name}");
         }
-        let mut caps = LsCapabilities { has: 1 << 11, ..LsCapabilities::default() };
+        let mut caps = LsCapabilities { has: 1 << 8, ..LsCapabilities::default() };
         assert!(caps.has("hdr") && !caps.has("dlss") && !caps.has("nothing"));
         caps.n_gpus = 1;
         caps.gpus[0][..3].copy_from_slice(b"RTX");

@@ -107,6 +107,8 @@ pub struct LayoutCx<'a> {
     pub sizing: &'a dyn Fn(u32) -> Option<[Option<f32>; 2]>,
     /// The controller's glyphs the ButtonPrompts show (`paint::prompt_text`).
     pub glyphs: u32,
+    /// The game's icons of the controls, for the `gameIcon` ButtonPrompts (`paint::game_icons`; none yet: their caps).
+    pub prompt_icons: Option<&'a crate::input::PromptIcons>,
     /// A Slider's value while it is dragged and not yet the mod's (`commitOnRelease`, or a frame ahead of the mod).
     pub pending: &'a dyn Fn(u32) -> Option<f64>,
     /// The root window's size as the player left it by its grip (width, body's height), virtual px: over its own.
@@ -114,6 +116,8 @@ pub struct LayoutCx<'a> {
     /// The root's own size, virtual px, whatever its props and style say (a popped-out window whose system window the
     /// player resized); none: its own. Its style's least and most sizes still hold.
     pub root_size: Option<[f32; 2]>,
+    /// A `fullscreen` root window fills the screen; false while it is popped out: its own width and height then.
+    pub fills_screen: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -356,8 +360,15 @@ impl Build<'_, '_, '_, '_> {
             Kind::ButtonPrompt => {
                 // (as wide as the cap's text it shows now (the keys' or the pad's glyphs, a key's name), bold at its size
                 //  as a filled cap draws it, and half an em of room; a glyph's cap at least an em, square with the
-                //  style's padding and min size. 1.5 em high)
-                let w = if crate::paint::playstation_button(p.action, self.cx.glyphs).is_some() {
+                //  style's padding and min size; the game's own icons as wide as they are with their ink as high as
+                //  the prompt. 1.5 em high)
+                let game = p.game_icon.then_some(self.cx.prompt_icons).flatten().and_then(|icons| {
+                    let shown = crate::paint::game_icons(p.action, p.key_name.as_deref(), self.cx.glyphs, icons)?;
+                    crate::paint::game_icon_row(&icons.font, shown)
+                });
+                let w = if let Some((_, width)) = game {
+                    width * mine.font_size * 1.5
+                } else if crate::paint::playstation_button(p.action, self.cx.glyphs).is_some() {
                     mine.font_size
                 } else {
                     let t = crate::paint::prompt_text(p.action, p.key_name.as_deref(), self.cx.glyphs);
@@ -376,7 +387,7 @@ impl Build<'_, '_, '_, '_> {
                 let [_, h] = (self.cx.slot)(id).unwrap_or([0.0; 2]);
                 measure = Some(Measure::Fixed(0.0, h));
             }
-            Kind::Window if p.fullscreen => {
+            Kind::Window if p.fullscreen && (parent != usize::MAX || self.cx.fills_screen) => {
                 // (no bar: the style's own top padding as it is, a percentage too)
                 if !p.no_title_bar {
                     s.padding.top = top_plus(&s, TITLE_BAR);
@@ -653,6 +664,16 @@ pub fn layout_root(
     let mut out = RootLayout { nodes: Vec::with_capacity(order.len()), index: HashMap::new(), size: [0.0; 2] };
     for it in order {
         let l = tree.layout(it.nid).cloned().unwrap_or_default();
+        // (a Text's lines are as its last measure broke them, which is not always at the width it got: taffy can ask
+        //  its min-content width last and answer the final size from its cache. Broken at its own width, the one before
+        //  rounding, which can be a hair under the text's)
+        if it.kind == Kind::Text
+            && let Some(e) = texts.get_mut(&(serial, it.id))
+        {
+            let u = tree.unrounded_layout(it.nid);
+            let across = u.size.width - u.padding.left - u.padding.right - u.border.left - u.border.right;
+            e.layout.break_lines(Some(across.max(0.0)));
+        }
         let (px, py) = if it.parent == usize::MAX {
             (0.0, 0.0)
         } else {

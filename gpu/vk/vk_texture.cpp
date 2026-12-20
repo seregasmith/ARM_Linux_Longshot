@@ -56,6 +56,7 @@
 #include "texture_budget.h"
 #include "mem_account.h"
 #include "texture_ahead.h"
+#include "texture_stream_queue.h"
 #include "astc_kinds_file.h"
 #include "texture_tiles.h"
 #include "vk_paths.h"
@@ -84,6 +85,7 @@
 #include "evict_retire.h"
 #include "sieve_evict.h"
 #include "gpu_write_history.h"
+#include "vk_dlss.h"   // (async DLSS)
 #include "tex_btree_get_fast.h"
 #include "wrote_regions.h"
 #include "keep_rendered.h"
@@ -97,6 +99,7 @@
 #include "longshot_env.h"
 #endif
 #include "cxx_escape.h"   // (fork_join: a helper that cannot be started at the commit limit leaves its part to the caller)
+#include "perf_lines.h"   // (PerfInstr B1: RX_VK_BENCH_AB's B arm turns the two switches below on for the bench's replays)
 #include "settings/settings.h"   // (settings_start: the hidden settings read once)
 #include "setting_text.h"          // (a hidden setting as its old switch's text, for linux_pressure's rules)
 #include "thread_stack.h"   // (macOS: a thread with the renderer's stack, not the 512 KiB default)
@@ -372,12 +375,23 @@ std::unordered_map<uint64_t, uint64_t> taken_by_size;
 uint64_t st_miss[(int)target_pool::Miss::count], st_small_gap_pct, st_pool_trim_cap, st_pool_trim_idle;
 std::atomic<uint64_t> dead_pooled_n{0};   // (render targets' images in the dead queue on their way to the pool)
 uint64_t st_pool_put, st_pool_idle_out;   // (TEST, local, the trace's pool columns: put back; of the destroyed, those gone for idleness)
-uint8_t pool_pressure = 0;   // 0: normal, 1: pressed (>90%, halve pool), 2: critical (>97%, flush pool)
-bool pool_linux_cap = false; // (RX_VK_UMA_PRESSURE_POOL: moderate Linux UMA pressure caps the pool instead of flushing it to 0)
+uint8_t pool_pressure = 0;    // 0: normal, 1: pressed (>90%, halve pool), 2: high (>97% within allowance, floor pool)
+bool pool_linux_cap = false;  // (RX_VK_UMA_PRESSURE_POOL: moderate Linux UMA pressure caps the pool at the floor)
+bool pool_emergency = false;  // (used > allowed, driver OOM / submit refusal, or critical Linux RAM: flush to 0 MB)
 bool pool_vram_short = false;
 bool uma_pressure_pool_on() {
     static const bool v = env_on_or("RX_VK_UMA_PRESSURE_POOL", 1);
     return v;
+}
+uint64_t pool_floor_bytes() {
+    static const uint64_t bytes = [] {
+        const SettingText t = setting_number(settings_start().target_pool_floor_mb, 1);
+        const uint64_t v = target_pool::floor_bytes(t.c_str());
+        if (t.set)
+            logf("vk: render target pool: pressure cap up to %llu MB (RX_VK_TARGET_POOL_FLOOR_MB)", (unsigned long long)(v >> 20));
+        return v;
+    }();
+    return bytes;
 }
 bool compact_on() {   // (longshot: the textures in a pool of their own, compacted: compact_step. On unless RX_VK_COMPACT=0)
     static const bool v = vram_compact::enabled(getenv("RX_VK_COMPACT"));
@@ -451,7 +465,7 @@ static uint64_t linux_avail_reserve() {
 }
 static bool linux_pressed = false;
 static bool linux_entered_pressure = false;
-// (longshot, #1879) set by a submit the driver refused for want of memory (texture_memory_refused, vk_replay.cpp submit_give_back);
+// (longshot, #1879) set by a submit the driver refused for want of memory (texture_memory_refused, vk_replay.cpp submit_refused_tell);
 // texture_frame takes it: the idle staging arenas go as when Linux's memory pressure begins, and the reaper's queue with them
 static std::atomic<bool> memory_refused{false};
 static std::atomic<uint64_t> linux_shortfall_bytes{0}, linux_shortfall_seq{0};
@@ -517,11 +531,11 @@ void pool_live_add(uint64_t key, int d) {
     else if (auto l = pool_live.find(key); l != pool_live.end() && !--l->second) pool_live.erase(l);
 }
 /// (under pool_mu) Whether the pooled image `p` is kept for its own shape: its wait longer than the base and not over yet. The
-/// trim and the take by size leave it
+/// trim and the take by size leave it. Safe under pressure too: pool_trim enforces pool_bytes <= cap before consulting pool_held,
+/// so held shapes never exceed the pressure floor (RX_VK_TARGET_POOL_FLOOR_MB) and flush to 0 MB on pool_emergency.
 bool pool_held(const Pooled& p) {
     if (!pool_dynamic_hold()) return false;
     const uint64_t wait = pool_wait(p);
-    if (pool_linux_cap) return false;
     return wait > pool_idle_base && !target_pool::idle_out(frame_no, p.since, wait);
 }
 bool pool_take(uint64_t key, VkImage& image, VmaAllocation& allocation, std::unordered_map<uint64_t, VkImageView>& views) {
@@ -556,6 +570,17 @@ void pool_put(Dead& d) {
     struct { uint64_t bytes = 0, offset = 0; uint32_t memory_type = UINT32_MAX; bool dedicated = true; } fit;
     allocation_fit_info(d.allocation, &fit.bytes, &fit.offset, &fit.memory_type, &fit.dedicated);
     std::lock_guard lk(pool_mu);
+    const uint64_t cap = target_pool::pressure_cap(pool_cap(), pool_pressure, pool_linux_cap, pool_floor_bytes(), pool_emergency);
+    const bool pressed = pool_emergency || pool_pressure > 0 || pool_linux_cap;
+    if (!cap || (pressed && d.bytes > cap)) {
+        std::vector<VkImageView> views;
+        for (auto& kv : d.view_map)
+            if (kv.second) views.push_back(kv.second);
+        destroy_image_later(d.image, d.allocation, std::move(views), VK_NULL_HANDLE, nullptr, {}, rec::ring_mark());
+        st_pool_destroyed++;
+        if (pressed) ++st_pool_trim_cap;
+        return;
+    }
     st_pool_put++;   // (TEST, local)
     pool_by_age.push_back({d.image, d.allocation, std::move(d.view_map), d.bytes, frame_no, d.pool_key, fit.bytes, fit.offset,
                            fit.memory_type, fit.dedicated});
@@ -568,6 +593,22 @@ void pool_put(Dead& d) {
         by_class[target_pool::class_key(fit.memory_type, fit.bytes)].push_back(node);
     }
     pool_bytes += d.bytes, pool_n++;
+    if (pressed) {
+        while (pool_bytes > cap && !pool_by_age.empty()) {
+            auto oldest_it = pool_by_age.begin();
+            Pooled& oldest = *oldest_it;
+            ++st_pool_trim_cap;
+            pool_unindex(oldest_it);
+            auto bucket = target_pool.find(oldest.key);
+            if (auto it = std::find(bucket->second.begin(), bucket->second.end(), oldest_it); it != bucket->second.end())
+                bucket->second.erase(it);
+            if (bucket->second.empty()) target_pool.erase(bucket);
+            pool_destroy(oldest);
+            pool_bytes -= oldest.bytes;
+            --pool_n;
+            pool_by_age.erase(oldest_it);
+        }
+    }
 }
 // (longshot) the target_reuse_memory setting (RX_VK_TARGET_REUSE_MEMORY): 0 off, 1 a pooled image's memory taken by size, 2
 // also the size classes; Auto, 2 on an integrated GPU and 1 elsewhere (target_pool::reuse_level)
@@ -670,9 +711,10 @@ size_t pool_trim() {
                                                             dev.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     std::lock_guard lk(pool_mu);
     const uint64_t full_cap = pool_cap();
-    const uint64_t cap = target_pool::pressure_cap(full_cap, pool_pressure, pool_linux_cap);
-    const uint64_t trim_idle = target_pool::pressure_idle(idle, pool_linux_cap);
-    const size_t most = (pool_pressure > 0) ? 64 : 16;
+    const bool pressed = pool_emergency || pool_pressure > 0 || pool_linux_cap;
+    const uint64_t cap = target_pool::pressure_cap(full_cap, pool_pressure, pool_linux_cap, pool_floor_bytes(), pool_emergency);
+    const uint64_t trim_idle = target_pool::pressure_idle(idle, pool_linux_cap || pool_pressure >= 2 || pool_emergency);
+    const size_t most = (pool_pressure > 0 || pool_emergency) ? 64 : 16;
     size_t n = 0;
     pool_idle_base = trim_idle;
     if (pool_dynamic_hold()) {   // (the dynamic hold: once a present, each shape's alive count into its window)
@@ -718,7 +760,7 @@ size_t pool_trim() {
     // (over the bound: the oldest, held or not; then the idle ones from the oldest, but the images held for their shape stay:
     // the dynamic hold. Off: the walk never skips, so it always takes the oldest, as before)
     auto at = pool_by_age.begin();
-    while (at != pool_by_age.end() && n < most) {
+    while (at != pool_by_age.end() && ((pressed && pool_bytes > cap) || n < most)) {
         Pooled& oldest = *at;
         if (pool_bytes <= cap && !target_pool::idle_out(frame_no, oldest.since, trim_idle)) break;
         if (pool_bytes <= cap && pool_held(oldest)) {
@@ -839,7 +881,9 @@ void sync_gpu_wrote_mode(int mode) {
 std::atomic<uint64_t> st_gw_events{0}, st_gw_moved_bytes{0}, st_gw_dirty_bytes{0}, st_gw_whole_bytes{0};
 }  // namespace
 uint64_t gpu_wrote_into(const Texture& tex, std::vector<std::pair<uint64_t, uint64_t>>* out = nullptr);
-void texture_memory_refused() { memory_refused.store(true, std::memory_order_relaxed); }
+void texture_memory_refused() {   // (after memory_submit_refused: the present that takes it sees the run of refusals)
+    memory_refused.store(true, std::memory_order_release);
+}
 void helper_thread_start() {
 #ifndef _WIN32
     GetCurrentThreadId();
@@ -2976,6 +3020,10 @@ struct UpSlow { int64_t ns; uint32_t w, h, layers, nvn; int route; uint64_t byte
 std::vector<UpSlow> up_slowest;
 std::mutex up_mu;   // (uploads may come from a background thread)
 std::atomic<int64_t> frame_upload_ns{0};   // (this frame's time in upload(), every thread's)
+std::atomic<int64_t> frame_tex_work_ns{0}; // (this frame's combined create()+upload() time for deferrable ASTC textures)
+std::atomic<int> frame_tex_made_n{0};      // (deferrable ASTC textures created/uploaded this frame; guarantees >=1 forward progress)
+std::atomic<int64_t> frame_p2_ns{0};       // (this frame's P2 proactive streaming time across all submissions)
+std::atomic<int> frame_p2_items{0};        // (this frame's P2 proactive textures prepared across all submissions)
 std::atomic<int64_t> st_deferred{0}, st_deferred_frame{0};
 void upload_frame_report() {
     std::lock_guard lk(up_mu);
@@ -3016,6 +3064,7 @@ bool upload(Texture& tex, const Ranges* dirty, uint64_t* moved = nullptr) {
     if (ok) tex.image_empty = false;
     const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     frame_upload_ns.fetch_add(ns, std::memory_order_relaxed);
+    frame_tex_work_ns.fetch_add(ns, std::memory_order_relaxed);
     std::lock_guard lk(up_mu);
     UpStat& u = up_frame[up_route];
     u.n++, u.bytes += (int64_t)tex.guest_size, u.ns += ns;
@@ -4559,10 +4608,14 @@ uint64_t destroy_gen = 1;   // (bumped when textures go: what was resolved to th
 // behind for the frames after it. The slot is written before the generation that names it is, so a reader that saw the
 // generation sees the slot.
 constexpr uint32_t kGoneLog = 16384, kGoneAll = 0xFFFFFFFFu;   // (a power of two; a sweep takes ~1,400 at once at most)
-std::atomic<uint32_t> gone_log[kGoneLog];
+constexpr uint32_t kGoneIdSlots = 65536;
+std::atomic<uint16_t> gone_id_gen[kGoneIdSlots];   // (128 KB: O(1) exact staleness check; replaces 64 KB gone_log scan)
+std::atomic<uint64_t> gone_all_gen{0};
 void gone_note(uint32_t id) {
-    gone_log[(destroy_gen + 1) & (kGoneLog - 1)].store(id, std::memory_order_release);
-    destroy_gen++;
+    const uint64_t next = destroy_gen + 1;
+    if (id == kGoneAll) gone_all_gen.store(next, std::memory_order_release);
+    else if (id != 0) gone_id_gen[id & (kGoneIdSlots - 1)].store((uint16_t)next, std::memory_order_release);
+    destroy_gen = next;
 }
 
 /// (`completed`: the newest submission the GPU has finished. A render target's image it is done with goes to the pool now, not
@@ -5061,7 +5114,9 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                // (longshot, RX_VK_TARGET_REUSE_MEMORY) one of the pooled kind on an allocation of its size class, so the next of
                // a slightly different size takes it: not while the pool is pressed (halved or given back), where its room costs most)
                !(pool_key && reuse_memory_level() >= 2 &&
-                 target_pool::size_classes_allowed(pool_pressure, pool_linux_cap && !pool_vram_short) &&
+                 target_pool::size_classes_allowed(
+                     pool_pressure, pool_linux_cap && !pool_vram_short,
+                     target_pool::pressure_cap(pool_cap(), pool_pressure, pool_linux_cap, pool_floor_bytes(), pool_emergency)) &&
                  create_image_in_class(need, x.image, x.allocation)) &&
                !create_image(ci, x.image, x.allocation, false, as_target && !is_bc(x.format) && !is_astc(x.format), false, &need) &&
                // (a compressed image refused: made again without its raw attachment usage, then without its raw storage
@@ -5195,6 +5250,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
 
 thread_local uint64_t work_epoch = 0;   // (vk_work.h: the recording thread's own)
 thread_local uint64_t other_work_epoch = 0;
+thread_local bool dispatch_barrier_owed = false;   // (vk_work.h)
 thread_local bool other_work_since_barrier = true;   // (vk_work.h; true at the start: nothing known)
 namespace {
 thread_local uint64_t last_barrier_epoch = 0;
@@ -5209,8 +5265,9 @@ void barrier_stats(int64_t* made, int64_t* left_out) {
 // start barrier, then a dispatch's, were two or three in a row. RX_VK_BARRIER_DEDUPE_OFF=1: all recorded, as before.
 void full_barrier(VkCommandBuffer cmd, const char* why) {
     static const bool off = env_on("RX_VK_BARRIER_DEDUPE_OFF");
-    const bool dedupe = !off;   // (the count and the last barrier are the recording thread's own: vk_work.h)
-    if (dedupe && cmd == last_barrier_cmd && work_epoch == last_barrier_epoch) {
+    // (the count and the last barrier are the recording thread's own: vk_work.h. The bench's B arm asked last: only where it
+    // changes what is recorded, perf_lines::bench_b's count)
+    if (!off && cmd == last_barrier_cmd && work_epoch == last_barrier_epoch && !perf_lines::bench_b("dedupe_off")) {
         st_barriers_left_out.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -5226,6 +5283,47 @@ void full_barrier(VkCommandBuffer cmd, const char* why) {
     vkCmdPipelineBarrier2(cmd, &d);
     last_barrier_cmd = cmd, last_barrier_epoch = work_epoch;
     other_work_since_barrier = false;
+}
+
+// (longshot) A dispatch of the game's after dispatches of the game's: NVN orders neither after the other without
+// nvnCommandBufferBarrier, and the game puts one where a dispatch reads what an earlier one wrote (replayed as a full barrier).
+// With nothing but the game's dispatches recorded since the last full barrier, a dispatch therefore needs no barrier of ours,
+// and the GPU runs them side by side, as the console does. Any other command in between (a draw pass, a copy, an image's
+// transition, a dispatch of the renderer's own) counts in work_epoch and keeps the full barrier
+namespace {
+thread_local uint64_t game_dispatch_epoch = UINT64_MAX;   // (the work count right after the last dispatch of such a run)
+thread_local VkCommandBuffer owed_cmd = VK_NULL_HANDLE;   // (dispatch_barrier_owed's command buffer)
+std::atomic<int64_t> st_barriers_owed{0};
+bool only_game_dispatches(VkCommandBuffer cmd) {
+    return cmd == last_barrier_cmd && (work_epoch == last_barrier_epoch || work_epoch == game_dispatch_epoch);
+}
+} // namespace
+void dispatch_start_barrier(VkCommandBuffer cmd) {
+    static const int env = env_int("RX_VK_DISPATCH_WAIT", 0);
+    const bool wait = (host && host->ab_value ? host->ab_value("RX_VK_DISPATCH_WAIT", env) : env) != 0;
+    dispatch_barrier_owed = false;
+    // (after dispatches of the game's alone. Nothing at all since the last full barrier is full_barrier's own case, with
+    // its diagnostics: RX_VK_BARRIER_DEDUPE_OFF, the bench's dedupe_off arm)
+    if (!wait && work_epoch != last_barrier_epoch && only_game_dispatches(cmd)) {
+        st_barriers_left_out.fetch_add(1, std::memory_order_relaxed);
+        // (the run's dispatches are unordered before whatever is recorded now: owed until the game's dispatch itself is)
+        dispatch_barrier_owed = true, owed_cmd = cmd;
+        return;
+    }
+    full_barrier(cmd, "barrier (dispatch)");
+}
+void dispatch_owed_barrier() {
+    dispatch_barrier_owed = false;
+    st_barriers_owed.fetch_add(1, std::memory_order_relaxed);
+    full_barrier(owed_cmd, "barrier (dispatch, owed to the renderer's own work before it)");
+}
+int64_t dispatch_barriers_owed() { return st_barriers_owed.load(std::memory_order_relaxed); }
+DispatchOwedEnd::~DispatchOwedEnd() { dispatch_barrier_owed = false; }
+DispatchArgsRead::DispatchArgsRead() : owed(dispatch_barrier_owed) { dispatch_barrier_owed = false; }
+DispatchArgsRead::~DispatchArgsRead() { dispatch_barrier_owed = owed; }
+GameDispatch::GameDispatch(VkCommandBuffer cmd) : run(only_game_dispatches(cmd)) { dispatch_barrier_owed = false; }
+GameDispatch::~GameDispatch() {
+    if (run) game_dispatch_epoch = work_epoch;
 }
 
 namespace {
@@ -5287,7 +5385,8 @@ void pass_start_barrier(VkCommandBuffer cmd) {
         if (on) logf("vk: RX_VK_PASS_BARRIER=full: every draw pass starts with a full barrier");
         return on;
     }();
-    if (always_full || other_work_since_barrier || cmd != last_barrier_cmd || work_epoch == last_barrier_epoch) {
+    if (always_full || other_work_since_barrier || cmd != last_barrier_cmd || work_epoch == last_barrier_epoch ||
+        perf_lines::bench_b("pass_barrier")) {   // (the bench's B arm asked last: only where it changes the barrier)
         full_barrier(cmd, "barrier (pass start)");
         return;
     }
@@ -5497,6 +5596,10 @@ inline bool texture_touch_quick_inline(Texture* tex, bool for_sampling) {
     if (tex->gpu_written && !tex->released && !tex->only_cleared) return true;
     return tex->uploaded && tex->checked_epoch == epoch;
 }
+bool stream_queue_on();
+uint32_t stream_layers_of(const nvn_texdesc& d);
+bool stream_maybe_defer_create(const nvn_tex* t);
+void stream_note_created(uint64_t gpu);
 }  // namespace
 
 Texture* texture_get(const nvn_tex* t, bool for_sampling) {
@@ -5527,7 +5630,7 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
             mk.is_linear = linear ? ((t->d.flags & 0x40) ? 2 : 1) : 0;
         }
         if (mode == 1 && can_memo) {
-            if (Texture* hit = tex_get_memo.lookup(mk, destroy_gen)) {
+            if (Texture* hit = tex_get_memo.lookup_exact(mk, destroy_gen, texture_still_resolved)) {
                 static const bool cpu_over_gpu = env_on("RX_VK_CPU_OVER_GPU");
                 static const bool reupload_dim = [] {
                     unsigned rw = 0, rh = 0;
@@ -5567,11 +5670,19 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
     Texture* tex;
     auto it = textures.find(k);
     if (it == textures.end()) {
+        if (for_sampling && upload_defer_ok && fi.astc && stream_maybe_defer_create(t)) return nullptr;
+        const bool track_stream = stream_queue_on();
         const bool collect = burst_minimum() > 0 && bursts_logged < 40 && burst_lines.size() < 160;
         const uint64_t pool_reused0 = st_pool_reused, pool_resized0 = st_pool_resized, pool_made0 = st_pool_made;
-        const auto create_t0 = collect ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const auto create_t0 = (collect || track_stream) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         tex = create(k, t, fi.format, fi.astc, bw, bh, bpb, !for_sampling);
         if (!tex) return nullptr;
+        if (track_stream) {
+            const int64_t cns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - create_t0).count();
+            frame_tex_work_ns.fetch_add(cns, std::memory_order_relaxed);
+            if (!ahead_running) frame_tex_made_n.fetch_add(1, std::memory_order_relaxed);
+        }
+        stream_note_created(tex->gpu);
         if (burst_minimum() > 0 && st_pool_reused == pool_reused0) burst_count++;
         if (collect) {
             char line[240];
@@ -5596,7 +5707,7 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
     }
     if (mode != 0 && can_memo) {
         if (mode == 2) {
-            Texture* memo_tex = tex_get_memo.lookup(mk, destroy_gen);
+            Texture* memo_tex = tex_get_memo.lookup_exact(mk, destroy_gen, texture_still_resolved);
             chk_checks.fetch_add(1, std::memory_order_relaxed);
             if (memo_tex) {
                 chk_hits.fetch_add(1, std::memory_order_relaxed);
@@ -5610,7 +5721,7 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
                 }
             }
         }
-        tex_get_memo.store(mk, tex, destroy_gen);
+        tex_get_memo.store_exact(mk, tex, tex->id, destroy_gen, texture_still_resolved);
     }
     return texture_touch(tex, for_sampling);
 }
@@ -5618,13 +5729,13 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
 uint64_t texture_destroy_generation() {
     return destroy_gen;
 }
-bool texture_still_resolved(uint32_t id, uint64_t since, uint64_t now) {   // (RX_VK_EXACT_STALE; the log by gone_note)
-    if (!id || now - since >= kGoneLog / 2) return false;   // (nothing resolved; or further back than the log holds)
-    for (uint64_t g = since + 1; g <= now; g++) {
-        const uint32_t went = gone_log[g & (kGoneLog - 1)].load(std::memory_order_acquire);
-        if (went == id || went == kGoneAll) return false;
-    }
-    return true;
+bool texture_still_resolved(uint32_t id, uint64_t since, uint64_t now) {   // (RX_VK_EXACT_STALE; O(1) via gone_id_gen)
+    if (!id || since > now || now - since >= 32768) return false;
+    if (since == now) return true;
+    if (gone_all_gen.load(std::memory_order_acquire) > since) return false;
+    const uint16_t slot = gone_id_gen[id & (kGoneIdSlots - 1)].load(std::memory_order_acquire);
+    const uint16_t delta = (uint16_t)(slot - (uint16_t)since);
+    return delta == 0 || delta > (uint16_t)(now - since);
 }
 
 bool texture_alive(uint64_t gpu, const Texture* t, VkImage image) {
@@ -5640,35 +5751,126 @@ uint32_t texture_epoch() {
 
 thread_local bool upload_defer_ok = false;
 namespace {
-/// (longshot) A new ASTC texture a draw samples, met after this frame's uploads took their budget: not uploaded now, the draw
-/// samples the placeholder, and the next frame's first look at it uploads it. An area's load makes 300-800 ASTC uploads in one
-/// frame, 200-600 ms of the replay thread (the "a frame's uploads took" lines): spread over several frames, the textures come
-/// in a few frames late. ASTC only: those are the materials' colour, normal and mask textures; uncompressed
-/// ones can be data (height maps, look-up tables) that a frame without would get wrong. RX_VK_UPLOAD_BUDGET_MS=<n>: the
-/// budget (40: only an area load's burst; at 8 the ground's streamed textures wait a frame in ordinary play and the ground
-/// flickers), 0: no deferral
+bool stream_queue_on() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_TEX_STREAM_QUEUE");
+        return !(e && env_value_off(e));
+    }();
+    return on;
+}
+int64_t stream_budget_override_us() {
+    static const int64_t v = []() -> int64_t {
+        if (const char* e = getenv("RX_VK_TEX_STREAM_BUDGET_US"))
+            return texture_stream::parse_budget_override_us(e);
+        const int64_t s = settings_start().upload_budget_us;
+        if (s == 1) return -1;   // (upload_budget_us == 1: deferral explicitly disabled)
+        if (s > 1) return s - 1;
+        return 0;                // (0: automatic)
+    }();
+    return v;
+}
+uint32_t stream_layers_of(const nvn_texdesc& d) {
+    if (d.target == NVN_TEXTURE_TARGET_CUBEMAP) return 6;
+    if (d.target == NVN_TEXTURE_TARGET_2D_ARRAY || d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY)
+        return std::max(1u, d.depth);
+    return 1;
+}
+std::atomic<int64_t> stream_cur_budget_ns{-1};   // (< 0 until first texture_ahead_frame(); resolved via stream_effective_budget_ns())
+std::atomic<int64_t> stream_last_draws{0};
+inline int64_t stream_effective_budget_ns() {
+    const int64_t b = stream_cur_budget_ns.load(std::memory_order_relaxed);
+    if (b >= 0) return b;
+    return texture_stream::frame_work_budget_ns(stream_last_draws.load(std::memory_order_relaxed),
+                                                stream_budget_override_us());
+}
+std::atomic<double> stream_last_frame_ms{0.0};
+std::atomic<bool> stream_queues_nonempty{false};
+texture_stream::DemandQueue<nvn_tex> stream_demand;
+texture_stream::RegisteredQueue<nvn_tex> stream_reg;
+std::unordered_set<uint64_t> ahead_drawn_sig;   // (content-only signatures for shifted-address gameplay assets)
+struct StreamCounts {
+    int64_t demand_enqueued, demand_drained, demand_ns;
+    int64_t reg_enqueued, reg_drained, reg_skipped_zero, reg_expired, reg_ns;
+} stream_n{};
+
+// Forward declaration (ahead_mu is below in the same anonymous namespace scope)
+std::mutex ahead_mu;   // (the host's threads announce textures, the replay's prepare them: the queues, the lists, the counts)
+
+thread_local uint64_t tl_last_deferred_gpu = 0;
+
+[[gnu::noinline]] bool stream_maybe_defer_create(const nvn_tex* t) {
+    if (!stream_queue_on() || !t || !t->gpu) return false;
+    const uint32_t layers = stream_layers_of(t->d);
+    if (!texture_stream::eligible_small_astc(true, t->d.width, t->d.height, layers)) return false;
+    const int64_t budget_ns = stream_effective_budget_ns();
+    if (!texture_stream::should_defer_onscreen(frame_tex_work_ns.load(std::memory_order_relaxed),
+                                               frame_tex_made_n.load(std::memory_order_relaxed), budget_ns))
+        return false;
+    {
+        std::lock_guard lk(ahead_mu);
+        if (stream_demand.push(t->gpu, t->L.size, *t)) stream_n.demand_enqueued++;
+        stream_reg.remove(t->gpu);
+        stream_queues_nonempty.store(!stream_demand.empty() || !stream_reg.empty(), std::memory_order_relaxed);
+    }
+    tl_last_deferred_gpu = t->gpu;
+    st_deferred.fetch_add(1, std::memory_order_relaxed), st_deferred_frame.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+[[gnu::noinline]] void stream_on_gone_locked(uint64_t gpu) {
+    if (!stream_queues_nonempty.load(std::memory_order_relaxed)) return;
+    stream_demand.remove(gpu);
+    stream_reg.remove(gpu);
+    stream_queues_nonempty.store(!stream_demand.empty() || !stream_reg.empty(), std::memory_order_relaxed);
+}
+
+[[gnu::noinline]] void stream_on_released(const nvn_tex* t) {
+    if (!t || !t->gpu || !stream_queues_nonempty.load(std::memory_order_relaxed)) return;
+    std::lock_guard lk(ahead_mu);
+    stream_on_gone_locked(t->gpu);
+}
+
+[[gnu::noinline]] void stream_note_created(uint64_t gpu) {
+    if (!gpu || !stream_queues_nonempty.load(std::memory_order_relaxed)) return;
+    std::lock_guard lk(ahead_mu);
+    stream_demand.remove(gpu);
+    stream_reg.remove(gpu);
+    stream_queues_nonempty.store(!stream_demand.empty() || !stream_reg.empty(), std::memory_order_relaxed);
+}
+
+/// (longshot) A new ASTC texture a draw samples, met after this frame's uploads/creates took their budget: not uploaded now,
+/// the draw samples the placeholder, and the next frame drains Priority 1 demand_queue FIRST into one batched decode pass.
 bool upload_defer(const Texture& tex) {
     // Terrain materials (layer arrays > 1 or very large surfaces) must always upload synchronously
     // to prevent ground flickering. Only defer smaller single-layer NPC/character/prop textures.
     if (upload_never_put_off(tex)) return false;
-
-    // Limit NPC/prop ASTC upload stalls to 12 ms per frame to protect 60 fps frame pacing (16.6 ms target)
-    // (the upload_budget_us setting, RX_VK_UPLOAD_BUDGET_MS in microseconds: 0 Auto, else n + 1; 1, no deferral)
+    if (!upload_defer_ok || tex.uploaded || !tex.astc || tex.gpu_written) return false;
+    if (stream_queue_on()) {
+        const int64_t budget_ns = stream_effective_budget_ns();
+        if (!texture_stream::should_defer_onscreen(frame_tex_work_ns.load(std::memory_order_relaxed),
+                                                   frame_tex_made_n.load(std::memory_order_relaxed), budget_ns))
+            return false;
+        nvn_tex nt{};
+        nt.d = tex.d, nt.L = tex.L, nt.gpu = tex.gpu;
+        {
+            std::lock_guard lk(ahead_mu);
+            if (stream_demand.push(tex.gpu, tex.L.size, nt)) stream_n.demand_enqueued++;
+            stream_reg.remove(tex.gpu);
+            stream_queues_nonempty.store(true, std::memory_order_relaxed);
+        }
+        st_deferred.fetch_add(1, std::memory_order_relaxed), st_deferred_frame.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     static const int64_t budget_ns =
         settings_start().upload_budget_us > 0 ? (int64_t)(settings_start().upload_budget_us - 1) * 1000 : (int64_t)12 * 1000000;
-    if (!budget_ns || !upload_defer_ok || tex.uploaded || !tex.astc || tex.gpu_written) return false;
+    if (!budget_ns) return false;
     if (frame_upload_ns.load(std::memory_order_relaxed) < budget_ns) return false;
     st_deferred.fetch_add(1, std::memory_order_relaxed), st_deferred_frame.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 }  // namespace
 
-// ---- (longshot, smoothness) textures prepared ahead of their first draw: texture_ahead.h says why and holds the rules ----
-// On unless RX_VK_TEX_AHEAD=0 (it was off without =1, measured on a Steam Deck only: no cost there, the load window's storms
-// damped). Five-zone tours with the list learnt: the worst teleport frames 25 ms shorter on the PC (172-190 to 152-159 ms;
-// 250 MB more of its 16 GB used), 60 ms on a 6 GB laptop card (570-656 to 542-547 ms, its 1% low 15.9 to 17.5 fps, the same
-// VRAM: it is full either way). RX_VK_TEX_AHEAD_MS=<n>: what a
-// light frame may spend preparing (12 ms). The list of textures drawn before: the game folder's cache/longshot_textures_drawn.bin
+// ---- (longshot, smoothness) textures prepared ahead of their first draw: texture_ahead.h + texture_stream_queue.h ----
 namespace {
 bool ahead_on() {
     static const bool on = [] {
@@ -5677,7 +5879,6 @@ bool ahead_on() {
     }();
     return on;
 }
-std::mutex ahead_mu;   // (the host's threads announce textures, the replay's prepare them: the queue, the list, the counts)
 texture_ahead::Queue<nvn_tex> ahead_queue;
 std::unordered_set<uint64_t> ahead_drawn;   // (the signatures of the textures a draw has sampled: this run's and the file's)
 bool ahead_loaded = false, ahead_dirty = false;
@@ -5697,13 +5898,16 @@ bool ahead_wanted(const nvn_texdesc& d, uint64_t gpu, uint64_t size) {
     int bw = 1, bh = 1;
     return nvn_block_size(d.format, &bw, &bh) > 0 && (bw > 1 || bh > 1);
 }
-/// The list's entry for a texture: what it is, and where the game put it (texture_ahead::place says why)
-uint64_t ahead_signature(const nvn_texdesc& d, const nvn_texlayout& L, uint64_t gpu) {
+/// Raw content signature (independent of heap placement) for shifted-address gameplay assets.
+uint64_t ahead_content_sig(const nvn_texdesc& d, const nvn_texlayout& L, uint64_t gpu) {
     uint64_t avail = 0;
     const uint8_t* p = host->gpu_ptr(gpu, &avail);
-    return texture_ahead::place(texture_ahead::signature((uint32_t)d.format, d.width, d.height, d.depth, d.levels, L.size,
-                                                         p && avail >= L.size ? p : nullptr),
-                                gpu);
+    return texture_ahead::signature((uint32_t)d.format, d.width, d.height, d.depth, d.levels, L.size,
+                                    p && avail >= L.size ? p : nullptr);
+}
+/// The list's entry for a texture: what it is, and where the game put it (texture_ahead::place says why)
+uint64_t ahead_signature(const nvn_texdesc& d, const nvn_texlayout& L, uint64_t gpu) {
+    return texture_ahead::place(ahead_content_sig(d, L, gpu), gpu);
 }
 void ahead_load() {   // (ahead_mu held)
     if (ahead_loaded) return;
@@ -5723,8 +5927,10 @@ void ahead_learn(const Texture& tex) {
         ahead_n.not_soon++;
         return;
     }
-    const uint64_t s = ahead_signature(tex.d, tex.L, tex.gpu);
+    const uint64_t csig = ahead_content_sig(tex.d, tex.L, tex.gpu);
+    const uint64_t s = texture_ahead::place(csig, tex.gpu);
     if (!s) return;
+    if (csig && ahead_drawn_sig.size() < 32768) ahead_drawn_sig.insert(csig);
     ahead_load();
     if (texture_ahead::remember(&ahead_drawn, s))
         ahead_dirty = true, ahead_n.learnt++;
@@ -5738,12 +5944,41 @@ void texture_ahead_made(const nvn_tex* t) {
     ahead_queue.made(t->gpu, ahead_now_ms(), *t);
 }
 void texture_ahead_gone(const nvn_tex* t) {
-    if (!ahead_on() || !t) return;
+    if (!t) return;
     std::lock_guard lk(ahead_mu);
-    ahead_queue.gone(t->gpu);
+    if (ahead_on()) ahead_queue.gone(t->gpu);
+    stream_on_gone_locked(t->gpu);
+}
+void texture_stream_registered(const nvn_tex* t) {
+    // Only proactively queue textures registered during active gameplay (>= 200 draws) so incoming NPC/prop/stall
+    // assets pre-warm seconds before entering view without bloating VRAM with thousands of undrawn loading-screen
+    // archive textures (which P3 ahead_queue handles strictly from drawn history).
+    if (!stream_queue_on() || !ahead_on() || !t || !t->gpu) return;
+    if (stream_last_draws.load(std::memory_order_relaxed) < texture_stream::kLightDraws) return;
+    const VkFormatInfo fi = vk_format(t->d.format);
+    if (!fi.astc) return;
+    const uint32_t layers = stream_layers_of(t->d);
+    if (!texture_stream::eligible_proactive(true, t->gpu, t->d.width, t->d.height, layers, t->L.size))
+        return;
+    if (by_gpu.find(t->gpu) != by_gpu.end()) return;   // already resident in VRAM
+    std::lock_guard lk(ahead_mu);
+    stream_reg.push(t->gpu, ahead_now_ms(), t->L.size, *t);
+    stream_n.reg_enqueued++;
+    stream_queues_nonempty.store(true, std::memory_order_relaxed);
+}
+void texture_stream_frame_ms(double ms) {
+    stream_last_frame_ms.store(ms, std::memory_order_relaxed);
+}
+bool texture_was_deferred(uint64_t gpu) {
+    return gpu != 0 && tl_last_deferred_gpu == gpu;
 }
 void texture_ahead_frame(int64_t draws) {
     kinds_file_frame();
+    stream_last_draws.store(draws, std::memory_order_relaxed);
+    if (stream_queue_on()) {
+        stream_cur_budget_ns.store(texture_stream::frame_work_budget_ns(draws, stream_budget_override_us()),
+                                   std::memory_order_relaxed);
+    }
     if (!ahead_on()) return;
     // (the texture_ahead_us setting, RX_VK_TEX_AHEAD_MS in microseconds: 0 Auto, else n + 1)
     static const int64_t budget_ns =
@@ -5752,6 +5987,10 @@ void texture_ahead_frame(int64_t draws) {
     ahead_spent_ns = 0;
     std::lock_guard lk(ahead_mu);
     ahead_n.stale += ahead_queue.trim(ahead_now_ms());
+    if (stream_queue_on()) {
+        stream_n.reg_expired += stream_reg.trim(ahead_now_ms());
+        stream_queues_nonempty.store(!stream_demand.empty() || !stream_reg.empty(), std::memory_order_relaxed);
+    }
     static uint64_t frames = 0;
     if (++frames % 300) return;
     if (ahead_dirty) {
@@ -5762,7 +6001,8 @@ void texture_ahead_frame(int64_t draws) {
         }
     }
     static AheadCounts last{};
-    if (std::memcmp(&last, &ahead_n, sizeof last)) {
+    static StreamCounts last_s{};
+    if (std::memcmp(&last, &ahead_n, sizeof last) || std::memcmp(&last_s, &stream_n, sizeof last_s)) {
         logf("vk: textures ahead: %lld prepared so far (%.0f MB of images, %.0f ms); a draw's first uploads: %lld new to the list, "
              "%lld known and not prepared in time, %lld drawn too long after they were made to be kept; made and never drawn "
              "before %lld, let go for their age %lld; %zu waiting, %zu in the list%s",
@@ -5770,17 +6010,102 @@ void texture_ahead_frame(int64_t draws) {
              (long long)ahead_n.late, (long long)ahead_n.not_soon, (long long)ahead_n.not_drawn_before, (long long)ahead_n.stale,
              ahead_queue.waiting(),
              ahead_drawn.size(), ahead_n.no_room ? "; the cache had no room at times" : "");
+        if (stream_queue_on() && (stream_n.demand_enqueued || stream_n.reg_enqueued)) {
+            logf("vk: texture stream queue: P1 demand %lld/%lld drained (%.1f ms, %zu waiting); P2 registered %lld/%lld drained "
+                 "(%.1f ms, %lld zero-skip, %lld expired, %zu waiting)",
+                 (long long)stream_n.demand_drained, (long long)stream_n.demand_enqueued, stream_n.demand_ns / 1e6,
+                 stream_demand.size(), (long long)stream_n.reg_drained, (long long)stream_n.reg_enqueued,
+                 stream_n.reg_ns / 1e6, (long long)stream_n.reg_skipped_zero, (long long)stream_n.reg_expired,
+                 stream_reg.size());
+        }
         last = ahead_n;
+        last_s = stream_n;
     }
 }
 void texture_ahead_run() {
+    const int64_t now = ahead_now_ms();
+    // Priority 1: Onscreen deferred demand queue — drains FIRST at frame start into one batched ASTC/BC3 decode group.
+    if (stream_queue_on() && stream_queues_nonempty.load(std::memory_order_relaxed)) {
+        const int64_t p1_budget = stream_effective_budget_ns();
+        const bool prev_defer_ok = upload_defer_ok;
+        upload_defer_ok = false;   // never re-defer while draining P1/P2
+        for (;;) {
+            if (p1_budget > 0 && frame_tex_made_n.load(std::memory_order_relaxed) > 0 &&
+                frame_tex_work_ns.load(std::memory_order_relaxed) >= p1_budget)
+                break;
+            nvn_tex t{};
+            {
+                std::lock_guard lk(ahead_mu);
+                if (!stream_demand.take_smallest(&t)) break;
+                stream_queues_nonempty.store(!stream_demand.empty() || !stream_reg.empty(), std::memory_order_relaxed);
+            }
+            const auto item_t0 = std::chrono::steady_clock::now();
+            const bool got = texture_get(&t, true) != nullptr;
+            const int64_t item_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - item_t0).count();
+            if (got && frame_tex_made_n.load(std::memory_order_relaxed) == 0)
+                frame_tex_made_n.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard lk(ahead_mu);
+            stream_n.demand_drained++;
+            stream_n.demand_ns += item_ns;
+        }
+        // Priority 2: "About to be onscreen" descriptor-pool-registered compact ASTC queue (LIFO newest-settled-first).
+        bool demand_empty = false;
+        {
+            std::lock_guard lk(ahead_mu);
+            demand_empty = stream_demand.empty();
+        }
+        const int64_t draws_now = stream_last_draws.load(std::memory_order_relaxed);
+        const double prev_ms = stream_last_frame_ms.load(std::memory_order_relaxed);
+        const int64_t p2_budget = texture_stream::proactive_budget_ns(draws_now, prev_ms, demand_empty, ahead_allow_ns);
+        if (p2_budget > 0 && texture_stream::proactive_has_room(total_bytes, ahead_budget_bytes)) {
+            const int max_items = texture_stream::proactive_max_items(draws_now, prev_ms);
+            int done = frame_p2_items.load(std::memory_order_relaxed);
+            int64_t p2_ns = frame_p2_ns.load(std::memory_order_relaxed);
+            int64_t p2_added_ns = 0;
+            ahead_running = true;
+            while (done < max_items && p2_ns < p2_budget) {
+                nvn_tex t{};
+                {
+                    std::lock_guard lk(ahead_mu);
+                    if (!stream_reg.take_newest_settled(now, &t)) break;
+                    stream_queues_nonempty.store(!stream_demand.empty() || !stream_reg.empty(), std::memory_order_relaxed);
+                }
+                if (by_gpu.find(t.gpu) != by_gpu.end()) continue;   // already created by a draw
+                uint64_t avail = 0;
+                const uint8_t* ptr = host->gpu_ptr(t.gpu, &avail);
+                if (!texture_stream::storage_looks_populated(ptr, avail, t.L.size)) {
+                    std::lock_guard lk(ahead_mu);
+                    stream_n.reg_skipped_zero++;
+                    continue;
+                }
+                const auto item_t0 = std::chrono::steady_clock::now();
+                const uint64_t bytes0 = total_bytes;
+                if (texture_get(&t, true)) {
+                    const int64_t item_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - item_t0).count();
+                    p2_ns += item_ns;
+                    p2_added_ns += item_ns;
+                    done++;
+                    frame_p2_ns.store(p2_ns, std::memory_order_relaxed);
+                    frame_p2_items.store(done, std::memory_order_relaxed);
+                    std::lock_guard lk(ahead_mu);
+                    stream_n.reg_drained++;
+                    stream_n.reg_ns += item_ns;
+                    ahead_n.prepared++, ahead_n.bytes += (int64_t)(total_bytes - std::min(total_bytes, bytes0));
+                }
+                if (!texture_stream::proactive_has_room(total_bytes, ahead_budget_bytes)) break;
+            }
+            ahead_running = false;
+            if (draws_now < texture_stream::kLightDraws) ahead_spent_ns += p2_added_ns;
+        }
+        upload_defer_ok = prev_defer_ok;
+    }
+    // Priority 3: Bulk loading-screen ahead queue (existing RX_VK_TEX_AHEAD behavior).
     if (!ahead_on() || ahead_spent_ns >= ahead_allow_ns) return;
     const auto t0 = std::chrono::steady_clock::now();
     const auto spent = [&] {
         return ahead_spent_ns +
                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     };
-    const int64_t now = ahead_now_ms();
     ahead_running = true;
     while (spent() < ahead_allow_ns) {
         nvn_tex t;
@@ -5793,7 +6118,9 @@ void texture_ahead_run() {
                 break;
             }
             if (!ahead_queue.take(now, &t)) break;
-            known = ahead_drawn.count(ahead_signature(t.d, t.L, t.gpu)) != 0;
+            const uint64_t csig = ahead_content_sig(t.d, t.L, t.gpu);
+            known = ahead_drawn.count(texture_ahead::place(csig, t.gpu)) != 0 ||
+                    (csig != 0 && ahead_drawn_sig.count(csig) != 0);
             if (!known) ahead_n.not_drawn_before++;
         }
         if (!known) continue;
@@ -7135,6 +7462,7 @@ static void note_drawn_storage(Texture* tex) {
 }
 void texture_written(Texture* tex, const char* why) {
     if (!tex) return;
+    if (dlss_async_on()) dlss_async_wrote(tex->id);
     vw_note(*tex);
     tex->only_cleared = false;
     if (tex->sparse && !tex->gpu_written) {
@@ -8535,7 +8863,8 @@ uint64_t account_ask(const mem_account::Ask& a, uint64_t used, uint64_t allowed)
     // the target pool 4. The first two hold buffers nothing uses; the blocks are returned by a compaction, which costs copies;
     // the pool's images are taken again every frame, so it goes last and by its own bound)
     // (asked last: pool_trim's own bound for the level, which texture_frame has just set (pool_pressure: half the pool's cap
-    // near the allowance, none of it at the driver's line), now and not at the next present. What that destroyed)
+    // near the allowance, floored at RX_VK_TARGET_POOL_FLOOR_MB in 97-100%, none of it on pool_emergency), now and not at the
+    // next present. What that destroyed)
     add({"target pool", [](Report& r) { both(r, account.pool), r.reuse[VRAM] = account.pool[VRAM], r.reuse[RAM] = account.pool[RAM]; }, 4,
          [](const Ask& a) -> uint64_t {
              if (a.ledger != VRAM) return 0;
@@ -8747,10 +9076,15 @@ void texture_frame(uint64_t completed) {
     burst_frame_close();
     upload_frame_report();
     frame_upload_ns.store(0, std::memory_order_relaxed);
+    frame_tex_work_ns.store(0, std::memory_order_relaxed);
+    frame_tex_made_n.store(0, std::memory_order_relaxed);
+    frame_p2_ns.store(0, std::memory_order_relaxed);
+    frame_p2_items.store(0, std::memory_order_relaxed);
     if (const int64_t d = st_deferred_frame.exchange(0, std::memory_order_relaxed)) {
-        // (the views and descriptor sets resolved to the placeholder this frame go stale, as when textures go: the next frame
-        // looks those textures up again, and uploads them)
-        gone_note(kGoneAll);   // (every view resolved to a placeholder goes stale)
+        // Surgical invalidation: gone_note(0) bumps destroy_gen without setting gone_all_gen, so exact-stale
+        // caches (handle_hits, TexGetMemo, tex_desc_memo) keep all live tex_id != 0 textures hot while refreshing
+        // only tex_id == 0 deferred placeholders next frame.
+        gone_note(stream_queue_on() ? 0u : kGoneAll);
         static int told;
         if (told++ < 40 || st_deferred.load(std::memory_order_relaxed) % 2000 < d)
             logf("vk: %lld new ASTC textures left for a later frame (this frame's uploads took their budget; %lld so far)", (long long)d,
@@ -8764,14 +9098,23 @@ void texture_frame(uint64_t completed) {
     rewrites_frame();   // (RX_VK_LOG_REWRITES)
     reuse_retire_frame();
     pack_frame();   // (longshot: texture packs' decoded images, and the unused ones past the budget)
-    if (memory_refused.exchange(false, std::memory_order_relaxed)) {   // (#1879: a submit refused for want of memory since the last)
+    bool submit_refused = false;
+    if (memory_refused.exchange(false, std::memory_order_acquire)) {   // (#1879: a submit refused for want of memory since the last)
+        submit_refused = true;
         linux_entered_pressure = true;   // (every idle arena below)
+        pool_emergency = true;
         const uint64_t freed = reap_now(UINT64_MAX, true) + reap_now(UINT64_MAX, false);
+        const uint64_t spares = memory_refused_spares();   // (where they are system memory, the imports' heap: hundreds of MB)
         static int told;
         if (told++ < 16)
-            logf("vk: a submit was refused for want of memory: the idle staging arenas freed, and %llu MB of the reaper's queue",
-                 (unsigned long long)(freed >> 20));
+            logf("vk: a submit was refused for want of memory: the idle staging arenas freed, %llu MB of the reaper's queue and "
+                 "%llu MB of the capture spares", (unsigned long long)(freed >> 20), (unsigned long long)(spares >> 20));
     }
+    static int64_t pool_refusals_seen = 0;
+    const int64_t pool_refusals = st_driver_out_of_memory.load(std::memory_order_relaxed);
+    const bool pipeline_refused = pool_refusals != pool_refusals_seen;
+    pool_refusals_seen = pool_refusals;
+    if (pipeline_refused) pool_emergency = true;
 #if defined(__APPLE__)
     unified_memory_watch();   // (longshot, macOS: the unified memory allowance asked again as the GPU's memory moves: vk_vma.cpp)
 #endif
@@ -9052,8 +9395,9 @@ void texture_frame(uint64_t completed) {
     // pool's "flush". At level 0, a card with room, nothing more happens here than before)
     static mem_account::Arbiter arbiter;
     const mem_account::Ask asked = arbiter.look(pressure, used, known ? allowed : 0);
-    pool_pressure = (uint8_t)asked.level;   // (target pool: halve at >90%, flush at >97%)
+    pool_pressure = (uint8_t)asked.level;   // (target pool: halve at >90%, cap at >97% within allowance, 0 on emergency)
     pool_linux_cap = false;
+    pool_emergency = submit_refused || pipeline_refused || target_pool::emergency_vram(known, used, allowed);
     pool_vram_short = asked.level > 0;
     compact.pressed = known && vram_compact::pressed(used, allowed);   // (longshot, RX_VK_COMPACT: by the driver's own count)
     // (and near the allowance the pools that keep memory only to use it again are asked for it, in their order, before the
@@ -9061,6 +9405,7 @@ void texture_frame(uint64_t completed) {
     // stays while a spare buffer or a pooled image can go in its place. Not off the 97% rule's: there the driver is about to
     // page, and space freed inside a block is not yet the driver's)
     const uint64_t given_back = asked.level ? account_ask(asked, used, allowed) : 0;
+    if (pool_emergency || pool_pressure > 0) pool_trim();
     const uint64_t size_budget = budget;   // (the budget as a size, before the rules that take an excess off it: rule_target)
     ahead_budget_bytes = size_budget;      // (and what textures prepared ahead stay under: texture_ahead_run)
     if (known && pressure > allowed / 10 * 9) {
@@ -9130,6 +9475,11 @@ void texture_frame(uint64_t completed) {
                  (long long)(refusals - refusals_seen), (unsigned long long)(used >> 20), (unsigned long long)(allowed >> 20),
                  (unsigned long long)(over >> 20));
     }
+    if (refusals != pool_refusals_seen) {
+        pool_refusals_seen = refusals;
+        pool_emergency = true;
+        pool_trim();
+    }
     refusals_seen = refusals;
     // (longshot) and Windows' commit limit (RAM plus the page file): every VRAM block is charged to the process's commit, as the
     // guest's memory is. A run on an RTX 4060 Ti held private commit at the VRAM blocks plus ~21 GB the whole way (19.3 GB at the
@@ -9198,9 +9548,12 @@ void texture_frame(uint64_t completed) {
                         if (!uma_pressure_pool_on() ||
                             linux_pressure::is_critical(cached_avail, cached_swap, avail_res, commit_res, cached_has_swap)) {
                             pool_pressure = 2;   // (the hold on an iGPU: the pool given back, as before)
+                            pool_emergency = true;
+                            pool_trim();
                         } else {
                             pool_linux_cap = true;
                             if (pool_pressure < 1) pool_pressure = 1;
+                            pool_trim();
                         }
                         compact.pressed = true;
                         if (compact.next_check > frame_no + vram_compact::rest(true))
@@ -9246,9 +9599,10 @@ void texture_frame(uint64_t completed) {
                  (unsigned long long)st_pool_reused, (unsigned long long)st_pool_made, (unsigned long long)st_pool_destroyed,
                  (unsigned long long)st_pool_resized, reuse_memory_level(),
                  (unsigned long long)st_pool_stolen, (unsigned long long)pool_n, (unsigned long long)(pool_bytes >> 20),
-                 pool_cap() ? (pool_pressure >= 2 ? ", VRAM critical: given back"
-                               : pool_linux_cap   ? ", Linux RAM pressure: capped"
-                               : pool_pressure == 1 ? ", VRAM short: halved" : "")
+                 pool_cap() ? (pool_emergency        ? ", memory emergency: given back"
+                               : pool_pressure >= 2  ? (pool_floor_bytes() ? ", VRAM high: floored" : ", VRAM critical: given back")
+                               : pool_linux_cap      ? (pool_floor_bytes() ? ", Linux RAM pressure: floored" : ", Linux RAM pressure: given back")
+                               : pool_pressure == 1  ? ", VRAM short: halved" : "")
                             : " (RX_VK_TARGET_POOL_MB=0)");
             if (reuse_memory_on()) {
                 using target_pool::Miss;
@@ -9735,6 +10089,7 @@ void texture_log_guest(const Texture* t) {
 
 void texture_released(const nvn_tex* t) {
     if (!t) return;
+    stream_on_released(t);
     if (t->output_preview) {
         // The sorted replay release follows the last native submissions and present copy for this exclusive storage.
         // Drop every cached view of the allocation before reusing its guest address; recorded descriptors can retain a serial.

@@ -129,6 +129,7 @@ impl DocOptions {
     ) -> Self {
         let mut doc = OptionsDoc::parse(text);
         Self::legacy_turf(&mut doc);
+        options_store::canonicalize_legacy_ini(&mut doc);
         let fog_replaced = fog_profiles::discard_replaced(&mut doc);
         let legacy_moved = options_store::migrate_legacy_choices(&mut doc, &decls);
         // (the menu shortcuts' old choices, before OPTIONS_VERSION 10: the keybinds they were)
@@ -241,7 +242,7 @@ impl DocOptions {
             unwritten: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             binds: Mutex::new(binds::Table::default()),
-            last_fixed: std::sync::atomic::AtomicI64::new(engine_rules::QUALITY),
+            last_fixed: std::sync::atomic::AtomicI64::new(engine_rules::DEFAULT_FIXED_TWELFTH),
             owners: Mutex::new(owners),
             schema: settings_file::Schema::native(),
             first_start: !doc_has_settings,
@@ -359,8 +360,57 @@ impl DocOptions {
         // (the record an older Longshot made holds the old choice's key and index: the same value as the slider's)
         options_store::migrate_legacy_pairs(&mut before, &self.decls);
         let (mut read, mut set) = (Vec::new(), Vec::new());
+        let mut launcher_forced_aa = false;
+        let mut launcher_left_aa = false;
+        // Pre-check whether launcher.ini keeps a legacy Native AA choice that is still active in doc, so a
+        // resolution-only change in launcher.ini is recorded as its fallback without displacing Native AA.
+        let max_legacy_u = i64::try_from(host_sys::upscaler_legacy_codec::LEGACY_UPSCALER_COUNT - 1).unwrap_or(10);
+        let launcher_keeps_aa = launcher.value_text("dlss").is_some_and(|t| {
+            let raw = options_store::atoi(t.trim()).clamp(0, max_legacy_u);
+            let (engine, is_aa) = host_sys::upscaler_legacy_codec::decode_legacy_upscaler(raw);
+            let max_twelfth = host_sys::scale_twelfth::MAX_TWELFTH.to_string();
+            is_aa
+                && doc.value_text("dlss") == Some((engine as u8).to_string().as_str())
+                && doc.value_text("resolution") == Some(max_twelfth.as_str())
+        });
         for key in launcher.keys() {
             let (Some(d), Some(t)) = (self.decl(key), launcher.value_text(key)) else { continue };
+            if d.native.codec == api::settings::Codec::Upscaler {
+                let raw = options_store::atoi(t.trim()).clamp(0, max_legacy_u);
+                let raw_text = raw.to_string();
+                let was_raw = before.get(key).map(|s| options_store::atoi(s.trim()).clamp(0, max_legacy_u));
+                let was = was_raw.map(|n| n.to_string());
+                if was.as_ref() != Some(&raw_text) {
+                    let (engine, is_aa) = host_sys::upscaler_legacy_codec::decode_legacy_upscaler(raw);
+                    doc.set(key, &(engine as u8).to_string());
+                    set.push(key.to_owned());
+                    if is_aa {
+                        launcher_forced_aa = true;
+                        if !set.iter().any(|k| k == "resolution") {
+                            set.push("resolution".to_owned());
+                        }
+                    } else if was_raw.is_some_and(|w| host_sys::upscaler_legacy_codec::decode_legacy_upscaler(w).1) {
+                        launcher_left_aa = true;
+                    }
+                }
+                read.push(format!("{key}={raw_text}"));
+                continue;
+            }
+            if d.native.codec == api::settings::Codec::Resolution {
+                let max_legacy = i64::try_from(host_sys::upscaler_legacy_codec::LEGACY_RES_COUNT - 1).unwrap_or(9);
+                let raw = options_store::atoi(t.trim()).clamp(0, max_legacy);
+                let raw_text = raw.to_string();
+                let was = before.get(key).map(|s| options_store::atoi(s.trim()).clamp(0, max_legacy).to_string());
+                if was.as_ref() != Some(&raw_text) && !launcher_keeps_aa {
+                    let twelfth = host_sys::upscaler_legacy_codec::twelfth_from_legacy_resolution(raw);
+                    doc.set(key, &twelfth.to_string());
+                    if !set.iter().any(|k| k == key) {
+                        set.push(key.to_owned());
+                    }
+                }
+                read.push(format!("{key}={raw_text}"));
+                continue;
+            }
             let Some(text) = held_text(d, t.trim()) else { continue };
             // (the record read as the line is: one an older Longshot wrote, a preset by its number, is the same choice)
             if before.get(key).and_then(|was| held_text(d, was)).as_ref() != Some(&text) {
@@ -368,6 +418,18 @@ impl DocOptions {
                 set.push(key.to_owned());
             }
             read.push(format!("{key}={text}"));
+        }
+        if launcher_forced_aa {
+            doc.set("resolution", &host_sys::scale_twelfth::MAX_TWELFTH.to_string());
+        } else if launcher_left_aa && !set.iter().any(|k| k == "resolution") {
+            let twelfth = launcher.value_text("resolution").map_or(host_sys::scale_twelfth::TWELFTH_DYNAMIC, |r| {
+                let max_res = i64::try_from(host_sys::upscaler_legacy_codec::LEGACY_RES_COUNT - 1).unwrap_or(9);
+                host_sys::upscaler_legacy_codec::twelfth_from_legacy_resolution(
+                    options_store::atoi(r.trim()).clamp(0, max_res),
+                )
+            });
+            doc.set("resolution", &twelfth.to_string());
+            set.push("resolution".to_owned());
         }
         let record = read.join(";");
         if doc.value_text(settings_file::LAUNCHER_READ).unwrap_or_default() != record {
@@ -945,6 +1007,8 @@ impl DocOptions {
     /// The Controls page's Reset to defaults: every control's inputs and Toggle (Sprint's on, the buttons' off) back,
     /// Sprint laid out again while it is on.
     pub fn reset_controls(&self) {
+        self.put("menu_confirm_button", "0");
+        self.put("menu_back_button", "0");
         for name in binds::NAMES {
             let key = format!("bind_{name}");
             if self.decl(&key).is_some() {
@@ -961,24 +1025,20 @@ impl DocOptions {
         self.changed();
     }
 
-    /// Dynamic resolution as its row shows it: on while the Render resolution is Auto and the upscaler runs below
-    /// full scale.
+    /// Dynamic resolution as its row shows it: on while the Render resolution is Auto.
     #[must_use]
     pub fn dynamic_resolution(&self) -> bool {
         let int = |k: &str| self.line(k).map_or(0, |t| options_store::atoi(&t));
-        engine_rules::dynamic_resolution_on(int("dlss"), int("resolution"))
+        engine_rules::dynamic_resolution_on(int("resolution"))
     }
 
-    /// Dynamic resolution turned on or off, as the renderer's row did it (#2434, the game's now): the Render
-    /// resolution's and the Upscaler's lines set ([`engine_rules::toggle_dynamic_resolution`]), the last fixed stop kept.
+    /// Dynamic resolution turned on or off, as the renderer's row did it (#2434, the game's now): sets the Render
+    /// resolution line ([`engine_rules::toggle_dynamic_resolution`]) without mutating `dlss`, keeping the last fixed stop.
     pub fn set_dynamic_resolution(&self, on: bool) {
         let int = |k: &str| self.line(k).map_or(0, |t| options_store::atoi(&t));
         let mut last = self.last_fixed.load(Ordering::Relaxed);
-        let (res, upscaler) = engine_rules::toggle_dynamic_resolution(int("dlss"), int("resolution"), on, &mut last);
+        let res = engine_rules::toggle_dynamic_resolution(int("dlss"), int("resolution"), on, &mut last);
         self.last_fixed.store(last, Ordering::Relaxed);
-        if upscaler != int("dlss") {
-            self.set_line("dlss", &upscaler.to_string());
-        }
         self.set_line("resolution", &res.to_string());
     }
 
@@ -1326,11 +1386,34 @@ static BEFORE_WRITE: Mutex<Option<BeforeWrite>> = Mutex::new(None);
 /// The game's options file for the run, once [`open`] made it.
 static DOC: OnceLock<Arc<DocOptions>> = OnceLock::new();
 
+thread_local! {
+    /// This thread is in [`open`]'s first call, making the start's settings: a host function it calls that reads the
+    /// start ([`game_settings_at_start`]) must not open them again, as that would wait on this open.
+    static OPENING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// [`OPENING`] for as long as it lives, a panic too.
+struct Opening;
+
+impl Opening {
+    fn enter() -> Self {
+        OPENING.set(true);
+        Self
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        OPENING.set(false);
+    }
+}
+
 /// Opens the options file as the game's own and makes its first snapshot, the start's. Once, at `game_init`, before
 /// the settings service starts and before the renderer loads (the host hands it the snapshot then); later calls give
 /// the same.
 pub fn open() -> Arc<DocOptions> {
     Arc::clone(DOC.get_or_init(|| {
+        let _opening = Opening::enter();
         let schema = settings_file::Schema::native();
         let mut bad = Vec::new();
         let (files, cli, env) = (crate::modtool::run_settings().1, crate::run_set::cli(), crate::run_set::env());
@@ -1689,11 +1772,17 @@ pub extern "C" fn game_settings() -> *const LsSettings {
 
 /// The settings as this run started with them (a setting that applies at the next start is read from it): the host's
 /// start-time reads, and the renderer's with [`game_settings`] when the host loads it. The settings file is read now
-/// when nothing read it yet (a host read before `game_init`: the Aspect ratio at boot), so it is never NULL in a run.
-/// Valid for the run. Any thread.
+/// when nothing read it yet (a host read before `game_init`: the Aspect ratio at boot), so it is never NULL in a run,
+/// but from inside that first read itself: a host function [`open`] calls on its way (the controller the Auto layout
+/// asks for, `hos_pad_device`, reads the start's Headset row while no pad has been read yet, as at the open) gets the
+/// start's settings where they are made already, else NULL, each setting its default, instead of waiting on the open it
+/// is part of. Valid for the run. Any thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn game_settings_at_start() -> *const LsSettings {
-    let _ = open();
+    // (once the file is read, a load: no open asked)
+    if DOC.get().is_none() && !OPENING.get() {
+        let _ = open();
+    }
     at_start().map_or(core::ptr::null(), core::ptr::from_ref)
 }
 
@@ -1840,6 +1929,32 @@ fullscreen = true
     }
 
     #[test]
+    fn menu_face_choices_persist_and_reset_without_changing_gameplay_bindings() {
+        let _one = lock(&FAKE_LINK);
+        use binds::{Set, control, pad};
+        let d = doc("layout_preset=0\n", &[]);
+        let gameplay =
+            |d: &DocOptions| d.with_binds(|t| (t.binding(Set::Pad, control::A, 0), t.binding(Set::Pad, control::B, 0)));
+        let menu = |d: &DocOptions| {
+            let (a, b) = gameplay(d);
+            let s = d.snapshot();
+            api::services::menu_input::menu_face_buttons(a, b, s.menu_confirm_button, s.menu_back_button)
+        };
+        let nintendo = (pad::EAST, pad::SOUTH);
+        assert_eq!(gameplay(&d), nintendo);
+        assert_eq!(menu(&d), nintendo);
+        d.put("menu_confirm_button", "1");
+        d.put("menu_back_button", "2");
+        let reopened = next_start(&d);
+        assert_eq!(gameplay(&reopened), nintendo);
+        assert_eq!(menu(&reopened), (pad::SOUTH, pad::EAST));
+        reopened.put("menu_confirm_button", "0");
+        reopened.put("menu_back_button", "0");
+        assert_eq!(gameplay(&reopened), nintendo);
+        assert_eq!(menu(&reopened), nintendo);
+    }
+
+    #[test]
     fn auto_follows_a_new_controller_after_start_and_preserves_a_manual_face_binding() {
         let _one = lock(&FAKE_LINK);
         use binds::{Set, control, pad};
@@ -1915,8 +2030,12 @@ fullscreen = true
         d.set_line("layout_preset", "1");
         assert_eq!(next_start(&d).with_binds(|t| t.binding(Set::Pad, control::A, 0)), 0, "Xbox: A on the bottom");
         d.change_binds(|t| t.set(Set::Key, control::A, 0, 71));
+        d.put("menu_confirm_button", "3");
+        d.put("menu_back_button", "4");
         d.reset_controls();
         let after = next_start(&d);
+        let snapshot = after.snapshot();
+        assert_eq!((snapshot.menu_confirm_button, snapshot.menu_back_button), (0, 0));
         assert_eq!(after.with_binds(|t| t.binding(Set::Key, control::A, 0)), 69);
         assert_eq!(after.with_binds(|t| t.binding(Set::Pad, control::A, 0)), 1);
         assert_eq!(sprint_buttons(&after), SPRINT_LAID_OUT, "Sprint on: laid out again");
@@ -1945,14 +2064,14 @@ fullscreen = true
         assert!(fake_applied().is_some(), "a snapshot handed to the renderer");
         assert_eq!(d.snapshot().quality_preset, 6, "the renderer given Auto's rows");
         // (a later start on the same PC: nothing chosen again; on another card: chosen again)
-        let same = doc(&d.text(), &[]);
+        let same = DocOptions::from_file(&d.file_text(), None, options_store::area_decls(), &[]);
         assert!(!same.first_start);
-        same.set_line("resolution", "2");
+        same.set_line("resolution", "9");
         same.put("quality_preset", "6");
         same.take_facts();
-        assert!(has_line(&same, "resolution=2"), "the same PC: its rows left: {}", same.text());
+        assert!(has_line(&same, "resolution=9"), "the same PC: its rows left: {}", same.text());
         fake_set(Some(LsCapabilities { auto_fingerprint: 0x1002_73bf_0000_0001, ..caps.clone() }), None);
-        let other = doc(&same.text(), &[]);
+        let other = DocOptions::from_file(&same.file_text(), None, options_store::area_decls(), &[]);
         other.take_facts();
         assert!(has_line(&other, "auto_for=100273bf00000001"), "another card: chosen again: {}", other.text());
         // (RX_VK_AUTO_PRESET=0, the renderer says: a first start keeps the defaults)
@@ -2002,13 +2121,13 @@ fullscreen = true
         // (on Auto, chosen for this PC, the game's own network at 100%: frames missed, the GPU the cause)
         let d = doc("quality_preset=6\nauto_for=00000000000000ab\ndlss=0\nresolution=1\n", &[]);
         d.take_facts();
-        assert!(has_line(&d, "resolution=2") && has_line(&d, "auto_steps=1,1"), "one step lighter: {}", d.text());
+        assert!(has_line(&d, "resolution=9") && has_line(&d, "auto_steps=1,1"), "one step lighter: {}", d.text());
         d.take_facts();
-        assert!(has_line(&d, "resolution=2"), "the same measurement is taken once: {}", d.text());
+        assert!(has_line(&d, "resolution=9"), "the same measurement is taken once: {}", d.text());
         // (room to spare now: never up after a step down; settled)
         fake_set(Some(caps), Some(status(3, 2)));
         d.take_facts();
-        assert!(has_line(&d, "resolution=2"), "no seesaw: {}", d.text());
+        assert!(has_line(&d, "resolution=9"), "no seesaw: {}", d.text());
         assert!(has_line(&d, "auto_tuned=00000000000000ab"), "settled on this PC: {}", d.text());
         fake_set(None, None);
     }
@@ -2113,11 +2232,11 @@ fog_sky_scattering_percent = 150
         d.set_dynamic_resolution(true);
         assert!(has_line(&d, "resolution=0") && d.dynamic_resolution(), "{}", d.text());
         d.set_dynamic_resolution(false);
-        assert!(has_line(&d, "resolution=5"), "the fixed stop it had: {}", d.text());
-        d.set_line("resolution", "4");
+        assert!(has_line(&d, "resolution=7"), "the fixed stop it had: {}", d.text());
+        d.set_line("resolution", "6");
         d.set_dynamic_resolution(true);
         d.set_dynamic_resolution(false);
-        assert!(has_line(&d, "resolution=4"), "the last one set: {}", d.text());
+        assert!(has_line(&d, "resolution=6"), "the last one set: {}", d.text());
     }
 
     #[test]
@@ -2326,8 +2445,9 @@ fog_sky_scattering_percent = 150
     #[test]
     fn a_files_aspect_ratio_and_output_resolution_open_as_one_picture() {
         use api::services::output::Ratio;
-        let open = |name: &str, lines: &str, aspect: Ratio| {
+        let profile = |handheld: u8, name: &str, lines: &str, aspect: Ratio| {
             let dir = scratch(name);
+            let lines = format!("handheld_profile={handheld}\n{lines}");
             std::fs::write(dir.join(settings_file::LAUNCHER_FILE), lines).expect("written");
             let d = DocOptions::open(Some(dir.join("settings.toml")), options_store::area_decls(), None, &[]);
             // (as output_fact does once the monitor is known; HOS_ASPECT's runs know no monitor's shape: NONE)
@@ -2337,8 +2457,11 @@ fog_sky_scattering_percent = 150
             let _ = std::fs::remove_dir_all(&dir);
             got
         };
+        let open = |name: &str, lines: &str, aspect: Ratio| profile(0, name, lines, aspect);
         let s = |t: &str| Some(t.to_owned());
         let wide = Ratio::of((3440, 1440));
+        // A handheld start keeps the saved shape even when the docked profile would change it.
+        assert_eq!(profile(1, "pair-handheld", "output_res=2048x1152\nultrawide=1\n", wide), (s("2048x1152"), s("1")));
         // (a 16:9 size with the monitor's shape follows the monitor each run starts on: the file keeps it, past the
         //  widening budget too)
         assert_eq!(open("pair-wide", "output_res=1920x1080\nultrawide=1\n", wide), (s("1920x1080"), s("1")));
@@ -2805,7 +2928,7 @@ fog_sky_scattering_percent = 150
         let d = doc("quality_preset=0\nresolution=3\nupscaling=0\nsharpness=0\n", &[]);
         d.set_line("quality_preset", "2");
         for line in
-            ["resolution=2", "upscaling=2", "sharpness=30", "frame_pacing=1", "handheld_profile=0", "memory_budget=2"]
+            ["resolution=9", "upscaling=2", "sharpness=30", "frame_pacing=1", "handheld_profile=0", "memory_budget=2"]
         {
             assert!(has_line(&d, line), "{line} in {}", d.text());
         }
@@ -2828,6 +2951,39 @@ fog_sky_scattering_percent = 150
         let d = DocOptions::open(Some(file), options_store::area_decls(), None, &[]);
         assert_eq!(d.line("game_language").as_deref(), Some("it"));
         assert_eq!(d.snapshot().game_language, 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_leaving_legacy_native_aa_restores_resolution_when_resolution_line_is_unchanged() {
+        let dir = scratch("launcher-leave-aa");
+        let file = dir.join("settings.toml");
+        let launcher = dir.join(settings_file::LAUNCHER_FILE);
+        std::fs::write(&launcher, "dlss=2\nresolution=3\n").expect("launcher DLAA + 67%");
+        let d = DocOptions::open(Some(file.clone()), options_store::area_decls(), None, &[]);
+        assert_eq!(d.snapshot().dlss, 1, "legacy DLAA -> dense Dlss");
+        assert_eq!(d.snapshot().resolution, 12, "legacy DLAA forces 100% (twelfth 12)");
+        assert!(d.flush());
+        drop(d);
+
+        // F5: Changing only launcher resolution (3 -> 4 = 50%) while launcher stays on DLAA (2) must keep DLAA (12)
+        // active and record the new scale as its fallback for when leaving Native AA.
+        std::fs::write(&launcher, "dlss=2\nresolution=4\n").expect("launcher DLAA + 50%");
+        let d = DocOptions::open(Some(file.clone()), options_store::area_decls(), None, &[]);
+        assert_eq!(d.snapshot().dlss, 1, "still dense Dlss");
+        assert_eq!(d.snapshot().resolution, 12, "inactive launcher resolution change must keep DLAA (12)");
+        assert!(d.flush());
+        drop(d);
+
+        // Switch launcher from DLAA (2) back to DLSS (1) while leaving resolution=4 unchanged.
+        std::fs::write(&launcher, "dlss=1\nresolution=4\n").expect("launcher DLSS + 50%");
+        let d = DocOptions::open(Some(file), options_store::area_decls(), None, &[]);
+        assert_eq!(d.snapshot().dlss, 1, "still dense Dlss");
+        assert_eq!(
+            d.snapshot().resolution,
+            6,
+            "leaving legacy Native AA restores latest launcher resolution=4 -> 50% (6)"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -95,6 +95,8 @@ pub fn callbacks() -> Vec<EngineCallback> {
         rust("items.customHudTick", crate::equipment::custom_hud_tick),
         rust("items.customHudCurrent", crate::equipment::custom_hud_current),
         rust("items.customHudName", crate::equipment::custom_hud_name),
+        EngineCallback { site: "camera.gyroStick", handler: Handler::C(host_sys::sites::gyro_stick()) },
+        EngineCallback { site: "camera.gyroActivity", handler: Handler::C(host_sys::sites::gyro_activity()) },
         rust("camera.update", on_camera_update),
         rust("pauseButtons.layout", crate::pause_buttons::on_layout),
         rust("pauseButtons.screen", crate::pause_buttons::on_screen),
@@ -104,6 +106,7 @@ pub fn callbacks() -> Vec<EngineCallback> {
         // (the native mouse in the player camera's other nodes: the aim, the turned cameras, the locked-on aim,
         // Z-targeting; crate::camera::mouse's nodes)
         rust("camera.aim", on_camera_aim),
+        rust("camera.aimed", on_camera_aimed),
         rust("camera.turnYaw", on_camera_turn_yaw),
         rust("camera.turnPitch", on_camera_turn_pitch),
         rust("camera.lockOnAim", on_camera_lock_on_aim),
@@ -246,6 +249,17 @@ fn add_s(g: &mut GuestCtx<'_>, vreg: usize, by: f32) {
 /// `camera.aim` (entry): the aiming node, before its update reads its angles.
 fn on_camera_aim(cx: &mut SiteCx<'_, '_>) -> i32 {
     crate::camera::mouse::aim(cx.guest().x(layout::MOUSE_NODE_REG));
+    0
+}
+
+/// `camera.aimed` (before the view's direction is made of them): the aim's angles of this update, the pitch at +4 and the
+/// yaw at +8 of what x0 points at, after the stick, the gyroscope and the limits.
+fn on_camera_aimed(cx: &mut SiteCx<'_, '_>) -> i32 {
+    let g = cx.guest();
+    let (node, angles) = (g.x(layout::MOUSE_AIMED_NODE_REG), g.x(layout::MOUSE_AIMED_ANGLES_REG));
+    if let (Some(pitch), Some(yaw)) = (crate::mem::read::<f32>(angles, 4), crate::mem::read::<f32>(angles, 8)) {
+        crate::camera::mouse::aimed(node, pitch, yaw);
+    }
     0
 }
 

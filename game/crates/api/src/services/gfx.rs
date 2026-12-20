@@ -9,8 +9,8 @@
 //! (docs/modding/gfx.md), checked by the renderer's template ([`PostSink::check`]) and held to the source it was
 //! compiled from; its params are set by name into its block.
 //!
-//! **The world layer.** A mod's shapes (lines, boxes, circles, billboards), checked and capped (2,000 shapes and 16,384
-//! primitives a mod), published whole through [`WorldSink`] at the frame's end when any changed; a shape that follows
+//! **The world layer.** A mod's shapes (lines, boxes, circles, billboards), checked and capped (16,384 shapes and 16,384
+//! primitives a mod; its billboards' images, each decoded once, [`WORLD_IMAGE_BYTES`]), published whole through [`WorldSink`] at the frame's end when any changed; a shape that follows
 //! an actor is drawn at the actor's position each frame.
 //!
 //! **Models.** A mod's glTF model ([`super::models`]: read off the game's thread, a `Model` handle) drawn as a world
@@ -53,14 +53,22 @@ pub const FX_PER_MOD: usize = 8;
 pub const FX_MAX: usize = 64;
 /// A shape's point, at most this far from the world's origin on each axis.
 pub const WORLD_FAR_ORIGIN: f64 = 100_000.0;
-/// Shapes a mod has at once.
-pub const WORLD_SHAPES_PER_MOD: usize = 2000;
+/// Shapes a mod has at once: as many as the primitives it may have (a map's worth of markers is a few thousand
+/// billboards and lines; 2,000 until 2026-12). A cap of its own: a text billboard with no text and no background is a
+/// shape of no primitive.
+pub const WORLD_SHAPES_PER_MOD: usize = 16_384;
 /// Primitives a mod's shapes come to at most (a line 1, a box 12, a circle its segments, a text a byte).
 pub const WORLD_ITEMS_PER_MOD: usize = 16_384;
 /// A circle's segments.
 pub const WORLD_CIRCLE_SEGMENTS: usize = 48;
 /// A billboard's text, at most.
 pub const WORLD_TEXT: usize = 128;
+/// What a mod's billboard images hold together once decoded, at most (RGBA8; each image once however many billboards
+/// show it): 64 images of 1,024 pixels a side, the 64 a list draws.
+pub const WORLD_IMAGE_BYTES: usize = 256 << 20;
+/// Names an image the mod's billboards show is kept under, at most (the first given); another name past them is read
+/// each time and found by its bytes, not kept.
+const WORLD_IMAGE_NAMES: usize = 8;
 /// Triangles a mod's model shapes draw together, at most (the spec's 200,000).
 pub const WORLD_MODEL_TRIANGLES: usize = 200_000;
 /// A model's scale, at least and at most.
@@ -181,6 +189,11 @@ impl Shape {
         self.mesh.as_ref().map_or(0, |m| m.model.triangles())
     }
 
+    /// What it counts toward its mod's caps: one shape, its primitives, its triangles.
+    fn totals(&self) -> WorldTotals {
+        WorldTotals { shapes: 1, items: self.cost(), triangles: self.triangles() }
+    }
+
     fn cost(&self) -> usize {
         match self.kind {
             Kind::Line | Kind::Model => 1,
@@ -191,12 +204,37 @@ impl Shape {
     }
 }
 
+/// A mod's world shapes counted together (`world_totals`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WorldTotals {
+    shapes: usize,
+    items: usize,
+    triangles: usize,
+}
+
+impl WorldTotals {
+    fn add(&mut self, t: Self) {
+        self.shapes += t.shapes;
+        self.items += t.items;
+        self.triangles += t.triangles;
+    }
+
+    fn take(&mut self, t: Self) {
+        self.shapes = self.shapes.saturating_sub(t.shapes);
+        self.items = self.items.saturating_sub(t.items);
+        self.triangles = self.triangles.saturating_sub(t.triangles);
+    }
+}
+
 /// The gfx service's state.
 pub(crate) struct GfxService {
     effects: Slots<Effect>,
     made: u64,
     dirty: bool,
     shapes: Slots<Shape>,
+    /// Each mod's shapes together, kept as they are added, changed and dropped: an add checks the caps with no walk
+    /// over the mod's others.
+    world_totals: BTreeMap<ModId, WorldTotals>,
     world_dirty: bool,
     world_published: bool,
     pub(crate) roots: BTreeMap<ModId, std::path::PathBuf>,
@@ -208,6 +246,39 @@ pub(crate) struct GfxService {
     shots: Vec<(ModId, i64, std::path::PathBuf, Promise, i64)>,
     /// The shaders' compiles of the running call, not told yet ([`Services::compiles_uncounted`]): CPU and wall ns.
     compiles: (i64, i64),
+    /// The billboards' image ids by their mod and the names their files were given ([`WORLD_IMAGE_NAMES`] an image),
+    /// so a name seen is not read again: every billboard of one file shares its id, so the renderer keeps one texture
+    /// of it and counts it once against the 64 images a list may name (an id a billboard drew 64 billboards at most,
+    /// the rest left out). Only while the image is in [`Self::world_images`]. Its mod's start and stop forget them
+    /// ([`Services::set_mod_root`], [`Services::world_images_gone`]): a file changed before a reload is read again.
+    world_image_names: BTreeMap<(ModId, String), u64>,
+    /// The same ids by the SHA-256 of the file's bytes: a name not seen is read, and the bytes of an image shown are
+    /// that image, whatever name or spelling opened them (a disk's rule of case is its own). Only while the image is in
+    /// [`Self::world_images`]; the mod's stop forgets them.
+    world_image_files: BTreeMap<(ModId, [u8; 32]), u64>,
+    /// The images the mods' billboards show, by mod and id, and how many show each: what a mod's images hold
+    /// ([`WORLD_IMAGE_BYTES`]). The last billboard gone, its image goes ([`Services::world_image_shown`]); the lists the
+    /// renderer may still read hold their own, uncharged.
+    world_images: BTreeMap<(ModId, u64), ShownImage>,
+    /// What a mod's images may hold together ([`WORLD_IMAGE_BYTES`]; less in tests).
+    world_image_bytes: usize,
+}
+
+/// An image the mod's billboards show ([`GfxService::world_images`]): the image, how many billboards show it, and its
+/// names in [`GfxService::world_image_names`] and its file's hash in [`GfxService::world_image_files`] (forgotten with
+/// it, none else looked at).
+struct ShownImage {
+    img: WorldImage,
+    billboards: usize,
+    names: Vec<String>,
+    file: Option<[u8; 32]>,
+}
+
+/// What a billboard's image is to be found by once one shows it ([`Services::world_image_named`]): the name given, and
+/// the file's hash when the image is new.
+struct ImageKeys {
+    name: Option<String>,
+    file: Option<[u8; 32]>,
 }
 
 impl GfxService {
@@ -247,6 +318,7 @@ impl Default for GfxService {
             made: 0,
             dirty: false,
             shapes: Slots::new(HandleType::WorldShape, 1 << 20),
+            world_totals: BTreeMap::new(),
             world_dirty: false,
             world_published: false,
             roots: BTreeMap::new(),
@@ -254,6 +326,10 @@ impl Default for GfxService {
             shots_dir: None,
             shots: Vec::new(),
             compiles: (0, 0),
+            world_image_names: BTreeMap::new(),
+            world_image_files: BTreeMap::new(),
+            world_images: BTreeMap::new(),
+            world_image_bytes: WORLD_IMAGE_BYTES,
         }
     }
 }
@@ -673,6 +749,18 @@ impl Services {
             Some(r) => g.roots.insert(id.clone(), r),
             None => g.roots.remove(id),
         };
+        g.world_image_names.retain(|(m, _), _| m != id);
+        for (_, shown) in g.world_images.iter_mut().filter(|((m, _), _)| m == id) {
+            shown.names.clear();
+        }
+    }
+
+    /// A mod stopped: its images forgotten (its billboards gone with it, their pixels are freed).
+    pub(crate) fn world_images_gone(&self, id: &ModId) {
+        let mut g = self.gfx.borrow_mut();
+        g.world_image_names.retain(|(m, _), _| m != id);
+        g.world_image_files.retain(|(m, _), _| m != id);
+        g.world_images.retain(|(m, _), _| m != id);
     }
 
     /// A mod's folder.
@@ -693,10 +781,111 @@ impl Services {
         Some(e.live)
     }
 
+    /// A billboard's image, a PNG of the mod's folder: the one the mod's billboards show for this name, else for the
+    /// file's bytes (another name or spelling that opened the same file, or a file of the same bytes: the same pixels),
+    /// else decoded now under a new id (never another image's in a run: the renderer keeps its texture by it), within
+    /// what the images the mod's billboards show may hold ([`WORLD_IMAGE_BYTES`], else `LimitError`). Not charged until
+    /// a billboard shows it ([`Self::world_image_shown`]), and the keys it is to be found by once one does
+    /// ([`Self::world_image_named`]): none are kept for a billboard refused.
+    fn world_image(&self, id: &ModId, path: &str) -> ApiResult<(WorldImage, ImageKeys)> {
+        let shown = |g: &GfxService, iid: Option<&u64>| g.world_images.get(&(id.clone(), *iid?)).map(|w| w.img.clone());
+        let named = shown(&self.gfx.borrow(), self.gfx.borrow().world_image_names.get(&(id.clone(), path.to_owned())));
+        if let Some(img) = named {
+            return Ok((img, ImageKeys { name: None, file: None }));
+        }
+        let bytes =
+            self.mod_file(id, path, 16 << 20).map_err(|why| ApiError::argument(format!("options.image: {why}")))?;
+        let file = content::binpatch::sha256(&bytes);
+        let same = shown(&self.gfx.borrow(), self.gfx.borrow().world_image_files.get(&(id.clone(), file)));
+        if let Some(img) = same {
+            return Ok((img, ImageKeys { name: Some(path.to_owned()), file: None }));
+        }
+        let img = content::assets::png::decode_rgba(&bytes, 2048)
+            .map_err(|e| ApiError::argument(format!("options.image: {e}")))?;
+        drop(bytes);
+        let g = self.gfx.borrow();
+        let held: usize = g.world_images.iter().filter(|((m, _), _)| m == id).map(|(_, w)| w.img.rgba.len()).sum();
+        if held + img.rgba.len() > g.world_image_bytes {
+            return Err(ApiError::limit(format!(
+                "options.image: {path:.200}: {} bytes once decoded, and the images the mod's billboards show hold \
+                 {held} of the {} they may: release the billboards of one first",
+                img.rgba.len(),
+                g.world_image_bytes
+            )));
+        }
+        static NEXT_IMAGE: AtomicU64 = AtomicU64::new(1);
+        let img = WorldImage {
+            id: NEXT_IMAGE.fetch_add(1, Ordering::Relaxed),
+            rgba: img.rgba.into(),
+            width: img.width,
+            height: img.height,
+        };
+        Ok((img, ImageKeys { name: Some(path.to_owned()), file: Some(file) }))
+    }
+
+    /// The image `iid` a billboard of the mod now shows, found by `keys` from now on (kept with it, and forgotten with
+    /// it: [`Self::world_image_shown`]).
+    fn world_image_named(&self, id: &ModId, iid: u64, keys: ImageKeys) {
+        let mut g = self.gfx.borrow_mut();
+        let g = &mut *g;
+        let Some(shown) = g.world_images.get_mut(&(id.clone(), iid)) else { return };
+        if let Some(file) = keys.file
+            && shown.file.is_none()
+        {
+            g.world_image_files.insert((id.clone(), file), iid);
+            shown.file = Some(file);
+        }
+        if let Some(name) = keys.name
+            && shown.names.len() < WORLD_IMAGE_NAMES
+            && !shown.names.contains(&name)
+        {
+            g.world_image_names.insert((id.clone(), name.clone()), iid);
+            shown.names.push(name);
+        }
+    }
+
+    /// A billboard showing `img` added (`by` 1) or gone (`by` -1): the images the mod's billboards show, each charged
+    /// once against [`WORLD_IMAGE_BYTES`] while one shows it. The last one gone, the image and its names are forgotten
+    /// (its pixels freed once the lists the renderer may still read let them go: they are not charged).
+    fn world_image_shown(g: &mut GfxService, id: &ModId, img: &WorldImage, by: isize) {
+        let key = (id.clone(), img.id);
+        if by > 0 {
+            let new = || ShownImage { img: img.clone(), billboards: 0, names: Vec::new(), file: None };
+            g.world_images.entry(key).or_insert_with(new).billboards += 1;
+        } else if let Some(w) = g.world_images.get_mut(&key) {
+            w.billboards -= 1;
+            if w.billboards == 0
+                && let Some(gone) = g.world_images.remove(&key)
+            {
+                for name in gone.names {
+                    let k = (id.clone(), name);
+                    if g.world_image_names.get(&k) == Some(&img.id) {
+                        g.world_image_names.remove(&k);
+                    }
+                }
+                if let Some(file) = gone.file {
+                    let k = (id.clone(), file);
+                    if g.world_image_files.get(&k) == Some(&img.id) {
+                        g.world_image_files.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+
     fn shape_drop(&self, id: &ModId, h: Handle) -> Option<LiveKey> {
         let mut g = self.gfx.borrow_mut();
         let s = g.shapes.remove(id, h)?;
+        if let Some(t) = g.world_totals.get_mut(id) {
+            t.take(s.totals());
+            if t.shapes == 0 {
+                g.world_totals.remove(id);
+            }
+        }
         g.world_dirty = true;
+        if let Some(img) = &s.image {
+            Self::world_image_shown(&mut g, id, img, -1);
+        }
         Some(s.live)
     }
 
@@ -706,28 +895,34 @@ impl Services {
         let live = self.live_key();
         let h = {
             let mut g = self.gfx.borrow_mut();
-            let mine: Vec<&Shape> = g.shapes.iter().filter(|(_, o, _)| *o == &id).map(|(_, _, s)| s).collect();
-            if mine.len() >= WORLD_SHAPES_PER_MOD {
+            let mine = g.world_totals.get(&id).copied().unwrap_or_default();
+            if mine.shapes >= WORLD_SHAPES_PER_MOD {
                 return Err(ApiError::limit(format!(
                     "the mod has {} world shapes already: release one first",
-                    mine.len()
+                    mine.shapes
                 )));
             }
-            let triangles: usize = mine.iter().map(|s| s.triangles()).sum::<usize>() + s.triangles();
+            let triangles = mine.triangles + s.triangles();
             if triangles > WORLD_MODEL_TRIANGLES {
                 return Err(ApiError::limit(format!(
                     "the mod's models would draw {triangles} triangles, over the {WORLD_MODEL_TRIANGLES} a mod may have"
                 )));
             }
-            let items: usize = mine.iter().map(|s| s.cost()).sum::<usize>() + s.cost();
+            let items = mine.items + s.cost();
             if items > WORLD_ITEMS_PER_MOD {
                 return Err(ApiError::limit(format!(
                     "the mod's world shapes would come to {items} primitives, over the {WORLD_ITEMS_PER_MOD} a mod may have (a line is 1, a box 12, a circle {WORLD_CIRCLE_SEGMENTS}, a text 1 a byte)"
                 )));
             }
+            let img = s.image.clone();
+            let counts = s.totals();
             let h =
                 g.shapes.insert(&id, Shape { live, ..s }).ok_or_else(|| ApiError::limit("the world layer is full"))?;
+            g.world_totals.entry(id.clone()).or_default().add(counts);
             g.world_dirty = true;
+            if let Some(img) = &img {
+                Self::world_image_shown(&mut g, &id, img, 1);
+            }
             h
         };
         let owner = id.clone();
@@ -742,7 +937,14 @@ impl Services {
         let s = g.shapes.get_mut(cx.mod_id, h).ok_or_else(|| ApiError::stale("world shape"))?;
         let mut t = s.clone();
         f(&mut t)?;
+        let (was, now) = (s.totals(), t.totals());
         *s = t;
+        if was != now
+            && let Some(m) = g.world_totals.get_mut(cx.mod_id)
+        {
+            m.take(was);
+            m.add(now);
+        }
         g.world_dirty = true;
         Ok(())
     }
@@ -830,9 +1032,9 @@ impl Services {
             return;
         }
         g.world_dirty = false;
-        let shapes: Vec<(Handle, Shape)> = g.shapes.iter().map(|(h, _, s)| (h, s.clone())).collect();
+        // (the shapes read where they are: no copy of each a frame, thousands of them while one moves)
         let mut out = Vec::new();
-        for (h, s) in shapes {
+        for (h, _, s) in g.shapes.iter() {
             if !s.visible {
                 continue;
             }
@@ -1579,15 +1781,12 @@ impl GfxWorldApi for Services {
                     "options.image: {path:.200}: not a path inside the mod's folder"
                 )));
             }
-            let bytes = self
-                .mod_file(cx.mod_id, path, 16 << 20)
-                .map_err(|why| ApiError::argument(format!("options.image: {why}")))?;
-            let img = content::assets::png::decode_rgba(&bytes, 2048)
-                .map_err(|e| ApiError::argument(format!("options.image: {e}")))?;
-            // (each billboard's image an id of its own: the renderer's texture of it is never another's)
-            static NEXT_IMAGE: AtomicU64 = AtomicU64::new(1);
-            let id = NEXT_IMAGE.fetch_add(1, Ordering::Relaxed);
-            s.image = Some(WorldImage { id, rgba: img.rgba.into(), width: img.width, height: img.height });
+            let (img, keys) = self.world_image(cx.mod_id, path)?;
+            let iid = img.id;
+            s.image = Some(img);
+            let h = self.shape_add(cx, s)?;
+            self.world_image_named(cx.mod_id, iid, keys);
+            return Ok(h);
         }
         self.shape_add(cx, s)
     }
@@ -1662,8 +1861,7 @@ impl WorldShapeApi for Services {
             if s.kind != Kind::Billboard || s.text.is_none() {
                 return Err(ApiError::argument("setText is a text billboard's"));
             }
-            let mine: usize =
-                g.shapes.iter().filter(|(h, o, _)| *o == &id && *h != this).map(|(_, _, s)| s.cost()).sum();
+            let mine = g.world_totals.get(&id).map_or(0, |t| t.items).saturating_sub(s.cost());
             if mine + text.len() + usize::from(s.background.is_some()) > WORLD_ITEMS_PER_MOD {
                 return Err(ApiError::limit(format!(
                     "the mod's world shapes would come to more than {WORLD_ITEMS_PER_MOD} primitives"
@@ -1963,5 +2161,434 @@ mod tests {
         s.background = Some(1);
         assert_eq!(s.cost(), 4);
         assert_eq!(Shape::new(Kind::Box).cost(), 12);
+    }
+
+    /// The renderer draws at most 64 images a world list (`MKWVK_WORLD_IMAGES`) and leaves the rest out: billboards
+    /// of one file are one image of them, however many there are, and another file is another.
+    #[test]
+    fn billboards_of_one_file_are_one_image_of_the_64_a_list_draws() {
+        // (a mod's markers: one PNG for a hundred billboards. Each read the file again under an id of its own, and
+        //  past the 64th billboard none showed)
+        use crate::call::ModId;
+        use crate::manifest::{Reader, parse};
+        use crate::perms::Grants;
+        let main = MainThread::for_tests();
+        let disk = Arc::new(crate::disk::MemDisk::new());
+        let png = |c: u8| content::assets::png::encode_rgba(1, 1, &[c, c, c, 255]).unwrap();
+        disk.put("mods/a/icons/marker.png", png(200));
+        disk.put("mods/a/icons/star.png", png(100));
+        let mut s = Services::for_tests(Arc::clone(&disk) as Arc<dyn crate::disk::Disk>);
+        let id = ModId::new("some/a");
+        let json = br#"{"id":"some/a","name":"X","version":"1.0.0","permissions":["gfx.world"]}"#;
+        let m = Arc::new(parse(json, Reader::Player).unwrap());
+        s.mod_starting(&main, &id, &m, &Grants::from_names(["gfx.world"]), true);
+        s.set_mod_root(&id, Some("mods/a".into()));
+        let mut h = crate::call::Unasked;
+        let mut cx = CallCx::on_main(&main, &id, &mut h);
+        let at = Vec3 { x: 0.0, y: 1.0, z: 2.0 };
+        let mut add = |file: &str| {
+            let o = BillboardOptions { image: Some(file.into()), ..BillboardOptions::default() };
+            GfxWorldApi::billboard(&s, &mut cx, &at, &o).unwrap()
+        };
+        let marks: Vec<Handle> = (0..100).map(|_| add("icons/marker.png")).collect();
+        let star = add("icons/star.png");
+        let image = |h: Handle| s.gfx.borrow().shapes.get(&id, h).and_then(|sh| sh.image.as_ref()).map(|i| i.id);
+        let ids: std::collections::BTreeSet<_> = marks.iter().map(|&h| image(h).expect("an image")).collect();
+        assert_eq!(
+            ids.len(),
+            1,
+            "a hundred billboards of one file: one image, not {} of the 64 a list draws",
+            ids.len()
+        );
+        assert!(!ids.contains(&image(star).expect("an image")), "another file: another image");
+    }
+
+    /// A mod started with `gfx.world` and its folder at `mods/<name>`, as the loader starts one.
+    fn world_mod(s: &mut Services, main: &MainThread, name: &str) -> ModId {
+        use crate::manifest::{Reader, parse};
+        use crate::perms::Grants;
+        let id = ModId::new(format!("some/{name}"));
+        let json = format!(r#"{{"id":"some/{name}","name":"X","version":"1.0.0","permissions":["gfx.world"]}}"#);
+        let m = Arc::new(parse(json.as_bytes(), Reader::Player).unwrap());
+        s.mod_starting(main, &id, &m, &Grants::from_names(["gfx.world"]), true);
+        s.set_mod_root(&id, Some(format!("mods/{name}").into()));
+        id
+    }
+
+    /// A billboard of the mod's `file`: its handle and its image's id, or the error.
+    fn image_billboard(s: &Services, main: &MainThread, id: &ModId, file: &str) -> ApiResult<(Handle, u64)> {
+        let mut h = crate::call::Unasked;
+        let mut cx = CallCx::on_main(main, id, &mut h);
+        let o = BillboardOptions { image: Some(file.into()), ..BillboardOptions::default() };
+        let b = GfxWorldApi::billboard(s, &mut cx, &Vec3 { x: 0.0, y: 0.0, z: 0.0 }, &o)?;
+        let iid = s.gfx.borrow().shapes.get(id, b).and_then(|sh| sh.image.as_ref()).map(|i| i.id).expect("an image");
+        Ok((b, iid))
+    }
+
+    fn one_pixel(c: u8) -> Vec<u8> {
+        content::assets::png::encode_rgba(1, 1, &[c, c, c, 255]).unwrap()
+    }
+
+    #[test]
+    fn billboards_of_one_image_share_it_until_their_mod_starts_again() {
+        // (a mod's markers: one PNG for hundreds of billboards. Each read the file again under an id of its own,
+        //  and the renderer draws 64 images a list at most: past the 64th billboard, none showed)
+        let main = MainThread::for_tests();
+        let disk = Arc::new(crate::disk::MemDisk::new());
+        disk.put("mods/a/icons/marker.png", one_pixel(200));
+        disk.put("mods/a/icons/star.png", one_pixel(100));
+        disk.put("mods/b/icons/marker.png", one_pixel(50));
+        let mut s = Services::for_tests(Arc::clone(&disk) as Arc<dyn crate::disk::Disk>);
+        let (a, b) = (world_mod(&mut s, &main, "a"), world_mod(&mut s, &main, "b"));
+        let (_, first) = image_billboard(&s, &main, &a, "icons/marker.png").unwrap();
+        assert_eq!(
+            image_billboard(&s, &main, &a, "icons/marker.png").unwrap().1,
+            first,
+            "the same file: the same image"
+        );
+        assert_ne!(image_billboard(&s, &main, &a, "icons/star.png").unwrap().1, first, "another file: another");
+        let (_, theirs) = image_billboard(&s, &main, &b, "icons/marker.png").unwrap();
+        assert_ne!(theirs, first, "another mod's file of the same name: another");
+        // (its file changed, then the mod started again, as a reload does: read again, under a new id)
+        disk.put("mods/a/icons/marker.png", one_pixel(10));
+        s.set_mod_root(&a, Some("mods/a".into()));
+        let (h, again) = image_billboard(&s, &main, &a, "icons/marker.png").unwrap();
+        assert_ne!(again, first, "read again");
+        let pixel = s.gfx.borrow().shapes.get(&a, h).and_then(|sh| sh.image.as_ref()).map(|i| i.rgba[0]);
+        assert_eq!(pixel, Some(10));
+        assert_eq!(image_billboard(&s, &main, &b, "icons/marker.png").unwrap().1, theirs, "the other mod's kept");
+        assert!(image_billboard(&s, &main, &a, "icons/none.png").is_err(), "a missing file is still an error");
+    }
+
+    #[test]
+    fn a_billboards_image_is_charged_while_a_billboard_shows_it_and_freed_with_the_last() {
+        // (a mod cycling through its PNGs, each billboard released: the pixels went with the shapes before the cache
+        //  and must still; what its images hold together is bounded however many billboards it may have; and a list
+        //  the renderer still holds, the world layer idle, keeps no charge)
+        let main = MainThread::for_tests();
+        let disk = Arc::new(crate::disk::MemDisk::new());
+        for (name, c) in [("one", 1), ("two", 2), ("three", 3)] {
+            disk.put(format!("mods/a/{name}.png"), one_pixel(c));
+        }
+        let mut s = Services::for_tests(Arc::clone(&disk) as Arc<dyn crate::disk::Disk>);
+        let a = world_mod(&mut s, &main, "a");
+        s.gfx.borrow_mut().world_image_bytes = 2 * 4; // (two 1x1 images)
+        let held = |s: &Services| s.gfx.borrow().world_images.len();
+        let (one, first) = image_billboard(&s, &main, &a, "one.png").unwrap();
+        let (_, two) = image_billboard(&s, &main, &a, "two.png").unwrap();
+        // (the list the renderer took last: it holds the image as the game's sink keeps a published list)
+        let published = s.gfx.borrow().shapes.get(&a, one).and_then(|sh| sh.image.clone()).expect("its image");
+        let e = image_billboard(&s, &main, &a, "three.png").expect_err("a third image is past what they may hold");
+        assert_eq!(e.class, crate::error::ErrorClass::Limit);
+        assert_eq!(held(&s), 2, "the refused one is not kept");
+        assert!(s.shape_drop(&a, one).is_some());
+        assert_eq!(held(&s), 1, "no billboard shows it: no longer charged, nor kept by the service");
+        let names: Vec<String> = s.gfx.borrow().world_image_names.keys().map(|(_, n)| n.clone()).collect();
+        assert_eq!(names, ["two.png"], "its names gone with it, the other image's kept");
+        assert_eq!(s.gfx.borrow().world_image_files.len(), 1, "and its file's hash");
+        assert_eq!(Arc::strong_count(&published.rgba), 1, "its pixels held by the renderer's list alone");
+        let (_, three) = image_billboard(&s, &main, &a, "three.png").expect("room again, the old list still held");
+        drop(published);
+        let e = image_billboard(&s, &main, &a, "one.png").expect_err("two and three shown: at the bound again");
+        assert_eq!(e.class, crate::error::ErrorClass::Limit);
+        assert!(three != first && three != two);
+    }
+
+    #[test]
+    fn a_name_the_disk_opens_as_another_is_that_image() {
+        // (a folder mod on Windows: `icons/pin.png` opens `icons/Pin.png`, one file, one image of the 64; on a disk
+        //  that keeps case two files of those names are two, unless their bytes are the same: then their pixels are)
+        let main = MainThread::for_tests();
+        let disk = Arc::new(NoCase::full());
+        disk.0.put("mods/a/icons/Pin.png", one_pixel(1));
+        let mut s = Services::for_tests(Arc::clone(&disk) as Arc<dyn crate::disk::Disk>);
+        let a = world_mod(&mut s, &main, "a");
+        disk.0.put("mods/a/Icônes/Épingle.png", one_pixel(2));
+        let (_, pin) = image_billboard(&s, &main, &a, "icons/Pin.png").unwrap();
+        assert_eq!(image_billboard(&s, &main, &a, "icons/pin.png").unwrap().1, pin, "the file the disk opened");
+        assert_eq!(image_billboard(&s, &main, &a, "ICONS/PIN.PNG").unwrap().1, pin, "each part as listed");
+        let (_, accent) = image_billboard(&s, &main, &a, "Icônes/Épingle.png").unwrap();
+        assert_eq!(image_billboard(&s, &main, &a, "ICÔNES/épingle.png").unwrap().1, accent, "beyond ASCII too");
+        // (a Linux folder that folds case opens straße.png as STRASSE.png: one file, one image)
+        disk.0.put("mods/a/straße.png", one_pixel(4));
+        let (_, street) = image_billboard(&s, &main, &a, "straße.png").unwrap();
+        assert_eq!(image_billboard(&s, &main, &a, "STRASSE.png").unwrap().1, street, "folded case: the same file");
+        // (a Windows folder holds straße.png and STRASSE.png apart, its case one letter for one: straße.PNG opens the
+        //  first, strasse.png the second)
+        let windows = Arc::new(NoCase::letter_for_letter());
+        windows.0.put("mods/a/straße.png", one_pixel(6));
+        windows.0.put("mods/a/STRASSE.png", one_pixel(7));
+        let mut s = Services::for_tests(Arc::clone(&windows) as Arc<dyn crate::disk::Disk>);
+        let a = world_mod(&mut s, &main, "a");
+        let (_, sharp) = image_billboard(&s, &main, &a, "straße.png").unwrap();
+        let (_, double) = image_billboard(&s, &main, &a, "STRASSE.png").unwrap();
+        assert_ne!(sharp, double, "two files: two");
+        assert_eq!(image_billboard(&s, &main, &a, "straße.PNG").unwrap().1, sharp, "the file straße.PNG opens");
+        assert_eq!(image_billboard(&s, &main, &a, "strasse.png").unwrap().1, double, "the file strasse.png opens");
+        let keeps = Arc::new(crate::disk::MemDisk::new());
+        keeps.put("mods/a/icons/Pin.png", one_pixel(1));
+        keeps.put("mods/a/icons/pin.png", one_pixel(1));
+        keeps.put("mods/a/straße.png", one_pixel(4));
+        keeps.put("mods/a/STRASSE.png", one_pixel(5));
+        let mut s = Services::for_tests(Arc::clone(&keeps) as Arc<dyn crate::disk::Disk>);
+        let a = world_mod(&mut s, &main, "a");
+        let (_, upper) = image_billboard(&s, &main, &a, "icons/Pin.png").unwrap();
+        assert_eq!(image_billboard(&s, &main, &a, "icons/pin.png").unwrap().1, upper, "two files, the same bytes: one");
+        let (_, lower) = image_billboard(&s, &main, &a, "straße.png").unwrap();
+        assert_ne!(image_billboard(&s, &main, &a, "STRASSE.png").unwrap().1, lower, "two files alike in case: two");
+        assert_eq!(s.gfx.borrow().world_image_files.len(), 3, "one hash an image");
+    }
+
+    /// A disk that ignores case: a name opens the first file its folder lists that is alike by its rule (`.1`).
+    struct NoCase(crate::disk::MemDisk, fn(&str) -> String);
+
+    impl NoCase {
+        /// Alike in full upper case (`straße` is `STRASSE`): a Linux folder that folds case.
+        fn full() -> Self {
+            Self(crate::disk::MemDisk::new(), str::to_uppercase)
+        }
+
+        /// Alike upper-cased one letter for one, a letter that would become two kept (`straße` is `STRAßE`): Windows.
+        fn letter_for_letter() -> Self {
+            fn upcase(s: &str) -> String {
+                s.chars()
+                    .map(|c| {
+                        let mut u = c.to_uppercase();
+                        match (u.next(), u.next()) {
+                            (Some(one), None) => one,
+                            _ => c,
+                        }
+                    })
+                    .collect()
+            }
+            Self(crate::disk::MemDisk::new(), upcase)
+        }
+
+        fn listed(&self, p: &std::path::Path) -> std::path::PathBuf {
+            use crate::disk::Disk;
+            let mut out = std::path::PathBuf::new();
+            for part in p.components() {
+                let part = part.as_os_str().to_string_lossy().into_owned();
+                let name = self
+                    .0
+                    .list(&out)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|e| e.name)
+                    .find(|n| (self.1)(n) == (self.1)(&part))
+                    .unwrap_or(part);
+                out.push(name);
+            }
+            out
+        }
+    }
+
+    impl crate::disk::Disk for NoCase {
+        fn read(&self, path: &std::path::Path, limit: usize) -> Result<Vec<u8>, crate::disk::DiskError> {
+            self.0.read(&self.listed(path), limit)
+        }
+        fn read_inside(
+            &self,
+            root: &std::path::Path,
+            rel: &str,
+            limit: usize,
+        ) -> Result<Vec<u8>, crate::disk::DiskError> {
+            self.0.read(&self.listed(&root.join(rel)), limit)
+        }
+        fn list(&self, dir: &std::path::Path) -> Option<Vec<crate::disk::Entry>> {
+            self.0.list(&self.listed(dir))
+        }
+        fn kind(&self, path: &std::path::Path) -> Option<crate::disk::EntryKind> {
+            self.0.kind(&self.listed(path))
+        }
+        fn write_atomic(&self, _: &std::path::Path, _: &[u8]) -> bool {
+            false
+        }
+        fn write_in_place(&self, _: &std::path::Path, _: &[u8]) -> bool {
+            false
+        }
+        fn rename(&self, _: &std::path::Path, _: &std::path::Path) -> bool {
+            false
+        }
+        fn remove_file(&self, _: &std::path::Path) -> bool {
+            false
+        }
+        fn remove_dir(&self, _: &std::path::Path) -> bool {
+            false
+        }
+        fn make_dirs(&self, _: &std::path::Path) -> bool {
+            false
+        }
+        fn edit_lock(&self, _: &std::path::Path) -> Option<crate::disk::EditLock> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_live_images_names_are_bounded_however_many_spellings_reach_it() {
+        // (one billboard kept, a second added and released under ever new spellings of its file: each was kept)
+        let main = MainThread::for_tests();
+        let disk = Arc::new(NoCase::full());
+        disk.0.put("mods/a/pin.png", one_pixel(3));
+        let mut s = Services::for_tests(Arc::clone(&disk) as Arc<dyn crate::disk::Disk>);
+        let a = world_mod(&mut s, &main, "a");
+        let (_, pin) = image_billboard(&s, &main, &a, "pin.png").unwrap();
+        for i in 0..64u32 {
+            // (each of the name's six letters upper-cased or not: 64 spellings of one file)
+            let mut letter = 0;
+            let spelling: String = "pin.png"
+                .chars()
+                .map(|c| {
+                    if c == '.' {
+                        return c;
+                    }
+                    letter += 1;
+                    if i >> (letter - 1) & 1 == 1 { c.to_ascii_uppercase() } else { c }
+                })
+                .collect();
+            let (b, iid) = image_billboard(&s, &main, &a, &spelling).unwrap();
+            assert_eq!(iid, pin, "{spelling}: the same file");
+            assert!(s.shape_drop(&a, b).is_some());
+        }
+        let g = s.gfx.borrow();
+        assert!(g.world_image_names.len() <= WORLD_IMAGE_NAMES, "{} names kept", g.world_image_names.len());
+        assert_eq!((g.world_images.len(), g.world_image_files.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_billboard_refused_after_its_image_is_read_leaves_no_name() {
+        // (a mod at its shape cap asking for billboards of new PNGs: each refused add left the image's names behind)
+        let main = MainThread::for_tests();
+        let disk = Arc::new(crate::disk::MemDisk::new());
+        disk.put("mods/a/new.png", one_pixel(5));
+        let mut s = Services::for_tests(Arc::clone(&disk) as Arc<dyn crate::disk::Disk>);
+        let a = world_mod(&mut s, &main, "a");
+        {
+            let mut h = crate::call::Unasked;
+            let cx = CallCx::on_main(&main, &a, &mut h);
+            for _ in 0..WORLD_SHAPES_PER_MOD {
+                s.shape_add(&cx, Shape::new(Kind::Line)).unwrap();
+            }
+        }
+        let e = image_billboard(&s, &main, &a, "new.png").expect_err("past the shape cap");
+        assert_eq!(e.class, crate::error::ErrorClass::Limit);
+        let g = s.gfx.borrow();
+        assert!(g.world_image_names.is_empty() && g.world_images.is_empty(), "nothing kept for the refused one");
+        assert!(g.world_image_files.is_empty());
+    }
+
+    #[test]
+    fn a_stopped_mods_images_are_forgotten() {
+        let main = MainThread::for_tests();
+        let disk = Arc::new(crate::disk::MemDisk::new());
+        disk.put("mods/a/marker.png", one_pixel(9));
+        let mut s = Services::for_tests(Arc::clone(&disk) as Arc<dyn crate::disk::Disk>);
+        let id = world_mod(&mut s, &main, "a");
+        let (b, _) = image_billboard(&s, &main, &id, "marker.png").unwrap();
+        let pixels = s.gfx.borrow().shapes.get(&id, b).and_then(|sh| sh.image.clone()).expect("its image").rgba;
+        s.mod_stopped(&main, &id);
+        let g = s.gfx.borrow();
+        assert!(g.world_images.is_empty() && g.world_image_names.is_empty(), "a stopped mod's images forgotten");
+        assert!(g.world_image_files.is_empty());
+        assert_eq!(Arc::strong_count(&pixels), 1, "and their pixels held by nothing of the service's");
+    }
+
+    /// A mod's shapes are counted as they are added, changed and dropped (no walk over them at each add), the count
+    /// always the walk's, up to the primitives' cap, and none left once the mod stops.
+    #[test]
+    fn a_mods_shapes_are_counted_as_they_come_change_and_go() {
+        use crate::call::ModId;
+        use crate::disk::MemDisk;
+        use crate::manifest::{Reader, parse};
+        use crate::perms::Grants;
+        let main = MainThread::for_tests();
+        let mut s = Services::for_tests(Arc::new(MemDisk::new()) as Arc<dyn crate::disk::Disk>);
+        let id = ModId::new("some/markers");
+        let json = br#"{"id":"some/markers","name":"X","version":"1.0.0","permissions":["gfx.capture"]}"#;
+        let m = Arc::new(parse(json, Reader::Player).unwrap());
+        s.mod_starting(&main, &id, &m, &Grants::from_names(["gfx.capture"]), true);
+        let kept = |s: &Services| s.gfx.borrow().world_totals.get(&id).copied().unwrap_or_default();
+        let walked = |s: &Services| {
+            let g = s.gfx.borrow();
+            let mut t = WorldTotals::default();
+            for (_, _, sh) in g.shapes.iter().filter(|(_, o, _)| **o == id) {
+                t.add(sh.totals());
+            }
+            t
+        };
+        let mut h = crate::call::Unasked;
+        let mut cx = CallCx::on_main(&main, &id, &mut h);
+        let line = s.shape_add(&cx, Shape::new(Kind::Line)).unwrap();
+        let mut text = Shape::new(Kind::Billboard);
+        text.text = Some("ab".into());
+        let label = s.shape_add(&cx, text).unwrap();
+        assert_eq!(kept(&s), WorldTotals { shapes: 2, items: 3, triangles: 0 });
+        WorldShapeApi::set_text(&s, &mut cx, label, "abcde").unwrap();
+        assert_eq!(kept(&s), WorldTotals { shapes: 2, items: 6, triangles: 0 }, "the text's bytes");
+        assert!(s.shape_drop(&id, line).is_some());
+        assert_eq!(kept(&s), WorldTotals { shapes: 1, items: 5, triangles: 0 });
+        // (lines to the primitives' cap: more shapes than the old 2,000, then a LimitError)
+        let more = WORLD_ITEMS_PER_MOD - 5;
+        for _ in 0..more {
+            s.shape_add(&cx, Shape::new(Kind::Line)).unwrap();
+        }
+        assert_eq!(kept(&s), WorldTotals { shapes: more + 1, items: WORLD_ITEMS_PER_MOD, triangles: 0 });
+        assert_eq!(kept(&s), walked(&s));
+        let past = s.shape_add(&cx, Shape::new(Kind::Line)).unwrap_err();
+        assert_eq!(past.class, crate::error::ErrorClass::Limit);
+        // (a text grown past the cap by setText: refused, the text and the count as they were)
+        let full = WorldTotals { shapes: more + 1, items: WORLD_ITEMS_PER_MOD, triangles: 0 };
+        let grown = WorldShapeApi::set_text(&s, &mut cx, label, "abcdef").unwrap_err();
+        assert_eq!(grown.class, crate::error::ErrorClass::Limit);
+        assert_eq!(kept(&s), full, "the refused edit leaves the count as it was");
+        assert_eq!(kept(&s), walked(&s));
+        let text = |s: &Services| s.gfx.borrow().shapes.get(&id, label).and_then(|sh| sh.text.clone());
+        assert_eq!(text(&s).as_deref(), Some("abcde"));
+        WorldShapeApi::set_text(&s, &mut cx, label, "abcd").unwrap();
+        assert_eq!(text(&s).as_deref(), Some("abcd"), "a shorter one fits");
+        assert_eq!(kept(&s), walked(&s));
+        s.mod_stopped(&main, &id);
+        assert_eq!(s.gfx.borrow().world_totals.get(&id), None, "none once the mod stops");
+    }
+
+    /// A measurement, not a check (`--ignored --nocapture`): the frame's world list built again (one shape moved a
+    /// frame) for a mod's markers, half lines and half one-dot text billboards, at the old cap and near the new.
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_world_list_of_many_shapes_built_a_frame() {
+        use crate::call::ModId;
+        use crate::disk::MemDisk;
+        use crate::manifest::{Reader, parse};
+        use crate::perms::Grants;
+        let main = MainThread::for_tests();
+        let id = ModId::new("some/markers");
+        let json = br#"{"id":"some/markers","name":"X","version":"1.0.0","permissions":["gfx.capture"]}"#;
+        let m = Arc::new(parse(json, Reader::Player).unwrap());
+        for want in [2000usize, 10_000] {
+            // (each size from no shapes: the adds timed are all of its shapes)
+            let mut s = Services::for_tests(Arc::new(MemDisk::new()) as Arc<dyn crate::disk::Disk>);
+            s.mod_starting(&main, &id, &m, &Grants::from_names(["gfx.capture"]), true);
+            let mut made = 0;
+            let mut h = crate::call::Unasked;
+            let cx = CallCx::on_main(&main, &id, &mut h);
+            let adding = std::time::Instant::now();
+            while made < want {
+                let mut sh = Shape::new(if made % 2 == 0 { Kind::Line } else { Kind::Billboard });
+                if sh.kind == Kind::Billboard {
+                    sh.text = Some("\u{b7}".into());
+                }
+                sh.a = [made as f64 * 0.01, 1.0, 2.0];
+                s.shape_add(&cx, sh).unwrap();
+                made += 1;
+            }
+            let added = adding.elapsed();
+            let frames = 200u32;
+            let t = std::time::Instant::now();
+            for _ in 0..frames {
+                s.gfx.get_mut().world_dirty = true;
+                s.gfx_step(&main);
+            }
+            eprintln!("{want} shapes: {:?} a build; the adds {added:?}", t.elapsed() / frames);
+        }
     }
 }

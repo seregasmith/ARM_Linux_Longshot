@@ -56,7 +56,7 @@ const MAP_LAYER_SITES: [&str; 11] = [
 ];
 
 /// The game icons' overrides, on top of [`MAP_SITES`].
-const MAP_OVERRIDE_SITES: [&str; 11] = [
+const MAP_OVERRIDE_SITES: [&str; 12] = [
     "map.pageSetup",
     "map.pageLoaded",
     "map.iconUpdate",
@@ -65,6 +65,7 @@ const MAP_OVERRIDE_SITES: [&str; 11] = [
     "map.bossShown",
     "map.tabletsShown",
     "map.minimapTicks",
+    "map.placeShown",
     "map.totals",
     "map.totalsOther",
     "map.totalsThird",
@@ -383,6 +384,8 @@ fn named_with(name: &str, kind: FeatureKind, audio_groups: bool, drawn: Drawn, p
         | "game.flags.enumValue"
         | "game.flags.enumValues"
         | "game.flags.getFloat"
+        | "game.flags.getArray"
+        | "game.flags.enumArray"
         | "game.flags.text"
         | "game.flags.exists"
         | "game.flags.kind"

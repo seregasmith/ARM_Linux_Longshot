@@ -3023,6 +3023,18 @@ values = [
   { name = "system", doc = "System." },
 ]
 
+[[enum]]
+name = "PauseMenuAfterTab"
+since = "0.1"
+doc = "A stock tab a mod page goes after: the pause menu's, or the Minus menu's Map."
+values = [
+  { name = "collection", doc = "Collection." },
+  { name = "equipment", doc = "Equipment." },
+  { name = "items", doc = "Items." },
+  { name = "system", doc = "System." },
+  { name = "map", doc = "The Minus menu's Map, its last page. A page placed after it is a tab of the Minus menu, not of the pause menu, that R on the Map opens." },
+]
+
 [[record]]
 name = "PauseMenuPagePlacement"
 since = "0.1"
@@ -3031,7 +3043,7 @@ exclusive = true
 doc = "Choose one stock anchor. The default is after System. Tabs in the same gap keep registration order. Passing both `before` and `after` throws ArgumentError."
 fields = [
   { name = "before", type = "PauseMenuStockTab", doc = "The new tab goes in the gap before this stock tab." },
-  { name = "after", type = "PauseMenuStockTab", doc = "The new tab goes in the gap after this stock tab." },
+  { name = "after", type = "PauseMenuAfterTab", doc = "The new tab goes in the gap after this stock tab, or after the Minus menu's Map." },
 ]
 
 [[record]]
@@ -3293,6 +3305,7 @@ fields = [
   { name = "floor", type = "int?", doc = "Its floor, for a page with floors; null for one without, or an icon of every floor." },
   { name = "shown", type = "bool", doc = "The game shows it now (after the overrides)." },
   { name = "done", type = "bool", doc = "The game draws it as done (a chest opened, a Piece of Heart taken)." },
+  { name = "drawnAt", type = "MapAt?", doc = "Where the game draws it now: the middle of its picture, as the map screen showing its page draws it. Off `at` for the boss room (its face beside its door, further while the door is locked), two of the Water Temple's tablets and the Magic Bean seller; on `at`, to rounding, for the others. Null while no map screen draws it (not shown, on another floor, its page not known yet, or no open screen showing its area page)." },
 ]
 
 [[enum]]
@@ -3301,7 +3314,7 @@ since = "0.1"
 doc = "How an override shows the game's icons."
 values = [
   { name = "game", doc = "As the game decides (the compass, the map, what was seen): the override let go." },
-  { name = "always", doc = "Always, whether the game would show it or not." },
+  { name = "always", doc = "Always, whether the game would show it or not; a Gold Skulltula's sign or a heart only once it is taken (the game draws none not taken)." },
   { name = "never", doc = "Never." },
 ]
 
@@ -3440,6 +3453,10 @@ values = [
   { name = "floatingPoint", doc = "A floating-point number (`float`). Read it with `flags.getFloat`." },
   { name = "text", doc = "A text (`string`): `text` reads it." },
   { name = "boolExp", doc = "A rule over other flags that the game never stores (`boolexp`): `evaluate` works it out." },
+  { name = "booleanArray", doc = "Switches (`boolarray`): `getArray` reads each 0 or 1." },
+  { name = "integerArray", doc = "Signed 32-bit numbers (`intarray`): `getArray` reads them." },
+  { name = "naturalArray", doc = "Unsigned 32-bit numbers (`uintarray`): `getArray` reads them." },
+  { name = "enumerationArray", doc = "Names of a list (`enumarray`): `getArray` reads each value's hash, `enumArray` its name." },
 ]
 
 [[record]]

@@ -108,12 +108,12 @@ it and a design for the trust prompt that grants it, so they stay closed until b
 | The manifest's `system` (how it starts: `always`, `required`) | read for a system mod only |
 | A setting's `legacyId`, a `"button"`, a binding's `toggle` column, and the native-use fields (`abi`, `needs`, `shownIn`, `wraps`, ...) | the manifest reader refuses them in a player's mod |
 | Another system mod's settings read from a system mod | `check_other` (`api::services`) |
-| Handlers on the game's hook sites, run in place on the hit, worker sites included, and engine callbacks that answer an outcome site | [built-in Rust mods](#built-in-rust-mods) only (`ModApi::site_handler`); a script's worker-site listener is told at the next frame and never answers ([hook sites](unsafe.md)) |
+| Handlers on the game's hook sites, run in place on the hit, worker sites included, and engine callbacks that answer an outcome site | [built-in Rust mods](#built-in-rust-mods) only (`ModApi::site_handler`: Grass, Shadows, ...); a script's worker-site listener is told at the next frame and never answers ([hook sites](unsafe.md)) |
 | A synchronous pad filter on the input thread, and mod-declared input actions over it | built-in Rust mods only (Sprint and walk); a script's [filter](input.md#changing-what-the-game-reads-a-filter) runs once a frame |
 | A per-present tick on the presenting thread | built-in Rust mods only (Scene, Widescreen UI) |
 | Calling and wrapping the game's functions, and the start-time picture size | built-in Rust mods only (Widescreen UI) |
 | Memory written and read at once, the memory's bases, the raw pad (`pad_hid`), other mods' cheats files | `ModApi::system_only` (`api::services::native`; the Cheats mod) |
-| Named game locations and in-place writes of a game resource, a host event per memory pool and GPU writes | built-in Rust mods only (Grass, Prompts) |
+| Named game locations and in-place writes of a game resource, a host event per memory pool and GPU writes | built-in Rust mods only (Prompts) |
 | Prebuilt SPIR-V for its screen effects | read for a system mod only (`longshot/gfx`); a player's mod's shaders are compiled at the start |
 
 A field-of-view factor is not one of them: `camera.setFovScale` is any mod's, with `camera.write`. What would move each
@@ -157,8 +157,12 @@ renderer or the host reads (`"abi"`, fields of the settings snapshot) take their
 HDR off is HDR off. The player switches a system mod
 in the Mods tab's **Built in** group, which comes before their own mods (under **Your mods**). The switch takes effect
 at once, as for any script mod with nothing a start makes ([lifecycle](scripting.md#when-the-player-turns-your-mod-off)). The profile's `profile.json` gets the
-mod's entry (`{ "id": "system/mod-inspector", "on": false }`) only once the player changes the switch. Until then the manifest's
-default holds, including a later release's.
+mod's entry (`{ "id": "system/mod-inspector", "on": false }`) only once the player changes the switch, in the game's
+Mods tab or the launcher's (`mod enable`, `mod disable`), after the other built-in mods' entries at the top of the list
+(the builder writes it for the game, which cannot write the profile itself). Until then the manifest's
+default holds, including a later release's. (Before 2026-12-19 a switch of a built-in mod with no entry yet was lost: the
+game kept it for the run alone, and the launcher's said the mod was not installed, or for a built-in Rust mod that it
+could not be switched.)
 
 A system mod's switch is `profile.json`'s entry in every game with a profile, with mods of the player's or none: a
 game with none reads `profile.json` for the system mods' entries alone (2026-11-20; before, it took the defaults, so a
@@ -466,7 +470,7 @@ mod's page: a value the game keeps for itself, such as Auto (this PC)'s fingerpr
 an environment switch; kept, listed by `longshot --list-settings` and set for a run with `LONGSHOT_SET` like any other),
 `switch = "RX_VK_..."` (the environment switch that sets it for a run, as `LONGSHOT_SET` would: read from the game's process
 environment, which the builder makes with `longshot_env.txt` resolved, by `longshot-game` `run_set.rs` `switches`; with
-`switchValues`, a choice's switch value per option, `switchScale`, a slider's multiplier, and `switchAdd`, added to it; [switches](../dev/reference/switches.md#switches-that-set-a-setting)),
+`switchValues`, a choice's switch value per option (an option may list spellings as `a|b`, `*` for any other value, `<empty>` for an empty one; naming `<empty>` also reads the value with the old host parser's white-space trim), `switchScale`, a slider's multiplier, and `switchAdd`, added to it; [switches](../dev/reference/switches.md#switches-that-set-a-setting)),
 and, until input movies name settings by key, a `legacyId` (its old option number).
 
 **The registry.** `longshot-game`'s `build.rs` walks `game/mods/*/` and makes the registry of the native mods

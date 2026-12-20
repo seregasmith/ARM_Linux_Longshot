@@ -46,6 +46,7 @@ static std::map<uint64_t, bool> cold_;             // (what the caches cannot an
 static int asked = 0, made = 0, destroyed = 0, warmed = 0, at_create = 0, rest = 0;
 static std::string notes_path_ = "notes.bin";
 
+static bool scene_targets_rgba16f() { return false; }
 static bool env_on(const char* name) { const char* v = getenv(name); return v && *v && strcmp(v, "0") != 0; }
 static void logf(const char* fmt, ...) {
     va_list a;

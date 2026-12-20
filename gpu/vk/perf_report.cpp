@@ -27,6 +27,7 @@
 #include "vk_fps.h"
 #include "vk_framegen.h"
 #include "vk_internal.h"
+#include "settings/module.h"   // (upscaler: the resolved upscaler that runs)
 #include "settings/options.h"
 #include "vk_paths.h"
 #include "vk_shader.h"
@@ -133,11 +134,13 @@ double vram_total_gb() {
     return most / 1073741824.0;
 }
 
-const char* upscaler_name(int v) {
-    // (upscaler_rows.h's order: GAME .. MAKO)
-    static const char* const t[] = {"Game network", "DLSS", "DLAA", "FSR 3.1", "FSR 4", "FSR 4 AA", "Off", "XeSS", "XeSS AA", "GSR 2", "MAKO"};
-    static_assert(sizeof t / sizeof t[0] == upscaler_rows::kUpscalers, "a name for each upscaler");
-    return v >= 0 && v < upscaler_rows::kUpscalers ? t[v] : "other";
+const char* upscaler_name(int v, bool native_aa = false) {
+    if (v < 0 || v >= upscaler_rows::kUpscalers) return "other";
+    if (v == upscaler_rows::GAME) return "Game network";
+    if (v == upscaler_rows::OFF) return "Off";
+    const auto& sp = upscaler_rows::spec_for(v);
+    if (native_aa && sp.native_aa_label) return sp.native_aa_label;
+    return sp.short_name;
 }
 const char* preset_name(int v) {
     // (the short names, in system/graphics' quality_preset order)
@@ -173,7 +176,7 @@ void read_machine(const char* version) {
 
 /// The settings a summary says: read at each one (the player may change them in play)
 void read_settings() {
-    machine.upscaler = upscaler_name(temporal_row());   // (as it runs: under Streamline a change can wait for the restart)
+    machine.upscaler = upscaler_name(upscaler(), effective_fixed_native_aa());   // (as it runs: includes fallback and fixed Native AA)
     machine.preset = preset_name(opts.preset);
     machine.fps_cap = frame_rate_cap_now();
     // (version 2 labels: the report's finding that nothing said how a frame was presented)

@@ -216,7 +216,9 @@ pub struct InputC {
     pub wheel: [f32; 2],
     /// Seconds since the last present.
     pub dt: f32,
-    /// The controller's glyphs: 0 keyboard, 1 Xbox, 2 PlayStation, 3 Switch, 4 Steam Deck.
+    /// Controller glyph family in the low byte (0 keyboard, 1 Xbox, 2 PlayStation,
+    /// 3 Switch, 4 Steam Deck). Confirm, Back and Compact's one-based face
+    /// positions occupy the next three nibbles. Zero keeps the family's default.
     pub glyphs: u32,
     /// Keys pressed this present, Windows virtual-key codes (a `Keybind` waiting, a text field's editing keys).
     pub keys: *const u16,
@@ -545,6 +547,19 @@ impl PadTrail {
     }
 }
 
+/// The game's own icons of the controls, as its texts and hints draw them: what a `gameIcon` ButtonPrompt shows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptIcons {
+    /// The game's icon font, as the game loaded it.
+    pub font: parley::FontData,
+    /// Each pad input's icon on the controller face the prompts show, by its `HOS_PAD_*` (`None`: the font has none).
+    pub pad: Vec<Option<char>>,
+    /// That face's D-pad icons of up and down, and of left and right, as its texts show them.
+    pub dpad: [Option<char>; 2],
+    /// Each key's icon, by its virtual-key code (`None`: the font has none).
+    pub keys: Vec<Option<char>>,
+}
+
 /// One present's input, as the UI reads it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Input {
@@ -581,6 +596,11 @@ pub struct Input {
     /// The game's window is not in front: the controller is not the player's here (not that every control was let go).
     /// The game says it (`longshot-game` `menu_input.rs`).
     pub pad_lost: bool,
+    /// PlayStation positions from the gameplay bindings for prompts outside Insert.
+    pub gameplay_glyphs: Option<u32>,
+    /// The game's icons of the controls (`None`: none yet; a `gameIcon` ButtonPrompt shows its cap). Not the
+    /// renderer's: the game fills it (`longshot-game` `menu_input.rs`).
+    pub prompt_icons: Option<Arc<PromptIcons>>,
     /// Keys pressed, virtual-key codes.
     pub keys: Vec<u16>,
     /// Pop-out navigation repeats, kept apart from keys that a Keybind or text editor can take.
@@ -717,9 +737,13 @@ impl Input {
     /// Add the effective Confirm, Back and Compact face-button positions for PlayStation prompts.
     /// Positions are south, east, west and north in order. An out-of-range value uses the prompt's default.
     pub fn set_playstation_action_buttons(&mut self, confirm: i32, back: i32, compact: i32) {
-        if self.glyphs == 2 {
+        if self.glyphs & 0xff == 2 {
             let slot = |position| u32::try_from(position).ok().filter(|p| *p <= 3).map_or(0, |p| p + 1);
-            self.glyphs |= slot(confirm) << 8 | slot(back) << 12 | slot(compact) << 16;
+            let gameplay = 2 | slot(confirm) << 8 | slot(back) << 12 | slot(compact) << 16;
+            self.gameplay_glyphs = Some(gameplay);
+            if self.glyphs == 2 {
+                self.glyphs = gameplay;
+            }
         }
     }
 

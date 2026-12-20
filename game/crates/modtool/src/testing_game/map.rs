@@ -7,7 +7,8 @@
 //! **Its coordinates.** A page's map space is the world's x and z (a world point is at `[x, z]` on any page); a screen
 //! draws it at `origin + xz * scale` HUD pixels: the pause map from (640, 360) at 1 pixel a metre, the minimap from
 //! (1180, 140) at a quarter, unless the test says otherwise (`open(page, { origin, scale })`). The UI's map surface sees
-//! the pause map's area as the 960 x 540 rectangle round (640, 360) and the minimap as a 200 px circle round (1180, 140).
+//! the pause map's area as the 960 x 540 rectangle round (640, 360) and the minimap as a 200 px square round
+//! (1180, 140).
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -15,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use api::services::map::MapGame;
 use game_core::map::{
     CursorEvent, GameIcon, GameIconKind, IconSelector, LayerKey, MapKind, MapView, Marker, MarkerState, Override,
-    Picture, Placement, Rect, Screen, ScreenChange, Show, Spot, Target,
+    Picture, Placement, Rect, Screen, ScreenChange, Show, Spot, Target, same_target,
 };
 use serde_json::{Value as J, json};
 
@@ -79,30 +80,48 @@ impl State {
     /// The game's icons of a page after the overrides.
     fn icons(&self, page: &str) -> Vec<GameIcon> {
         let Some((_, icons)) = self.pages.get(page) else { return Vec::new() };
-        // (as the screen showing the page draws it, the pause map's before the minimap's, as the game: an override for
-        //  one screen counts on that one, the last of a selection's over those before)
-        let screen = [MapKind::Pause, MapKind::Minimap]
-            .into_iter()
-            .find(|k| self.shown(*k).is_some_and(|s| s.screen.page == page))
-            .unwrap_or(MapKind::Pause);
+        // (as the screen showing the page draws it, an open one first, the pause map's before the minimap's, as the
+        //  game: an override for one screen counts on that one, the last of a selection's over those before)
+        let showing = |open_only: bool| {
+            [MapKind::Pause, MapKind::Minimap]
+                .into_iter()
+                .find(|k| self.shown(*k).is_some_and(|s| s.screen.page == page && (s.screen.open || !open_only)))
+        };
+        let screen = showing(true).or_else(|| showing(false)).unwrap_or(MapKind::Pause);
+        // (drawn by an open screen on an area page, on its floor)
+        let drawing = showing(true).and_then(|k| self.shown(k)).filter(|s| s.screen.view == MapView::Area);
+        let floor = drawing.and_then(|s| s.screen.floor);
         let on = |o: &&Override| o.on.is_none_or(|k| k == screen);
         icons
             .iter()
             .map(|i| {
                 let mut i = i.clone();
-                let by_kind = self.overrides.0.iter().filter(on).rfind(|o| o.select == IconSelector::Kind(i.kind));
+                // (the minimap draws no tick of the game's but those an override shows always)
+                if screen == MapKind::Minimap && matches!(i.kind, GameIconKind::Skull | GameIconKind::Heart) {
+                    i.shown = false;
+                }
+                // (one rule an icon, as the game's: its placement's, else its kind's)
+                let by_kind = || self.overrides.0.iter().filter(on).rfind(|o| o.select == IconSelector::Kind(i.kind));
                 let by_place = i.placement.as_ref().and_then(|p| {
                     self.overrides.0.iter().filter(on).rfind(|o| o.select == IconSelector::Placement(p.clone()))
                 });
-                for o in [by_kind, by_place].into_iter().flatten() {
+                if let Some(o) = by_place.or_else(by_kind) {
                     match o.show {
                         Show::Always => i.shown = true,
                         Show::Never => i.shown = false,
                         Show::Game => {}
                     }
-                    if let Some(d) = o.done {
+                    // (the game takes `done` for a chest only: a tick's is whether it is taken)
+                    if let (Some(d), GameIconKind::Chest) = (o.done, i.kind) {
                         i.done = d;
                     }
+                }
+                // (the game draws a tick only once it is taken, whatever an override says)
+                if matches!(i.kind, GameIconKind::Skull | GameIconKind::Heart) && !i.done {
+                    i.shown = false;
+                }
+                if !i.shown || drawing.is_none() || i.spot.floor.zip(floor).is_some_and(|(a, b)| a != b) {
+                    i.drawn = None;
                 }
                 i
             })
@@ -140,8 +159,9 @@ impl State {
                 take(d(&m.spot), Target::Marker { layer: k.clone(), id: m.id.clone() });
             }
         }
-        for i in self.icons(&s.screen.page).into_iter().filter(|i| i.shown) {
-            let dist = d(&i.spot);
+        for i in self.icons(&s.screen.page) {
+            let Some(xz) = i.drawn else { continue };
+            let dist = d(&Spot { xz, ..i.spot.clone() });
             take(dist, Target::Game(i));
         }
         best.map(|b| b.1)
@@ -224,19 +244,26 @@ impl FakeMap {
                 "other" => GameIconKind::Other,
                 k => return Err(format!("map.page: no icon kind {k:?}")),
             };
-            let xz = i.get("xz").and_then(J::as_array).ok_or("map.page: an icon's xz is [x, z]")?;
-            let n =
-                |k: usize| xz.get(k).and_then(J::as_f64).map(|v| v as f32).ok_or("map.page: an icon's xz is [x, z]");
+            let pair = |key: &str| -> Result<Option<[f32; 2]>, String> {
+                let Some(v) = i.get(key) else { return Ok(None) };
+                let n = |k: usize| v.get(k).and_then(J::as_f64).map(|v| v as f32);
+                match (n(0), n(1)) {
+                    (Some(x), Some(z)) => Ok(Some([x, z])),
+                    _ => Err(format!("map.page: an icon's {key} is [x, z]")),
+                }
+            };
+            let xz = pair("xz")?.ok_or("map.page: an icon's xz is [x, z]")?;
             icons.push(GameIcon {
                 kind,
                 placement: i.get("placement").and_then(J::as_str).map(str::to_ascii_lowercase),
                 spot: Spot {
                     page: page.clone(),
-                    xz: [n(0)?, n(1)?],
+                    xz,
                     floor: i.get("floor").and_then(J::as_i64).and_then(|f| i32::try_from(f).ok()),
                 },
                 shown: i.get("shown").and_then(J::as_bool).unwrap_or(true),
                 done: i.get("done").and_then(J::as_bool).unwrap_or(false),
+                drawn: Some(pair("drawn")?.unwrap_or(xz)),
             });
         }
         self.lock().pages.insert(page, (floors, icons));
@@ -278,6 +305,7 @@ impl FakeMap {
                     "minimap": m.on_minimap,
                     "scale": m.scale,
                     "badges": m.badges.iter().map(|b| json!({ "done": b.done })).collect::<Vec<_>>(),
+                    "shadow": m.shadow,
                 }));
             }
         }
@@ -334,8 +362,13 @@ impl FakeMap {
         ];
         st.cursor = Some(p);
         let t = st.target(p, 24.0);
-        if t != st.focused {
-            st.focused.clone_from(&t);
+        // (as the game's cursor: the same target moved or changed is not focused again)
+        let moved_on = match (&t, &st.focused) {
+            (Some(a), Some(b)) => !same_target(a, b),
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        st.focused.clone_from(&t);
+        if moved_on {
             st.events.push(CursorEvent::Focused(t));
         }
         Ok(J::Null)
@@ -447,18 +480,12 @@ impl MapGame for FakeMap {
     fn placement(&self, kind: MapKind) -> Option<Placement> {
         let st = self.lock();
         let s = st.shown(kind).filter(|s| s.screen.open)?;
-        // (the pause map's area: 960 x 540 round its origin's default; the minimap: a 200 px circle round its own)
+        // (the pause map's area: 960 x 540 round its origin's default; the minimap: a 200 px square round its own)
         let clip = match kind {
             MapKind::Pause => Rect { x: 160.0, y: 90.0, w: 960.0, h: 540.0 },
             MapKind::Minimap => Rect { x: 1080.0, y: 40.0, w: 200.0, h: 200.0 },
         };
-        Some(Placement {
-            clip,
-            round: kind == MapKind::Minimap,
-            origin: s.origin,
-            scale: [s.scale, s.scale],
-            alpha: 1.0,
-        })
+        Some(Placement { clip, origin: s.origin, scale: [s.scale, s.scale], alpha: 1.0 })
     }
     fn marker_spot(&self, owner: u32, layer: &str, id: &str) -> Option<Spot> {
         let st = self.lock();

@@ -13,9 +13,9 @@ import type { ModsHostTab } from "longshot/mods-host";
 import { keptRow, useDecls, useRow, useRows, useStatus, useStatusOf } from "longshot/settings-host/store";
 import { t } from "longshot/i18n";
 import { BIND, takesKey, CHOICES, CHOICE_OPTIONS, choiceMost, CUSTOM_OUTPUT_SIZE, FIXED_RESOLUTION_DEFAULT, OUTPUT_RES, RECORDING_ROWS, UPSCALER, askingOf,
-  bindValue,
-  countPageOf, fitHelp, helpOf, isFullScaleUpscaler, micTexts, nativeUpscalerOf, ownedOf, pageKeys, pageLines, pickPage,
-  modBindingOf, resolutionChoices, resolutionStopValues, rowState, shownOrder, snapRenderResolution, swapOf, upscalerEngine,
+  bindValue, fitKey, modLabel, namedLabel,
+  countPageOf, drsMinChoices, drsMinStops, effectiveDrsMin, fitHelp, helpOf, micTexts, modBindingOf, ownedOf, pageKeys,
+  pageLines, pickPage, resolutionChoices, resolutionStopValues, rowState, shownOrder, snapRenderResolution, swapOf,
   upscalerEngines, upscalerLabels, valueKeyOf, valuesOf } from "./view.ts";
 import { lay, set, settle, st, textsOf, withNote } from "./shared.ts";
 import type { Go } from "./shared.ts";
@@ -67,59 +67,69 @@ function ResolutionRow({ d, s, style, focus }: RowProps) {
   if (!dlssRow)
     return <ChoiceRow d={d} s={s} style={style} focus={focus} go={() => {}} />;
   const upscaler = dlssRow.value;
-  const fullScale = isFullScaleUpscaler(upscaler);
-  const dlssLocked = dlssRow.fixed || dlssRow.locked !== "";
-  const stops = fullScale && dlssLocked ? [] : resolutionStopValues(d, upscaler, s.value);
-  const rawLabels = stops.length ? textsOf(d, stops) : [];
-  const labels = fullScale ? rawLabels : rawLabels.map((text, i) => withNote(d, s, stops[i]!, text));
-  const { choices, index } = resolutionChoices(d, upscaler, s.value, t, labels, !dlssLocked);
-  const options = choices.map((c) => fullScale && c.resolution === null ? withNote(d, s, 1, c.label) : c.label);
+  const stops = resolutionStopValues(d, upscaler, s.value);
+  const labels = textsOf(d, stops).map((text, i) => withNote(d, s, stops[i]!, text));
+  const { choices, index } = resolutionChoices(d, upscaler, s.value, labels);
+  const options = choices.map((c) => c.label);
   const help = helpOf(d, s);
-  const disabled = s.fixed || s.locked !== "" || (fullScale && dlssLocked);
-  const fixedReset = snapRenderResolution(upscaler, d.default !== 0 ? d.default : FIXED_RESOLUTION_DEFAULT);
+  const disabled = s.fixed || s.locked !== "";
+  const fixedReset = snapRenderResolution(upscaler, FIXED_RESOLUTION_DEFAULT);
   return (
     <Field label={d.label} style={style}>
       <Choice label={d.label} focusKey={d.key} autoFocus={focus} help={help} disabled={disabled}
         options={options} value={index}
-        onReset={() => {
-          if (fullScale && dlssLocked)
-            return;
-          set(d, fixedReset);
-          if (fullScale)
-            settle("dlss", host.set("dlss", upscalerEngine(upscaler)));
-        }}
+        onReset={() => set(d, fixedReset)}
         onChange={(i) => {
           const picked = choices[i];
-          if (!picked)
-            return;
-          if (picked.resolution !== null)
+          if (picked)
             set(d, picked.resolution);
-          if (picked.upscaler !== null && picked.upscaler !== upscaler && !dlssLocked)
-            settle("dlss", host.set("dlss", picked.upscaler));
         }} />
     </Field>
   );
 }
 
-/** The Upscaler row: the engines alone (upscalerEngines), the engine shown while its native AA runs (DLAA shows NVIDIA
- *  DLSS: its 100% is on the Render resolution row). Choosing the engine that runs keeps its native AA; another engine
- *  is set as it is (its own, scaled from a smaller 3D), or its native AA where that alone runs here. */
+function DrsMinRow({ d, s, style, focus }: RowProps) {
+  const dlssRow = useRow("dlss");
+  const runningUpscaler = useStatusOf((st) => st.runningUpscaler);
+  if (!dlssRow)
+    return <ChoiceRow d={d} s={s} style={style} focus={focus} go={() => {}} />;
+  const upscaler = runningUpscaler ?? dlssRow.value;
+  const stops = drsMinStops(upscaler);
+  const labels = textsOf(d, stops).map((text, i) => withNote(d, s, stops[i]!, text));
+  const { values, options, index } = drsMinChoices(d, upscaler, s.value, s, labels);
+  const help = helpOf(d, s);
+  const disabled = s.fixed || s.locked !== "";
+  const resetOpt = effectiveDrsMin(upscaler, d.default);
+  return (
+    <Field label={d.label} style={style}>
+      <Choice label={d.label} focusKey={d.key} autoFocus={focus} help={help} disabled={disabled}
+        options={options} value={index}
+        onReset={() => set(d, resetOpt)}
+        onChange={(i) => {
+          const picked = values[i];
+          if (picked !== undefined)
+            set(d, picked);
+        }} />
+    </Field>
+  );
+}
+
+/** The Upscaler row: Off first, then the engines (`upscalerEngines`). Native AA at 100% is simply `{engine, 12}` on
+ *  the Render resolution row. */
 function UpscalerRow({ d, s, style, focus }: RowProps) {
   const values = upscalerEngines(d, s.value);
-  const engine = upscalerEngine(s.value);
   const help = helpOf(d, s);
   const disabled = s.fixed || s.locked !== "";
   return (
     <Field label={d.label} style={style}>
       <Choice label={d.label} focusKey={d.key} autoFocus={focus} help={help} disabled={disabled}
-        options={upscalerLabels(d, values, textsOf(d, values), t)} value={Math.max(values.indexOf(engine), 0)}
+        options={upscalerLabels(d, values, textsOf(d, values), t)} value={Math.max(values.indexOf(s.value), 0)}
         onReset={() => resetRow(d)}
         onChange={(i) => {
           const v = values[i];
-          if (v === undefined || v === engine)
+          if (v === undefined || v === s.value)
             return;
-          const native = nativeUpscalerOf(v);
-          set(d, d.notPickable.includes(v) && native !== null && !d.notPickable.includes(native) ? native : v);
+          set(d, v);
         }} />
     </Field>
   );
@@ -271,7 +281,7 @@ function ChoiceRow({ d, s, style, focus }: RowProps) {
   const shown = shownOrder(d, values);   // (its declaration's order; a limit's "no limit" first)
   const index = Math.max(shown.indexOf(s.value), 0);
   // Auto and Custom describe the closed control. The dropdown always names the preset it selects. The Aspect ratio's
-  // names the picture drawn while it is locked (graphics mod.toml's textWhen: the Handheld profile's, HOS_ASPECT's).
+  // names the picture drawn while it is locked (graphics mod.toml's textWhen: HOS_ASPECT's).
   const valueText = (d.page === "sim_turf_settings" || d.key === "ultrawide") && s.text ? s.text : undefined;
   const texts = textsOf(d, values).map((text, i) => withNote(d, s, values[i]!, text));
   return (
@@ -424,10 +434,15 @@ const editModKey = (tab: ModsHostTab, modId: string, action: string, key: string
 /** A manifest id's row id in the Mods tab's list (what an edit names), system/mods-tab's view.ts rowIdOf. */
 const modRowIdOf = (tab: ModsHostTab, id: string) => tab.mods.find((m) => m.page?.id === id)?.id ?? id;
 
-/** A keybind's label as the Mods tab says it: one the game gives a mod (its action `$debugKey`: Open debug page) in the
- *  menu's language, a mod's own as the mod wrote it (system/mods-tab's view.ts hostWord). */
+/** Whether a mod's keybind may be a notch of the wheel: a mod's own action's (it reads presses), never Open debug page's
+ *  (`$debugKey`: read from the renderer's key queue, which the wheel never reaches). */
+const takesWheel = (action: string) => action !== "$debugKey";
+
+/** A keybind's label: one the game gives a mod (its action `$debugKey`: Open debug page) in the menu's language, a
+ *  mod's own as the mod wrote or translated it (system/mods-tab's view.ts hostWord), cut to its manifest's 128 bytes
+ *  ({@link modLabel}). */
 const keybindLabel = (k: { readonly action: string; readonly label: string }) =>
-  k.action.startsWith("$") && k.label ? t(k.label) : k.label;
+  modLabel(k.action.startsWith("$") && k.label ? t(k.label) : k.label);
 
 /** A mod's name as the Mods tab says it. */
 const modNameOf = (tab: ModsHostTab, id: string) => {
@@ -453,21 +468,24 @@ function ModBindings({ go, skip }: { go: Go; skip: ReadonlySet<string> }) {
   const parts = Math.ceil(all.length / MOD_LINES_A_PART);
   const part = Math.min(asked, parts - 1);
   const lines = all.slice(part * MOD_LINES_A_PART, (part + 1) * MOD_LINES_A_PART);
+  const more = `: ${t("More")}`;
   return (
     <>
       {lines.map((k) => {
-        const label = `${modNameOf(tab, k.modId)}: ${keybindLabel(k)}`;
+        const label = namedLabel(modNameOf(tab, k.modId), `: ${keybindLabel(k)}`, more);
         const help = k.clashes.length ? t("It shares a key or a button with another binding.") : undefined;
         const at = `@mod:${k.modId}:${k.action}`;
+        // (the row's keys: this one, and the kit's with `:pad` and `:more` after it)
+        const focus = fitKey(at, ":more");
         return k.setting ? (
-          <KitBindingRow key={at} label={label} focusKey={at} help={help} disabled={!writable}
-            keyValue={k.key ?? ""} padValue={k.pad ?? ""}
+          <KitBindingRow key={at} label={label} focusKey={focus} help={help} disabled={!writable}
+            wheel={takesWheel(k.action)} keyValue={k.key ?? ""} padValue={k.pad ?? ""}
             onKey={(key) => editModKey(tab, k.modId, k.action, key === "" ? null : key, k.pad)}
             onPad={(pad) => editModKey(tab, k.modId, k.action, k.key, pad === "" ? null : pad)}
-            onMore={() => go(bindingPage(at, label))} moreLabel={`${label}: ${t("More")}`} />
+            onMore={() => go(bindingPage(at, label))} moreLabel={`${label}${more}`} />
         ) : (
-          <KitBindingRow key={at} label={label} focusKey={at} help={help} keyValue={k.key ?? ""} padValue={k.pad ?? ""}
-            keyOff padOff warn={k.clashes.length > 0} />
+          <KitBindingRow key={at} label={label} focusKey={focus} help={help} keyValue={k.key ?? ""}
+            padValue={k.pad ?? ""} keyOff padOff warn={k.clashes.length > 0} />
         );
       })}
       {parts > 1 ? (
@@ -492,11 +510,12 @@ function ModBindingPage({ modId, action }: { modId: string; action: string; go: 
   const k = tab.keybinds.find((x) => x.modId === modId && x.action === action && x.setting);
   if (!k)
     return <Note tone="muted" style={st.line}>{t("No mod has a keybind.")}</Note>;
-  const at = `@mod:${modId}:${action}`;
+  const at = fitKey(`@mod:${modId}:${action}`, ":clear");
   return (
     <>
       <Field label={t("Key")}>
-        <Keybind label={`${keybindLabel(k)}: ${t("Key")}`} focusKey={`${at}:key`} autoFocus disabled={!writable} value={k.key ?? ""}
+        <Keybind label={`${keybindLabel(k)}: ${t("Key")}`} focusKey={`${at}:key`} autoFocus wheel={takesWheel(action)}
+          disabled={!writable} value={k.key ?? ""}
           onChange={(key) => editModKey(tab, modId, action, key === "" ? null : key, k.pad)} />
       </Field>
       <Field label={t("Button")}>
@@ -560,7 +579,8 @@ function SettingLineOf(props: RowProps): UiNode {
             set(d, on ? 1 : 0);
         }} />;
     case "choice": {
-      const RowComp = props.hasDlss && d.key === "resolution" && d.lo === 0 && d.hi === 9 ? ResolutionRow
+      const RowComp = props.hasDlss && d.key === "resolution" && d.lo === 4 && d.hi === 12 ? ResolutionRow
+        : props.hasDlss && d.key === "drs_min_scale" ? DrsMinRow
         : d.key === "dlss" && d.lo === 0 ? UpscalerRow : d.key === OUTPUT_RES ? OutputResRow : ChoiceRow;
       if (d.verb) {
         // (a choice a press acts on: its verb a row of its own under it)

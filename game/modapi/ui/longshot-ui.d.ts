@@ -68,7 +68,9 @@ declare module "longshot/ui" {
       /** Its digits all one width, as a style's `fontVariantNumeric: "tabular"`. */
       tabular?: boolean }): void;
     /** A PNG of the mod's folder, or the game's own map picture (`"map:" + name`) or map icon (`"mapIcon:" + name`, then
-     *  `"/" + frame` for a mapIconFrame, then `"?grey"` for a grey one), as `<Image map>` and `<Icon mapIcon>` show them: in the box x, y, w, h, or of
+     *  `"/" + frame` for a mapIconFrame, then `"?grey"` for a grey one), as `<Image map>` and `<Icon mapIcon>` show them, or one of
+     *  the game's UI textures (`"uiTexture:" + name`: its menus' frames, rules and cursors, whole; a one-channel mask
+     *  comes white, for `tint` to colour; the names are listed in docs/modding/ui.md): in the box x, y, w, h, or of
      *  `size` with (x, y) its middle (a marker's). */
     image(src: string, o: { x: number; y: number; w?: number; h?: number; size?: number; fit?: Fit; tint?: DrawColor }): void;
     /** What fn draws cut to the rectangle (16 deep at most). */
@@ -116,7 +118,7 @@ declare module "longshot/ui" {
   export type Token = `$${string}`;
   /** "#rrggbb", "#rrggbbaa", "transparent" or a colour token: $ink, $inkBright, $muted, $accent, $accentInk, $danger, $warn, $good, $surface,
    *  $surfaceRaised, $surfaceSunken, $border, $focus, $shade, $selected, $hover, $backdrop, $backdropGlow,
-   *  $wordmark, $card, $cardCompact, $sand, $sandInk, $tab, $tabHover, $shadow. */
+   *  $wordmark, $card, $cardCompact, $sand, $sandInk, $tab, $tabHover, $active, $rowAlt, $shadow. */
   export type Color = `#${string}` | "transparent" | Token;
   /** Virtual px of the 1920 x 1080 screen, "n%", "auto", or a size token: $text.small ... $text.title, $space.0 ...
    *  $space.8, $radius, $radius.small, $radius.pill, $radius.card, $radius.tab, $row, $tab, $icon (a control's icon). */
@@ -277,8 +279,9 @@ declare module "longshot/ui" {
 
   /** What every primitive takes. */
   /** A hint for the host's controller bar: what the player presses (its glyph or key cap by the input's mode) and
-   *  what it does; "key" names its key (keyName: "F", "Space"); "grab" is a reorderable list's, shown as Ctrl+Space,
-   *  or with the controller as its Y. */
+   *  what it does; "key" names its key (keyName: "F", "Space"), and keyName the key "confirm", "back" and "compact"
+   *  show with the keys (else Enter, Esc, Right Shift); "grab" is a reorderable list's, shown as Ctrl+Space, or with
+   *  the controller as its Y. */
   export interface Hint {
     action: "confirm" | "back" | "updown" | "leftright" | "tabs" | "key" | "compact" | "grab";
     label: string;
@@ -360,9 +363,11 @@ declare module "longshot/ui" {
   export function Image(props: NodeProps & ({ src: string; map?: never } | { map: string; src?: never }) &
     { fit?: "contain" | "cover" | "fill" | "none"; tint?: Color }): UiNode;
   /** A built-in icon (name), in the text's colour (or tint) and size; or the game's own picture of an item (item, its name
-   *  as items.held() gives it: "Item_Bomb") or one of its map screen's icons (mapIcon: "MapIconTreasure_00", cut to its
+   *  as items.held() gives it: "Item_Bomb") or one of its map screen's icons (mapIcon: "MapIconTreasure_00", or another
+   *  common UI texture of 256 px a side or less, "OcarinaMelodyIcon_00": feature `ui.icon.commonTexture`; cut to its
    *  drawn part, and to mapIconFrame's too when given: "MapIconTreasure_01" framed by "MapIconTreasure_00" lies as it),
-   *  in that square, tinted only when tint is given. A map icon is grey with grey (its luma: a thing not yet in reach). */
+   *  in that square, tinted only when tint is given. A map icon is grey with grey (its luma: a thing not yet in reach);
+   *  a one-channel texture, a mask, comes white, its grey the alpha, for tint to colour. */
   export function Icon(props: NodeProps & ({ name: IconName; item?: never; mapIcon?: never } |
     { item: string; name?: never; mapIcon?: never } |
     { mapIcon: string; mapIconFrame?: string; grey?: boolean; name?: never; item?: never }) & { tint?: Color }): UiNode;
@@ -389,6 +394,8 @@ declare module "longshot/ui" {
      *  row. Without it a click selects its row and, let go over the list, presses the selected row, a click on the
      *  blank too. */
     clickSelectsFirst?: boolean;
+    /** The rows that are titles of the others (256 at most): Up and Down pass them over, and a click does nothing on one. */
+    headings?: readonly number[];
     /** The rows that show (with some to spare) changed. */
     onRange?: (range: { first: number; last: number }) => void;
     /** "end": kept at its end while it is there (a log's newest row in view). */
@@ -414,8 +421,9 @@ declare module "longshot/ui" {
   /** The behaviour of the kit's Keybind, with no look of its own: A or a click waits for the next key (or with pad, a
    *  controller's button or chord: the controller's own buttons held, named once all are let go, `"l+r"`; with
    *  `pad: "one"`, one input, named by its place, `"south"`, `"l"`), Delete clears it (""). Five seconds with no button
-   *  pressed stops a pad one. Its children are its look; they are `selected` while it waits. */
-  export function KeybindBase(props: InputProps & ChildrenProps & { value: string; pad?: boolean | "one";
+   *  pressed stops a pad one; with wheel, a notch of the wheel is a key too ("WheelUp", "WheelDown": for an
+   *  action, which reads presses; a key read held never sees one). Its children are its look; they are `selected` while it waits. */
+  export function KeybindBase(props: InputProps & ChildrenProps & { value: string; pad?: boolean | "one"; wheel?: boolean;
     onChange?: (key: string) => void }): UiNode;
   /** The behaviour of the kit's TextInput: its text, caret and selection drawn by the engine, its box its style's. A text field: typed in Rust (IME included); onChange as it is typed, onSubmit on Enter. */
   export function TextInputBase(props: InputProps & { value: string; placeholder?: string; maxLength?: number;
@@ -442,11 +450,16 @@ declare module "longshot/ui" {
   export function useCanvas(): CanvasHandle;
   /** The same handle made outside a component (a module's own drawing). */
   export function createCanvas(): CanvasHandle;
+  /** The control for an action as the player uses it now: the controller's button, or with the keys a key's cap.
+   *  keyName: the key of "key", and the key "confirm", "back" and "compact" show with the keys (else Enter, Esc, Right
+   *  Shift), by a Keybind's name ("MouseLeft"). gameIcon: the game's own icon of the button or key its cap names, no
+   *  cap; its cap where the game has none (feature `ui.buttonPrompt.gameIcon`). */
   export function ButtonPrompt(props: NodeProps & {
     action: "confirm" | "back" | "updown" | "leftright" | "tabs" | "key" | "compact";
-    keyName?: string }): UiNode;
+    keyName?: string; gameIcon?: boolean }): UiNode;
   /** A window: a window's and a debug page's root. The player drags it by its title bar; dock puts it at an edge;
-   *  passInput leaves the game its keys and controller while it has the focus. */
+   *  W, A, S and D are the arrows there and Space is Enter, as in the Insert menu; passInput leaves the game its keys and
+   *  controller while it has the focus. */
   export function Window(props: NodeProps & ChildrenProps & {
     title?: string; x?: number; y?: number; width?: number; height?: number; resizable?: boolean;
     /** The whole screen, between its title bar and the edges: neither dragged nor resized. */
@@ -498,7 +511,7 @@ declare module "longshot/ui" {
    *  place or a point, or `marker` a marker of one of the mod's own map layers (`map.layer`), followed as the layer
    *  changes. `floor`: the floor it is on (left out: every floor). `offset`: virtual px from the spot (`[0, -24]`
    *  above it). Hidden while its spot is off the map's visible area, on a page not loaded, or on a floor not shown;
-   *  cut to the map (its circle on the minimap). A Pressable in it takes clicks; nothing in it takes the focus. */
+   *  cut to the map's visible area. A Pressable in it takes clicks; nothing in it takes the focus. */
   export function MapAnchor(props: NodeProps & ChildrenProps & (
     | { at: MapAt; marker?: undefined }
     | { marker: { layer: string; id: string | number }; at?: undefined }
@@ -515,9 +528,13 @@ declare module "longshot/ui" {
   /** Another mod's settings page (its "settings" root), drawn here with its own events (ui.settings): the Mods tab's. */
   export function ModPage(props: { of: string; style?: StyleRef }): UiNode;
   /** The kit's Tabs (import it from longshot/ui/kit); its look is still the engine's. Their titles, their panels as
-   *  children (the selected one shown); without selected it keeps its own. */
+   *  children (the selected one shown); without selected it keeps its own.
+   *  titlesAt "end": the titles at the end of their strip, not its start (a title of the mod's beside them). prompts: the
+   *  tab keys' caps either side of the titles, the player's controller's or Q and R, as the Insert menu's header has them;
+   *  Q and R then turn the tabs while the window has the focus (Home and End always do). For a window of the mod's own,
+   *  one Tabs in it: on a page in the Insert or the pause menu, and in a window with passInput, those keys are not its. */
   export function TabsBase(props: NodeProps & ChildrenProps & CursorProps & { titles: readonly string[]; selected?: number;
-    onChange?: (index: number) => void }): UiNode;
+    titlesAt?: "start" | "end"; prompts?: boolean; onChange?: (index: number) => void }): UiNode;
 
   // ---- making elements, mounting them ----
 
@@ -560,6 +577,10 @@ declare module "longshot/ui" {
     surface: "pause";
     /** The same id passed to pauseMenu.addPage before mounting. */
     id: string;
+    /** It paints under the menu's frame: up to the header's top and the menu's foot, where the game's frame and
+     *  footer row draw over it, as the stock Map's parchment runs. Its layout and input stay in the body: an
+     *  element reaches there by a negative margin or inset. False by default. */
+    underFrame?: boolean;
   }
   /** One footer action. Supply a stable key for actions that can move or be replaced. */
   export interface PauseMenuAction extends PauseMenuFooterOptions {
@@ -579,7 +600,7 @@ declare module "longshot/ui" {
   export interface PausePage extends Handle, Pick<PauseMenuPage, "onEnter" | "onExit" | "isActive" | "setLabel" | "setVisible"> {
     /** Mount once, then use the returned handle's update() to change the contents. unmount() leaves a blank
      *  body and allows another mount. isMounted and isOpen do not indicate which tab is active. */
-    mount(element: UiElement): Mounted;
+    mount(element: UiElement, options?: Pick<PauseMountOptions, "underFrame">): Mounted;
     /** Adds an action beside Back. Subscribe with pressed.on(listener). The handle exposes setLabel(),
      *  setVisible(), setEnabled() and release(). Hidden and disabled actions keep their shortcut until release. */
     addFooterButton(options: PauseMenuFooterOptions): PauseMenuFooterButton;
@@ -807,15 +828,17 @@ declare module "longshot/ui/kit" {
    *  button's label. A Keybind with pad and a BindingRow's button show their value so. */
   export function chordLabel(text: string): string;
   /** A key (or with pad, a controller's button or chord, shown by chordLabel; `pad: "one"`, one input) the player
-   *  binds: its name; "Press a key" or "Press a button" while it waits. */
-  export function Keybind(props: InputProps & { value: string; pad?: boolean | "one"; onChange?: (key: string) => void }): UiNode;
+   *  binds: its name; "Press a key" or "Press a button" while it waits. With wheel, a notch of the wheel is a key too
+   *  (an action's). */
+  export function Keybind(props: InputProps & { value: string; pad?: boolean | "one"; wheel?: boolean;
+    onChange?: (key: string) => void }): UiNode;
   /** One binding on one line, as the Insert menu's Bindings page draws every one: its label, its keyboard key, its
    *  controller's button or chord (`pad: "one"`: one input), and with onMore a … button that opens the rest of it.
    *  Delete on a cell clears it, onReset puts the default back. Focus keys `focusKey` (the key's), `<focusKey>:pad`, `:more`; `keyOff`
    *  or `padOff` shows that cell's value with no Keybind, in the warning colour with `warn` (it shares an input with
-   *  another binding: a cell with a Keybind says so in its help). */
+   *  another binding: a cell with a Keybind says so in its help); `wheel` lets the key's cell take a notch of the wheel. */
   export function BindingRow(props: { label: string; focusKey: string; help?: string; disabled?: boolean;
-    autoFocus?: boolean; keyValue: string; padValue: string; pad?: true | "one"; keyOff?: boolean; padOff?: boolean;
+    autoFocus?: boolean; keyValue: string; padValue: string; pad?: true | "one"; wheel?: boolean; keyOff?: boolean; padOff?: boolean;
     warn?: boolean; moreLabel?: string; onKey?: (key: string) => void; onPad?: (pad: string) => void; onReset?: () => void;
     onMore?: () => void; style?: StyleRef }): UiNode;
   /** A text field (typed in the engine, input methods included): onChange as it is typed, onSubmit on Enter. */
@@ -837,7 +860,11 @@ declare module "longshot/ui/kit" {
    *  hyphens aside, every word of the query. An empty query finds nothing. */
   export function searchItems<T extends { readonly label: string; readonly keywords?: string; readonly help?: string }>(
     query: string, items: readonly T[]): T[];
-  /** One value of a few, each a button of its own across the page, under headings (each before the option whose value is
+  /** What searchItems finds, by rank: its four lists, in its order (by the label's start, by the label, with
+   *  `keywords`, with `help`), so results found elsewhere by the same rule are merged in their place. */
+  export function searchRanks<T extends { readonly label: string; readonly keywords?: string; readonly help?: string }>(
+    query: string, items: readonly T[]): T[][];
+  /** One value of a few, each a row of its own that is pressed whole, under headings (each before the option whose value is
    *  its `first`): the one whose value is `value` checked and focused as the list opens; A or a click calls onPick.
    *  focusKey: each button's is `<focusKey>:<value>`. */
   export function PickList(props: { options: readonly { readonly value: number; readonly label: string }[];

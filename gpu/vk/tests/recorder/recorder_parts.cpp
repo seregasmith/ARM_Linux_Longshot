@@ -152,6 +152,9 @@ static struct {
 } dev;
 static const VkSemaphore batch_tl = kBatchTimeline;
 static uint64_t batch_flushed;
+static std::atomic<uint64_t> batch_flushed_seen{0}, batch_done_seen{0};
+static inline void batch_done_note(uint64_t) {}
+static inline bool batch_done_poll(uint64_t*) { return false; }
 static constexpr int FR_SLOT = 1;
 static int flush_reason;
 static void queue_flush_locked() {
@@ -176,6 +179,7 @@ static void gpu_time_begin(Recording& r) {
     vkCmdSetLineWidth(r.cmd, 5.0f);
 }
 static void gprof_begin_recording(int, VkCommandBuffer, VkCommandBuffer) {}
+static void perf_part_begin(int, VkCommandBuffer) {}   // (PerfInstr T1: none here)
 static void memory_recording_part(uint64_t) {}
 static uint64_t completed() { return 0; }
 static void memory_recording_value(uint64_t, uint64_t) {}

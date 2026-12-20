@@ -5,8 +5,8 @@
 //! - the screen: the page set-up (f_834012c0), the page load (f_8113b7a0: the page into the icons, then the floor the
 //!   player is on into [`SCREEN_FLOOR`] and [`ICONS_FLOOR`], and the mirrored world into [`SCREEN_MIRRORED`]);
 //! - the icons: the place icons' update (f_80222cf0, each drawn frame), the chests' (f_802276f0), the boss room's
-//!   (f_80228c00), the tablets' (f_80228970) and the ticks' (f_80229040); a spot on the map is made a place in the
-//!   icons' pane by f_80228b60 ([`ICONS_ORIGIN`] ... [`ICONS_ZOOM`]);
+//!   (f_80228c00), the tablets' (f_80228970) and the ticks' (f_80229040, a heart's flag f_80226290); a spot on the
+//!   map is made a place in the icons' pane by f_80228b60 ([`ICONS_ORIGIN`] ... [`ICONS_ZOOM`]);
 //! - the pools: the icons' constructor (f_80f9b1d0: the place slots, ten, and the names of the nine it clones) and the
 //!   place list's (f_8113efe0, ten entries);
 //! - a pane: as `game_core::pause_buttons` and the widescreen mod read them (its transform's columns, its size).
@@ -60,6 +60,19 @@ pub const TABLE_RES: Field<u64> = Field::new(0xf8);
 pub const TABLE_FIRST_PANE: Field<u64> = Field::new(0x100);
 /// The table's pane count.
 pub const TABLE_COUNT: Field<u16> = Field::new(0x13c);
+/// The pane the table's layout hangs under in the layout above it (0: none, the top layout's), the parent of its root
+/// (its first pane).
+pub const TABLE_PARENT_PANE: Field<u64> = Field::new(0x108);
+/// The table's tree: one entry of [`TREE_STRIDE`] a pane, in the panes' order.
+pub const TABLE_TREE: Field<u64> = Field::new(0x110);
+/// One pane's entry in the tree.
+pub const TREE_STRIDE: u64 = 8;
+/// ... its parent's index in the table (the root's: [`TABLE_PARENT_PANE`] instead).
+pub const TREE_PARENT: Field<u16> = Field::new(2);
+/// A pane's table (a pointer).
+pub const PANE_TABLE: Field<u64> = Field::new(0x18);
+/// The most panes walked up from one: the layouts' panes nest far fewer deep.
+pub const PANE_DEPTH_MAX: usize = 64;
 /// The resource's pane names: one string pointer a pane, in the panes' order.
 pub const RES_PANE_NAMES: Field<u64> = Field::new(0x20);
 /// One pane's size in the array.
@@ -71,6 +84,11 @@ pub const PANE_TRANSFORM: u64 = 0x28;
 pub const PANE_TRANSFORM_FLOATS: usize = 12;
 /// A pane's own width and height (two floats).
 pub const PANE_SIZE: u64 = 0x58;
+/// A pane's own scale, across and up: every map layer divides an icon's spot by its parent pane's before that pane
+/// draws it.
+pub const PANE_SCALE_X: Field<f32> = Field::new(0x60);
+/// ... up.
+pub const PANE_SCALE_Y: Field<f32> = Field::new(0x64);
 /// The most panes a layout's table is read for.
 pub const PANES_MAX: u16 = 1024;
 /// The longest pane name read.
@@ -116,12 +134,11 @@ pub mod panes {
     pub const CLIP_ICONS: &str = "S_MapIcon_00";
     /// The minimap's field's clip.
     pub const CLIP_FIELD_MINI: &str = "S_FieldMini_00";
-    /// The minimap's picture's clip.
-    pub const CLIP_PICTURE: &str = "S_MapTex_00";
 }
 
-/// The panes that clip the minimap's map, intersected: its icons, its field and its picture.
-pub const MINIMAP_CLIPS: [&str; 3] = [panes::CLIP_ICONS, panes::CLIP_FIELD_MINI, panes::CLIP_PICTURE];
+/// The panes that clip the minimap's map, intersected: its icons' (a dungeon's square) and its field's. Not the
+/// dungeon picture's (`S_MapTex_00`), which on a field can keep a dungeon's size while the field's icons are past it.
+pub const MINIMAP_CLIPS: [&str; 2] = [panes::CLIP_ICONS, panes::CLIP_FIELD_MINI];
 /// The panes that clip the pause map's: its icons' area (as large as the screen: [`PAUSE_AREA`] narrows it).
 pub const PAUSE_CLIPS: [&str; 1] = [panes::CLIP_ICONS];
 /// The pause map's parchment, where it shows the map (the area the mods' map UI and the cursor keep to), when the
@@ -140,6 +157,10 @@ pub const PAUSE_TOP: [&str; 0] = [];
 pub const PAUSE_BOTTOM: [&str; 1] = [panes::GUIDE];
 /// A pane's flags: bit 0 drawn (f_8022aea0 sets it).
 pub const PANE_FLAGS: Field<u8> = Field::new(0xa8);
+/// The flags a pane is drawn with (f_81559dc0), each pane above it, up through the layouts it hangs in, with bit 0. A
+/// layout's calculation (f_815461e0) skips a pane whose bit 0 is clear and every pane under it, in its layout and the
+/// layouts hung under them: their transforms stay as they were.
+pub const PANE_DRAWN: u8 = 0b11;
 
 // ---- the icons object ----
 
@@ -155,6 +176,12 @@ pub const ICONS_CHEST_SLOTS: Field<u64> = Field::new(0x80);
 pub const ICONS_TICK_SLOT_COUNT: Field<u32> = Field::new(0xb8);
 /// ... the array.
 pub const ICONS_TICK_SLOTS: Field<u64> = Field::new(0xc0);
+/// The tablets' slots: count, array.
+pub const ICONS_TABLET_SLOT_COUNT: Field<u32> = Field::new(0xc8);
+/// ... the array.
+pub const ICONS_TABLET_SLOTS: Field<u64> = Field::new(0xd0);
+/// The boss room's slot (a pointer).
+pub const ICONS_BOSS_SLOT: Field<u64> = Field::new(0xb0);
 /// The pane the place icons are drawn in (a pointer: the icon update adds each slot's part to its children, +0x18).
 pub const ICONS_PLACE_PARENT: Field<u64> = Field::new(0x58);
 /// The names of the place slots the constructor clones (one fewer than the slots): count, array of [`NAME_STRIDE`].
@@ -243,13 +270,32 @@ pub const TICK_KIND: Field<u32> = Field::new(0x14);
 pub const TICK_FLOOR: Field<i32> = Field::new(0x18);
 /// A tick drawn hidden, which the game honours only for a heart's kind ([`TICK_HEART`]).
 pub const TICK_INVISIBLE: Field<u8> = Field::new(0xc0);
+/// A Piece of Heart's placement that the save keeps it taken by: its actor's ([`TAKEN_BY_ACTOR`]) or the chest it is in
+/// ([`TAKEN_BY_CHEST`]). (A Gold Skulltula is kept taken by its own id, [`SPOT_ID`].)
+pub const TICK_ACTOR: Field<u64> = Field::new(0x20);
+/// How the save keeps a Piece of Heart taken: [`TAKEN_BY_ACTOR`], [`TAKEN_BY_CHEST`], else by the Bool named
+/// [`TICK_NAME`].
+pub const TICK_TAKEN_BY: Field<i32> = Field::new(0x28);
+/// A Piece of Heart's Bool's name (a pointer to its string, kept in the entry: [`TICK_NAME_INLINE`]), cut at its room
+/// less one byte.
+pub const TICK_NAME: Field<u64> = Field::new(0x30);
+/// The name's own bytes in the entry.
+pub const TICK_NAME_INLINE: u64 = 0x3c;
+/// The name's room in the entry.
+pub const TICK_NAME_ROOM: u32 = 0x80;
+/// Kept taken by its actor's Bool64bitKey flag.
+pub const TAKEN_BY_ACTOR: i32 = 0;
+/// Kept taken by the Bool of the chest it is in (`IsTreasureBoxOpen.<the chest's id>`).
+pub const TAKEN_BY_CHEST: i32 = 1;
 /// A Piece of Heart's tick.
 pub const TICK_HEART: u32 = 6;
 /// A Gold Skulltula's tick.
 pub const TICK_SKULL: u32 = 7;
 /// A place's type (the map's icon picture, `Facility`'s `IconType`).
 pub const PLACE_TYPE: Field<i32> = Field::new(0x18);
-/// A place's name (a pointer to its string, kept in the entry: [`PLACE_NAME_INLINE`]). An empty name is always drawn.
+/// A place's name (a pointer to its string, kept in the entry: [`PLACE_NAME_INLINE`]). An empty name is always drawn;
+/// another only once its place is found: the Bool it names set (and [`CARPENTERS_LEFT`] not 0, for
+/// [`CARPENTER_TYPES`]).
 pub const PLACE_NAME: Field<u64> = Field::new(0x20);
 /// ... its room.
 pub const PLACE_NAME_CAP: Field<u32> = Field::new(0x28);
@@ -261,6 +307,11 @@ pub const PLACE_NAME_ROOM: u32 = 0x80;
 pub const PLACE_NAME_END: u64 = 0xab;
 /// The entry's last two words (cleared by the page load's fill).
 pub const PLACE_TAIL: u64 = 0xb0;
+/// The place types of Gerudo's Fortress' carpenters, drawn only while [`CARPENTERS_LEFT`] is not 0 too.
+pub const CARPENTER_TYPES: std::ops::RangeInclusive<i32> = 35..=38;
+/// The Int `GerudoFortress_Meet_FourCarpenter_NumOfCarpenterHelped_02` (MurmurHash3 of its name, as the game names it):
+/// the carpenters not helped yet, 4 down to 0.
+pub const CARPENTERS_LEFT: u32 = 0x6a46_6d6b;
 
 /// A slot: its part (a layout part, a pointer).
 pub const SLOT_PART: Field<u64> = Field::new(0x20);
@@ -270,6 +321,16 @@ pub const SLOT_SHOWN: Field<u8> = Field::new(0x2a);
 pub const PLACE_PART_PANE: u64 = 0xe00;
 /// A part's layout, whose root pane `map.paneRoot` gives (the part + this).
 pub const PART_LAYOUT: u64 = 0x40;
+/// The pane a chest's pictures are drawn at, in its slot's part: its picture's middle is that pane's origin.
+pub const CHEST_PANES: &[&str] = &["N_Treasure_00"];
+/// ... a tick's.
+pub const TICK_PANES: &[&str] = &["N_Collect_00"];
+/// ... a place's (moved off its spot for the Magic Bean seller's type).
+pub const PLACE_PANES: &[&str] = &["N_IsMiniMap_00"];
+/// ... a tablet's (moved off its spot by its water level).
+pub const TABLET_PANES: &[&str] = &["N_Icon_00"];
+/// ... the boss room's: its face beside its door, the open door's or the locked one's, the one drawn.
+pub const BOSS_PANES: &[&str] = &["N_OpenDoor_00", "N_LockDoor_00"];
 /// The place icon's picture pane, in its part.
 pub const ICON_PICTURE_PANE: &str = "P_Icon_01";
 /// ... its shadow's pane.
@@ -360,6 +421,11 @@ pub const TABLETS_COMPASS_REG: usize = 8;
 pub const MINIMAP_TICKS_ICONS_REG: usize = 19;
 /// ... the pause byte.
 pub const MINIMAP_TICKS_REG: usize = 8;
+/// `map.placeShown` (before the found test of a place of a name; a non-zero answer jumps to the drawn path, as a name
+/// whose first byte is 0 does): the icons (x19) and the place's index (x24).
+pub const PLACE_SHOWN_ICONS_REG: usize = 19;
+/// ... the place's index.
+pub const PLACE_SHOWN_INDEX_REG: usize = 24;
 /// `map.placeBadges` (the `bl` setting a place slot's badge animation, `[slot + 0x58]`, to s0: the count of the
 /// place's prize hearts, `HeartPieceHash0/1` at [`PLACE_TAIL`], that are ticks collected): the icons (x19) and the
 /// place's index (x24).
@@ -401,10 +467,28 @@ mod tests {
         }
         assert!(PLACE_NAME_CAP.offset() + 4 <= PLACE_NAME_INLINE);
         assert!(TICK_INVISIBLE.offset() < TICK_STRIDE);
+        let tick = [
+            (SPOT_ID.offset(), 8),
+            (TICK_KIND.offset(), 4),
+            (TICK_FLOOR.offset(), 4),
+            (TICK_ACTOR.offset(), 8),
+            (TICK_TAKEN_BY.offset(), 4),
+            (TICK_NAME.offset(), 8),
+            (TICK_NAME_INLINE, u64::from(TICK_NAME_ROOM)),
+            (TICK_INVISIBLE.offset(), 1),
+        ];
+        for w in tick.windows(2) {
+            assert!(w[0].0 + w[0].1 <= w[1].0, "{w:?}");
+        }
         assert_eq!(PLACE_NAME_INLINE + u64::from(PLACE_NAME_ROOM) - 1, PLACE_NAME_END);
         assert_eq!(PLACE_TAIL + 16, PLACE_STRIDE);
         assert_eq!(NAME_INLINE + u64::from(NAME_ROOM) - 1, NAME_END);
         const { assert!(NAME_END < NAME_STRIDE) };
         assert!(PANE_TRANSFORM + 4 * PANE_TRANSFORM_FLOATS as u64 <= PANE_SIZE);
+    }
+
+    #[test]
+    fn the_names_hash_as_the_game_names_them() {
+        assert_eq!(crate::flags::hash(b"GerudoFortress_Meet_FourCarpenter_NumOfCarpenterHelped_02"), CARPENTERS_LEFT);
     }
 }

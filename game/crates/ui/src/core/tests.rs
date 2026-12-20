@@ -1025,6 +1025,54 @@ fn a_pause_page_cannot_draw_a_translated_widget_outside_its_body() {
 }
 
 #[test]
+fn an_under_frame_pause_page_paints_up_to_the_frame_and_keeps_its_input_in_the_body() {
+    let page = |under: bool| {
+        let mut u = Ui::new();
+        u.commit(json!([
+            ["style", 1, {"background": "#ff0088", "position": "absolute",
+                         "inset": {"left": 0, "right": 0, "top": -400, "bottom": -400}}],
+            ["create", 1, "Box", null], ["create", 2, "Box", {"style": 1}],
+            ["insert", 1, 2, 0], ["mount", 1, "pause", {"id": "test", "underFrame": under}]
+        ]));
+        let input = Input {
+            flags: flag::HOSTED | flag::POINTER_IN,
+            pointer: [500.0, 300.0],
+            host: Some(Host {
+                rect: [100.0, 150.0, 900.0, 600.0],
+                pause_viewport: Some([100.0, 150.0, 900.0, 600.0]),
+                pause_paint: Some([100.0, 60.0, 900.0, 700.0]),
+                mod_id: "test".into(),
+                surface: 3,
+                pause_page: Some(crate::ops::slot_hash("", "test")),
+                pause_input_page: Some(7),
+                ..Host::default()
+            }),
+            ..Input::default()
+        };
+        let frame = u.tick(&input).expect("a new frame");
+        let reach = frame
+            .list
+            .batches
+            .iter()
+            .map(|b| frame.list.clips[b.clip as usize].rect)
+            .fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |a, c| {
+                [a[0].min(c[0]), a[1].min(c[1]), a[2].max(c[2]), a[3].max(c[3])]
+            });
+        (reach, u.core.output().hits)
+    };
+    let (body, hits) = page(false);
+    assert!(body[1] >= 150.0 && body[3] <= 600.0, "a page as it was: its body alone ({body:?})");
+    let (under, under_hits) = page(true);
+    assert_eq!([under[1], under[3]], [60.0, 700.0], "up to the header's top and down to the menu's foot");
+    assert_eq!(under_hits, hits, "its pointer targets stay the body's");
+    assert!(
+        crate::ops::parse(&json!([["create", 1, "Box", null], ["mount", 1, "pause", {"id": "a", "underFrame": 1}]]))
+            .is_err(),
+        "underFrame is a boolean"
+    );
+}
+
+#[test]
 fn a_blank_pause_body_owns_wheel_input_without_a_focusable_root() {
     let mut u = Ui::new();
     let mut input = Input {
@@ -1495,7 +1543,7 @@ fn a_window_above_pause_keeps_its_own_tab_keys() {
     tabbed(&mut u);
     u.tick(&input);
     assert_eq!(u.core.focused(), (Some((1, 1)), Some((1, 10))));
-    for (key, node) in [(0x45, 10), (vk::END, 20), (vk::HOME, 10)] {
+    for (key, node) in [(0x52, 10), (vk::END, 20), (vk::HOME, 10)] {
         u.tick(&Input { keys: vec![key], ..input.clone() });
         u.tick(&input);
         assert_eq!(u.core.focused().1, Some((1, node)), "key {key}");
@@ -1972,7 +2020,7 @@ fn wheel_on_fitting_banner_changes_controlled_tabs_and_respects_prompts_and_popu
 }
 
 /// The menu's script in a headless run (RX_VK_MENU_SCRIPT: its TABR and TABL, the renderer's ui_host_nav) moves the
-/// hosted page's top Tabs drawn in its host's banner, as Q and E do: l8's boot walk stayed on its first tab.
+/// hosted page's top Tabs drawn in its host's banner, as Q and R do: l8's boot walk stayed on its first tab.
 #[test]
 fn the_hosted_pages_banner_tabs_move_by_the_tab_keys() {
     let mut u = Ui::new();
@@ -3713,12 +3761,12 @@ fn the_list_of_a_fillers_choice_low_in_its_scroll_turns_up_inside_it() {
 fn tab_titles_take_their_texts_width_and_scroll_to_the_selected_one_when_they_pass_the_strip() {
     let mut f = crate::text::Fonts::new();
     let titles: Vec<Arc<str>> = ["NFC", "A much longer title", "Mods"].into_iter().map(Arc::from).collect();
-    let (c, _) = paint::tab_cells(&mut f, &titles, 0, [0.0, 2000.0], 1.0, true, false, 0.0, 1.0);
+    let (c, _) = paint::tab_cells(&mut f, &titles, 0, [0.0, 2000.0], 1.0, 0.5, false, 0.0, 1.0);
     let w = |c: [f32; 2]| c[1] - c[0];
     assert!(w(c[1]) > w(c[0]) * 2.0, "as wide as its text: {c:?}");
     assert!((c[0][0] - (2000.0 - c[2][1])).abs() < 1.0, "the group centred: {c:?}");
     // (a strip narrower than them: the last selected shows whole, the first scrolled out)
-    let (c, _) = paint::tab_cells(&mut f, &titles, 2, [0.0, 300.0], 1.0, true, false, 0.0, 1.0);
+    let (c, _) = paint::tab_cells(&mut f, &titles, 2, [0.0, 300.0], 1.0, 0.5, false, 0.0, 1.0);
     assert!(c[2][0] >= 0.0 && c[2][1] <= 300.5, "the selected one in view: {c:?}");
     assert!(c[0][0] < 0.0);
 }
@@ -3728,17 +3776,17 @@ fn switching_tabs_moves_no_tab_title_whether_they_fit_tight_or_scroll() {
     let mut f = crate::text::Fonts::new();
     let titles: Vec<Arc<str>> =
         ["General", "Graphics", "Audio", "Controls", "Mods"].into_iter().map(Arc::from).collect();
-    let (wide, _) = paint::tab_cells(&mut f, &titles, 0, [0.0, 4000.0], 1.0, true, false, 0.0, 1.0);
+    let (wide, _) = paint::tab_cells(&mut f, &titles, 0, [0.0, 4000.0], 1.0, 0.5, false, 0.0, 1.0);
     let natural = wide[4][1] - wide[0][0];
     // (they fit; they fit only with less room either side; they pass the strip and scroll)
     for (case, room) in [4000.0, natural - 40.0, natural * 0.5].into_iter().enumerate() {
-        let (first, mut off) = paint::tab_cells(&mut f, &titles, 0, [0.0, room], 1.0, true, false, 0.0, 1.0);
+        let (first, mut off) = paint::tab_cells(&mut f, &titles, 0, [0.0, room], 1.0, 0.5, false, 0.0, 1.0);
         if case == 1 {
             assert!(first[0][0] >= 0.0 && first[4][1] <= room + 0.5, "less room either side, no scroll: {first:?}");
         }
         let mut cells = first.clone();
         for sel in 1..5 {
-            let (c, o) = paint::tab_cells(&mut f, &titles, sel, [0.0, room], 1.0, true, false, off, 1.0);
+            let (c, o) = paint::tab_cells(&mut f, &titles, sel, [0.0, room], 1.0, 0.5, false, off, 1.0);
             let whole = cells[sel][0] >= -0.5 && cells[sel][1] <= room + 0.5;
             if whole {
                 assert_eq!(c, cells, "tab {sel} was in view: nothing moves (room {room})");
@@ -3748,8 +3796,8 @@ fn switching_tabs_moves_no_tab_title_whether_they_fit_tight_or_scroll() {
             (cells, off) = (c, o);
         }
         // (back to the first and on to the second: the second, whole in view, moves nothing)
-        let (c, o) = paint::tab_cells(&mut f, &titles, 0, [0.0, room], 1.0, true, false, off, 1.0);
-        let (d, _) = paint::tab_cells(&mut f, &titles, 1, [0.0, room], 1.0, true, false, o, 1.0);
+        let (c, o) = paint::tab_cells(&mut f, &titles, 0, [0.0, room], 1.0, 0.5, false, off, 1.0);
+        let (d, _) = paint::tab_cells(&mut f, &titles, 1, [0.0, room], 1.0, 0.5, false, o, 1.0);
         if c[1][0] >= -0.5 && c[1][1] <= room + 0.5 {
             assert_eq!(c, d, "room {room}");
         }
@@ -4592,6 +4640,56 @@ fn a_listening_keybind_takes_the_mouse_side_buttons() {
     }
 }
 
+/// A Keybind with wheel (a mod's action's) listening takes a notch of the wheel as WheelUp or WheelDown; one without
+/// (the game's controls, read held) lets the wheel by and keeps listening.
+#[test]
+fn a_listening_keybind_with_wheel_takes_a_notch_and_one_without_does_not() {
+    let mut u = Ui::new();
+    u.commit(json!([["create", 1, "Window", {"title": "W"}], ["style", 91, {"size": {"width": 540, "height": 120}}],
+        ["create", 2, "Keybind", {"style": 91, "onChange": true, "wheel": true}],
+        ["create", 3, "Keybind", {"style": 91, "onChange": true}],
+        ["insert", 1, 2, 0], ["insert", 1, 3, 0], ["mount", 1, "window", {"focus": true}]]));
+    u.tick(&Input::default());
+    let changes = |u: &mut Ui, node: u32| -> Vec<Payload> {
+        u.core.take_events().into_iter().filter(|e| e.node == node && e.kind == Ev::Change).map(|e| e.payload).collect()
+    };
+    for (turn, name) in [(1.0, "WheelUp"), (-1.0, "WheelDown")] {
+        u.tick(&Input { nav: navb::CONFIRM, ..Input::default() });
+        assert_ne!(u.core.output().flags & out::LISTENS, 0, "listening");
+        changes(&mut u, 2);
+        u.tick(&Input { wheel: [0.0, turn], ..Input::default() });
+        assert_eq!(changes(&mut u, 2), [Payload::Text(name.into())], "{name}");
+        assert_eq!(u.core.output().flags & out::LISTENS, 0, "{name}: it has its key");
+    }
+    // (the one without wheel: the notch is no key, and it still listens for one)
+    u.tick(&Input { nav: navb::DOWN, ..Input::default() });
+    assert_eq!(u.core.focused().1, Some((1, 3)), "the second Keybind");
+    u.tick(&Input { nav: navb::CONFIRM, ..Input::default() });
+    changes(&mut u, 3);
+    u.tick(&Input { wheel: [0.0, 1.0], ..Input::default() });
+    assert!(changes(&mut u, 3).is_empty(), "no wheel key without wheel");
+    assert_ne!(u.core.output().flags & out::LISTENS, 0, "still listening");
+}
+
+/// A pad Keybind listens for the controller's inputs: given wheel too, a notch of the wheel is no input of its own, and
+/// it keeps listening (the caller wants a controller's button, never WheelUp).
+#[test]
+fn a_pad_keybind_with_wheel_lets_the_wheel_by() {
+    let mut u = Ui::new();
+    u.commit(json!([["create", 1, "Window", {"title": "W"}], ["style", 91, {"size": {"width": 540, "height": 120}}],
+        ["create", 2, "Keybind", {"style": 91, "onChange": true, "pad": true, "wheel": true}],
+        ["insert", 1, 2, 0], ["mount", 1, "window", {"focus": true}]]));
+    u.tick(&Input::default());
+    u.tick(&Input { nav: navb::CONFIRM, ..Input::default() });
+    assert_ne!(u.core.output().flags & out::LISTENS, 0, "listening");
+    u.core.take_events();
+    u.tick(&Input { wheel: [0.0, 1.0], ..Input::default() });
+    let changes: Vec<Payload> =
+        u.core.take_events().into_iter().filter(|e| e.node == 2 && e.kind == Ev::Change).map(|e| e.payload).collect();
+    assert!(changes.is_empty(), "no WheelUp for a controller's input: {changes:?}");
+    assert_ne!(u.core.output().flags & out::LISTENS, 0, "still listening");
+}
+
 /// A pad Keybind (`pad`: a keybind setting's second field in the Mods tab) takes the controller's buttons, never a key
 /// (the setting's check refuses a key's name as a `pad`: "\"pad\" is a button's name"). The inputs pressed while it
 /// listens are its chord, named by `binds::chord::name` once all are let go; the button held as it began (the A that
@@ -4859,7 +4957,178 @@ fn playstation_face_caps_render_the_bound_buttons_at_both_screen_scales() {
 fn playstation_tabs_name_the_shoulders() {
     assert_eq!(paint::prompt_text(crate::ops::Action::Tabs, None, 2), "L1 R1");
     assert_eq!(paint::prompt_text(crate::ops::Action::Tabs, None, 1), "LB RB");
-    assert_eq!(paint::prompt_text(crate::ops::Action::Tabs, None, 0), "Q E");
+    assert_eq!(paint::prompt_text(crate::ops::Action::Tabs, None, 0), "Q R");
+}
+
+#[test]
+fn a_game_icon_prompt_names_the_games_icon_of_the_control_in_use() {
+    use crate::ops::Action::{Back, Compact, Confirm, Key, LeftRight, Tabs, UpDown};
+    let icons = crate::input::PromptIcons {
+        font: parley::FontData::new(parley::fontique::Blob::from(Vec::new()), 0),
+        pad: (0..17).map(|input| char::from_u32(0xF700 + input)).collect(),
+        dpad: [Some('\u{F719}'), Some('\u{F71A}')],
+        keys: (0..256).map(|vk| char::from_u32(0xF800 + vk)).collect(),
+    };
+    let pad = |input: u32| char::from_u32(0xF700 + input);
+    let key = |vk: u8| char::from_u32(0xF800 + u32::from(vk));
+    let icon = |a, name, glyphs| paint::game_icons(a, name, glyphs, &icons);
+    // (a controller: the face button the glyphs put the action on, else the family's own; a pair's two inputs)
+    assert_eq!(icon(Confirm, Some("MouseLeft"), 2), Some((pad(0).unwrap(), None)), "the cross, south");
+    assert_eq!(icon(Back, None, 2), Some((pad(1).unwrap(), None)), "the circle, east");
+    assert_eq!(icon(Confirm, None, 3), Some((pad(1).unwrap(), None)), "the Switch's A, east");
+    assert_eq!(icon(Back, None, 3), Some((pad(0).unwrap(), None)), "the Switch's B, south");
+    assert_eq!(icon(Compact, None, 3), Some((pad(2).unwrap(), None)), "the Switch's Y, west");
+    assert_eq!(icon(Compact, None, 2 | 3 << 16), Some((pad(2).unwrap(), None)), "the square, where Compact is");
+    assert_eq!(icon(Tabs, None, 1), Some((pad(9).unwrap(), pad(10))), "the shoulders");
+    assert_eq!(icon(UpDown, None, 1), Some(('\u{F719}', None)), "the D-pad's icon of up and down");
+    assert_eq!(icon(LeftRight, None, 1), Some(('\u{F71A}', None)), "the D-pad's icon of left and right");
+    // (the keys: Enter and Esc, or the key the prompt names; the tab keys and the arrows)
+    assert_eq!(icon(Confirm, None, 0), Some((key(0x0D).unwrap(), None)));
+    assert_eq!(icon(Confirm, Some("MouseLeft"), 0), Some((key(0x01).unwrap(), None)));
+    assert_eq!(icon(Back, None, 0), Some((key(0x1B).unwrap(), None)));
+    assert_eq!(icon(Compact, None, 0), Some((key(0xA1).unwrap(), None)), "Right Shift");
+    assert_eq!(icon(Tabs, None, 0), Some((key(b'Q').unwrap(), key(b'R'))));
+    assert_eq!(icon(LeftRight, None, 0), Some((key(0x25).unwrap(), key(0x27))));
+    assert_eq!(icon(Key, Some("F"), 2), Some((key(b'F').unwrap(), None)), "a key is a key with a controller too");
+    // (none where the game has no icon: a name that is no key's, an icon missing)
+    assert_eq!(icon(Key, Some("Hold E"), 0), None);
+    let no_q = crate::input::PromptIcons {
+        keys: (0..=255).map(|vk| key(vk).filter(|_| vk != b'Q')).collect(),
+        ..icons.clone()
+    };
+    assert_eq!(paint::game_icons(Tabs, None, 0, &no_q), None, "one of the pair has none");
+    // (the cap names the key too, for the keys alone)
+    assert_eq!(paint::prompt_text(Confirm, Some("MouseLeft"), 0), "MouseLeft");
+    assert_eq!(paint::prompt_text(Confirm, Some("MouseLeft"), 1), "A");
+    // (the game's icon font is a CFF font: its ink is read from the outline)
+    let cff = parley::FontData::new(
+        parley::fontique::Blob::from(
+            include_bytes!("../../../../../third_party/kenney_input/kenney_input_playstation_series.otf").to_vec(),
+        ),
+        0,
+    );
+    let ((first, _), wide) = paint::game_icon_row(&cff, ('\u{E000}', None)).expect("a CFF icon's ink");
+    assert!(first.em > 1.0 && wide > 0.5, "{first:?}, {wide} wide");
+}
+
+#[test]
+fn a_game_icon_prompt_shows_the_games_own_icon_and_no_cap() {
+    let font = parley::FontData::new(
+        parley::fontique::Blob::from(
+            include_bytes!(
+                "../../../../../third_party/fonts/atkinson-hyperlegible-next/AtkinsonHyperlegibleNext-Regular.ttf"
+            )
+            .to_vec(),
+        ),
+        0,
+    );
+    // (a stand-in for the game's icons: letters of another shape for the pad's south, the left button, Enter)
+    let (mut pad, mut keys) = (vec![None; 17], vec![None; 256]);
+    pad[0] = Some('A');
+    keys[0x01] = Some('W');
+    keys[0x0D] = Some('I');
+    let icons = Some(Arc::new(crate::input::PromptIcons { font: font.clone(), pad, dpad: [None; 2], keys }));
+    let mut u = Ui::new();
+    u.commit(
+        json!([["style", 1, {"flexDirection": "row", "gap": 8}], ["style", 2, {"fontSize": 16, "color": "#ffffff"}],
+        ["create", 1, "Box", {"style": 1}],
+        ["create", 2, "ButtonPrompt", {"style": 2, "action": "confirm", "gameIcon": true, "keyName": "MouseLeft"}],
+        ["create", 3, "ButtonPrompt", {"style": 2, "action": "confirm", "gameIcon": true}],
+        ["insert", 1, 2, 0], ["insert", 1, 3, 0],
+        ["mount", 1, "hud", null]]),
+    );
+    let w = |u: &Ui, id: u32| u.core.layout_of(1, id).unwrap()[2];
+    // (as wide as the icon whose ink is the prompt's 1.5 em high)
+    let wide = |c: char| paint::game_icon_row(&font, (c, None)).unwrap().1 * 24.0;
+    u.tick(&Input { glyphs: 2, ..Input::default() });
+    assert_eq!(w(&u, 2), 16.0, "before the game's font is read: the cross's cap");
+    let f = u.tick(&Input { glyphs: 2, prompt_icons: icons.clone(), ..Input::default() }).expect("the icons drawn");
+    let (scale, _) = screen_for(1920, 1080);
+    for id in [2, 3] {
+        assert!((w(&u, id) - wide('A')).abs() < 1.0, "node {id}: the pad's south, {} wide", w(&u, id));
+        let [x, y, w, h] = u.core.layout_of(1, id).unwrap().map(|v| v * scale);
+        let inside: Vec<_> = f
+            .list
+            .quads
+            .iter()
+            .filter(|q| {
+                q.rect[0] >= x - 2.0 && q.rect[2] <= x + w + 2.0 && q.rect[1] >= y - 2.0 && q.rect[3] <= y + h + 2.0
+            })
+            .collect();
+        assert!(
+            inside.len() == 1 && inside[0].kind == crate::draw::quad::MASK,
+            "node {id}: one glyph, no cap: {inside:?}"
+        );
+        let [_, top, _, bottom] = inside[0].rect;
+        assert!(((top + bottom) * 0.5 - (y + h * 0.5)).abs() <= 1.0, "node {id}: the icon centred");
+        assert!((bottom - top - h).abs() <= 2.0, "node {id}: the icon's ink as tall as the prompt");
+    }
+    u.tick(&Input { prompt_icons: icons, ..Input::default() });
+    assert!((w(&u, 2) - wide('W')).abs() < 1.0, "the keys: the left button it names, {} wide", w(&u, 2));
+    assert!((w(&u, 3) - wide('I')).abs() < 1.0, "the keys: Enter, {} wide", w(&u, 3));
+}
+
+#[test]
+fn a_game_icon_past_the_atlas_s_largest_glyph_is_still_drawn_as_tall_as_its_prompt() {
+    let font = parley::FontData::new(
+        parley::fontique::Blob::from(
+            include_bytes!(
+                "../../../../../third_party/fonts/atkinson-hyperlegible-next/AtkinsonHyperlegibleNext-Regular.ttf"
+            )
+            .to_vec(),
+        ),
+        0,
+    );
+    let mut pad = vec![None; 17];
+    pad[0] = Some('A');
+    let icons = Some(Arc::new(crate::input::PromptIcons { font, pad, dpad: [None; 2], keys: vec![None; 256] }));
+    let mut u = Ui::new();
+    // (a prompt the mod sizes: 360 virtual px high, 720 px of ink at 4K, past the atlas's 512)
+    u.commit(json!([["style", 1, {"color": "#ffffff", "size": {"width": 600, "height": 360}}],
+        ["create", 1, "Box", null],
+        ["create", 2, "ButtonPrompt", {"style": 1, "action": "confirm", "gameIcon": true}],
+        ["insert", 1, 2, 0], ["mount", 1, "hud", null]]));
+    let input = Input { glyphs: 2, prompt_icons: icons, ..Input::default() };
+    let f = u.core.tick(&input, 3840, 2160).expect("the icon drawn");
+    let (scale, _) = screen_for(3840, 2160);
+    let [_, y, _, h] = u.core.layout_of(1, 2).unwrap().map(|v| v * scale);
+    assert!(h > 512.0, "{h} px high: past the atlas's largest glyph");
+    let glyphs: Vec<_> = f.list.quads.iter().filter(|q| q.kind == crate::draw::quad::MASK).collect();
+    assert_eq!(glyphs.len(), 1, "the icon, not nothing");
+    let [_, top, _, bottom] = glyphs[0].rect;
+    assert!((bottom - top - h).abs() <= 4.0, "as tall as the prompt: {} of {h}", bottom - top);
+    assert!(((top + bottom) * 0.5 - (y + h * 0.5)).abs() <= 2.0, "centred on it");
+}
+
+#[test]
+fn a_large_game_icon_scrolled_half_out_of_view_still_shows_its_part_in_view() {
+    let font = parley::FontData::new(
+        parley::fontique::Blob::from(
+            include_bytes!(
+                "../../../../../third_party/fonts/atkinson-hyperlegible-next/AtkinsonHyperlegibleNext-Regular.ttf"
+            )
+            .to_vec(),
+        ),
+        0,
+    );
+    let mut pad = vec![None; 17];
+    pad[0] = Some('A');
+    let icons = Some(Arc::new(crate::input::PromptIcons { font, pad, dpad: [None; 2], keys: vec![None; 256] }));
+    let mut u = Ui::new();
+    // (a 360 virtual px prompt in a Scroll that shows its top 60: at 4K its icon is rasterised smaller than it is
+    //  drawn, and the smaller one would lie wholly below the view)
+    u.commit(json!([["style", 1, {"size": {"width": 600, "height": 60}}],
+        ["style", 2, {"color": "#ffffff", "size": {"width": 600, "height": 360}, "flexShrink": 0}],
+        ["create", 1, "Box", null], ["create", 2, "Scroll", {"style": 1}],
+        ["create", 3, "ButtonPrompt", {"style": 2, "action": "confirm", "gameIcon": true}],
+        ["insert", 2, 3, 0], ["insert", 1, 2, 0], ["mount", 1, "hud", null]]));
+    let input = Input { glyphs: 2, prompt_icons: icons, ..Input::default() };
+    let f = u.core.tick(&input, 3840, 2160).expect("drawn");
+    let (scale, _) = screen_for(3840, 2160);
+    let [_, top, _, h] = u.core.layout_of(1, 3).unwrap().map(|v| v * scale);
+    let glyphs: Vec<_> = f.list.quads.iter().filter(|q| q.kind == crate::draw::quad::MASK).collect();
+    assert_eq!(glyphs.len(), 1, "the icon's top, in view");
+    assert!((glyphs[0].rect[1] - top).abs() <= 4.0 && (glyphs[0].rect[3] - glyphs[0].rect[1] - h).abs() <= 4.0);
 }
 
 #[test]
@@ -4894,6 +5163,60 @@ fn each_button_prompt_is_as_wide_as_the_cap_it_shows_for_the_keys_and_the_pads_g
     // (back to the keyboard's: as wide as before)
     u.tick(&Input::default());
     assert_eq!(w(&u, 2), shift);
+}
+
+#[test]
+fn insert_face_positions_stay_on_the_hosted_page_and_its_bar() {
+    let mut u = Ui::new();
+    u.commit(json!([
+        ["create", 1, "Box", null],
+        ["create", 2, "ButtonPrompt", {"action": "confirm"}],
+        ["create", 3, "Window", {"title": "Mod"}],
+        ["create", 4, "ButtonPrompt", {"action": "confirm"}],
+        ["create", 5, "Box", null],
+        ["create", 6, "ButtonPrompt", {"action": "confirm"}],
+        ["insert", 1, 2, 0], ["insert", 3, 4, 0], ["insert", 5, 6, 0],
+        ["mount", 1, "settings", null], ["mount", 3, "window", {"focus": false}],
+    ]));
+    u.core.apply(Msg::Batch {
+        mod_serial: 1,
+        id: "test".into(),
+        name: "Test".into(),
+        changes: vec![crate::ops::Change::Mount(5, Surface::ScreenOverHost)],
+    });
+    let host = Some(Host { rect: [100.0, 100.0, 900.0, 700.0], mod_id: "test".into(), surface: 1, ..Host::default() });
+    let presenting =
+        |glyphs| Input { glyphs, flags: flag::MENU_OPEN | flag::HOSTED, host: host.clone(), ..Input::default() };
+    let masks = |u: &Ui, root| {
+        u.core.roots[&(1, root)]
+            .painted
+            .list
+            .quads
+            .iter()
+            .filter(|q| q.kind == crate::draw::quad::MASK)
+            .map(|q| q.uv)
+            .collect::<Vec<_>>()
+    };
+    u.tick(&presenting(1)); // Xbox defaults, including A for Confirm.
+    let (page, window, bar) = (masks(&u, 1), masks(&u, 3), masks(&u, 5));
+    assert!(!page.is_empty() && !window.is_empty() && !bar.is_empty());
+    u.tick(&presenting(1 | (4 << 8))); // Top (Y) now confirms in Insert.
+    assert_ne!(masks(&u, 1), page, "the hosted page uses Insert Confirm");
+    assert_ne!(masks(&u, 5), bar, "the Insert bar uses the same Confirm");
+    assert_eq!(masks(&u, 3), window, "the independent mod window keeps its original prompt");
+
+    let mut ps = presenting(2 | (4 << 8)); // Triangle in Insert, Square in the game binding table.
+    ps.set_playstation_action_buttons(2, 1, 3);
+    u.tick(&ps);
+    let confirm = |root| {
+        let key = (1, root);
+        let glyphs = u.core.glyphs_for_root(key, u.core.roots[&key].surface);
+        paint::playstation_button(crate::ops::Action::Confirm, glyphs)
+    };
+    use crate::icons::PlayStationButton::{Square, Triangle};
+    assert!(matches!(confirm(1), Some(Triangle)));
+    assert!(matches!(confirm(5), Some(Triangle)));
+    assert!(matches!(confirm(3), Some(Square)), "an independent window keeps the game's bound PlayStation button");
 }
 
 #[test]
@@ -5138,10 +5461,10 @@ fn a_window_has_a_pop_out_box_only_where_its_host_can_pop_windows_out() {
     assert!(u.core.work.paints > painted, "its title bar painted again, with the box");
     let pb = u.core.pop_box((1, 1)).expect("its box, left of the close box");
     assert!(pb[2] <= f[2] - TITLE_BAR * u.core.scale + 0.01 && pb[0] >= f[0]);
-    // (a fullscreen window has none)
+    // (a fullscreen window too, with `popOut`)
     u.commit(json!([["set", 1, {"title": "W", "onClose": true, "fullscreen": true, "popOut": true}]]));
     u.tick(&can);
-    assert_eq!(u.core.pop_box((1, 1)), None);
+    assert!(u.core.pop_box((1, 1)).is_some());
 }
 
 #[test]
@@ -7399,6 +7722,36 @@ fn a_miss_with_every_resident_glyph_drawn_recovers_when_another_mods_root_goes_a
     assert!(atlas_tick(&mut u, 0.0).is_none(), "then idle");
 }
 
+/// A stopped mod's images are let go with it (its stop sends `Msg::Gone` alone): started again under a new serial, as
+/// `mod reload` does, the renderer is told to drop the old instance's, so they do not take its few UI textures
+/// (`kUserTextures`).
+#[test]
+fn a_stopped_mods_images_are_dropped_and_its_restart_keeps_only_its_new_ones() {
+    let mut u = Ui::new();
+    let tree = json!([["style", 1, {"size": {"width": 40, "height": 40}}],
+        ["create", 1, "Image", {"style": 1, "src": "icons/cow.png"}], ["mount", 1, "hud", null]]);
+    let image = |mod_serial, id| Msg::Image {
+        mod_serial,
+        src: Arc::from("icons/cow.png"),
+        id,
+        width: 2,
+        height: 2,
+        rgba: Arc::from([255u8; 16]),
+    };
+    u.commit(tree.clone());
+    u.core.apply(image(1, 7));
+    let f = u.tick(&Input::default()).expect("a frame");
+    assert!(f.list.textures.contains(&Texture::Image(7)), "drawn");
+    u.core.apply(Msg::Gone(1));
+    let changes = Shadow::default().commit(&tree, ALL, &|_| Ok(())).expect("its first batch again");
+    u.core.apply(Msg::Batch { mod_serial: 2, id: Arc::from("test"), name: Arc::from("Test"), changes });
+    u.core.apply(image(2, 8));
+    let f = u.tick(&Input::default()).expect("a frame of the mod started again");
+    assert!(f.list.textures.contains(&Texture::Image(8)), "its new image drawn");
+    assert_eq!(f.dropped_images, [7], "the renderer told to drop the stopped instance's");
+    assert_eq!(f.images.iter().map(|i| i.id).collect::<Vec<_>>(), [8], "and given the new one's alone");
+}
+
 #[test]
 fn a_list_short_of_a_glyph_repacks_nothing_while_its_own_glyphs_fill_the_page_nor_once_painted_with_room() {
     // (the root that missed waits for room; frames that change nothing of the atlas's room repack nothing; painted
@@ -7550,7 +7903,7 @@ fn a_scrolled_thumb_uses_the_scaled_parents_unscrolled_centre() {
 /// anchors given (node, point as fractions).
 fn map_frame(minimap: bool, alpha: f32, anchors: &[(u32, [f32; 2])]) -> Msg {
     let cursor = (!minimap).then_some([0.9, 0.9]);
-    let v = crate::map::MapView { clip: [0.25, 0.25, 0.75, 0.75], round: minimap, alpha, cursor };
+    let v = crate::map::MapView { clip: [0.25, 0.25, 0.75, 0.75], alpha, cursor };
     let mut f = crate::map::MapFrame::default();
     let i = if minimap { crate::map::view::MINIMAP } else { crate::map::view::PAUSE };
     f.views[usize::from(i)] = Some(v);
@@ -7613,7 +7966,7 @@ fn a_map_anchor_sits_centred_on_its_spot_and_follows_it_with_no_layout() {
 }
 
 #[test]
-fn a_map_roots_drawing_is_cut_to_the_map_and_to_the_minimaps_circle() {
+fn a_map_roots_drawing_is_cut_to_the_maps_rect_on_either_map() {
     let mut u = map_ui("both");
     u.core.apply(map_frame(false, 1.0, &[(2, [0.5, 0.5])]));
     let f = u.tick(&Input::default()).expect("a frame");
@@ -7630,12 +7983,13 @@ fn a_map_roots_drawing_is_cut_to_the_map_and_to_the_minimaps_circle() {
     assert_eq!(side, [1376.0, 294.0, 1416.0, 314.0]);
     let sq = red.iter().find(|q| (q.rect[0] - 1376.0).abs() < 0.5).expect("the side's box");
     assert_eq!(cut(&f, sq).rect, [504.0, 294.0, 1416.0, 786.0]);
-    // (the minimap, round: its circle; no side there)
+    // (the minimap: its rect too; no side there)
     u.core.apply(map_frame(true, 1.0, &[(2, [0.5, 0.5])]));
     let f = u.tick(&Input::default()).expect("a frame");
     let red: Vec<_> = f.list.quads.iter().filter(|q| q.color[0] > 0.5 && q.color[1] < 0.1).collect();
     assert_eq!(red.len(), 1, "the side is not drawn beside the minimap");
-    assert_eq!(cut(&f, red[0]).radii, [270.0; 4], "cut to the circle in the map's rect");
+    assert_eq!(cut(&f, red[0]).rect, map, "cut to the minimap's rect");
+    assert_eq!(cut(&f, red[0]).radii, [0.0; 4], "its corners square");
     assert!(u.core.hit((1, 7)).is_none());
 }
 
@@ -7805,41 +8159,25 @@ fn a_still_mouse_over_the_pause_map_leaves_the_cursor_to_the_stick() {
     assert_eq!((feed.mouse, feed.click), (Some([610.0, 400.0]), true));
 }
 
-/// A map control reaching into the minimap's cut-away corner takes no press there, and the host is not told to capture
-/// the pointer there; inside the circle it is the control's.
+/// A map control reaching past the minimap's edge takes no press there, and the host is not told to capture the
+/// pointer there; on the map it is the control's.
 #[test]
-fn a_minimap_controls_corner_past_the_circle_takes_no_clicks() {
+fn a_minimap_controls_part_past_the_map_takes_no_clicks() {
     let mut u = map_ui("minimap");
-    // (the anchor's 40 x 20 Pressable centred near the map's top-left corner: (499, 281), the map 480..1440 x 270..810)
-    u.core.apply(map_frame(true, 1.0, &[(2, [499.0 / 1920.0, 281.0 / 1080.0])]));
+    // (the anchor's 40 x 20 Pressable centred on the map's top-left corner: the map 480..1440 x 270..810)
+    u.core.apply(map_frame(true, 1.0, &[(2, [480.0 / 1920.0, 270.0 / 1080.0])]));
     u.tick(&Input::default());
-    let b = u.core.hit((1, 3)).map(|h| h.visible).expect("the control");
-    let corner = [b[0] + 2.0, b[1] + 2.0];
-    assert!(inside(b, corner));
-    click(&mut u, &Input::default(), corner);
+    assert_eq!(u.core.hit((1, 3)).map(|h| h.rect), Some([460.0, 260.0, 500.0, 280.0]));
+    let (past, on) = ([470.0, 265.0], [490.0, 275.0]);
+    click(&mut u, &Input::default(), past);
     let evs = u.core.take_events();
-    assert!(!evs.iter().any(|e| e.node == 3 && e.kind == Ev::Press), "no press past the circle: {evs:?}");
+    assert!(!evs.iter().any(|e| e.node == 3 && e.kind == Ev::Press), "no press past the map: {evs:?}");
     let hits = u.core.output().hits;
-    assert!(!hits.contains(&b), "no capture there: {hits:?}");
-    // (a control's part inside the circle: the mod's, captured, pressed)
-    u.core.apply(map_frame(true, 1.0, &[(2, [0.5, 0.5])]));
-    u.tick(&Input::default());
-    let b = u.core.hit((1, 3)).map(|h| h.visible).expect("the control");
-    let mid = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
-    click(&mut u, &Input::default(), mid);
+    assert!(!hits.iter().any(|r| crate::map::in_rect(*r, past)), "no capture there: {hits:?}");
+    assert!(hits.iter().any(|r| crate::map::in_rect(*r, on)), "captured on the map: {hits:?}");
+    click(&mut u, &Input::default(), on);
     assert!(u.core.take_events().iter().any(|e| e.node == 3 && e.kind == Ev::Press));
-    assert!(u.core.output().hits.contains(&b));
-    // (pressed inside, let go past the circle: no onPress)
-    // (on the circle's edge, 45 degrees up-left of its centre: the box half in, half out)
-    u.core.apply(map_frame(true, 1.0, &[(2, [620.0 / 1920.0, 349.0 / 1080.0])]));
-    u.tick(&Input::default());
-    let b = u.core.hit((1, 3)).map(|h| h.visible).expect("the control");
-    let on = (0..40)
-        .map(|i| [b[2] - 1.0 - i as f32 * 0.5, b[3] - 1.0 - i as f32 * 0.25])
-        .find(|p| crate::map::inside([480.0, 270.0, 1440.0, 810.0], true, *p))
-        .expect("a point of it in the circle");
-    let off = [b[0] + 1.0, b[1] + 1.0];
-    assert!(!crate::map::inside([480.0, 270.0, 1440.0, 810.0], true, off));
+    // (pressed on the map, let go past its edge: no onPress)
     u.tick(&Input {
         pointer: on,
         pressed: button::LEFT,
@@ -7847,25 +8185,20 @@ fn a_minimap_controls_corner_past_the_circle_takes_no_clicks() {
         flags: flag::POINTER_IN,
         ..Input::default()
     });
-    u.tick(&Input { pointer: off, released: button::LEFT, flags: flag::POINTER_IN, ..Input::default() });
-    assert!(!u.core.take_events().iter().any(|e| e.node == 3 && e.kind == Ev::Press), "let go off the circle");
+    u.tick(&Input { pointer: past, released: button::LEFT, flags: flag::POINTER_IN, ..Input::default() });
+    assert!(!u.core.take_events().iter().any(|e| e.node == 3 && e.kind == Ev::Press), "let go past the map");
 }
 
 /// The host tests each click at its own point against the rects the UI last gave, computed wherever the pointer was
-/// then: on the minimap, for a control across the circle's edge, the host's answer (captured or the game's) and the UI's
+/// then: on the minimap, for a control across the map's edge, the host's answer (captured or the game's) and the UI's
 /// (a press or none) agree for every click, wherever the pointer was when the rects were made.
 #[test]
 fn the_hosts_capture_and_the_uis_press_agree_for_a_click_away_from_where_the_rects_were_made() {
-    let circle = [480.0, 270.0, 1440.0, 810.0];
-    // (the box half in the circle, 45 degrees up-left of its centre)
-    let frame = || map_frame(true, 1.0, &[(2, [620.0 / 1920.0, 349.0 / 1080.0])]);
-    let mut u = map_ui("minimap");
-    u.core.apply(frame());
-    u.tick(&Input::default());
-    let b = u.core.hit((1, 3)).map(|h| h.visible).expect("the control");
-    let corner = [b[0] + 1.0, b[1] + 1.0];
-    let inner = [b[2] - 2.0, b[3] - 2.0];
-    assert!(!crate::map::inside(circle, true, corner) && crate::map::inside(circle, true, inner));
+    let map = [480.0, 270.0, 1440.0, 810.0];
+    // (the box across the map's top-left corner)
+    let frame = || map_frame(true, 1.0, &[(2, [480.0 / 1920.0, 270.0 / 1080.0])]);
+    let (corner, inner) = ([470.0, 265.0], [490.0, 275.0]);
+    assert!(!crate::map::inside(map, corner) && crate::map::inside(map, inner));
     let far = [1300.0, 700.0];
     for (made_at, click_at) in [(corner, inner), (far, corner), (inner, corner), (far, inner), (corner, corner)] {
         let mut u = map_ui("minimap");
@@ -7874,7 +8207,7 @@ fn the_hosts_capture_and_the_uis_press_agree_for_a_click_away_from_where_the_rec
         // (the rects made with the pointer at `made_at`)
         u.tick(&Core::pointer_input(made_at));
         let hits = u.core.output().hits;
-        let host_takes = crate::map::in_rects(&hits, click_at);
+        let host_takes = hits.iter().any(|r| crate::map::in_rect(*r, click_at));
         // (the click at its own point: given to the UI, as the host would only when it takes it; the UI's answer)
         click(&mut u, &Input::default(), click_at);
         let pressed = u.core.take_events().iter().any(|e| e.node == 3 && e.kind == Ev::Press);
@@ -7882,6 +8215,27 @@ fn the_hosts_capture_and_the_uis_press_agree_for_a_click_away_from_where_the_rec
         let should = click_at == inner;
         assert_eq!(pressed, should, "made at {made_at:?}, click at {click_at:?}");
     }
+}
+
+/// A PNG a mod's map layers name is one of its UI images (`api::services::ui`) and can be ready before the mod's first
+/// batch (#3999): an Image node naming it draws it once a batch makes one, and it is let go when no longer named.
+#[test]
+fn an_image_ready_before_its_mods_first_batch_shows_and_is_let_go() {
+    let mut u = Ui::new();
+    let src: Arc<str> = Arc::from("icons/cow.png");
+    let rgba: Arc<[u8]> = Arc::from([255u8; 16]);
+    u.core.apply(Msg::Image { mod_serial: 1, src: Arc::clone(&src), id: 7, width: 2, height: 2, rgba });
+    u.commit(json!([["style", 1, {"size": {"width": 40, "height": 40}}],
+        ["create", 1, "Image", {"style": 1, "src": "icons/cow.png"}], ["mount", 1, "hud", null]]));
+    let f = u.tick(&Input::default()).expect("a frame");
+    assert_eq!(u.core.image_of((1, 1)), Some((Arc::clone(&src), Some([2, 2]))), "the UI thread has its pixels");
+    assert!(f.list.textures.contains(&Texture::Image(7)), "drawn with them, not the placeholder");
+    assert_eq!((&*u.core.mods[&1].id, &*u.core.mods[&1].name), ("test", "Test"), "the batch names the document");
+    u.commit(json!([["unmount", 1], ["remove", 1]]));
+    u.core.apply(Msg::ImageGone { mod_serial: 1, src });
+    let f = u.tick(&Input::default()).expect("a frame without it");
+    assert_eq!(f.dropped_images, [7], "the renderer told");
+    assert!(!u.core.images.contains_key(&7), "let go");
 }
 
 /// The action wraps above Back, overlapping the bottom of the hosted page.
@@ -9928,4 +10282,298 @@ fn a_window_closed_while_its_list_reorders_keeps_its_layout() {
     u.commit(json!([["unmount", 1], ["insert", 2, 4, 3]]));
     u.tick(&Input::default());
     assert!(u.core.parked.contains_key(&(1, 1)), "only reordered: kept");
+}
+
+/// The focus and the pointer light a List's row as they light a control: the row with them takes its `focus` and `hover`
+/// styles, the others none.
+#[test]
+fn a_lists_row_takes_the_focus_and_the_pointers_styles() {
+    let mut u = Ui::new();
+    u.commit(json!([["style", 1, {"size": {"width": 300, "height": 200}}],
+        ["style", 2, {"size": {"height": 40}, "hover": {"background": "#112233"}, "focus": {"background": "#445566"}}],
+        ["create", 1, "Window", {"title": "W"}],
+        ["create", 2, "List", {"style": 1, "count": 3, "itemSize": 40, "selected": 1, "first": 0, "onChange": true}],
+        ["create", 3, "Box", {"style": 2}], ["create", 4, "Box", {"style": 2}], ["create", 5, "Box", {"style": 2}],
+        ["create", 6, "Pressable", {"style": 2, "onPress": true}],
+        ["insert", 2, 3, 0], ["insert", 2, 4, 0], ["insert", 2, 5, 0], ["insert", 1, 2, 0], ["insert", 1, 6, 0],
+        ["mount", 1, "window", {"focus": true}]]));
+    u.tick(&Input::default());
+    u.core.set_focus(Some((1, 2)));
+    u.tick(&Input { nav: navb::DOWN, ..Input::default() });
+    u.tick(&Input::default());
+    let lit = |u: &Ui, bit: u8| -> Vec<u32> {
+        let r = &u.core.roots[&(1, 1)].layout;
+        r.nodes.iter().filter(|n| (3..=5).contains(&n.id) && n.state & bit != 0).map(|n| n.id).collect()
+    };
+    assert_eq!(lit(&u, state::FOCUS), [5], "the row Down reached");
+    u.core.set_focus(Some((1, 6)));
+    u.tick(&Input::default());
+    assert!(lit(&u, state::FOCUS).is_empty(), "the focus elsewhere: no row lit");
+    let r = u.core.hit((1, 2)).unwrap().rect;
+    let s = u.core.scale;
+    u.tick(&Input { pointer: [r[0] + 9.0, r[1] + 20.0 * s], flags: flag::POINTER_IN, ..Input::default() });
+    u.tick(&Input { pointer: [r[0] + 9.0, r[1] + 60.0 * s], flags: flag::POINTER_IN, ..Input::default() });
+    u.tick(&Input { pointer: [r[0] + 9.0, r[1] + 60.0 * s], flags: flag::POINTER_IN, ..Input::default() });
+    assert_eq!(lit(&u, state::HOVER), [4], "the row under the pointer alone");
+}
+
+/// Tabs with `titlesAt` "end" and `prompts`: the titles at the strip's end, clear of the caps, and Q and R turn them in
+/// a window, as on the Insert menu's page; without `prompts` a window's Q and R are the mod's.
+#[test]
+fn a_windows_tabs_at_the_end_show_their_keys_and_turn_by_them() {
+    let keys = |k: u8| Input { keys: vec![u16::from(k)], ..Input::default() };
+    for prompts in [true, false] {
+        let mut u = Ui::new();
+        u.commit(json!([["style", 1, {"size": {"width": 600, "height": 300}}],
+            ["create", 1, "Window", {"title": "W"}],
+            ["create", 2, "Tabs", {"style": 1, "titles": ["A", "B"], "titlesAt": "end", "prompts": prompts}],
+            ["create", 3, "Box", null], ["create", 4, "Box", null], ["insert", 2, 3, 0], ["insert", 2, 4, 0],
+            ["insert", 1, 2, 0], ["mount", 1, "window", {"focus": true}]]));
+        u.tick(&Input::default());
+        u.tick(&Input::default());
+        let h = u.core.hit((1, 2)).unwrap().clone();
+        let y = h.rect[1] + 10.0;
+        let on = |u: &mut Ui, x: f32| u.core.tab_at(&h, [x, y]);
+        assert_eq!(on(&mut u, h.rect[0] + 5.0), None, "nothing at the start");
+        let side = if prompts { 50.0 * u.core.scale } else { 0.0 };
+        assert_eq!(on(&mut u, h.rect[2] - side - 3.0), Some(1), "the last title ends at the caps' room");
+        if prompts {
+            assert_eq!(on(&mut u, h.rect[2] - 3.0), None, "the cap is no title");
+        }
+        let tab = |u: &Ui| u.core.widgets.tab_of((1, 2), &u.core.hit((1, 2)).unwrap().props);
+        u.tick(&keys(b'R'));
+        u.tick(&Input::default());
+        assert_eq!(tab(&u), u32::from(prompts), "R");
+        u.tick(&keys(b'Q'));
+        assert_eq!(tab(&u), 0, "Q");
+    }
+}
+
+/// W, A, S and D are the arrows, and Space Enter, in every window with the focus; one with
+/// `passInput` leaves them to the game.
+#[test]
+fn a_window_walks_by_w_a_s_and_d() {
+    let keys = |k: u8| Input { keys: vec![u16::from(k)], ..Input::default() };
+    for walks in [true, false] {
+        let mut u = Ui::new();
+        u.commit(json!([["style", 1, {"size": {"width": 600, "height": 300}}], ["style", 2, {"size": {"width": 80, "height": 40}}],
+            ["style", 3, {"flexDirection": "row", "gap": 20}], ["style", 4, {"flexDirection": "column", "gap": 20}],
+            ["create", 1, "Window", {"title": "W", "passInput": !walks}], ["create", 2, "Tabs", {"style": 1, "titles": ["A"]}],
+            ["create", 3, "Box", {"style": 4}], ["create", 7, "Box", {"style": 3}],
+            ["create", 4, "Pressable", {"style": 2, "onPress": true}], ["create", 5, "Pressable", {"style": 2}],
+            ["create", 6, "Pressable", {"style": 2}], ["insert", 2, 3, 0], ["insert", 3, 7, 0], ["insert", 3, 6, 0],
+            ["insert", 7, 4, 0], ["insert", 7, 5, 0], ["insert", 1, 2, 0], ["mount", 1, "window", {"focus": true}]]));
+        u.tick(&Input::default());
+        u.core.set_focus(Some((1, 4)));
+        for (key, to) in [(b'D', 5), (b'A', 4), (b'S', 6), (b'W', 4)] {
+            u.tick(&keys(key));
+            assert_eq!(u.core.focus, Some((1, if walks { to } else { 4 })), "{} walks {walks}", char::from(key));
+            u.tick(&Input::default());
+        }
+        u.core.take_events();
+        u.tick(&keys(b' '));
+        assert_eq!(u.core.take_events().iter().any(|e| e.kind == Ev::Press), walks, "Space");
+    }
+}
+
+/// Right in a tab's panel goes to the panel's own control, not to a nearer one outside it; with none that way, out of it (the
+/// titles are the nearest).
+#[test]
+fn right_in_a_tabs_panel_goes_to_its_own_controls_first() {
+    for own in [true, false] {
+        let mut u = Ui::new();
+        let at = |x: i32, y: i32| json!({"position": "absolute", "inset": {"left": x, "top": y}, "size": {"width": 60, "height": 30}});
+        let mut ops = vec![
+            json!(["style", 1, {"size": {"width": 600, "height": 300}}]),
+            json!(["style", 2, at(0, 20)]),
+            json!(["style", 3, at(300, 160)]),
+            json!(["style", 4, at(300, 100)]),
+            json!(["create", 1, "Window", {"title": "W"}]),
+            json!(["create", 2, "Tabs", {"style": 1, "titles": ["A"]}]),
+            json!(["create", 3, "Box", null]),
+            json!(["create", 4, "Pressable", {"style": 2}]),
+            json!(["create", 6, "Pressable", {"style": 4}]),
+            json!(["insert", 2, 3, 0]),
+            json!(["insert", 3, 4, 0]),
+        ];
+        if own {
+            ops.extend([json!(["create", 5, "Pressable", {"style": 3}]), json!(["insert", 3, 5, 0])]);
+        }
+        ops.extend([
+            json!(["insert", 1, 2, 0]),
+            json!(["insert", 1, 6, 0]),
+            json!(["mount", 1, "window", {"focus": true}]),
+        ]);
+        u.commit(json!(ops));
+        u.tick(&Input::default());
+        u.core.set_focus(Some((1, 4)));
+        u.tick(&Input { nav: navb::RIGHT, ..Input::default() });
+        assert_eq!(u.core.focus, Some((1, if own { 5 } else { 2 })), "own {own}");
+    }
+}
+
+/// A heading of a List is no row: a click on it, and Confirm with it selected, press nothing.
+#[test]
+fn a_lists_heading_is_never_pressed() {
+    for selected in [1, 0] {
+        let mut u = Ui::new();
+        u.commit(json!([["style", 2, {"size": {"width": 300, "height": 260}}],
+            ["create", 1, "Window", {"title": "W"}],
+            ["create", 2, "List", {"style": 2, "count": 5, "itemSize": 40, "headings": [0, 3], "selected": selected,
+                "onPress": true}],
+            ["insert", 1, 2, 0], ["mount", 1, "window", {"focus": true}]]));
+        u.tick(&Input::default());
+        u.tick(&Input::default());
+        let presses = |u: &mut Ui| u.core.take_events().iter().filter(|e| e.kind == Ev::Press).count();
+        let r = u.core.hit((1, 2)).unwrap().rect;
+        let s = u.core.scale;
+        u.core.set_focus(Some((1, 2)));
+        u.tick(&Input { nav: navb::CONFIRM, ..Input::default() });
+        assert_eq!(presses(&mut u), usize::from(selected == 1), "Confirm, {selected} selected");
+        let click = |u: &mut Ui, row: f32| {
+            let at = Input {
+                pointer: [r[0] + 20.0, r[1] + (row + 0.5) * 40.0 * s],
+                flags: flag::POINTER_IN,
+                ..Input::default()
+            };
+            u.tick(&Input { pressed: button::LEFT, buttons: button::LEFT, ..at.clone() });
+            u.tick(&Input { released: button::LEFT, ..at });
+            presses(u)
+        };
+        // (the space under the last row presses the selected row, as a row is: not a heading)
+        assert_eq!(click(&mut u, 5.5), usize::from(selected == 1), "under the rows, {selected} selected");
+        assert_eq!(click(&mut u, 3.0), 0, "a heading clicked");
+        assert_eq!(click(&mut u, 2.0), 1, "a row clicked");
+    }
+}
+
+/// A fullscreen window with `popOut` fills the screen in the game and has its own width and height popped out.
+#[test]
+fn a_fullscreen_window_pops_out_at_its_own_size() {
+    let mut u = Ui::new();
+    window(&mut u);
+    u.commit(json!([["set", 1, {"title": "W", "onClose": true, "popOut": true, "fullscreen": true, "width": 700,
+        "height": 400}]]));
+    let can = Input { flags: flag::POPOUTS, ..Input::default() };
+    u.tick(&can);
+    let s = u.core.scale;
+    let f = u.core.window_frame((1, 1)).unwrap();
+    assert!((f[2] - f[0] - 1920.0 * s).abs() < 0.5, "the whole screen: {f:?}");
+    pop_box_pressed(&mut u, &can);
+    u.tick(&can);
+    let size = u.core.roots[&(1, 1)].layout.size;
+    assert_eq!(size, [700.0, 400.0 + TITLE_BAR], "its own size");
+    pop_box_pressed(&mut u, &can);
+    u.tick(&can);
+    assert_eq!(u.core.roots[&(1, 1)].layout.size, u.core.screen, "back: the whole screen");
+}
+
+/// A Text is drawn with its lines broken at the width it was laid out to, whatever width taffy measured last: the
+/// Progress page's lines were drawn a word a line, or cut to their first letters, in a box with room for them whole.
+#[test]
+fn a_texts_lines_are_broken_at_the_width_it_got() {
+    let mut u = Ui::new();
+    u.commit(json!([
+        ["style", 1, {"flexDirection": "row", "gap": 64, "size": {"height": 700, "width": 1660}}],
+        ["style", 2, {"flexDirection": "column", "flexGrow": 1, "flexShrink": 1, "gap": 16, "minSize": {"width": 0}}],
+        ["style", 3, {"flexDirection": "column", "flexShrink": 0, "padding": 22}],
+        ["style", 4, {"alignItems": "center", "flexDirection": "row", "gap": 18}],
+        ["style", 5, {"flexShrink": 0, "size": {"height": 18, "width": 18}}],
+        ["style", 6, {"flexDirection": "row", "flexWrap": "wrap", "gap": 20}],
+        ["style", 7, {"flexShrink": 0, "size": {"width": 300}}], ["create", 1, "Box", {"style": 1}],
+        ["create", 2, "Text", null], ["text", 2, "Link Wakes Up"], ["insert", 1, 2, 0],
+        ["create", 3, "Box", {"style": 3}], ["insert", 1, 3, 0], ["create", 4, "Text", {"maxLines": 1}],
+        ["text", 4, "Mido's, Bottom Right"], ["insert", 3, 4, 0], ["create", 5, "Text", null],
+        ["text", 5, "6 within reach now. 11 of the 11 here still to find."], ["insert", 3, 5, 0],
+        ["create", 6, "Box", {"style": 6}], ["insert", 1, 6, 0], ["create", 7, "Text", {"maxLines": 1}],
+        ["text", 7, "Mido's, Top Right"], ["insert", 6, 7, 0], ["create", 8, "Box", {"style": 3}],
+        ["insert", 3, 8, 0], ["create", 9, "Text", null], ["text", 9, "NEXT IN THE STORY"],
+        ["insert", 8, 9, 0], ["create", 10, "Box", {"style": 7}], ["insert", 1, 10, 0],
+        ["create", 11, "Box", {"style": 6}], ["insert", 8, 11, 0], ["create", 12, "Text", {"maxLines": 1}],
+        ["text", 12, "Mido's, Top Right"], ["insert", 3, 12, 0], ["mount", 1, "hud", null]
+    ]));
+    u.tick(&Input::default());
+    // (texts 4 and 12 beside the one that changes last: taffy measures them at their least width, then takes their size
+    //  from its cache)
+    for (id, text) in
+        [(9, "6 within reach now. 11 of the 11 here still to find."), (2, "Kokiri Sword"), (5, "Kokiri Sword")]
+    {
+        u.commit(json!([["text", id, text]]));
+        u.tick(&Input::default());
+        for id in [4, 12] {
+            let e = &u.core.texts[&(1, id)];
+            let w = u.core.layout_of(1, id).unwrap()[2];
+            let mut whole = crate::text::layout(&mut crate::text::Fonts::new(), &e.text, &e.style, e.scale);
+            whole.break_lines(Some(w));
+            assert_eq!(e.layout.size(), whole.size(), "text {id} drawn as its {w} px have room for");
+        }
+    }
+}
+
+/// A window opened by a key or a button shows its focus at once, though the mouse was used last; one a click opened does
+/// not.
+#[test]
+fn a_window_opened_by_a_key_shows_its_focus_and_one_by_a_click_does_not() {
+    for click in [false, true] {
+        let mut u = Ui::new();
+        let at = |x: f32, pressed: u32, released: u32| Input {
+            pointer: [x, 300.0],
+            flags: flag::POINTER_IN,
+            pressed,
+            released,
+            ..Input::default()
+        };
+        u.tick(&at(10.0, 0, 0));
+        u.tick(&at(400.0, 0, 0));
+        if click {
+            u.tick(&at(400.0, button::LEFT, 0));
+            u.tick(&at(400.0, 0, button::LEFT));
+        }
+        assert!(u.core.pointer_mode(), "the mouse used last");
+        window(&mut u);
+        u.tick(&at(700.0, 0, 0));
+        u.tick(&at(700.0, 0, 0));
+        assert_eq!(u.core.focused().1, Some((1, 2)));
+        assert_eq!(u.core.pointer_mode(), click, "opened by a click: {click}");
+    }
+}
+
+/// Down from a window's tabs reaches the panel's first control, a tall List, not the button under it.
+#[test]
+fn down_from_the_tabs_reaches_the_first_control_of_their_panel() {
+    let mut u = Ui::new();
+    u.commit(json!([["style", 1, {"size": {"width": 900, "height": 700}}], ["style", 2, {"size": {"width": 800, "height": 500}}], ["style", 3, {"flexDirection": "column"}],
+        ["create", 1, "Window", {"title": "W", "style": 1}],
+        ["create", 2, "Tabs", {"titles": ["One", "Two"], "onChange": true}], ["insert", 1, 2, 0],
+        ["create", 3, "Box", {"style": 3}], ["insert", 2, 3, 0],
+        ["create", 4, "List", {"count": 30, "selected": 0, "itemSize": 40, "style": 2, "autoFocus": true, "onPress": true, "onChange": true}],
+        ["insert", 3, 4, 0],
+        ["create", 5, "Pressable", {"onPress": true}], ["create", 6, "Text", null], ["text", 6, "Mark"],
+        ["insert", 5, 6, 0], ["insert", 3, 5, 0], ["mount", 1, "window", {"focus": true}]]));
+    let nav = |nav| Input { nav, ..Input::default() };
+    u.tick(&nav(0));
+    u.tick(&nav(0));
+    assert_eq!(u.core.focused().1, Some((1, 4)));
+    u.tick(&nav(navb::UP));
+    assert_eq!(u.core.focused().1, Some((1, 2)), "Up from its first row: the tabs");
+    u.tick(&nav(0));
+    u.tick(&nav(navb::DOWN));
+    assert_eq!(u.core.focused().1, Some((1, 4)), "Down: the List");
+    u.tick(&nav(navb::UP));
+    assert_eq!(u.core.focused().1, Some((1, 2)), "Up from its first row: the tabs");
+}
+
+/// The tab keys' caps end where the strip does, the keyboard's narrow ones as a pad's wide ones.
+#[test]
+fn the_tab_keys_caps_end_at_the_strips_edge_on_the_keyboard_and_a_pad() {
+    let props = crate::ops::NodeProps { prompts: true, ..Default::default() };
+    let room = |g: u32| {
+        let [a, b] = crate::paint::tab_span(&props, [0.0, 500.0], 1.0, g);
+        assert_eq!(a, 500.0 - b, "as much at both ends");
+        a
+    };
+    let caps: Vec<(usize, f32)> = [(1, room(0)), (2, room(1)), (2, room(2))].to_vec();
+    for (letters, room) in caps {
+        assert_eq!(room, if letters == 1 { 38.0 } else { 50.0 }, "{letters} letters");
+    }
 }

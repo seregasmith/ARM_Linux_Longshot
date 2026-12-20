@@ -16,19 +16,19 @@
 // The menu's search leads here: the menu's event `goto` ({ page, focus }) shows that page with that control focused.
 // TSX, compiled by the game as it loads it.
 
-import { Box, ModPage, Text, memo, mount, notify, styles, useFrame, useHost, useRef, useState } from "longshot/ui";
+import { Box, ModPage, Text, memo, mount, notify, styles, useEffect, useFrame, useHost, useRef, useState } from "longshot/ui";
 import type { UiNode } from "longshot/ui";
 import { BindingRow, BuiltinTheme, Button, Checkbox, Choice, Column, Fact, Field, Link, Note, Pages, ReorderList, Row, Section,
  Slider, SubPage, TextInput } from "longshot/ui/kit";
 import * as host from "longshot/mods-host";
-import type { ModsHostArg, ModsHostMod, ModsHostPermission, ModsHostSetting, ModsHostTab } from "longshot/mods-host";
+import type { ModsHostArg, ModsHostMod, ModsHostPage, ModsHostPermission, ModsHostSetting, ModsHostTab } from "longshot/mods-host";
 import dev from "longshot/dev";
 import game, { update } from "longshot/game";
 import log from "longshot/log";
 import { event } from "longshot/mods";
 import { lang as langNow, t } from "longshot/i18n";
-import { LIST, about, failedLine, hostWords, join, listStatus, modHelp, modName, nameOf, placeLabel,
-  restartLine, riskMark, rowIdOf, safeLine, settingHelp, settingOfFocus, statusText, up } from "./view.ts";
+import { LIST, about, failedLine, fitKey, fitLabel, hostWords, hudLabel, join, listStatus, modHelp, modName, nameOf,
+  placeLabel, restartLine, riskMark, rowIdOf, safeLine, settingHelp, settingOfFocus, statusText, up } from "./view.ts";
 import type { Page } from "./view.ts";
 
 /** The slot of the menu's tree the tab is drawn in (its Mods tab's body), and its owner. */
@@ -111,6 +111,19 @@ const focusOf = (cx: Cx, key: string, help?: string) =>
 const cur: { st: State; set: (next: State) => void; tab: ModsHostTab | null } =
   { st: START, set: () => undefined, tab: null };
 
+/** How many times the tab is to be read again, once a frame: after a screen effect's switch the renderer's value comes
+ *  a frame or two later and fires no event. */
+const reread = { frames: 0, bump: () => undefined as void };
+const REREAD_FRAMES = 6;
+/** How many mod pages with screen effects are open, and the frames since the tab was last read for them: while any is open the tab
+ *  is read again about twice a second, since a mod restarted (its effect replaced) fires no event either. */
+const shown = { n: 0, idle: 0 };
+const REREAD_EVERY = 30;
+function rereadTab() {
+  reread.frames = REREAD_FRAMES;
+  reread.bump();
+}
+
 function open(_cx: Cx | null, page: Page) {
   cur.set({ ...cur.st, page, target: undefined });
 }
@@ -166,7 +179,7 @@ function CheatLines({ cx, folder }: { cx: Cx; folder: string }) {
   return (
     <>
       {lines.map((c) => c.kind === "data"
-        ? <Checkbox key={`cheat${c.index}`} label={c.name} {...focusOf(cx, `@cheat:${c.index}`, join(c.note))}
+        ? <Checkbox key={`cheat${c.index}`} label={fitLabel(c.name)} {...focusOf(cx, `@cheat:${c.index}`, join(c.note))}
             value={c.on} disabled={!cx.writable} onChange={(on) => edit("cheat", { index: c.index, on })} />
         : <Note key={`cheat${c.index}`} tone={c.kind === "heading" ? "plain" : "muted"}>
             {c.kind === "heading" ? c.name : `${c.name}${c.note ? `: ${c.note}` : ""}`}
@@ -204,7 +217,7 @@ function ModLineOf({ r, listBad, movable }: ModLineProps) {
   // (its place's lines after the mod's own, kept whole with them: only the description is cut, Longshot #3149)
   const help = modHelp(listBad, r, null, false, movable ? [moveHelp()] : []);
   return (
-    <Link focusKey={r.id} help={help} label={modName(r)}
+    <Link focusKey={fitKey(r.id)} help={help} label={fitLabel(modName(r))}
       onPress={() => open(null, { kind: "mod", id: r.id })}>
       {r.loadsLast ? <Text style={look.tag}>{t("Loads last")}</Text> : null}
       <Text style={state.act ? look.attention : look.muted}>{state.text}</Text>
@@ -265,12 +278,15 @@ function List({ cx }: { cx: Cx }) {
             mine.some((r) => r.loadsLast) ? t("Mods marked Loads last stay at the bottom.") : ""].filter(Boolean).join(" ")}
         </Note>
       ) : null}
-      {loose.map((f) => (
-        <Section key={`cheats:${f}`} title={t("Cheats: {folder}", { folder: f })}
-          reveal={tab.cheats.some((c) => c.folder === f && cx.st.target === `@cheat:${c.index}`)}>
-          <CheatLines cx={cx} folder={f} />
-        </Section>
-      ))}
+      {loose.map((f) => {
+        const title = t("Cheats: {folder}", { folder: f });
+        return (
+          <Section key={`cheats:${f}`} id={fitKey(title, "@section:")} title={fitLabel(title)}
+            reveal={tab.cheats.some((c) => c.folder === f && cx.st.target === `@cheat:${c.index}`)}>
+            <CheatLines cx={cx} folder={f} />
+          </Section>
+        );
+      })}
       {across ? (
         <Section title={t("Across mods")} reveal={cx.st.target === "@commands" || cx.st.target === "@hud"}>
           {tab.commands.length ? <OpenLine cx={cx} focus="@commands" name={t("Commands")} page={{ kind: "commands" }}
@@ -325,13 +341,14 @@ const goPart = (key: string) => (to: number) =>
 function SettingInput({ cx, modId, s: row }: { cx: Cx; modId: string; s: ModsHostSetting }) {
   // (the game's own rows in the menu's language: a mod's own come in it already)
   const s = hostWords(row);
+  const label = fitLabel(s.label);
   const set = (value: unknown) => edit("setting", { id: modId, key: s.id, value });
   // (a choice's labels read for its row alone, while it is shown: the tab holds none of them)
   const options = useHost(() => s.type === "choice" ? host.options(modId, s.id) : [],
     [host.stateChanged, host.profileChanged], [modId, s.id, s.type]) ?? [];
   // (Delete on it: its default)
   // (its help, then the line of help of the option shown, then why it is locked, as the Insert menu's help card says them)
-  const props = { label: s.label, ...focusOf(cx, `@setting:${s.id}`, settingHelp(s.help ?? "", s.hint, s.locked)),
+  const props = { label, ...focusOf(cx, `@setting:${s.id}`, settingHelp(s.help ?? "", s.hint, s.locked)),
     disabled: !s.editable || !cx.writable,
     onReset: () => set(null) };
   switch (s.type) {
@@ -339,21 +356,21 @@ function SettingInput({ cx, modId, s: row }: { cx: Cx; modId: string; s: ModsHos
       return <Checkbox {...props} value={s.value === true} onChange={set} />;
     case "choice":
       return (
-        <Field label={s.label}>
+        <Field label={label}>
           <Choice {...props} options={options} value={typeof s.value === "number" ? s.value : 0}
             onChange={set} />
         </Field>
       );
     case "slider":
       return (
-        <Field label={s.label}>
+        <Field label={label}>
           <Slider {...props} value={typeof s.value === "number" ? s.value : s.min ?? 0} min={s.min ?? 0}
             max={s.max ?? 1} step={s.step ?? 1} unit={s.unit ?? undefined} onChange={set} />
         </Field>
       );
     case "number":
       return (
-        <Field label={s.label}>
+        <Field label={label}>
           <TextInput {...props} value={s.value === null ? "" : String(s.value)}
             onSubmit={(t) => { const n = Number(t.trim()); if (t.trim() !== "" && Number.isFinite(n)) set(n); }} />
         </Field>
@@ -361,16 +378,18 @@ function SettingInput({ cx, modId, s: row }: { cx: Cx; modId: string; s: ModsHos
     case "color":
     case "text":
       return (
-        <Field label={s.label}>
+        <Field label={label}>
           <TextInput {...props} value={s.secret ? "" : typeof s.value === "string" ? s.value : ""}
             maxLength={s.maxLength === null ? undefined : Math.min(Math.max(s.maxLength, 1), 4096)} onSubmit={set} />
         </Field>
       );
     case "keybind": {
       const v = s.value as { key?: string | null; pad?: string | null } | null;
-      // (its key, and its controller's button or chord: the Bindings page's line, the same value)
+      // (its key (the wheel's notches too: an action reads presses; never Open debug page's, `$debugKey`, which the
+      //  renderer's key queue reads and the wheel never reaches), and its controller's button or chord: the Bindings
+      //  page's line, the same value)
       return (
-        <BindingRow {...props} focusKey={props.focusKey ?? `@setting:${s.id}`} keyValue={v?.key ?? ""}
+        <BindingRow {...props} wheel={s.id !== "$debugKey"} focusKey={props.focusKey ?? `@setting:${s.id}`} keyValue={v?.key ?? ""}
           padValue={v?.pad ?? ""} onKey={(key) => set({ key: key === "" ? null : key, pad: v?.pad ?? null })}
           onPad={(pad) => set({ key: v?.key ?? null, pad: pad === "" ? null : pad })} />
       );
@@ -382,6 +401,18 @@ function SettingInput({ cx, modId, s: row }: { cx: Cx; modId: string; s: ModsHos
 
 function ModView({ cx, r }: { cx: Cx; r: ModsHostMod }) {
   const p = r.page;
+  // (once this page has had a screen effect, the tab is read again about twice a second while the page is open, even
+  //  while its effect list is empty: a mod that replaces its effect releases the old one before making the new one)
+  const hadEffects = useRef(false);
+  if (p && p.effects.length)
+    hadEffects.current = true;
+  const polled = hadEffects.current;
+  useEffect(() => {
+    if (!polled)
+      return undefined;
+    shown.n++;
+    return () => { shown.n--; };
+  }, [polled]);
   const offAsked = cx.st.offAsked && Date.now() - cx.st.offAsked.at < OFF_ASKED_MS ? cx.st.offAsked.id : null;
   const help = modHelp(cx.tab.listBad, r, offAsked, true);
   const granted = p ? p.permissions.filter((q) => q.granted).length : 0;
@@ -450,11 +481,7 @@ function ModView({ cx, r }: { cx: Cx; r: ModsHostMod }) {
       {p && p.effects.length ? (
         <Section title={t("Screen effects")}>
           {p.effects.map((f) => (
-            <Checkbox key={`fx${f.index}`} label={t("Effect {n} ({where})", { n: f.index + 1, where: t(EFFECT_POINT[f.point]) })}
-              {...focusOf(cx, `@effect:${f.index}`, join(f.why, f.gpuMs > 0 ? t("{ms} ms of the GPU a frame.", { ms: f.gpuMs.toFixed(2) }) : "",
-                f.on ? "" : t("The mod has it off.")))}
-              value={f.playerOn} disabled={!cx.writable}
-              onChange={(on) => edit("effect", { id: p.id, index: f.index, on })} />
+            <EffectSwitch key={`fx${f.index}`} cx={cx} id={p.id} f={f} />
           ))}
         </Section>
       ) : null}
@@ -582,16 +609,25 @@ function CommandPage({ cx, index }: { cx: Cx; index: number }) {
 
 function HudPage({ cx }: { cx: Cx }) {
   const options = cx.tab.hudPlaces.map(placeLabel);
+  const mods = [...new Set(cx.tab.hud.map((h) => h.modId))];
   return (
     <Column>
       <Head cx={cx} title={t("HUD layout")}>
-        {cx.tab.hud.map((h, k) => (
-          <Field key={`${h.modId}:${h.key}`} label={`${h.modId}: ${h.label}`}>
-            <Choice label={`${h.modId}: ${h.label}`} {...focusOf(cx, `@hud:${k}`)} options={options}
-              value={Math.max(cx.tab.hudPlaces.indexOf(h.place), 0)} disabled={!cx.writable}
-              onChange={(i) => edit("hud", { id: h.modId, key: h.key, place: cx.tab.hudPlaces[i] ?? "own" })} />
-          </Field>
-        ))}
+        {mods.map((id) => {
+          const name = nameOf(cx.tab, id);
+          // (a row's control named with its mod, as the Bindings page's: its help card and a screen reader say whose)
+          return (
+            <Section key={id} title={name} collapsible={false}>
+              {cx.tab.hud.map((h, k) => h.modId !== id ? null : (
+                <Field key={h.key} label={h.label}>
+                  <Choice label={hudLabel(cx.tab, id, h.label)} {...focusOf(cx, `@hud:${k}`)} options={options}
+                    value={Math.max(cx.tab.hudPlaces.indexOf(h.place), 0)} disabled={!cx.writable}
+                    onChange={(i) => edit("hud", { id: h.modId, key: h.key, place: cx.tab.hudPlaces[i] ?? "own" })} />
+                </Field>
+              ))}
+            </Section>
+          );
+        })}
       </Head>
     </Column>
   );
@@ -603,11 +639,12 @@ function Prompt({ tab }: { tab: ModsHostTab }) {
   if (!p)
     return null;
   const says = p.kind === "request" ? "{name} asks for:" : p.kind === "update" ? "{name} now needs:" : "{name} needs:";
+  const title = `${p.modName} ${p.version}`;
   // (in the built-in theme: no mod's theme can hide or dress up what is asked)
   return (
     <BuiltinTheme>
       {/* (its id beside its name: a name is the mod's own to choose, and may be another's, "Longshot" even) */}
-      <Section title={`${p.modName} ${p.version}`}>
+      <Section id={fitKey(title, "@section:")} title={title}>
         <Note>{t(says, { name: `${p.modName} (${p.modId})` })}</Note>
         {p.asked.map((a) => (
           <Column key={a.name} gap="$space.1">
@@ -627,6 +664,22 @@ function Prompt({ tab }: { tab: ModsHostTab }) {
   );
 }
 
+/** A screen effect's player switch, shown as the renderer has it: the tab is read again after each press (see
+ *  ModsTab), since the renderer's change fires no event. Nothing is kept here, so a box drawn again (its section opened
+ *  again, its mod restarted) shows the renderer's value, never an earlier press; the tab is read when a box is drawn
+ *  and about twice a second while one is shown. */
+function EffectSwitch({ cx, id, f }: { cx: Cx; id: string; f: ModsHostPage["effects"][number] }) {
+  // (drawn, or drawn again as its section is opened: the renderer's value is read now, not the one the tab was read with)
+  useEffect(() => { rereadTab(); }, []);
+  return (
+    <Checkbox label={t("Effect {n} ({where})", { n: f.index + 1, where: t(EFFECT_POINT[f.point]) })}
+      {...focusOf(cx, `@effect:${f.index}`, join(f.why, f.gpuMs > 0 ? t("{ms} ms of the GPU a frame.", { ms: f.gpuMs.toFixed(2) }) : "",
+        f.on ? "" : t("The mod has it off.")))}
+      value={f.playerOn} disabled={!cx.writable}
+      onChange={(on) => { edit("effect", { id, index: f.index, on }); rereadTab(); }} />
+  );
+}
+
 /** A page's body. */
 function Body({ cx, p }: { cx: Cx; p: Page }) {
   const r = "id" in p ? cx.tab.mods.find((m) => m.id === p.id) : undefined;
@@ -643,7 +696,23 @@ function Body({ cx, p }: { cx: Cx; p: Page }) {
 function ModsTab() {
   const [st, set] = useState<State>(START);
   const pages = useRef(new Map<string, Page>());
-  const tab = useHost(host.tab, [host.stateChanged, host.profileChanged]);
+  const [again, setAgain] = useState(0);
+  reread.bump = () => setAgain((n) => n + 1);
+  useFrame(() => {
+    if (shown.n > 0 && ++shown.idle >= REREAD_EVERY) {
+      shown.idle = 0;
+      reread.frames = Math.max(reread.frames, 1);
+    }
+    if (reread.frames > 0) {
+      reread.frames--;
+      setAgain((n) => n + 1);
+    }
+  });
+  const read = useHost(host.tab, [host.stateChanged, host.profileChanged], [again]);
+  // (undefined in the render whose `again` moved on: the tab drawn last stays until the next frame's read)
+  const kept = useRef<ModsHostTab | null>(null);
+  const tab = read ?? kept.current ?? host.tab();
+  kept.current = tab;
   const state = useHost(host.state, [host.stateChanged, host.profileChanged]);
   cur.st = st;
   cur.set = set;
@@ -658,7 +727,7 @@ function ModsTab() {
     <Box style={look.tab} onOpen={() => set({ ...START })}>
       {!state.channel && state.why && tab.safeStart === 0 ? <Note tone="muted">{state.why}</Note> : null}
       <Pages at={at} keep={[LIST.kind]} page={(key, shown, end) => (
-        <Box page={key} style={look.page}>
+        <Box page={fitKey(key)} style={look.page}>
           <Body cx={cx} p={pages.current.get(key) ?? LIST} />
           {shown && key === at && st.target ? <Asked key={st.target} /> : null}
           {end}

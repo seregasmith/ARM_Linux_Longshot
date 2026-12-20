@@ -148,7 +148,7 @@ export default {
 | Member of `game.menu` | What it does |
 |---|---|
 | `pausePages` | Lists visible tabs in navigation order. Each `FakePausePage` is a lowercase stock name or `{ owner, id, label }`. |
-| `openPause(page?)` | Opens a fresh menu on Items by default. A `FakePauseTarget` can be a stock name or `{ id, owner? }`. The default owner is the mod under test. |
+| `openPause(page?)` | Opens a fresh menu on Items by default. A `FakePauseTarget` can be a stock name or `{ id, owner? }`. The default owner is the mod under test. `"map"`, or a page placed `{ after: "map" }`, opens the [Minus menu](pause-menu.md#a-page-in-the-minus-menu) on it; its pages are not in `pausePages`. |
 | `selectPage(page)` | Jumps to a visible tab in the open menu. Pass a row from `pausePages` to target its exact owner. |
 | `activePage` | Returns the current tab, or `null` when closed. |
 | `pauseFooter` | Lists visible mod actions as `{ label, button, enabled }` starting next to Back. A missing shortcut gives `button: null`. Disabled actions stay in the list. Back itself is excluded. |
@@ -268,10 +268,15 @@ a screen is `map.changed` at the next frame.
 - `open(page, { floor, view, origin, scale })` and `close()`: the pause map; `minimap(page, ...)` the minimap (`null`
   hides it). A page opens on its first floor unless `floor` says.
 - `page(page, { floors, icons })`: a page's floors and the game's icons on it (`gameIcons`), each `{ kind, xz,
-  placement?, floor?, shown?, done? }`; `places({ map: { page, floor } })`: what `pageAt` answers for a map (`"*"`: any).
+  placement?, floor?, shown?, done?, drawn? }` (`shown` true and `done` false unless said; a `facility` not found yet,
+  `shown: false`; `drawn` where it is drawn, its `drawnAt` and the cursor's target, while an open screen shows its area
+  page; left out, `xz`), answered as the game answers `gameIcons` (an open screen first, the pause map's before the minimap's; the
+  minimap shows no `skull` or `heart` but those an override shows `"always"`; a `skull` or `heart` not `done`, not
+  taken, is not shown); `places({ map: { page, floor } })`: what `pageAt` answers for a map (`"*"`: any).
 - `markers`: every marker the mods' layers hand the game, as it draws them (`{ layer, order, id, page, xz, floor, icon,
-  done, state, pause, minimap, scale }`, a PNG's icon `{ texture }`), read after a frame; `overrides`: the overrides
-  of the game's icons (`{ kind | placement, show, done, screen }`, `screen` null for both) and the counters' totals.
+  done, state, pause, minimap, scale, badges, shadow }`, a PNG's icon `{ texture }`), read after a frame; `overrides`:
+  the overrides of the game's icons (`{ kind | placement, show, done, screen }`, `screen` null for both) and the
+  counters' totals.
 - `cursor` (`{ on, snap, at }`), `moveCursor({ x, y })` (it must be on and the pause map open; `focused` when what it
   is on, within 24 pixels, changed) and `choose()` (`chosen`; false when the cursor is on nothing).
 - `naviLines(lines)` and `naviSaid`: Navi's lines (`hey`, `listen`, `look`, `watchOut` until set) and what she was asked

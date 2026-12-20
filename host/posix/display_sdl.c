@@ -13,6 +13,7 @@
 #include "../hos.h"
 void hos_input_clear_toggles(void);
 void hos_fast_forward_key_down(int vk), hos_fast_forward_focus_lost(void);   /* (Fast-forward toggle, host/nn_hid.c) */
+void hos_gyro_aim_focus_lost(void);   /* (host/gyro_aim.c: a sample gathered before it is stale on focus regained) */
 #include "../hos_sdl.h"
 #if defined(__APPLE__)
 #include "darwin_vulkan.h"
@@ -49,6 +50,7 @@ void hos_text_put(uint32_t c);
 void hos_text_put_utf8(const char *s, int first_line);
 void hos_vk_note_key_press(unsigned key);   /* (host/rx_backend.c: the renderer's single key presses) */
 void hos_vk_note_bridge_key_press(unsigned key);   /* (the same, a press the control bridge sent: hos_display_push_key) */
+void hos_vk_note_wheel(int delta);   /* (the wheel in play: a notch a press of the game's latch, for a mod's action) */
 
 volatile LONG64 hos_present_count;   /* (nvn_native.c: the game's presents) */
 __attribute__((visibility("default"))) volatile uint8_t hos_posix_keys[256];
@@ -1418,6 +1420,7 @@ void hos_display_loop(void) {
                     gm_focus_changed(0);
                     focus_reported = 0;
                     hos_fast_forward_focus_lost();
+                    hos_gyro_aim_focus_lost();
                     hos_input_clear_toggles();
                     __atomic_store_n(&hos_posix_window[0], 0, __ATOMIC_RELEASE);
                     hos_background_focus_changed();
@@ -1507,6 +1510,15 @@ void hos_display_loop(void) {
                     game_menu_take();
                     if (e.at) ptr_ev_x = e.x, ptr_ev_y = e.y;
                     if (ui_owns(ptr_ev_x, ptr_ev_y, NULL)) pointer_publish_at(ptr_ev_x, ptr_ev_y, 0, (int)(e.wheel * 120));
+                    else if (!game_menu_open) {   /* (in play, no game menu open: a notch a press, for a mod's action) */
+                        static float wheel_rest;   /* (SDL3's fractions of a notch kept until they come to a unit of 120;
+                                                      a turn back drops them, as the latch drops its rest) */
+                        if ((wheel_rest > 0 && e.wheel < 0) || (wheel_rest < 0 && e.wheel > 0)) wheel_rest = 0;
+                        wheel_rest += e.wheel * 120;
+                        const int units = (int)wheel_rest;
+                        wheel_rest -= (float)units;
+                        if (units) hos_vk_note_wheel(units);
+                    }
                     break;
                 case HOS_SDL_EV_MOUSE_MOTION: {
                     /* (a screen opened or closed since, told first: a motion made while the pointer was free is never

@@ -421,6 +421,90 @@ fn the_games_upscaler_says_why_xess_is_not_offered() {
 }
 
 #[test]
+fn the_games_upscaler_says_when_it_falls_back_on_this_gpu() {
+    let d = declared();
+    let mut a = At::new();
+    let own = t("The game's own network.");
+    let cap_bit = |name: &str| {
+        1u32 << host_sys::settings_link::CAP_NAMES.iter().position(|n| *n == name).expect("capability name")
+    };
+    let fsr3_bit = cap_bit("fsr3");
+    let sgsr2_bit = cap_bit("sgsr2");
+    let fb_both = t(
+        "Fallback upscaling on this GPU (no native matrix multiplies for the game's network); FSR 3.1, GSR 2 or MAKO may look sharper.",
+    );
+    let fb_fsr3 = t(
+        "Fallback upscaling on this GPU (no native matrix multiplies for the game's network); FSR 3.1 or MAKO may look sharper.",
+    );
+    let fb_sgsr2 = t(
+        "Fallback upscaling on this GPU (no native matrix multiplies for the game's network); GSR 2 or MAKO may look sharper.",
+    );
+    let fb_mako = t(
+        "Fallback upscaling on this GPU (no native matrix multiplies for the game's network); MAKO may look sharper.",
+    );
+    let sw_both = t(
+        "Software matrix multiplies on this GPU (no native matrix multiplies for the game's network); FSR 3.1, GSR 2 or MAKO may run faster.",
+    );
+    let sw_fsr3 = t(
+        "Software matrix multiplies on this GPU (no native matrix multiplies for the game's network); FSR 3.1 or MAKO may run faster.",
+    );
+    let sw_sgsr2 = t(
+        "Software matrix multiplies on this GPU (no native matrix multiplies for the game's network); GSR 2 or MAKO may run faster.",
+    );
+    let sw_mako = t(
+        "Software matrix multiplies on this GPU (no native matrix multiplies for the game's network); MAKO may run faster.",
+    );
+    a.hint = own.clone();
+    a.s.row_bits = host_sys::settings_link::ROW_GAME_UPSCALE_FALLBACK;
+    assert_eq!(a.hint(&d, "dlss", 0), Some(fb_mako.clone()), "before caps arrive, only always-available MAKO is named");
+    a.s.row_bits = host_sys::settings_link::ROW_GAME_UPSCALE_SOFTWARE;
+    assert_eq!(a.hint(&d, "dlss", 0), Some(sw_mako.clone()), "before caps arrive, software hint names MAKO only");
+    a.s.row_bits = 0;
+    a.caps = Some(LsCapabilities { has: fsr3_bit | sgsr2_bit, ..LsCapabilities::default() });
+    assert_eq!(a.hint(&d, "dlss", 0), Some(own.clone()), "native coopmat/WMMA16 GPU keeps default line");
+    a.s.row_bits = host_sys::settings_link::ROW_GAME_UPSCALE_FALLBACK;
+    assert_eq!(a.hint(&d, "dlss", 0), Some(fb_both.clone()), "fallback GPU with fsr3 + sgsr2 names all three");
+    a.caps.as_mut().unwrap().has = fsr3_bit;
+    assert_eq!(a.hint(&d, "dlss", 0), Some(fb_fsr3), "fallback GPU with fsr3 only omits GSR 2");
+    a.caps.as_mut().unwrap().has = sgsr2_bit;
+    assert_eq!(a.hint(&d, "dlss", 0), Some(fb_sgsr2), "fallback GPU with sgsr2 only omits FSR 3.1");
+    a.caps.as_mut().unwrap().has = 0;
+    assert_eq!(a.hint(&d, "dlss", 0), Some(fb_mako), "fallback GPU without push descriptors names MAKO only");
+    a.s.row_bits = host_sys::settings_link::ROW_GAME_UPSCALE_SOFTWARE;
+    a.caps.as_mut().unwrap().has = fsr3_bit | sgsr2_bit;
+    assert_eq!(
+        a.hint(&d, "dlss", 0),
+        Some(sw_both.clone()),
+        "software-multiplies path with fsr3 + sgsr2 names all three"
+    );
+    a.caps.as_mut().unwrap().has = fsr3_bit;
+    assert_eq!(a.hint(&d, "dlss", 0), Some(sw_fsr3), "software-multiplies path with fsr3 only omits GSR 2");
+    a.caps.as_mut().unwrap().has = sgsr2_bit;
+    assert_eq!(a.hint(&d, "dlss", 0), Some(sw_sgsr2), "software-multiplies path with sgsr2 only omits FSR 3.1");
+    a.caps.as_mut().unwrap().has = 0;
+    assert_eq!(
+        a.hint(&d, "dlss", 0),
+        Some(sw_mako),
+        "software-multiplies path without push descriptors names MAKO only"
+    );
+    a.caps.as_mut().unwrap().has = fsr3_bit | sgsr2_bit;
+    let xess = b"Intel XeSS: off for this run (RX_VK_XESS=0).";
+    a.caps.as_mut().unwrap().upscaler_why[2][..xess.len()].copy_from_slice(xess);
+    assert_eq!(
+        a.hint(&d, "dlss", 0),
+        Some(with("%s %s", vec![sw_both, t("Intel XeSS: off for this run (RX_VK_XESS=0).")])),
+        "unavailable-upscaler reasons still append to the software-multiplies base line"
+    );
+    a.s.row_bits = host_sys::settings_link::ROW_GAME_UPSCALE_FALLBACK;
+    assert_eq!(
+        a.hint(&d, "dlss", 0),
+        Some(with("%s %s", vec![fb_both, t("Intel XeSS: off for this run (RX_VK_XESS=0).")])),
+        "unavailable-upscaler reasons still append to the fallback base line"
+    );
+    assert_eq!(a.hint(&d, "dlss", 1), None, "other upscalers keep their own line");
+}
+
+#[test]
 fn the_rows_lines_by_value_are_the_old_renderers() {
     let d = declared();
     let mut a = At::new();
@@ -452,15 +536,15 @@ fn the_rows_lines_by_value_are_the_old_renderers() {
     assert_eq!(mult2["key"], "%s\n%s");
     assert_eq!(mult2["vars"][0], t("1 generated frame between each real frame (AMD FSR 3.1)."));
     assert_eq!(mult2["vars"][1], json!("[Real]  +  [Real]"));
-    a.settings.insert("dlss", 3);
+    a.settings.insert("dlss", 2);
     assert_eq!(
-        a.hint(&d, "resolution", 3),
+        a.hint(&d, "resolution", 8),
         Some(t("FSR's Quality mode, 1.5x: the sharpest of AMD's upscaling modes."))
     );
-    assert_eq!(a.hint(&d, "resolution", 7), None, "42% is no FSR step");
-    a.settings.insert("dlss", 6);
+    assert_eq!(a.hint(&d, "resolution", 5), None, "42% is no FSR step");
+    a.settings.insert("dlss", 7);
     assert_eq!(
-        a.hint(&d, "resolution", 2),
+        a.hint(&d, "resolution", 9),
         Some(t("A steady size, stretched to the output: lower is faster, and blurrier."))
     );
     a.settings.insert("microphone", 1);
@@ -507,6 +591,17 @@ fn a_list_choices_line_compares_it() {
 fn the_rows_state_the_game_is_given_words_them() {
     let d = declared();
     let mut a = At::new();
+    for (status, label) in [
+        (0, "Start"),
+        (1, "Set it down"),
+        (2, "Done"),
+        (3, "No motion controller"),
+        (4, "Motion controls are off"),
+        (5, "Calibration interrupted"),
+    ] {
+        a.s.gyro_calibration = status;
+        assert_eq!(a.text(&d, "recalibrate_gyro", 0), Some(t(label)));
+    }
     a.gyro = 2;
     assert_eq!(a.text(&d, "motion_controls", 1), Some(t("On (gyro found)")));
     a.gyro = 1;
@@ -543,7 +638,7 @@ fn dlss5s_rows_hide_lock_and_show_their_preset_from_the_data() {
     let d = declared();
     let mut a = At::new();
     let hidden = |a: &At, k: &str| a.ctx(0, |c| d[k].hide_when.as_ref().is_some_and(|e| e.eval(c).truth()));
-    for (dlss, hide) in [(0, true), (1, false), (5, false), (6, true), (7, true)] {
+    for (dlss, hide) in [(0, true), (1, false), (2, false), (3, false), (4, true), (5, true), (6, true), (7, true)] {
         a.settings.insert("dlss", dlss);
         assert_eq!(hidden(&a, "dlss5_preset"), hide, "Upscaler {dlss}");
         assert_eq!(hidden(&a, "dlss5_skin"), hide);
@@ -578,9 +673,10 @@ fn unavailable_turf_shows_the_original_fallback_and_locks_the_choice() {
     assert!(a.ctx(2, |c| Rule::first(&row.locked_when, c)).is_some());
 }
 
-/// The Aspect ratio is locked only where something else chooses the picture: the Handheld profile draws the game's
-/// 16:9. An Output resolution of any shape, on any monitor (a 16:9 one too), leaves the choice to the player: the two
-/// rows move each other (a third shape's size shows that shape, `settings::service`'s `options_value`).
+/// The Aspect ratio is locked only where something else chooses the picture (`HOS_ASPECT`). An Output resolution of any
+/// shape, on any monitor (a 16:9 one too), leaves the choice to the player: the two rows move each other (a third
+/// shape's size shows that shape, `settings::service`'s `options_value`). The Handheld profile takes it too, as v4.1.0
+/// did: the game's 16:9 or the monitor's shape at the handheld size.
 #[test]
 fn the_aspect_ratio_is_locked_only_where_something_else_chooses_the_picture() {
     use crate::services::output::{Output, Screens, Start};
@@ -619,8 +715,10 @@ fn the_aspect_ratio_is_locked_only_where_something_else_chooses_the_picture() {
     assert_eq!(locked(&a), None, "3840x2160 at 21:9 is drawn 5120x2144");
 
     a.settings.insert("handheld_profile", 1);
-    assert_eq!(locked(&a), Some(t("The Handheld profile uses the game's 16:9.")));
-    assert_eq!(shown(&a), Some(t("Game's 16:9")));
+    for value in [0, 1] {
+        let at = |c: &Ctx<'_>| (Rule::first(&row.locked_when, c), Rule::first(&row.text_when, c));
+        assert_eq!(a.ctx(value, at), (None, None), "the Handheld profile at {value}: the player's choice");
+    }
     a.settings.insert("handheld_profile", 0);
 
     // (a size of a third shape: the row shows it as its own value and moves the size back, never locked)
@@ -667,21 +765,24 @@ fn every_sentence_still_has_its_translation() {
     assert!(gone.is_empty(), "off UNTRANSLATED (said no more, or translated now): {gone:?}");
 }
 
-/// The Render resolution row's notes: each share's 3D size as the renderer gives it (`LsRendererStatus.render_size`,
-/// `gpu/vk/upscaler_rows.h` render_size, checked by `gpu/vk/tests/upscale/upscaler_rows.cpp`), none at Auto.
+/// The Render resolution row's notes: each twelfth's 3D size computed from `LsRendererStatus.picture_size`, none at Auto.
 #[test]
 fn render_resolution_says_each_shares_size() {
     let d = declared();
     let mut a = At::new();
-    // (a 3840x2160 16:9 output under the game's own network, as gpu/vk/settings/ fill_renderer_status fills it)
-    for (v, p) in [(1, 12), (2, 9), (3, 8), (4, 6), (5, 7), (6, 4), (7, 5), (8, 10), (9, 11)] {
-        a.s.render_size[v] = [u16::try_from((3840 * p + 11) / 12).unwrap(), u16::try_from(2160 * p / 12).unwrap()];
-    }
-    assert_eq!(a.note(&d, "resolution", 4), Some(with("%dx%d", vec![json!(1920), json!(1080)])), "4K 16:9 at 50%");
-    assert_eq!(a.note(&d, "resolution", 1), Some(with("%dx%d", vec![json!(3840), json!(2160)])), "100%");
-    a.s.render_size[0] = [3840, 2160]; // (the picture's whole size: not Auto's)
+    a.s.picture_size = [3840, 2160];
+    assert_eq!(a.note(&d, "resolution", 6), Some(with("%dx%d", vec![json!(1920), json!(1080)])), "4K 16:9 at 50%");
+    assert_eq!(a.note(&d, "resolution", 12), Some(with("%dx%d", vec![json!(3840), json!(2160)])), "100%");
     assert_eq!(a.note(&d, "resolution", 0), None, "Auto: its size moves as it runs");
-    assert_eq!(a.note(&d, "resolution", 10), None, "past the row");
+    assert_eq!(a.note(&d, "resolution", 13), None, "past the row");
+    // (saved DLSS on a GPU without DLSS: renderer reports running_upscaler = GAME (1), which snaps 33% (4/12) to 50% (6/12))
+    a.settings.insert("dlss", 1);
+    a.s.running_upscaler = 1; // GAME + 1
+    assert_eq!(
+        a.note(&d, "resolution", 4),
+        Some(with("%dx%d", vec![json!(1920), json!(1080)])),
+        "DLSS fallback to Game's own snaps 33% to 50% (1920x1080)"
+    );
 }
 
 /// Dynamic res. min.'s notes: each floor's 3D size, the Render resolution value of its share (33% to 75%).
@@ -689,11 +790,8 @@ fn render_resolution_says_each_shares_size() {
 fn drs_min_says_each_floors_size() {
     let d = declared();
     let mut a = At::new();
-    for (v, p) in [(1, 12), (2, 9), (3, 8), (4, 6), (5, 7), (6, 4), (7, 5), (8, 10), (9, 11)] {
-        a.s.render_size[v] = [u16::try_from((3840 * p + 11) / 12).unwrap(), u16::try_from(2160 * p / 12).unwrap()];
-    }
-    a.s.render_size[0] = [3840, 2160]; // (the picture's whole size, as the renderer gives it at Auto)
-    a.settings.insert("dlss", 3); // (AMD FSR 3.1: every floor)
+    a.s.picture_size = [3840, 2160]; // (the picture's whole size)
+    a.settings.insert("dlss", 2); // (AMD FSR 3.1: every floor)
     for (choice, w, h) in
         [(0, 1280, 720), (1, 1600, 900), (2, 1920, 1080), (3, 2240, 1260), (4, 2560, 1440), (5, 2880, 1620)]
     {
@@ -706,9 +804,6 @@ fn drs_min_says_each_floors_size() {
     assert_eq!(a.note(&d, "drs_min_scale", 6), None, "past the row");
     // (Game's own: the fixed ladder has no 58%, Dynamic resolution has; its floor is 50%)
     a.settings.insert("dlss", 0);
-    for v in [5, 7, 8, 9] {
-        a.s.render_size[v] = a.s.render_size[if v == 5 { 4 } else { 1 }]; // (snapped as the fixed ladder snaps them)
-    }
     for (choice, w, h) in [(0, 1920, 1080), (1, 1920, 1080), (3, 2240, 1260), (4, 2560, 1440)] {
         assert_eq!(
             a.note(&d, "drs_min_scale", choice),
@@ -716,9 +811,8 @@ fn drs_min_says_each_floors_size() {
             "Game's own {choice}"
         );
     }
-    // (DLSS skips 42%: 50%; its fixed 100% is 92% (3520x1980), and the floors are cut from the whole picture all the same)
+    // (DLSS skips 42%: 50%; floors are cut from the whole picture)
     a.settings.insert("dlss", 1);
-    a.s.render_size[1] = [3520, 1980];
     assert_eq!(a.note(&d, "drs_min_scale", 3), Some(with("%dx%d", vec![json!(2240), json!(1260)])), "DLSS 58%");
     assert_eq!(a.note(&d, "drs_min_scale", 1), Some(with("%dx%d", vec![json!(1920), json!(1080)])), "DLSS 42%");
 }
@@ -772,4 +866,118 @@ fn framegen_rows_wire_live_ux_and_display_hz_hints() {
         a.hint(&d, "frame_rate_cap", 0),
         Some(t("> 90 Hz handheld: 30, 45, or 90 FPS divides evenly for smooth pacing."))
     );
+}
+
+#[test]
+fn drs_min_rounds_height_up_and_resolution_options_are_ascending() {
+    let d = declared();
+    let mut a = At::new();
+    a.s.picture_size = [4416, 1864];
+    a.settings.insert("dlss", 2); // AMD FSR 3.1
+    assert_eq!(
+        a.note(&d, "drs_min_scale", 0),
+        Some(with("%dx%d", vec![json!(1472), json!(622)])),
+        "4416x1864 at 4/12 rounds both axes up, matching C++ share_size"
+    );
+
+    use crate::manifest::{Reader, SettingType, parse_toml};
+    let path = format!("{}/../../mods/graphics/mod.toml", env!("CARGO_MANIFEST_DIR"));
+    let man = parse_toml(&std::fs::read(path).expect("mod.toml"), Reader::System).expect("graphics");
+    let res = man.settings.iter().find(|s| s.id == "resolution").expect("resolution");
+    assert!(res.native.shown_order.is_empty(), "ascending options need no shownOrder");
+    assert_eq!(
+        res.kind,
+        SettingType::Choice {
+            options: vec!["33%", "42%", "50%", "58%", "67%", "75%", "83%", "92%", "100%"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        }
+    );
+}
+
+/// Dynamic res. min.'s `hintWhen`: reports the active clamp with the unified template when the saved floor is
+/// unsupported by the active upscaler, and stays clear when supported.
+#[test]
+fn drs_min_clamped_hint_explains_saved_to_effective_floor() {
+    let d = declared();
+    let mut a = At::new();
+
+    // DLSS skips 42% (option 1 -> effective 50%); 33% (option 0) and 50..75% are supported.
+    // Because 42% is not offered on DLSS, 33% uses the 50%-referencing hint rather than mentioning 42%.
+    a.settings.insert("dlss", 1);
+    assert_eq!(
+        a.hint(&d, "drs_min_scale", 0),
+        Some(t("Looks blurry in heavy scenes. Use only when 50% still cannot hold your target FPS.")),
+        "DLSS 33% hint references 50% (not unsupported 42%)"
+    );
+    assert_eq!(
+        a.hint(&d, "drs_min_scale", 1),
+        Some(with(super::facts::DRS_MIN_CLAMPED_HINT, vec![json!(42), json!(50), t("NVIDIA DLSS"), json!(42)])),
+        "DLSS clamps saved 42% to 50%"
+    );
+    assert_eq!(a.hint(&d, "drs_min_scale", 2), None, "DLSS supports 50%");
+
+    // Game's own starts at 50%: 33% (option 0) and 42% (option 1) both clamp to 50%.
+    a.settings.insert("dlss", 0);
+    assert_eq!(
+        a.hint(&d, "drs_min_scale", 0),
+        Some(with(super::facts::DRS_MIN_CLAMPED_HINT, vec![json!(33), json!(50), t("Game's own"), json!(33)])),
+        "Game's own clamps saved 33% to 50%"
+    );
+    assert_eq!(
+        a.hint(&d, "drs_min_scale", 1),
+        Some(with(super::facts::DRS_MIN_CLAMPED_HINT, vec![json!(42), json!(50), t("Game's own"), json!(42)])),
+        "Game's own clamps saved 42% to 50%"
+    );
+    assert_eq!(a.hint(&d, "drs_min_scale", 2), None, "Game's own supports 50%");
+
+    // FSR 4 supports all 6 stops (33%..75%).
+    a.settings.insert("dlss", 3);
+    for opt in 0..=5 {
+        assert_eq!(a.hint(&d, "drs_min_scale", opt), None, "FSR 4 supports option {opt}");
+    }
+
+    // F3: When selected upscaler (XeSS = 4) falls back to Game's own (running_upscaler = 1), clamp hint and pixel
+    // notes must follow the running engine (Game's own clamps 42% -> 50%).
+    a.settings.insert("dlss", 4);
+    a.s.running_upscaler = 1; // Game's own + 1
+    a.s.picture_size = [3840, 2160];
+    assert_eq!(
+        a.hint(&d, "drs_min_scale", 1),
+        Some(with(super::facts::DRS_MIN_CLAMPED_HINT, vec![json!(42), json!(50), t("Game's own"), json!(42)])),
+        "XeSS fallback to Game's own clamps 42% to 50%"
+    );
+    assert_eq!(
+        a.note(&d, "drs_min_scale", 1),
+        Some(with("%dx%d", vec![json!(1920), json!(1080)])),
+        "XeSS fallback to Game's own shows 50% size (1920x1080)"
+    );
+}
+
+/// Every `Names::text()` template key (including `DRS_MIN_CLAMPED_HINT`) has a non-empty translation across all 13
+/// menu locale files.
+#[test]
+fn drs_min_clamped_hint_translated_in_all_13_locales() {
+    let dir = format!("{}/../../mods/menu/strings", env!("CARGO_MANIFEST_DIR"));
+    let mut locales: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .expect("strings dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    locales.sort();
+    assert_eq!(locales.len(), 13, "expected 13 menu locale files");
+    for path in locales {
+        let table: serde_json::Map<String, J> =
+            serde_json::from_slice(&std::fs::read(&path).expect("locale json")).expect("json");
+        for key in [
+            super::facts::DRS_MIN_CLAMPED_HINT,
+            "Looks blurry in heavy scenes. Use only when 50% still cannot hold your target FPS.",
+        ] {
+            let val =
+                table.get(key).and_then(J::as_str).unwrap_or_else(|| panic!("{} missing {key:?}", path.display()));
+            assert!(!val.is_empty(), "{} has empty {key:?}", path.display());
+            assert_ne!(val, key, "{} left {key:?} untranslated", path.display());
+        }
+    }
 }

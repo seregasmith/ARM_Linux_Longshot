@@ -9,7 +9,7 @@
 // is a store of its own here, not the menu's state.
 
 import { memo, styles, useEvent, useFrame, useMemo, useRef, useState, useSyncExternalStore } from "longshot/ui";
-import { Link, Note, SearchField, SubPage, searchItems } from "longshot/ui/kit";
+import { Link, Note, SearchField, SubPage, searchItems, searchRanks } from "longshot/ui/kit";
 import { keptRow, useDecls } from "longshot/settings-host/store";
 import type { SettingsHostDecl } from "longshot/settings-host";
 import { t } from "longshot/i18n";
@@ -17,7 +17,7 @@ import * as mods from "longshot/mods-host";
 import type { ModsHostTab } from "longshot/mods-host";
 import { modEntries, settingEntries } from "./mods.ts";
 import type { ModsEntry } from "./mods.ts";
-import { SEARCHED, fitHelp, modsPart, pageKeys, searchIndex, searchPart } from "./view.ts";
+import { SEARCHED, fitHelp, fitKey, fitLabel, modsPart, pageKeys, searchIndex, searchPart } from "./view.ts";
 import type { Found, Place, SearchPart } from "./view.ts";
 import { lay } from "./shared.ts";
 import { POWER_KEYS } from "./rows.tsx";
@@ -71,7 +71,8 @@ export function keyboardLayouts(sample: string): readonly (readonly string[])[] 
 const Result = memo(function Result({ r, path, first, placeOf, go }: { r: Found; path: string; first: boolean;
   placeOf: (f: Found) => Place; go: Go }) {
   return (
-    <Link label={r.label} value={path} help={fitHelp(r.tip, []) || undefined} focusKey={`@result:${r.id}`}
+    <Link label={fitLabel(r.label)} value={path} help={fitHelp(r.tip, []) || undefined}
+      focusKey={fitKey(`@result:${r.id}`)}
       autoFocus={first || undefined}
       onPress={() => {
         const at = placeOf(r);
@@ -168,7 +169,13 @@ function FinderOf({ onShow }: { onShow: (shown: Shown) => void }) {
       const shown = modsPart(settings.entries).entries;
       // (a keybind setting the game found, its help with it, in the place of modEntries' entry for it)
       const again = new Set(shown.map((e) => e.id));
-      const found = searchItems(at.query, [...items.filter((e) => !again.has(e.id)), ...shown]);
+      const ranks = searchRanks(at.query, items.filter((e) => !again.has(e.id)));
+      // (the game ranked each by its whole texts; a keybind is drawn under its mod's name, which only the menu sees)
+      for (const e of shown) {
+        const drawn = e.id.startsWith("@mods:keybind:") ? searchRanks(at.query, [e]).findIndex((l) => l.length) : -1;
+        ranks[drawn < 0 ? e.mods!.rank! : drawn]!.push(e);
+      }
+      const found = ranks.flat();
       const out = { rows: found.slice(0, MOST).map((r) => ({ r, path: placeOf(r).path })),
         more: Math.max(found.length - MOST, 0) + settings.more, done: at.whole, placeOf };
       at.out = sameShown(out, at.drawn) ? null : out;
