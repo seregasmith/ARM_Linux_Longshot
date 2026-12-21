@@ -92,19 +92,14 @@ inline bool too_many_calls(bool mesa_intel, uint32_t calls, uint32_t limit) { re
 // built yet (fallback_pipelines_ready): the memory is taken then, if ever. The 253 KB program that took 48 MB is under it
 constexpr uint32_t kTurnipLaterPhiLimit = 10000;
 
-// The phi count over which a fallback program waits for its first draw (0: none waits): RX_VK_FALLBACK_LATER_PHIS's value on
-// any driver where it parses (*ignored set when it is given and does not), else kTurnipLaterPhiLimit on Turnip and 0
-// elsewhere. A run that only prepares the shaders (LONGSHOT_PREPARE_ONLY) builds every one it reaches, whatever the switch: its
+// The driver supplies the default limit. A valid RX_VK_FALLBACK_LATER_PHIS overrides it, including 0 (none wait).
+// A run that only prepares the shaders (LONGSHOT_PREPARE_ONLY) builds every one it reaches, whatever the switch: its
 // process ends after it, and what it builds is in the driver's cache for the first draw. Under RX_VK_LOAD=create its warm builds
 // no fallback program, though: after a driver or translator update the first draw of one of these compiles it, in play, its
 // draws left out until it is done (seconds to minutes for the biggest, as the game start's compile was before the title)
-inline uint32_t later_limit(bool turnip, bool prepare_only, const char* text, bool* ignored) {
-    *ignored = false;
-    uint32_t limit = turnip ? kTurnipLaterPhiLimit : 0;
-    if (text && !parse_limit(text, limit)) {
-        *ignored = true;
-        limit = turnip ? kTurnipLaterPhiLimit : 0;
-    }
+inline uint32_t later_limit(uint32_t default_limit, bool prepare_only, const char* text, bool* ignored) {
+    uint32_t limit = default_limit;
+    *ignored = text && !parse_limit(text, limit);
     return prepare_only ? 0 : limit;
 }
 

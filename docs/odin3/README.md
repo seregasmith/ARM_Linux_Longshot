@@ -1,20 +1,21 @@
 # Odin 3 on Armada OS — December 2026 Turnip tests
 
-Last updated 20 December 2026. Target hardware was an AYN Odin 3 running ARM64 Linux with Mesa Turnip
+Last updated 21 December 2026. Target hardware was an AYN Odin 3 running ARM64 Linux with Mesa Turnip
 27.0.0-devel. Keep the handheld preset and the fixed **1536 × 864** game picture. Gamescope reported a
 1920 × 1080 display. Use the game picture to check the render resolution.
 
 ## Start here
 
-**Keep the recorder defaults for general play.** Direct recording and a change to submission scheduling
-helped in Market but cost FPS in Kokiri Forest. Moving only command buffer resets and begins to the
-render thread gave no consistent gain.
+**Use the [Odin 3 defaults](#odin-3-defaults) for the handheld profile.** The current renderer
+selects them on Turnip with Adreno 830 device ID `5143:44050000`. The earlier recorder tests below
+used a different build. Direct recording cost FPS in Kokiri Forest on that build.
 
 **Repeat the measurements on a new build before changing a default.** The recorder tests used a local
 renderer with the experimental Turnip vertex bounds rewrite enabled in both arms. A player later reported
 that the game failed with the test renderer and the rewrite enabled. Restoring the previous renderer and
 environment file restored play. The rollback changed both files, so it did not isolate the cause.
-The results below describe the earlier build. We did not run the final source revision on the handheld.
+The recorder results describe the earlier build. The [Market regression tests](#market-regression-tests)
+used separate builds after the vertex rewrite was removed.
 
 | Commit | What changed |
 |---|---|
@@ -64,6 +65,7 @@ the matching limit there. Do not apply the camera pan results to that stationary
    RX_VK_RECORDER_SLOT_BEGIN=1
    RX_VK_BATCH_FALLBACK=0
    RX_VK_FALLBACK_OVERLAP=0
+   RX_VK_FALLBACK_LATER_PHIS=10000
    RX_VK_TURNIP_CLEAR_DISCARD=0
    RX_VK_TURNIP_PASS_BATCH=0
    RX_VK_FRAME_TRACE=1
@@ -87,6 +89,188 @@ used `config/longshot_env.txt`. A profile environment file can override it. See 
 [file search order](../dev/reference/switches.md#longshot_envtxt). Launch through Steam for controller
 input. The SSH launch displayed the game but failed to deliver controller input. The restored Mesa cache
 skipped startup shader preparation on the test build.
+
+## Market regression tests
+
+The update from `d90d6ce1b` to `76783b2e6` included changes after the v4.2.0 tag.
+One of these, `f8ad198ae`, added a texture streaming queue. Disabling the queue did
+not recover the lost frame rate in the Market camera test.
+
+Use the [camera test](#repeat-the-comparison) with `RX_VK_RECORDER_PARTS=0` for both
+builds. On 21 December the GPU ran at 1050 MHz. Each run used a private profile,
+the same save snapshot and a warm cache. The texture and Vulkan rollback tests
+passed the pressure checks during each 63-second sample. Some shader tests had
+high system load during the sample. The shader tables exclude affected intervals.
+
+### Texture streaming
+
+On the current renderer, set `RX_VK_TEX_STREAM_QUEUE` to 1, 0, 0 and 1 in that order.
+The four runs gave 22.78, 22.89, 22.76 and 22.75 FPS. The table uses the 13 pairs
+of 120-frame intervals that met the 0.5% draw-count limit.
+
+| Queue | Draws per frame | FPS | GPU ms per frame | P99 ms | Frames over 100 ms out of 1,560 |
+|---|---:|---:|---:|---:|---:|
+| On | 1,129.6 | 23.23 | 34.04 | 114.41 | 57 |
+| Off | 1,130.6 | 23.27 | 34.15 | 113.47 | 58 |
+
+Neither run with the queue on logged P1 demand or P2 registration activity.
+The [renderer](../../gpu/vk/vk_texture.cpp) reports these counters every 300 frames
+if either queue has received work. This test does not measure a burst of new
+textures when the player enters an area.
+
+### Other Vulkan changes in f8ad198ae
+
+The second test used two renderers built from the same working tree at `7cf9d4d95`.
+The experimental renderer reversed the Vulkan code changes in `f8ad198ae`. Both
+used the same host, game, UI mods and build tools. The local Turnip multiply
+experiment stayed off. The order was experimental, current, experimental.
+
+| Renderer | Full runs, FPS | Matched FPS | Matched GPU ms per frame | Matched P99 ms |
+|---|---|---:|---:|---:|
+| Current | 22.85 | 23.24 | 34.34 | 115.37 |
+| Without the Vulkan changes | 23.23, 23.11 | 23.18 | 33.96 | 119.43 |
+
+Five pairs met the draw-count limit. Including the two queue-on controls from the
+first test gave 13 pairs and changed the FPS difference from −0.06 to +0.20.
+Neither comparison recovered the earlier frame rate. The tests leave the host,
+UI and builder changes in the commit untested.
+
+### Shader cache and startup
+
+The original comparison changed two things. The older build used a restored
+shader cache. The newer build used the default Mesa cache and prepared shaders
+at startup. Both caches were warm. The [startup code](../../gpu/vk/vk_main.cpp)
+skips preparation when it accepts a restored cache.
+
+To separate these effects, use the same current executable and renderer for both
+tests. Restore a compatible dump from that build into a private copy for the
+second test. Verify the restore message in the log. With the default cache,
+the renderer kept 2,309 mesh fallback programs ready before the title screen.
+With the restored cache, it indexed the programs and loaded them when requested.
+
+Two consecutive 63-second runs passed the load checks. The restored cache gave
+24.97 FPS, a P99 frame time of 97.35 ms and nine frames over 100 ms. Returning
+to normal startup gave 22.69 FPS, 118.49 ms and 67 frames over 100 ms.
+The two runs had almost the same draw count per frame
+(1,162 and 1,157).
+
+For the comparisons below, keep only complete 120-frame intervals that pass the
+pressure checks, including intervals from runs with pressure elsewhere. Match
+each test separately against the four current-renderer controls with the queue
+on and normal startup. Each row has its own control sample. FPS comes from the
+mean time of the matched frames. The intervals in a run are not independent.
+
+| Change from normal startup | Pairs | FPS, control → test | GPU ms per frame | P99 ms | Frames over 100 ms |
+|---|---:|---:|---:|---:|---:|
+| Restore the current build's cache | 13 | 22.66 → 24.82 | 34.95 → 31.67 | 118.16 → 98.21 | 67 → 10 |
+| Keep the default cache and set `RX_VK_PRECOMPILE=0` | 9 | 23.43 → 25.70 | 33.31 → 30.56 | 112.69 → 99.72 | 41 → 10 |
+| Skip mesh fallback loading at startup | 4 | 22.96 → 24.72 | 34.38 → 31.43 | 115.37 → 103.30 | 22 → 6 |
+
+The last row used a test renderer. In [precompile_at_create](../../gpu/vk/vk_draw.cpp),
+we changed only the `fallbacks` argument of
+[program_cache_load_some](../../gpu/vk/vk_progcache.cpp) from true to false.
+The log showed zero mesh fallback programs ready at startup. Other startup
+preparation stayed on. Each of the four matched intervals ran faster.
+
+### Mesh fallback compute pipelines
+
+The standard renderer can delay the build of compute pipelines until the first
+draw that needs them. Before this change, [fallback_build_later](../../gpu/vk/vk_draw.cpp)
+did this on Turnip if a compute stage had more than 10,000 phi instructions. Use
+`RX_VK_FALLBACK_LATER_PHIS` to change this limit. A value of zero disables the delay.
+
+For this test, keep the default Mesa cache and startup preparation on. Each
+run loaded 2,309 mesh fallback programs and 1,819 graphics pipelines. Only the
+limit for the compute pipelines changed. The table shows separate comparisons
+for two sessions. In the first session, use the four controls above. In the
+second session, use the new default run between the two test runs.
+
+| Session | Limit | Programs delayed | Pairs | FPS, default → test | GPU ms per frame | P99 ms | Frames over 100 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| First | 1 | 2,297 | 6 | 22.58 → 24.61 | 35.22 → 31.80 | 117.76 → 99.99 | 32 → 8 |
+| Second | 1 | 2,297 | 7 | 25.48 → 27.87 | 34.33 → 31.20 | 161.05 → 88.13 | 37 → 4 |
+| Second | 1,000 | 149 | 2 | 26.82 → 26.75 | 32.25 → 32.90 | 155.67 → 151.10 | 10 → 8 |
+
+With the default limit, the renderer delayed 10 programs. With a limit of 1,
+all 13 matched intervals ran faster. The queue reported memory and disk stalls
+outside the three 63-second samples in the second session. All three samples
+passed the pressure checks. The limit of 1 gave 26.80 FPS and 11 frames over
+100 ms. The default gave 24.15 FPS and 76 frames over 100 ms. A limit of 1,000
+gave 24.15 FPS and 67 frames over 100 ms. Only two intervals matched for this
+last comparison.
+
+This isolates the cost of building mesh fallback compute pipelines at startup.
+The tests do not show why this affects GPU time later in play. A lower limit
+can move compilation to the first draw. Check new areas for stalls and missing
+objects when testing a cold cache. These tests measured a warm Market scene.
+
+Both builds already had the restore check (`e45bb8058`) and the compute limit
+(`f6bcd2e51`). Use the same startup path on both builds for a release comparison.
+These tests cannot identify a change specific to the v4.2.0 tag.
+
+## Odin 3 defaults
+
+The [device policy](../../gpu/vk/device_policy.h) selects two defaults for Mesa Turnip
+on Adreno 830 (`5143:44050000`). Other devices keep their previous defaults.
+
+| Switch | Previous | New | Effect |
+|---|---:|---:|---|
+| `RX_VK_FALLBACK_LATER_PHIS` | 10000 | 1 | Build mesh fallback compute pipelines at first use if a compute stage has more than one phi instruction. |
+| `RX_VK_RECORDER_PARTS` | 1 | 0 | With threaded recording, wait for the recorder at the end of each part. |
+
+The Threaded rendering menu setting still controls the recorder. The test profile used On.
+The existing defaults for slot begin, fallback batching and fallback overlap already
+matched the test profile. The slot begin switch only applies with parts enabled.
+Shader preparation runs still build all the programs they reach.
+
+To compare with the previous defaults on this build, put these lines in
+`config/longshot_env.txt` and restart. Remove the lines to use automatic selection.
+
+```ini
+RX_VK_FALLBACK_LATER_PHIS=10000
+RX_VK_RECORDER_PARTS=1
+```
+
+### Tests before the source change
+
+Use the [camera test](#repeat-the-comparison) with a warm cache and normal startup.
+Replace the baseline switches in step 2 with the settings below. Keep frame tracing on.
+The GPU stayed at 1050 MHz. A used the previous defaults with no overrides. B set
+the two new values with `RX_VK_RECORDER=thread`, `RX_VK_RECORDER_SLOT_BEGIN=1`,
+`RX_VK_BATCH_FALLBACK=0` and `RX_VK_FALLBACK_OVERLAP=0`. C changed only the compute
+limit to 1. The order was ABC then CBA in Forest, CBA in Field and BAC then AB in
+Market. Each run used a private profile and the same save snapshot.
+
+| Scene | Matched A/B pairs | FPS A → B | Change | P99 ms A → B |
+|---|---:|---:|---:|---:|
+| Kokiri Forest | 2 | 29.44 → 30.72 | +4.3% | 45.03 → 51.14 |
+| Hyrule Field | 3 | 27.57 → 29.20 | +5.9% | 59.76 → 55.94 |
+
+All five pairs passed the pressure and draw-count checks. Average FPS increased
+in each pair. Forest had slower long frames. Both full B samples in Forest had
+fewer draws per frame than A. The small number of pairs limits the comparison.
+In Field, C gave 27.64 FPS over 63 seconds, close to A at 27.42. B gave 29.60.
+Neither C sample in Forest passed the CPU pressure check.
+
+Both Market A runs exceeded the CPU pressure limit. No A/B pairs passed all
+checks there. Including intervals with high CPU pressure gave nine matched
+pairs, 22.06 → 25.04 FPS and 35 → 8 frames over 100 ms. Treat this as supporting
+evidence only. The [earlier compute tests](#mesh-fallback-compute-pipelines)
+used separate controls and passed the pressure checks on the matched intervals.
+These tests do not establish cold-cache performance or visual correctness.
+
+### Check of the rebuilt renderer
+
+The ARM64 build ran in a private game folder on the Odin 3. With all six overrides
+absent, the log showed `defer_mesh_compute=1`, `wait_at_part_end=1`, 2,297 programs
+delayed and `RX_VK_RECORDER_PARTS=0`. The two previous values above restored the
+hand-off by part and delayed only 10 programs. This confirms that the source
+defaults and the overrides work.
+
+The full Market samples gave 25.15 FPS with automatic selection and 20.97 FPS
+with the previous settings. Nine intervals passed the pressure checks with the
+new defaults and none with the previous settings. These full samples cannot
+establish the size of the gain.
 
 ## Other experiments and next measurement
 

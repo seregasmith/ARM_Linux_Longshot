@@ -14345,14 +14345,15 @@ int fallback_state_after(bool made) { return !made && fallback_retry ? 0 : 2; }
 
 /// (arm64 port, longshot, fallback_size_policy.h later_limit) Whether a mesh fallback program's compute pipelines are left out of
 /// the start's builds before the title, to its first draw (fallback_pipelines_ready): on Turnip, a compute stage of more than
-/// 10,000 phis, whose register spills grow the device's private memory by hundreds of megabytes to 1.5 GiB for as long as the
+/// 10,000 phis (one on Adreno 830). Large stages can grow the device's private memory by up to 1.5 GiB for as long as the
 /// game runs. RX_VK_FALLBACK_LATER_PHIS=<n>: another limit, on any driver; 0: every one before the title, as before
 bool fallback_build_later(const Program& p) {
     static const uint32_t limit = [] {
         const char* e = getenv("RX_VK_FALLBACK_LATER_PHIS");
         bool ignored = false;
         const bool turnip = dev.driver_id == VK_DRIVER_ID_MESA_TURNIP;
-        const uint32_t l = fallback_size::later_limit(turnip, env_on("LONGSHOT_PREPARE_ONLY"), e, &ignored);
+        const uint32_t default_limit = dev.policy.defer_mesh_compute ? 1 : turnip ? fallback_size::kTurnipLaterPhiLimit : 0;
+        const uint32_t l = fallback_size::later_limit(default_limit, env_on("LONGSHOT_PREPARE_ONLY"), e, &ignored);
         if (ignored) logf("vk: RX_VK_FALLBACK_LATER_PHIS=%s is not a number from 0 to 4294967295: ignored", e);
         if (l)
             logf("vk: mesh fallback programs with a compute stage of more than %u phis are built at their first draw, not before "

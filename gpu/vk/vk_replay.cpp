@@ -11263,6 +11263,7 @@ bool async_on() {
 // keeps its own half so the rule alone
 // decides)
 [[maybe_unused]] const bool rec_setting_hooked = (rec::g_setting_thread = recorder_thread_wanted, true);
+[[maybe_unused]] const bool rec_policy_hooked = (rec::g_wait_at_part_end = &dev.policy.wait_at_part_end, true);
 
 void readback_fell_back(int what) {
     (what == 0 ? bh_st.rb_fallback : what == 1 ? bh_st.tex_page_only : what == 2 ? bh_st.tex_exact : bh_st.rb_exact)++;

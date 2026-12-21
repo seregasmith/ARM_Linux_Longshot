@@ -109,7 +109,9 @@ The barrier bookkeeping is the recording thread's own (`vk_work.h`: `work_epoch`
 
 ### The hand-off by part
 
-`RX_VK_RECORDER_PARTS` (on wherever the recorder runs; `=0` for the old behaviour, an A/B in one build). The code:
+The recorder hands off work by part by default except on Turnip Adreno 830 (`5143:44050000`).
+Set `RX_VK_RECORDER_PARTS=1` to enable this on that GPU. Set it to `0` to wait at each part end.
+See the [Odin 3 tests](../../odin3/README.md#odin-3-defaults) and the implementation in
 `vk_recorder.h` (`post_part`, `boundary_parts`, `queue_lock_event`, `Recorder::wait_until`) and `vk_replay.cpp`
 (`submit_recording`, `post_part_submit`, `part_submit`, `recording_wait`, `wait_rec_seq`).
 

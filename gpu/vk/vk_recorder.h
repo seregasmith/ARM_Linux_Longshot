@@ -222,6 +222,8 @@ inline void (*g_wake_by_address)(void* addr) = nullptr;
 /// (the row On, or its Auto where the run is safe, at any core count).
 /// Asked only with RX_VK_RECORDER unset: the switch, when set, is over the row. Null: no menu (the checks), off
 inline bool (*g_setting_thread)() = nullptr;
+// vk_replay.cpp points this at the device policy. Standalone recorder tests use the general default.
+inline const bool* g_wait_at_part_end = nullptr;
 /// RX_VK_RECORDER: sync, defer, thread; anything else, off. Unset: off, or thread where the Threaded rendering row says so
 /// (g_setting_thread)
 inline int mode_from_env(bool* refused) {
@@ -252,7 +254,7 @@ inline int mode_init() {
         g_slot_begin.store(env_on_or("RX_VK_RECORDER_SLOT_BEGIN", 1), std::memory_order_relaxed);
         const char* idle = getenv("RX_VK_RECORDER_IDLE");
         g_idle_wait = idle && !strcmp(idle, "wait");
-        g_parts.store(env_on_or("RX_VK_RECORDER_PARTS", 1), std::memory_order_relaxed);
+        g_parts.store(env_on_or("RX_VK_RECORDER_PARTS", !g_wait_at_part_end || !*g_wait_at_part_end), std::memory_order_relaxed);
         g_fast.store(env_on_or("RX_VK_RECORDER_FAST", 1), std::memory_order_relaxed);
     }
     int was = -1;

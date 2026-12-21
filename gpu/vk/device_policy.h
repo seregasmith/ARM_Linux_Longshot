@@ -881,6 +881,8 @@ struct DevicePolicy {
     // off, ...), and without buffer-pool mirrors keeps only the recorder thread (without_mirrors), which these flags do not
     // say. Site (gpu/vk/settings/), step 7
     bool threaded_auto_render = false, threaded_auto_recorder = false;
+    // Read by fallback_build_later and rec::mode_init. See docs/odin3 for the camera tests.
+    bool defer_mesh_compute = false, wait_at_part_end = false;
     // Linux with RAM that has no room for them (ram_budget.h): the shader modules are let go after the precompile
     // (1.5-1.8 GB); a memory shortfall
     // then does the same on any PC, at the site. RX_VK_DROP_MODULES, RX_VK_KEEP_MODULES. Site (vk_draw.cpp), step 2
@@ -1040,6 +1042,9 @@ inline DevicePolicy device_policy(const DeviceFacts& f) {
         const threaded::Choice cpu = threaded::auto_picks(f.cores_usable);
         p.threaded_auto_render = cpu.render_thread, p.threaded_auto_recorder = cpu.recorder_thread;
     }
+    const bool turnip830 = f.driver_id == VK_DRIVER_ID_MESA_TURNIP && f.vendor_id == 0x5143 && f.device_id == 0x44050000;
+    p.defer_mesh_compute = turnip830;
+    p.wait_at_part_end = turnip830;
     p.drop_modules_small_ram =
         !f.windows && f.ram > 0 && !mkwvk::ram_budget::plan((uint32_t)(f.ram >> 20), 0, false).keep_modules;
     p.native_zstd_keep_core = f.intel() && f.integrated();
@@ -1343,6 +1348,8 @@ template <class Line> void device_policy_log(const DevicePolicy& p, const Device
               p.set(Sw::workers) ? "*" : "", p.capture_helpers, p.texture_threads, p.texture_gather_threads, p.program_workers_in_play);
         l.flag("threaded_auto_render", p.threaded_auto_render);
         l.flag("threaded_auto_recorder", p.threaded_auto_recorder);
+        l.flag("defer_mesh_compute", p.defer_mesh_compute);
+        l.flag("wait_at_part_end", p.wait_at_part_end);
         l.flag("drop_modules_small_ram", p.drop_modules_small_ram);
         l.flag("native_zstd_keep_core", p.native_zstd_keep_core);
         line(l.text);

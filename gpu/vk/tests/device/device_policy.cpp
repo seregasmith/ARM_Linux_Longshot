@@ -227,6 +227,8 @@ static void print_policy(int k, const P& p) {
     if constexpr (requires(const P& dp) { dp.rdna4; }) std::printf(" rdna4=%d", (int)p.rdna4); else std::printf(" rdna4=-1");
     if constexpr (requires(const P& dp) { dp.threaded_auto_render; }) std::printf(" threaded_auto_render=%d", (int)p.threaded_auto_render); else std::printf(" threaded_auto_render=-1");
     if constexpr (requires(const P& dp) { dp.threaded_auto_recorder; }) std::printf(" threaded_auto_recorder=%d", (int)p.threaded_auto_recorder); else std::printf(" threaded_auto_recorder=-1");
+    if constexpr (requires(const P& dp) { dp.defer_mesh_compute; }) std::printf(" defer_mesh_compute=%d", (int)p.defer_mesh_compute);
+    if constexpr (requires(const P& dp) { dp.wait_at_part_end; }) std::printf(" wait_at_part_end=%d", (int)p.wait_at_part_end);
     if constexpr (requires(const P& dp) { dp.drop_modules_small_ram; }) std::printf(" drop_modules_small_ram=%d", (int)p.drop_modules_small_ram); else std::printf(" drop_modules_small_ram=-1");
     if constexpr (requires(const P& dp) { dp.native_zstd_keep_core; }) std::printf(" native_zstd_keep_core=%d", (int)p.native_zstd_keep_core); else std::printf(" native_zstd_keep_core=-1");
     if constexpr (requires(const P& dp) { dp.set_for_tables; }) std::printf(" set_for_tables=%d", (int)p.set_for_tables); else std::printf(" set_for_tables=-1");
@@ -646,6 +648,7 @@ static int run_case(const char*) {
 static const std::vector<std::string> kBools = {"fetch_bounds", "nan_bits", "rt_fetch_default_off", "mesh_fallback_strict_fmul", "bc_copy_per_layer", "a2c_in_pipeline", "sparse_keep", "mirror_small", "bc_array_no_cube", "gather_offset", "frag_shuffle_fallback", "position_invariant", "mesh_no_optimizer", "amd_retry_no_optimizer", "amd_cloth_no_optimizer", "fault_gate_serial", "compute_gate_amd", "task_mesh_fallback", "intel_compile_gate", "compute_builds_serial", "pcache_fetch_lock", "split_before_draw", "astc_on_cpu", "inline_deku_web_loads", "networks_left_out", "dma_buf_imports", "nv_checkpoints", "maxwell_bc4_pass_split", "allowance_at_count_rule", "mirrors", "ub_snapshot", "split_ub_flush", "native_float_add", "warp64", "mesh_shared_warp", "batch_submits", "mma_unroll_try", "mma_stage_b_try", "cached_page_table", "global_table_loop", "occ_copy", "intel_side_by_side_auto", "fsr4_tune", "fsr4_arrays_to_buffer", "fsr4_postpass_wave64", "fsr4_compact_builds", "gpu_clock_adapt", "readback_late_newest", "acquire_ahead", "present_gate", "vsync_auto_fifo", "pcache_small_pc", "bc_small_runs", "small_vram_textures", "astc_bc_all", "room_in_blocks_rule", "squeeze_damped", "linux_hold_caps_budget", "dlss_cnn", "auto_render_third", "rtx", "rdna4", "threaded_auto_render", "threaded_auto_recorder", "drop_modules_small_ram", "native_zstd_keep_core",
     // (the port's MoltenVK fixes: off on every PC here)
     "set_for_tables", "set_for_lengths", "index8_size", "index8_raw", "worker_caches", "pcache_no_load", "compiler_service",
+    "defer_mesh_compute", "wait_at_part_end",
     "gp_split_loads", "demote_guard", "texel_codecs_auto", "null_emulation", "mesh_nocull_list", "game_row_fsr3", "typeless_int_view", "mesh_batch", "mesh_census", "drawid_indirect", "fan_indirect", "update_via_stream", "driver_census"};
 static const std::vector<std::string> kNums = {"equal_depth_bias", "mesh_mode", "fallback_phi_limit", "retired_mode", "idle_import_high_pct", "import_chunk_mb", "texture_budget", "mirror_budget", "target_pool_mb", "compact_min_free", "wb_shadow_cap", "cap_spare_max", "staging_keep", "image_blocks_at_start", "vma_block", "target_block", "count_line_pct", "auto_tier", "workers", "capture_helpers", "texture_threads", "texture_gather_threads", "program_workers_in_play", "replay_queue_priority"};
 struct WantPc { const char* name; std::vector<std::string> on; std::vector<long long> num; bool nvidia_windows; };
@@ -1063,6 +1066,26 @@ TEST_CASE("every PC's DevicePolicy, field by field; the Maxwell draw hook; a PC 
         CHECK(f->second == kRules[i].value);
     }
     CHECK(o.parsed == "1110000");
+}
+
+TEST_CASE("Turnip on Adreno 830 delays mesh compute and waits at each recorder part end") {
+    DeviceFacts f{};
+    f.driver_id = VK_DRIVER_ID_MESA_TURNIP;
+    f.vendor_id = 0x5143;
+    f.device_id = 0x44050000;
+    const auto check = [](const DevicePolicy& p, bool enabled) {
+        CHECK(p.defer_mesh_compute == enabled);
+        CHECK(p.wait_at_part_end == enabled);
+    };
+    check(device_policy(f), true);
+    f.device_id++;
+    check(device_policy(f), false);
+    f.device_id--;
+    f.vendor_id = 0;
+    check(device_policy(f), false);
+    f.vendor_id = 0x5143;
+    f.driver_id = VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+    check(device_policy(f), false);
 }
 
 TEST_CASE("DevicePolicy's fields are the check's, each with its value on every PC") {
