@@ -127,11 +127,11 @@ class ShaderDumpTest(unittest.TestCase):
         with self.assertRaisesRegex(shader_dump.DumpError, "no shader export metadata or usable shader preparation stamp"):
             self.export()
 
-    def legacy_install(self):
+    def legacy_install(self, warmed=0x2fa4022748909335):
         (self.cache / shader_dump.SOURCE).unlink()
         (self.game / "longshot_shaders.bin").write_bytes(bytes(range(97)))
         (self.cache / "longshot_prepared.bin").write_bytes(
-            struct.pack("<6Q", 23, 14930608981950081792, 97, 0, 0, 0x2fa4022748909335))
+            struct.pack("<6Q", 23, 14930608981950081792, 97, 0, 0, warmed))
         layout = self.cache / "driver" / shader_dump.LAYOUT
         (layout / ("01" * 16)).rename(layout / ("09" * 16))
         shutil.copytree(layout / ("09" * 16), layout / ("11" * 16))
@@ -167,6 +167,23 @@ class ShaderDumpTest(unittest.TestCase):
         log.write_text(log.read_text().replace("facts 1:2,", "facts 1:2 (arch unknown),"), encoding="utf-8")
         manifest = shader_dump.inspect_dump(self.export())
         self.assertEqual(manifest["driver"]["pipeline_cache_uuid"], "09" * 16)
+
+    def test_recipe_3_export_and_steam_driver(self):
+        # Renderer recipe 3, no libraries, UUID 09 repeated 16 times.
+        self.legacy_install(warmed=0x8fa9561ef25ad6a4)
+        matching, probe = self.driver_fixture("prepared.json", "1 2 18 3 " + "09" * 16)
+        other, _ = self.driver_fixture("also cached.json", "1 2 18 3 " + "11" * 16)
+        with self.subTest("export"):
+            self.run_apprun("--dump-shaders", self.game)
+            archive = next(self.root.glob("mesa-*.zip"))
+            self.assertEqual(shader_dump.inspect_dump(archive)["driver"]["pipeline_cache_uuid"], "09" * 16)
+        with self.subTest("driver"):
+            self.assertEqual(shader_dump.steam_driver(self.game, probe, manifests=(other, matching)), matching)
+
+    def test_unknown_recipe_does_not_match(self):
+        self.legacy_install(warmed=0xefaeaa169c251a13)
+        with self.assertRaisesRegex(shader_dump.DumpError, "could not match"):
+            self.export()
 
     def test_legacy_install_requires_a_completed_launch_from_the_prepared_driver(self):
         self.legacy_install()
