@@ -272,6 +272,33 @@ with the previous settings. Nine intervals passed the pressure checks with the
 new defaults and none with the previous settings. These full samples cannot
 establish the size of the gain.
 
+## Turnip vertex multiply experiment
+
+We removed the experimental `RX_VK_TURNIP_MUL16` switch after these tests.
+The experimental renderer based on `a0516c675`
+replaced the high word of an unsigned multiply by 16 with a right shift.
+The renderer logged the rewrite in both enabled Market samples and neither
+control. The older launcher warned about the switch because its list lacked it.
+
+We ran the [camera test](#repeat-the-comparison) with the new Odin defaults, frame
+tracing and a warm cache. Only `RX_VK_TURNIP_MUL16` changed. The four completed
+63-second samples passed the load checks at 1050 MHz. In order, they gave
+28.082 FPS off, 27.779 on, 28.270 on and 27.947 off. The mean of the two runs
+per setting changed by 0.01 FPS.
+
+| Market, 14 matched pairs | Draws per frame | FPS | GPU ms per frame | P99 ms | Frames over 100 ms out of 1,680 |
+|---|---:|---:|---:|---:|---:|
+| Off | 1,131.8 | 28.18 | 31.91 | 89.24 | 16 |
+| On | 1,133.6 | 28.38 | 31.72 | 91.40 | 12 |
+
+The matched gain was 0.7%. The enabled runs fell on opposite sides of both
+controls. The test did not show a consistent improvement.
+
+The first enabled Market attempt stalled under memory and disk pressure.
+The table uses the retry. During the enabled Hyrule Field warm-up, Linux ran
+out of memory and stopped Longshot and a Steam helper. There was no valid
+Field comparison. These tests do not establish the cause of the memory failures.
+
 ## Other experiments and next measurement
 
 - `RX_VK_TURNIP_PASS_BATCH=4` saved about 18 pass ends per frame in Market. It used 384 MB of extra
