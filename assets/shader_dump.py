@@ -133,11 +133,18 @@ def turnip_log(path):
     return {}
 
 
-def warm_stamp(stamp, uuid, vendor, device, version, libraries):
-    """Match vk_draw.cpp's warmed_stamp for recipe 2. Do not guess from the newest Mesa directory."""
-    for byte in bytes.fromhex(uuid) + struct.pack("<5I", vendor, device, version, libraries, 2):
+def warm_stamp(stamp, uuid, vendor, device, version, libraries, recipe):
+    """Reproduce vk_draw.cpp's warmed_stamp for one renderer configuration."""
+    for byte in bytes.fromhex(uuid) + struct.pack("<5I", vendor, device, version, libraries, recipe):
         stamp = ((stamp ^ byte) * 1099511628211) & ((1 << 64) - 1)
     return stamp
+
+
+def matches_warm_stamp(warmed, stamp, uuid, vendor, device, version):
+    # kWarmRecipe was 2 in v4.2.0 and changed to 3 with the extra startup shaders.
+    # Older preparation records do not store the recipe or library mode separately.
+    return any(warm_stamp(stamp, uuid, vendor, device, version, libraries, recipe) == warmed
+               for recipe in (3, 2) for libraries in (0, 1, 3))
 
 
 def mesa_cache_uuids(layout):
@@ -168,8 +175,7 @@ def recover_preparation(game, stack):
                 continue
             gpu, chip, ver, mesa, info = run["facts"]
             vendor, device, version = int(gpu, 16), int(chip, 16), int(ver, 16)
-            matches = {uuid for uuid in uuids if any(warm_stamp(stamp, uuid, vendor, device, version, libraries) == warmed
-                                                    for libraries in (0, 1, 3))}
+            matches = {uuid for uuid in uuids if matches_warm_stamp(warmed, stamp, uuid, vendor, device, version)}
             if len(matches) != 1:
                 continue
             programs = cache / run["programs"]
@@ -477,8 +483,7 @@ def steam_driver(game, probe, *, manifests=None, on_progress=None):
                 if expected is not None:
                     if (vendor, device, driver_id, version, uuid) == expected:
                         return path
-                elif uuid in uuids and any(warm_stamp(stamp, uuid, vendor, device, version, libraries) == warmed
-                                          for libraries in (0, 1, 3)):
+                elif uuid in uuids and matches_warm_stamp(warmed, stamp, uuid, vendor, device, version):
                     return path
         raise DumpError(f"No installed driver matches the shader cache. Select {needed} in Armada Control.")
 
