@@ -7,7 +7,8 @@ pipelines before the title. On Turnip (AYN Odin 3, Adreno 830) a shader's privat
 for the whole device, sized for the hungriest shader made so far times every invocation the GPU can hold, and never shrunk.
 The 80,000-phi mesh program 93e3e999f2fb9fd8 grew it to 1.5 GiB, 5c9454152ebde335 (16,837 phis) took 373 MB more: about 1.9 GB
 the kernel cannot swap, before the title, for programs a Kokiri Forest session never drew. So on Turnip, outside a run that
-only prepares the shaders, a fallback program with a compute stage of more than 10,000 phis is left to its first draw
+only prepares the shaders, a fallback program waits for its first draw when a compute stage exceeds the limit.
+The limit is 1 phi on Adreno 830 (5143:44050000) and 10,000 on other Turnip GPUs
 (RX_VK_FALLBACK_LATER_PHIS sets the limit on any driver; 0: every one before the title, as before).
 
 The actual loops are cut from vk_draw.cpp and run over made-up programs (the two above, a 253 KB one, one at the limit, a
@@ -46,7 +47,10 @@ HEAD = r"""
 #include <thread>
 #include <vector>
 #include "fallback_size_policy.h"
-struct { VkDriverId driver_id = VK_DRIVER_ID_MESA_TURNIP; } dev;
+struct {
+    VkDriverId driver_id = VK_DRIVER_ID_MESA_TURNIP;
+    struct { bool defer_mesh_compute = false; } policy;
+} dev;
 static bool env_on(const char* name) {
     const char* v = std::getenv(name);
     return v && *v && std::strcmp(v, "0") != 0;
@@ -73,6 +77,7 @@ struct Program {
     std::vector<int> fallback_compute;
 };
 static std::vector<uint64_t> built;   // (the programs fallback_compute_pipelines was called for, in order)
+static bool compute_turn_cancelled = false, service_skipped = false, fallback_retry = false;
 static bool fallback_compute_pipelines(Program& p) {
     built.push_back(p.key);
     p.fallback_compute = {1};
@@ -115,8 +120,9 @@ static void run_builds(std::vector<Program*>& fallbacks, Pre* pre) {   // (preco
     }
 }
 int main(int argc, char** argv) {
-    // argv: the driver (turnip or radv), the path (create or run), "queued" for the first draws' builds on a worker
+    // argv: the driver profile, the path (create or run), "queued" for the first draws' builds on a worker
     if (argc > 1 && !std::strcmp(argv[1], "radv")) dev.driver_id = VK_DRIVER_ID_MESA_RADV;
+    dev.policy.defer_mesh_compute = argc > 1 && !std::strcmp(argv[1], "turnip830");
     const bool at_create = argc < 3 || !std::strcmp(argv[2], "create");
     queued = argc > 3 && !std::strcmp(argv[3], "queued");
     Program big, second, mid, edge, small;
@@ -125,6 +131,10 @@ int main(int argc, char** argv) {
     mid.key = 0x59ccdc4c3ca0f737ull, mid.stages = {{VK_SHADER_STAGE_COMPUTE_BIT, 9000}};
     edge.key = 0xed6eull, edge.stages = {{VK_SHADER_STAGE_COMPUTE_BIT, 10000}};   // (at the limit: not over it)
     small.key = 0x1a84ull, small.stages = {{VK_SHADER_STAGE_COMPUTE_BIT, 300}, {VK_SHADER_STAGE_FRAGMENT_BIT, 50000}};
+    if (dev.policy.defer_mesh_compute) {
+        edge.stages[0].phis = 1;
+        small.stages[0].phis = 2;
+    }
     std::vector<Program*> all{&big, &second, &mid, &edge, &small};
     size_t done = 0, later = 0;
     if (at_create) {
@@ -192,9 +202,10 @@ def build(cxx, headers, src, tmp):
     branch = src[branch_at:src.index("} else {\n                PipeNote& n", branch_at)] + "}"
     rule = function(src, "bool fallback_build_later(const Program& p) {") if "bool fallback_build_later(" in src else ""
     ready = function(src, "bool fallback_pipelines_ready(Program& p) {")
+    state = braced(src, src.index("int fallback_state_after(bool made) {"))
     main = MAIN.replace("CUT_AT_CREATE", loop).replace("CUT_RUN", branch)
     cpp, exe = Path(tmp) / "later.cpp", Path(tmp) / "later"
-    cpp.write_text(HEAD + rule + ready + main, encoding="utf-8")
+    cpp.write_text(HEAD + state + "\n" + rule + ready + main, encoding="utf-8")
     r = subprocess.run([cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Wno-unused-function", "-I" + str(headers),
                         "-I" + str(ROOT / "gpu/vk"), str(cpp), "-o", str(exe)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        text=True)
@@ -238,6 +249,12 @@ def main():
     # (driver, path, environment) -> the programs built before the title; the rest at their first draw
     default = [MID, EDGE, SMALL]
     cases = [
+        ("turnip830", "create", {}, [EDGE], "Adreno 830, one phi at startup and two at first use", ""),
+        ("turnip830", "run", {}, [EDGE], "Adreno 830, builds on first use with a worker", "queued"),
+        ("turnip830", "create", {"RX_VK_FALLBACK_LATER_PHIS": "10000"}, default, "Adreno 830, former limit", ""),
+        ("turnip830", "create", {"RX_VK_FALLBACK_LATER_PHIS": "0"}, ALL, "Adreno 830, explicit zero", ""),
+        ("turnip830", "create", {"RX_VK_FALLBACK_LATER_PHIS": "lots"}, [EDGE], "Adreno 830, invalid value", ""),
+        ("turnip830", "create", {"LONGSHOT_PREPARE_ONLY": "1"}, ALL, "Adreno 830, shader preparation", ""),
         ("turnip", "create", {}, default, "Turnip, a game's start: the two biggest left to their first draw", ""),
         ("turnip", "create", {}, default, "Turnip, the first draws' builds on a worker", "queued"),
         ("turnip", "run", {}, default, "Turnip, RX_VK_LOAD=start's precompile: the same", ""),
