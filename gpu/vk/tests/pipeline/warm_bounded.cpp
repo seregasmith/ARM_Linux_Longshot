@@ -176,7 +176,7 @@ TEST_CASE("precompile_warm builds, destroys and keeps nothing; precompile_run wa
                         "const VkResult r = own.compute(&ci, &made);", "computes_failed++;",
                         "if (warm_bounded::failure_passes(r)) passing++;"});
     const std::string build = src_block(draw, "VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, "
-                                              "VkPrimitiveTopology topo, int part, bool* cold) {");
+                                              "VkPrimitiveTopology topo, int part, bool* cold,");
     src_in_order(build, {"build_graphics_result = VK_ERROR_UNKNOWN;", "if (at.n < 0 || at.n > 8) return VK_NULL_HANDLE;",
                          "if (program_modules_dropped(p)) return build_graphics_result = VK_ERROR_OUT_OF_HOST_MEMORY, VK_NULL_HANDLE;",
                          "fault_quarantine().begin(", "VkResult r = graphics_with(cache, &ci, &pl);", "build_graphics_result = r;",

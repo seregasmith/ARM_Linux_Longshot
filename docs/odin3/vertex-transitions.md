@@ -3,8 +3,9 @@
 ## Findings
 
 The [short variant](market.md#short-vertex-pipeline-for-empty-tables) reduces
-work in stationary Market. Its first use can also stop the recording thread.
-Keep it opt-in until pipeline creation can run without delaying a draw.
+work in stationary Market. The earlier synchronous build could stop the
+recording thread on first use.
+The current experiment queues the build and keeps the original pipeline available.
 
 We tested the Adreno 830 with Turnip Mesa 27.0.0-devel. The handheld preset,
 Snapdragon GSR 2 and 1536 × 864 game picture stayed the same. Dynamic
@@ -50,7 +51,7 @@ CPU pressure exceeded 20% during both turns. Memory pressure also exceeded
 to estimate an FPS improvement. The test did not clear the driver's cache
 or isolate compiler CPU time from other waits inside the Vulkan call.
 
-### Proposed change
+### Background build
 
 ```text
 Original pipeline ready
@@ -62,11 +63,11 @@ Original pipeline ready
                    publish it only after successful creation
 ```
 
-Keep descriptor checks on every selection. Retain the original pipeline
-on a failure or a different mask. Keep shader modules and pipeline inputs
-alive for the worker. Measure the first camera sweep separately from a
-repeat. Record short build time and count long frames. A warm stationary
-average alone will miss this delay.
+The worker uses a copy of the draw state and targets. Replay checks the
+current descriptor set on each draw. The original pipeline stays active
+if a required table is no longer empty or the build failed. Measure the
+first camera sweep separately from a repeat. A stationary average can
+hide a delay during the first sweep.
 
 ## Controlled transitions in Market
 
@@ -167,3 +168,20 @@ differed from the first test, so this does not isolate a cache effect.
 
 The private renderer was restored. The installed player renderer still
 matches the short build and `RX_VK_TURNIP_VERTEX_SHORT=1` remains set.
+
+## Background worker camera test on 22 December 2026
+
+We repeated the two 35-second camera samples with the background build
+and the same lower-memory startup. The test used the private runtime
+and warm test cache. The GPU clock samples were 1050 MHz.
+
+| Turn | FPS | P99 ms | Maximum ms | Frames over 100 ms | Peak CPU pressure |
+|---|---:|---:|---:|---:|---:|
+| First | 22.65 | 80.7 | 102.4 | 1 | 20.10% |
+| Repeat | 23.08 | 76.0 | 91.6 | 0 | 20.25% |
+
+The renderer built 27 short pipelines during the launch and reported no
+failed builds. Both samples had zero missing draws, pipeline waits and
+shader translations. CPU pressure exceeded 20% in both samples. Treat
+the results as diagnostic only. This warm test cannot show how long the
+first camera turn takes with a cold driver cache.

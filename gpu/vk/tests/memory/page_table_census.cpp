@@ -218,7 +218,11 @@ TEST_CASE("the renderer keeps the table and the census as the rules say") {
     const std::string setter_fn = src_block(memory, "void guest_pages_set(");
     CHECK(src_has(setter_fn, "page_table_runs(lo, hi, address,"));
     CHECK(!src_has(setter_fn, "0x1000000000"));   // (its windows are kPageWindows, no literal of its own)
-    CHECK(src_has(src_block(memory, "uint64_t memory_guest_pages("), "const uint64_t bytes = kPageTableEntries * 8;"));
+    const auto pages = src_block(memory, "uint64_t memory_guest_pages(");
+    CHECK(src_has(pages, "const uint64_t bytes = kPageTableEntries * 8 +"));
+    CHECK(src_has(pages, R"(env_on("RX_VK_TURNIP_PAGE_READ") ? turnip_page_read::padding : 0)"));
+    CHECK(src_has(pages, "create_page_table_buffer(bytes,"));
+    CHECK(src_has(pages, "std::memset(mapped, 0, bytes)"));
     const std::string sync = src_block(memory, "void memory_sync(");
     CHECK(src_at(sync, "page_census_mu") < src_at(sync, "page_census.refresh(next)"));
     CHECK(src_at(sync, "page_census.refresh(next)") < src_at(sync, "guest_pools.swap(next);"));

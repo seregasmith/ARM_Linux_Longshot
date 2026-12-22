@@ -98,7 +98,7 @@ TEST_CASE("the wiring: the flag only with the feature, the cold jobs after the p
     const std::string draw = read_repo_file("gpu/vk/vk_draw.cpp");
     CHECK(src_has(fn(draw, "bool gpl_ask_only() {"), "dev.vk13.pipelineCreationCacheControl"));
     const std::string build = fn(draw, "VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, "
-                                       "VkPrimitiveTopology topo, int part, bool* cold) {");
+                                       "VkPrimitiveTopology topo, int part, bool* cold,");
     CHECK(src_has(build, "if (cold) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;"));
     CHECK(src_has(build, "if (cold && r == VK_PIPELINE_COMPILE_REQUIRED) return *cold = true, VK_NULL_HANDLE;"));
     const size_t j = src_at(draw, "    auto build = [job] {\n        // (over a linked one");

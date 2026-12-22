@@ -135,7 +135,7 @@ TEST_CASE("the guards answer a fault with kDriverFault; build_graphics gates the
     }
     // (build_graphics: the gate before the driver, its end right after it, a fault noted in the file)
     std::string build = draw.substr(src_at(draw, "VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, "
-                                                 "VkPrimitiveTopology topo, int part, bool* cold) {"));
+                                                 "VkPrimitiveTopology topo, int part, bool* cold,"));
     build = build.substr(0, build.find("\n}\n"));
     const size_t i_begin = build.find("fault_quarantine().begin(p.key, !cold && !quick_build)"),
                  i_end = build.find("fault_quarantine().end(p.key, r == kDriverFault)");

@@ -29,7 +29,7 @@ block = "struct Targets {"
 [pstate_build]
 source = "gpu/vk/vk_draw.cpp"
 parts = [{block = "const Shader::Info* vertex_info("},
-         {block = "VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, bool* cold) {"}]
+         {block = "VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, bool* cold,"}]
 
 # (what the command buffer has bound: CmdBound's parts, as they are there)
 [pstate_bound_parts]

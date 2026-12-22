@@ -39,7 +39,7 @@ TEST_CASE("the next start asks the driver for a sample of the predicted pipeline
                              "pipelines_stamp_ok(head[0])", "thread_stack::thread(", "THREAD_PRIORITY_IDLE", "vkCreatePipelineCache",
                              "driver_cache_only = true", "&cold)", "program_cache_borrow("})
         CHECK_MESSAGE(src_has(check, need), need);
-    CHECK(src_has(src_block(draw(), "VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, bool* cold) {"),
+    CHECK(src_has(src_block(draw(), "VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, bool* cold,"),
                   "? pcache : driver_ask_cache"));
     CHECK(src_has(src_block(draw(), "void precompile_run(void (*progress)(size_t done, size_t total)) {"), "predicted_check();"));
     CHECK(src_has(src_block(main_cpp(), "bool started_up() {"), "driver_cache_log(\"at the start\")"));

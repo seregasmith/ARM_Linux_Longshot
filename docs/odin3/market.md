@@ -529,12 +529,13 @@ Draw with a ready graphics pipeline
   |
   +-- mask of empty table bindings
         |
-        +-- matching short pipeline -------> short pipeline
-        +-- different mask or build failed -> original pipeline
-        +-- first use ---------------------> try to build the short pipeline
+        +-- first use ---------------------> queue one build, use original
+        +-- pending or failed -------------> original pipeline
+        +-- required table has a buffer ---> original pipeline
+        +-- all required tables empty -----> ready short pipeline
 ```
 
-The renderer reads a copy of the vertex SPIR-V on first use. It verifies
+A worker reads a copy of the vertex SPIR-V. It verifies
 the descriptor set, binding, constant subscript and length-capped load
 pattern. A null descriptor gives a bound length of zero. The end of the
 range cannot exceed the base, so the load cannot match. Remove consecutive
@@ -543,9 +544,11 @@ individual buffer checks, other bindings, stores and the original miss
 path. There is no new length test or branch in the shortened shader.
 
 The ordinary pipeline entry has one extra slot for the first eligible mask.
-Its first build is synchronous and can add a delay. A missing module,
-unsupported pattern, different mask or failed build leaves the original
-pipeline selected. Mesh, ray tracing and segmented variants stay on their
+The worker publishes the handle only after a successful build. Each draw
+must prove that every table in that first mask is still empty. Additional
+empty tables are safe because the shader still checks them. A missing
+module, unsupported pattern or failed build leaves the original pipeline
+selected. Mesh, ray tracing and segmented variants stay on their
 original paths. The additional pipelines consume memory for the session.
 
 ### Short variant validation
@@ -559,6 +562,8 @@ table, an unmatched binding, a different descriptor set, a dynamic index,
 a value used later, the original miss return and a non-vertex shader.
 
 ### Market result for the short vertex pipeline
+
+This test used the earlier synchronous build.
 
 Stationary Market on Adreno 830 with Turnip Mesa 27.0.0-devel ran **10.6%
 faster** with the short pipeline in the matched intervals. We tested the
@@ -608,3 +613,137 @@ runs of the same mode. The scene was animated. This check cannot prove
 pixel equality. A filesystem space error interrupted restoration after B1.
 We restored the original private renderer before B2 and verified its file
 identity again after A2.
+
+### Background build on 22 December 2026
+
+We tested the uncommitted renderer based on `3886c8af1` on the Odin 3
+with Armada Linux, Adreno 830 and Turnip Mesa 27.0.0-devel. We did not
+change Mesa. We used the stationary child Market test above, the same
+save snapshot, the handheld preset and Snapdragon GSR 2 at 1536 × 864.
+Dynamic resolution and frame generation were off. Both modes used
+`RX_VK_SYNC_PIPELINES=1` for ordinary pipelines, `RX_VK_PRECOMPILE=0`,
+`RX_VK_CAP_ARENA_MB=0`, `RX_VK_CAP_READY=0` and `MALLOC_ARENA_MAX=2`.
+The optional short pipeline has its own background job.
+
+We ran the same renderer four times. Only `RX_VK_TURNIP_VERTEX_SHORT`
+changed. We waited at least 45 seconds in Market, checked five seconds
+of settled play and measured 63 seconds per launch.
+
+| Run | Short | FPS | P99 ms | Minimum available MiB |
+|---|---|---:|---:|---:|
+| A2 | Off | 15.888 | 86.19 | 1301 |
+| B1 | On | 17.787 | 75.76 | 1472 |
+| B2 | On | 17.722 | 76.20 | 1344 |
+| A3 | Off | 16.022 | 83.07 | 1485 |
+
+A1 stopped before launch when the filesystem refused a rename. We used
+the existing test cache on internal storage for all four completed runs.
+The queue reported pressure outside the samples. All four timed samples
+passed the pressure checks. GPU clock samples were 1050 MHz. No timed
+sample had missing draws, pipeline waits or shader translation.
+
+We matched 14 pairs of complete 120-present intervals within 0.5% of
+the smaller draw count. Each interval was used once. All pairs favoured
+the short pipeline. Intervals in a launch are not independent.
+
+| Short | Draws/frame | FPS | GPU ms/frame | P99 ms |
+|---|---:|---:|---:|---:|
+| Off | 2538.6 | 15.968 | 52.686 | 83.630 |
+| On | 2542.0 | 17.766 | 48.021 | 75.751 |
+
+Skipping searches increased FPS by 11.3% and reduced GPU time by
+4.665 ms per frame. GPU time alone still exceeds 33.33 ms for 30 FPS.
+This comparison includes the existing shader optimization.
+
+Two images per run were compared on the handheld. Mean absolute RGB
+channel difference on a 0–255 scale was 2.45 within modes and 2.54
+between modes. Animation limits the precision of this check.
+
+### Earlier synchronous renderer compared with the worker
+
+Two further launches used the earlier short renderer with the switch on.
+Both 63-second samples passed the pressure checks. These launches followed
+the four runs above. They were not interleaved with the worker runs.
+We matched their 16 complete intervals to all 16 worker intervals. This
+comparison includes two more worker intervals than the off/on comparison.
+
+| Short pipeline build | Draws/frame | FPS | GPU ms/frame | P99 ms |
+|---|---:|---:|---:|---:|
+| Synchronous | 2546.9 | 17.770 | 48.044 | 76.200 |
+| Background | 2543.6 | 17.752 | 48.044 | 75.842 |
+
+The 0.1% FPS difference is within the spread. The worker lets a draw use
+the original pipeline during compilation. It gave no measurable increase
+in steady FPS over the earlier short pipeline. See the [camera test](vertex-transitions.md#background-worker-camera-test-on-22-december-2026).
+
+### Partially filled tables and page reads on 22 December 2026
+
+Keep `RX_VK_TURNIP_VERTEX_SHORT=1` for both tests. Two new switches are
+off by default. They apply only to the short vertex pipeline.
+
+- `RX_VK_TURNIP_SPARSE_READ=1` also checks the first partially filled
+  read-only table with 16 slots and a binding number below 64. Remove
+  searches for null slots. Keep the order of the other searches. Each
+  pipeline has at most one short variant. If a skipped slot becomes
+  bound, use the original pipeline.
+- `RX_VK_TURNIP_PAGE_READ=1` reserves 16 zero bytes at the end of the
+  page table. For a matching read, select the page address on a hit or
+  the zero bytes on a miss. This removes the inner branch. The address
+  limits, table check and page boundary check stay in place. Stores and
+  atomic operations do not change.
+
+#### Stationary Market
+
+Use the same Odin 3 and Mesa build as above. Keep 1536 × 864, Snapdragon
+GSR 2 and a GPU clock of 1050 MHz. Switch both options off, on, on and
+off in that order. Each launch had at least 45 seconds of warm-up and a
+63-second sample. One log rotation failed before launch. The replacement
+run used the same settings. The queue reported memory pressure on two
+jobs outside the samples. All four samples passed the pressure checks.
+There were no pipeline waits, translations or omitted draws in the samples.
+
+Match 120-frame intervals by draw count within 0.5%, without reuse.
+The 17 pairs gave 2,040 frames per mode.
+
+| New options | Draws/frame | FPS | GPU ms/frame | P99 ms | Frames over 100 ms |
+|---|---:|---:|---:|---:|---:|
+| Off | 2545.4 | 18.038 | 47.729 | 74.318 | 1 |
+| On | 2543.9 | 18.189 | 47.388 | 73.694 | 0 |
+
+The new options gave 2.4% more FPS than the earlier 17.77 FPS and
+0.8% more than the fresh control. The whole samples gave 18.16 and
+17.90 FPS with both options off and 18.22 and 18.15 FPS with both on.
+The change is smaller than the variation between control launches.
+The intervals in one launch are not independent tests.
+
+The two launches with both options on changed 72 and 75 page reads
+in 24 and 25 pipelines. These are counts at build time. Neither launch
+built a short pipeline for a partially filled table. The mean absolute
+RGB channel difference was 2.79 within modes and 2.98 between modes
+on a scale of 0 to 255. This check includes animation.
+
+#### Controlled test with one bound slot
+
+A separate test renderer bound one byte of the zero buffer at slot 15
+in otherwise empty read-only tables. One byte cannot supply a complete
+4, 8 or 16 byte element. This tests searches that miss. It does not test
+a successful read from that slot. Keep the page option off. Change only
+the sparse option in the same four-launch order. The queue reported
+pressure outside the timed samples. All four samples passed the same
+checks. There were 15 matched intervals per mode.
+
+| Sparse option | Draws/frame | FPS | GPU ms/frame | P99 ms |
+|---|---:|---:|---:|---:|
+| Off | 2538.6 | 16.057 | 52.460 | 83.000 |
+| On | 2537.4 | 17.819 | 47.893 | 75.400 |
+
+The two launches with the option on built 20 and 24 short pipelines.
+Each removed 45 searches across three read helpers. All 15 pairs were
+faster. FPS increased by 11.0% and GPU time fell by 4.567 ms per frame.
+This gain applies to the controlled test only.
+
+The last control launch failed to save images after timing ended.
+For the six available images the mean absolute RGB channel difference
+was 2.75 within modes and 2.63 between modes. The test binding is absent
+from the normal renderer. Keep both options off by default until a scene
+with readable slots and further page tests show a repeatable gain.

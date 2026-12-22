@@ -4,6 +4,7 @@
 #include "self_run.h"
 #include "source_text.h"
 #include "std_all.h"
+#include "gpu/vk/turnip_short_pipeline.h"
 #include "gpu/vk/quick_pipe.h"
 namespace {
 int failures = 0;
@@ -345,7 +346,7 @@ static std::string between(const std::string& t, const std::string& a, const std
 
 TEST_CASE("build_graphics and draw() take the quick path as they should") {
     const std::string draw = read_repo_file("gpu/vk/vk_draw.cpp");
-    const std::string build = between(draw, "VkPrimitiveTopology topo, int part, bool* cold) {", "\n}\n");
+    const std::string build = between(draw, "VkPrimitiveTopology topo, int part, bool* cold,", "\n}\n");
     const std::string quick = between(build, "    if (quick_build) {", "\n    }\n");
     CHECK(src_has(quick, "if (part >= 0 || (ci.flags & VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT)) return VK_NULL_HANDLE;"));
     CHECK(src_has(quick, "ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;"));

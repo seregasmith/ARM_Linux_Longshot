@@ -3,6 +3,7 @@
 // start with a record of what was drawn (longshot_pipelines_drawn.bin) builds the others into the caches and lets them go.
 #include "self_run.h"
 #include "std_all.h"
+#include "gpu/vk/turnip_short_pipeline.h"
 #include <condition_variable>
 
 #define EXPECT(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); std::fflush(stdout); std::_Exit(1); } } while (0)

@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <stdexcept>
 #include "gpu/vk/vk_jobs.h"
+#include "gpu/vk/turnip_short_pipeline.h"
 #include "host/hos_tracy.h"
 #include "gpu/vk/compat/longshot_env.h"
 using HANDLE = void*;
@@ -148,6 +149,29 @@ void late_case() {
     NEED(game_at.load() < late_at.load(), "the late job ran after the job pushed after it the usual way");
     for (unsigned i = 0; i < kHolds; i++) jobs_wait(holds_done[i]);
     NEED(drained(), "nothing is left in the queue");
+}
+
+void short_vertex_case() {
+    hold_every_worker(1);
+    turnip_vertex_skip::ShortPipeline<unsigned> good, failed;
+    unsigned requests = 0;
+    auto build = [&] {
+        ++requests;
+        jobs_push_late([&] { good.ready.store(37, std::memory_order_release); });
+    };
+    auto fail = [&] {
+        ++requests;
+        jobs_push_late([] { throw std::runtime_error("short pipeline failed"); });
+    };
+    NEED(!good.select(5, build), "the first draw continues with the original pipeline");
+    NEED(!good.select(5, build), "the next draw does not wait or queue a second build");
+    NEED(!failed.select(5, fail), "the other entry is independent");
+    release();
+    NEED(drained(), "the worker finished the queued builds");
+    NEED(good.select(7, build) == 37, "additional empty tables do not invalidate the proof");
+    NEED(!good.select(4, build), "a required table is now live");
+    NEED(!failed.select(5, fail), "a failed build leaves the original pipeline selected");
+    NEED(requests == 2, "one request per pipeline entry");
 }
 
 template<class Predicate>
@@ -296,6 +320,7 @@ static int run_case(const char* c) {
     else if (m == "race") race();
     else if (m == "hurry") hurry();
     else if (m == "late") late_case();
+    else if (m == "short-vertex") short_vertex_case();
     else failure(m.substr(0, m.find('-')), m.find("-nonstd") != std::string::npos);
     std::fflush(stdout);
     std::_Exit(0);   // (the workers are detached and wait forever)
@@ -309,7 +334,7 @@ TEST_CASE("the job queues: steal, race, hurry, late, and a throwing job on every
         CHECK_MESSAGE(r.status == 0, r.out);
     }
     ScopedEnv one("RX_VK_WORKERS", "1");   // (one worker: the queue's order is what is checked)
-    for (const char* c : {"hurry", "late"}) {
+    for (const char* c : {"hurry", "late", "short-vertex"}) {
         CAPTURE(c);
         const SelfRun r = run_self(c);
         CHECK_MESSAGE(r.status == 0, r.out);

@@ -55,6 +55,7 @@
 #include "sparse_spare.h"
 #include "linux_pressure.h"
 #include "page_marks.h"   // (wb_ever: invalidate_quick)
+#include "turnip_page_read.h"
 #include "page_table_census.h"   // (the page table's windows, and the census of the pools outside them)
 #include "mem_account.h"
 #include <atomic>
@@ -2178,7 +2179,8 @@ uint64_t memory_guest_pages() {
     VkBuffer b = VK_NULL_HANDLE;
     VmaAllocation a = nullptr;
     void* mapped = nullptr;
-    const uint64_t bytes = kPageTableEntries * 8;
+    const uint64_t bytes = kPageTableEntries * 8 +
+                           (env_on("RX_VK_TURNIP_PAGE_READ") ? turnip_page_read::padding : 0);
     if (!create_page_table_buffer(bytes, b, a, &mapped) || !mapped) {
         logf("vk: no page table of guest memory: pointers in no bound buffer read as 0");
         return 0;

@@ -2,6 +2,7 @@
 // Skip groups of empty storage buffers in vertex global memory loads.
 #pragma once
 #include "turnip_vertex_range.h"
+#include "turnip_short_pipeline.h"
 
 namespace turnip_vertex_skip {
 using turnip_vertex_range::Word;
@@ -28,7 +29,7 @@ inline bool load_entry(const Word* p, const Types& t) {
            p[12] == op(SpvOpLoad,4) && p[16] == op(SpvOpBitcast,4) &&
            turnip_vertex_range::match(p+20,t.u64,t.u32,t.boolean,t.masks,site) &&
            chain[3] < t.storage.size() && t.storage[chain[3]] &&
-           chain[4] < t.constants.size() && t.constants[chain[4]] && chain[6] == t.u32 &&
+           chain[4] < t.constants.size() && (t.storage[chain[3]] & t.constants[chain[4]]) && chain[6] == t.u32 &&
            merge[0] == op(SpvOpSelectionMerge,3) && merge[3] == op(SpvOpBranchConditional,4) &&
            merge[4] == site.result && merge[5] == hit[1] && merge[6] == miss[1] && merge[1] == miss[1] &&
            hit[0] == op(SpvOpLabel,2) && hit[2] == op(SpvOpISub,5) && hit[7] == op(SpvOpUConvert,4) &&
@@ -36,8 +37,8 @@ inline bool load_entry(const Word* p, const Types& t) {
            hit[23] == op(SpvOpLoad,4) && hit[27] == op(SpvOpReturnValue,2) && miss[0] == op(SpvOpLabel,2);
 }
 
-inline bool local_results(const Word* p, const std::vector<size_t>& last, size_t end) {
-    for (size_t i = 0; i < group; i += p[i] >> 16) {
+inline bool local_results(const Word* p, const std::vector<size_t>& last, size_t end, size_t span) {
+    for (size_t i = 0; i < span; i += p[i] >> 16) {
         const auto code = p[i] & 65535;
         if (code == SpvOpSelectionMerge || code == SpvOpBranchConditional || code == SpvOpReturnValue) continue;
         Word id = p[i + (code == SpvOpLabel ? 1 : 2)];
@@ -48,8 +49,10 @@ inline bool local_results(const Word* p, const std::vector<size_t>& last, size_t
 
 // With an empty binding mask, remove the matched checks on the host.
 // Without one, emit the separate four-length guard experiment.
-inline unsigned rewrite(const Word* w, size_t n, Words& out, uint64_t empty_bindings) {
-    if (!w || n < 5 + group || w[0] != SpvMagicNumber || !w[3] || w[3] > 0x3fffff) return 0;
+inline unsigned rewrite(const Word* w, size_t n, Words& out, uint64_t empty_bindings, SparseTable sparse = {}) {
+    const bool shorten = empty_bindings || sparse.slots;
+    const size_t span = sparse.slots ? stride : group;
+    if (!w || n < 5 + span || w[0] != SpvMagicNumber || !w[3] || w[3] > 0x3fffff) return 0;
     Types t;
     Words decorations;
     bool vertex = false;
@@ -61,16 +64,19 @@ inline unsigned rewrite(const Word* w, size_t n, Words& out, uint64_t empty_bind
         if ((p[0] & 65535) == SpvOpEntryPoint) {
             if (vertex || len < 4 || p[1] != SpvExecutionModelVertex) return 0;
             vertex = true;
-            if (empty_bindings) decorations.resize(w[3]);
+            if (shorten) decorations.resize(w[3]);
             t.masks.resize(w[3]);
             t.storage.resize(w[3]);
             t.constants.resize(w[3]);
         }
         if (vertex && !functions) {
-            if (empty_bindings && p[0] == op(SpvOpDecorate,4) && p[1] < w[3]) {
+            if (shorten && p[0] == op(SpvOpDecorate,4) && p[1] < w[3]) {
                 if (p[2] == SpvDecorationDescriptorSet && p[3] == 0) decorations[p[1]] |= 1;
-                if (p[2] == SpvDecorationBinding && p[3] < 64 && (empty_bindings & (uint64_t{1} << p[3])))
-                    decorations[p[1]] |= 2;
+                if (p[2] == SpvDecorationBinding && p[3] < 64) {
+                    const Word slots = (empty_bindings & (uint64_t{1} << p[3])) ? 0xffffu :
+                                       p[3] == sparse.binding ? sparse.slots : 0u;
+                    decorations[p[1]] |= slots << 1;
+                }
             }
             if (p[0] == op(SpvOpTypeInt,4) && !p[3]) {
                 if (p[2] == 32) t.u32 = p[1];
@@ -80,11 +86,11 @@ inline unsigned rewrite(const Word* w, size_t n, Words& out, uint64_t empty_bind
             if (p[0] == op(SpvOpConstant,5) && p[1] == t.u64 && p[4] == UINT32_MAX && p[2] < w[3])
                 t.masks[p[2]] = 1;
             if (p[0] == op(SpvOpConstant,4) && p[2] < w[3]) {
-                t.constants[p[2]] = !empty_bindings || p[3] < 16;
+                t.constants[p[2]] = !shorten ? 1u : p[3] < 16 ? 1u << p[3] : 0u;
                 if (p[1] == t.u32 && !p[3]) t.zero = p[2];
             }
             if (p[0] == op(SpvOpVariable,4) && p[3] == SpvStorageClassStorageBuffer && p[2] < w[3])
-                t.storage[p[2]] = !empty_bindings || decorations[p[2]] == 3;
+                t.storage[p[2]] = !shorten ? 1u : (decorations[p[2]] & 1u) ? decorations[p[2]] >> 1 : 0u;
             if (p[0] == op(SpvOpFunction,5)) functions = i;
         }
         i += len;
@@ -97,21 +103,21 @@ inline unsigned rewrite(const Word* w, size_t n, Words& out, uint64_t empty_bind
     size_t copied = 0;
     Word next = w[3];
     unsigned count = 0;
-    for (size_t i = functions; n-i > group+2; i += w[i] >> 16) {
+    for (size_t i = functions; n-i > span+2; i += w[i] >> 16) {
         if (w[i] != op(SpvOpLabel,2)) continue;
         const Word* p = w+i+2;
         size_t k = 0;
-        while (k < group && load_entry(p+k,t)) k += stride;
-        if (k != group || (p[group] & 65535) == SpvOpPhi || !local_results(p,last,i+2+group)) continue;
-        if (!empty_bindings && next > 0x3fffff-6) break;
+        while (k < span && load_entry(p+k,t)) k += stride;
+        if (k != span || (p[span] & 65535) == SpvOpPhi || !local_results(p,last,i+2+span,span)) continue;
+        if (!shorten && next > 0x3fffff-6) break;
         if (!count) out.clear();
         out.insert(out.end(),w+copied,p);
-        if (empty_bindings) {
+        if (shorten) {
             // The original miss label has no remaining users. Continue in the
             // preceding block, preserving all later searches and the miss path.
-            count += entries;
-            copied = i+2+group;
-            i += group-2;
+            count += unsigned(span / stride);
+            copied = i+2+span;
+            i += span-2;
             continue;
         }
         Word any = 0;
@@ -148,7 +154,7 @@ inline unsigned patch(const Word* w, size_t n, Words& out) {
     return rewrite(w,n,out,0);
 }
 
-inline unsigned shorten(const Word* w, size_t n, Words& out, uint64_t empty_bindings) {
-    return empty_bindings ? rewrite(w,n,out,empty_bindings) : 0;
+inline unsigned shorten(const Word* w, size_t n, Words& out, uint64_t empty_bindings, SparseTable sparse = {}) {
+    return empty_bindings || sparse.slots ? rewrite(w,n,out,empty_bindings,sparse) : 0;
 }
 } // namespace turnip_vertex_skip

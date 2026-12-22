@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "check.h"
+#include "gpu/vk/turnip_short_pipeline.h"
+#include "gpu/vk/turnip_page_read.h"
 #include "gpu/vk/turnip_vertex_skip.h"
 #include "turnip_vertex_fixture.h"
 #include <algorithm>
@@ -120,3 +122,85 @@ TEST_CASE("Keep an unproved group and any lookup with a later user") {
     CHECK(shorten(src.data(),src.size(),dst,1ull << 7) == 0);
 }
 } // namespace
+
+TEST_CASE("A draw can skip only searches proved empty for the published pipeline") {
+    turnip_vertex_skip::ShortPipeline<unsigned> variant;
+    unsigned requests = 0;
+    auto queue = [&] { ++requests; };
+    CHECK(variant.select(0, queue) == 0);
+    CHECK(requests == 0);
+    CHECK(variant.select(5, queue) == 0);
+    CHECK(variant.select(5, queue) == 0);
+    CHECK(variant.select(7, queue) == 0);
+    CHECK(requests == 1);
+    variant.ready.store(42, std::memory_order_release);
+    for (unsigned empty = 0; empty < 8; ++empty)
+        CHECK(variant.select(empty, queue) == ((empty & 5) == 5 ? 42u : 0u));
+    CHECK(requests == 1);
+}
+
+TEST_CASE("A sparse table only loses searches for its null constant slots") {
+    auto src = loads(16);
+    src[3] = 1500;
+    src.insert(src.begin()+10, {op(SpvOpDecorate,4),19,SpvDecorationDescriptorSet,0,
+                                op(SpvOpDecorate,4),19,SpvDecorationBinding,7});
+    const auto first = src.size()-3-16*stride;
+    Words dst;
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto mask = uint16_t(1u << i);
+        REQUIRE(shorten(src.data(),src.size(),dst,0,{mask,7}) == 1);
+        auto expected = src;
+        expected.erase(expected.begin()+first+i*stride,expected.begin()+first+(i+1)*stride);
+        CHECK(dst == expected);
+        REQUIRE(shorten(src.data(),src.size(),dst,0,{uint16_t(~mask),7}) == 15);
+        CHECK(std::equal(src.begin()+first+i*stride,src.begin()+first+(i+1)*stride,dst.begin()+first));
+    }
+    CHECK(shorten(src.data(),src.size(),dst,0,{0x5555,6}) == 0);
+    src[first+descriptor+4] = 9;
+    CHECK(shorten(src.data(),src.size(),dst,0,{1,7}) == 0);
+}
+
+TEST_CASE("A new or moved live slot blocks reuse of a sparse pipeline") {
+    ShortPipeline<unsigned> variant;
+    unsigned builds = 0;
+    auto queue = [&] { ++builds; };
+    CHECK(variant.select(0,queue,{0xfffe,4}) == 0);
+    variant.ready.store(11);
+    CHECK(variant.select(0,queue,{0xfffe,4}) == 11);
+    CHECK(variant.select(0,queue,{0xfffd,4}) == 0);
+    CHECK(variant.select(0,queue,{0xfffc,4}) == 0);
+    CHECK(variant.select(0,queue,{0xfffe,3}) == 0);
+    CHECK(variant.select(1ull<<4,queue) == 11);
+    CHECK(variant.select(0,queue) == 0);
+    CHECK(builds == 1);
+}
+
+TEST_CASE("Only a guarded physical read with a zero miss uses the page table tail") {
+    const Words src{
+        SpvMagicNumber,0x10400,0,500,0, op(SpvOpEntryPoint,5),SpvExecutionModelVertex,1,0,0,
+        op(SpvOpTypeInt,4),2,32,0, op(SpvOpTypeInt,4),3,64,0, op(SpvOpTypeBool,2),4,
+        op(SpvOpConstant,4),2,10,0, op(SpvOpConstant,5),3,11,0,0,
+        op(SpvOpTypeVector,4),12,2,4, op(SpvOpConstantNull,3),12,13,
+        op(SpvOpFunction,5),12,1,0,7, op(SpvOpLabel,2),100,
+        op(SpvOpIAdd,5),3,101,70,71, op(SpvOpConvertUToPtr,4),30,102,101,
+        op(SpvOpAccessChain,5),31,103,102,10, op(SpvOpLoad,6),3,104,103,SpvMemoryAccessAlignedMask,8,
+        op(SpvOpINotEqual,5),4,105,104,11, op(SpvOpSelectionMerge,3),106,0,
+        op(SpvOpBranchConditional,4),105,107,106, op(SpvOpLabel,2),107,
+        op(SpvOpIAdd,5),3,108,104,72, op(SpvOpConvertUToPtr,4),32,109,108,
+        op(SpvOpAccessChain,5),33,110,109,10, op(SpvOpLoad,6),12,111,110,SpvMemoryAccessAlignedMask,4,
+        op(SpvOpReturnValue,2),111, op(SpvOpLabel,2),106, op(SpvOpBranch,2),112,
+        op(SpvOpLabel,2),112, op(SpvOpReturnValue,2),13, op(SpvOpFunctionEnd,1)};
+    auto words = src;
+    REQUIRE(turnip_page_read::patch(words) == 1);
+    CHECK(words[3] == 503);
+    CHECK(std::count(words.begin(),words.end(),op(SpvOpBranchConditional,4)) == 0);
+    const Words target{op(SpvOpIAdd,5),3,501,70,500,op(SpvOpSelect,6),3,502,105,108,501,
+                       op(SpvOpConvertUToPtr,4),32,109,502};
+    CHECK(std::search(words.begin(),words.end(),target.begin(),target.end()) != words.end());
+    CHECK(turnip_page_read::patch(words) == 0);
+    for (size_t field : {13,19,23,29,37,47,53,55,59,63}) {
+        auto wrong = src;
+        wrong[src.size()-65+field] = 99;
+        CHECK(turnip_page_read::patch(wrong) == 0);
+    }
+}

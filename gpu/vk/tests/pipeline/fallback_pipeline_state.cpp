@@ -4,6 +4,7 @@
 // draw's pipeline and vertex binds replayed for ordinary, fallback and ordinary draws with the same buffers.
 #define _CRT_SECURE_NO_WARNINGS
 #include "check.h"
+#include "gpu/vk/turnip_short_pipeline.h"
 #include "settings_stand_in.h"
 #include <vulkan/vulkan.h>
 #include "std_all.h"
@@ -218,7 +219,7 @@ TEST_CASE("fallback, native mesh and ordinary pipelines' state; the vertex cache
         for (int part : {-1, 0}) {
             if (p.mesh && part == 0) continue; // Native mesh has no vertex-input library.
             observed = {};
-            const auto pipeline = build_graphics(p, state, targets, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, part, nullptr);
+            const auto pipeline = build_graphics(p, state, targets, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, part, nullptr, VK_NULL_HANDLE);
             if (part == -1) pipelines[kind] = pipeline;
             check(pipeline != VK_NULL_HANDLE && observed.calls == 1, name, part, "pipeline creation reached once");
             check(observed.vertex_input == !p.mesh, name, part, "vertex-input state presence");
