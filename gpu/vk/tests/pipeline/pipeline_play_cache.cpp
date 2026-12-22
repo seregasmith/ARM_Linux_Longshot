@@ -38,7 +38,7 @@ struct VkPipelineCacheCreateInfo {
     size_t initialDataSize = 0;
     const void* pInitialData = nullptr;
 };
-enum VkDriverId { VK_DRIVER_ID_AMD_PROPRIETARY = 1, VK_DRIVER_ID_NVIDIA_PROPRIETARY = 4 };
+enum VkDriverId { VK_DRIVER_ID_AMD_PROPRIETARY = 1, VK_DRIVER_ID_NVIDIA_PROPRIETARY = 4, VK_DRIVER_ID_MESA_TURNIP = 18 };
 struct {
     int device = 1;
     struct { bool pipelineCreationCacheControl = true; } vk13;
@@ -54,6 +54,7 @@ struct {
     } policy;
 } dev;
 VkPipelineCache pcache = nullptr;
+bool pcache_driver_builds = false;
 bool pcache_no_save = false;   // (pcache_init sets this in the renderer)
 bool pcache_file_rejected = false;   // (pcache_init: the cache's file was another driver's)
 std::atomic<size_t> pcache_saved_size{0};

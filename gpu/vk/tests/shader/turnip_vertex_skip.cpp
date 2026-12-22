@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "check.h"
+#include "gpu/vk/turnip_vertex_uniform.h"
 #include "gpu/vk/turnip_short_pipeline.h"
+#include "gpu/vk/turnip_short_warm.h"
+#include <string>
 #include "gpu/vk/turnip_page_read.h"
 #include "gpu/vk/turnip_vertex_skip.h"
 #include "turnip_vertex_fixture.h"
@@ -203,4 +206,105 @@ TEST_CASE("Only a guarded physical read with a zero miss uses the page table tai
         wrong[src.size()-65+field] = 99;
         CHECK(turnip_page_read::patch(wrong) == 0);
     }
+}
+
+TEST_CASE("Reuse only constant uniform reads in the same vertex block") {
+    const Words prefix{SpvMagicNumber,0,0,200,0,
+        op(SpvOpEntryPoint,5),SpvExecutionModelVertex,9,0,0,
+        op(SpvOpVariable,4),1,10,SpvStorageClassUniform,
+        op(SpvOpConstant,4),2,11,0,op(SpvOpConstant,4),2,12,1,
+        op(SpvOpFunction,5),3,9,0,4,op(SpvOpLabel,2),13,
+        op(SpvOpConvertUToPtr,4),14,15,16,
+        op(SpvOpAccessChain,6),17,100,10,11,12,op(SpvOpLoad,4),18,101,100};
+    const Words second{op(SpvOpAccessChain,6),17,102,10,11,12,op(SpvOpLoad,4),18,103,102};
+    Words out;
+    auto run = [&](Words src, Words tail) {
+        src.insert(src.end(),tail.begin(),tail.end());
+        return turnip_vertex_uniform::patch(src,out);
+    };
+    CHECK(run(prefix,second) == 1);
+    CHECK(out.size() == prefix.size()+4);
+    CHECK(out[prefix.size()] == op(SpvOpCopyObject,4));
+    CHECK(out[out.size()-2] == 103);
+    CHECK(out.back() == 101);
+    auto src = prefix;
+    src.insert(src.end(),{op(SpvOpLabel,2),22});
+    CHECK(run(src,second) == 0);
+    src = prefix;
+    src.insert(src.end(),14,op(SpvOpNop,1));
+    CHECK(run(src,second) == 1);
+    src.push_back(op(SpvOpNop,1));
+    CHECK(run(src,second) == 0);
+    src = prefix;
+    src[6] = SpvExecutionModelFragment;
+    CHECK(run(src,second) == 0);
+    src = prefix;
+    src[13] = SpvStorageClassStorageBuffer;
+    CHECK(run(src,second) == 0);
+    src = prefix;
+    src.insert(src.end(),{op(SpvOpDecorate,3),10,SpvDecorationVolatile});
+    CHECK(run(src,second) == 0);
+    auto tail = second;
+    tail[5] = 11;
+    CHECK(run(prefix,tail) == 0);
+    tail[5] = 19;
+    CHECK(run(prefix,tail) == 0);
+    tail = second;
+    tail[6] = op(SpvOpLoad,5);
+    tail.push_back(SpvMemoryAccessVolatileMask);
+    CHECK(run(prefix,tail) == 0);
+    tail = second;
+    tail.insert(tail.end(),{op(SpvOpLoad,4),18,104,102});
+    CHECK(run(prefix,tail) == 0);
+    tail.pop_back();
+    CHECK(run(prefix,tail) == 0);
+}
+
+TEST_CASE("A warm short pipeline needs the exact program, state and live proof") {
+    using namespace turnip_vertex_skip;
+    WarmShort<unsigned> warm("0000000000000001:0000000000000002:0000000000000005,"
+                             "0000000000000011:0000000000000012:8000000000000000");
+    REQUIRE(warm.enabled());
+    unsigned calls = 0;
+    auto build = [&](uint64_t mask) {
+        ++calls;
+        CHECK(mask == 5);
+        CHECK(warm.take(1, 2, 5) == 0);
+        return 42u;
+    };
+    warm.prepare(2, 2, build);
+    warm.prepare(1, 3, build);
+    CHECK(calls == 0);
+    warm.prepare(1, 2, build);
+    warm.prepare(1, 2, build);
+    CHECK(calls == 1);
+    CHECK(warm.take(1, 2, 1) == 0);
+    CHECK(warm.take(1, 2, 7) == 0);
+    CHECK(warm.take(2, 2, 5) == 0);
+    CHECK(warm.take(1, 3, 5) == 0);
+    ShortPipeline<unsigned> entry;
+    auto use = [&] { entry.ready.store(warm.take(1, 2, 5), std::memory_order_release); };
+    CHECK(entry.select(5, use) == 0);
+    CHECK(entry.select(5, use) == 42);
+    CHECK(entry.select(1, use) == 0);
+    CHECK(entry.select(7, use) == 42);
+    CHECK(warm.take(1, 2, 5) == 0);
+    warm.prepare(0x11, 0x12, [](uint64_t mask) {
+        CHECK(mask == (uint64_t{1} << 63));
+        return 0u;
+    });
+    CHECK(warm.take(0x11, 0x12, uint64_t{1} << 63) == 0);
+}
+
+TEST_CASE("Malformed warm hints disable preparation") {
+    using Hints = turnip_vertex_skip::WarmShort<unsigned>;
+    const std::string valid = "0123456789abcdef:0000000000000002:0000000000000005";
+    CHECK(!Hints(nullptr).enabled());
+    CHECK(!Hints("").enabled());
+    CHECK(!Hints("1:2:5").enabled());
+    CHECK(!Hints("0000000000000001:0000000000000002:0000000000000000").enabled());
+    CHECK(!Hints("0000000000000001:0000000000000002:000000000000000g").enabled());
+    CHECK(!Hints((valid + ",").c_str()).enabled());
+    CHECK(!Hints((valid + "," + valid).c_str()).enabled());
+    CHECK(!Hints((valid + ",bad").c_str()).enabled());
 }

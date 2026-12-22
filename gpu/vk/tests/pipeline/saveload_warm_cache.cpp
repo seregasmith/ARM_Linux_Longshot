@@ -295,6 +295,10 @@ inline void jobs_push_late(std::function<void()>, std::atomic<bool>* = nullptr, 
 // ---- Production blocks cut from gpu/vk/vk_draw.cpp ----
 // (the RAM a play-cache start reads, vk_programs.cpp: a 16 GB PC; pipeline_cache_play.inc reads it since #3370)
 static uint32_t ram_total_mb() { return 16384; }
+#ifndef _WIN32
+struct EmptyShaderDump { const char* dir = ""; };
+static EmptyShaderDump restored_shader_dump() { return {}; }
+#endif
 #include "cut/warm_pipeline_cache_play.inc"
 
 // ---- Production blocks cut from gpu/vk/vk_programs.cpp ----

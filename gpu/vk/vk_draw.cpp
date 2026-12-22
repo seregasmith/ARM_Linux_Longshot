@@ -64,6 +64,8 @@
 #include "turnip_vertex_pair.h"
 #include "turnip_vertex_range.h"
 #include "turnip_vertex_skip.h"
+#include "turnip_short_warm.h"
+#include "turnip_vertex_uniform.h"
 #include "turnip_page_read.h"
 #include "vertex_table_usage.h"
 #include "flat_map.h"
@@ -8553,6 +8555,14 @@ VkResult extern_guarded_compute(VkPipelineCache cache, const VkComputePipelineCr
              made ? "made without it" : "nor without it");
     return made ? VK_SUCCESS : p == VK_SUCCESS ? r : p;
 }
+static bool vertex_uniform_selected(uint64_t program) {
+    static const auto keys = draw_compare_keys(getenv("RX_VK_TURNIP_VERTEX_UNIFORM"));
+    return !keys.empty() && dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && dev.props.vendorID == 0x5143 &&
+           dev.props.deviceID == 0x44050000 && std::binary_search(keys.begin(), keys.end(), program);
+}
+
+static thread_local uint64_t uniform_module_program = 0;
+
 VkResult extern_guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShaderModule* m) {
     static const bool skip = env_on("RX_VK_TURNIP_VERTEX_SKIP");
     static const bool range = env_on("RX_VK_TURNIP_VERTEX_RANGE");
@@ -8573,6 +8583,17 @@ VkResult extern_guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShad
             const unsigned total = ++modules;
             if (total == 1 || total % 100 == 0)
                 logf("vk: Turnip vertex %s: %u modules, %u changed table entries in this module", skip ? "skip" : range ? "range" : "pair", total, sites);
+        }
+    }
+    if (const uint64_t selected = std::exchange(uniform_module_program, 0)) {
+        const std::vector<uint32_t> src(ci->pCode, ci->pCode + ci->codeSize / 4);
+        if (unsigned removed = turnip_vertex_uniform::patch(src, words)) {
+            patched = *ci;
+            patched.pCode = words.data();
+            patched.codeSize = words.size() * sizeof(uint32_t);
+            ci = &patched;
+            logf("vk: Turnip vertex uniform: %u loads reused for program %016llx",
+                 removed, (unsigned long long)selected);
         }
     }
     if (!journal_wanted()) return guarded_shader_module(ci, m);
@@ -8605,6 +8626,7 @@ bool prepare_journal_overdue() {
 /// it faulted on: not asked of it again in this run, nor in later runs on the same driver (driver_faults.h)
 bool driver_faulted_program(uint64_t key) {
     const bool faulted = key && driver_faults_on() && fault_quarantine().contains(key);
+    uniform_module_program = !faulted && vertex_uniform_selected(key) ? key : 0;
     if (journal_wanted()) journal_module_program = faulted ? 0 : key;   // (the journal's: whose module is made next)
     return faulted;
 }
@@ -15768,6 +15790,7 @@ static VkPipeline build_short_vertex(const Program& p, const NvnState& s, const 
         const unsigned removed = turnip_vertex_skip::shorten(code.data(), code.size(), words, bindings, sparse);
         if (!removed) return VK_NULL_HANDLE;
         const unsigned pages = env_on("RX_VK_TURNIP_PAGE_READ") ? turnip_page_read::patch(words) : 0;
+        if (vertex_uniform_selected(p.key) && turnip_vertex_uniform::patch(words, code)) words.swap(code);
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = words.size() * sizeof(uint32_t);
         ci.pCode = words.data();
@@ -15782,10 +15805,27 @@ static VkPipeline build_short_vertex(const Program& p, const NvnState& s, const 
     return VK_NULL_HANDLE;
 }
 
+static auto& warm_short_pipelines() {
+    static turnip_vertex_skip::WarmShort<VkPipeline> hints(getenv("RX_VK_TURNIP_SHORT_WARM"));
+    return hints;
+}
+
 static VkPipeline short_vertex_pipeline(PipeEntry& entry, const Program& p, const NvnState& s,
                                         const Targets& at, VkPrimitiveTopology topo, uint64_t bindings,
                                      turnip_vertex_skip::SparseTable sparse) {
     return entry.short_vertex.select(bindings, [&] {
+        static const bool trace = env_on("RX_VK_LOG_VERTEX_TABLES");
+        auto& hints = warm_short_pipelines();
+        if (!sparse.slots && (trace || hints.enabled())) {
+            const uint64_t key = pipeline_key(p, s, at, topo);
+            if (trace) logf("vk: short hint %016llx:%016llx:%016llx", (unsigned long long)p.key,
+                            (unsigned long long)key, (unsigned long long)bindings);
+            if (const VkPipeline made = hints.take(p.key, key, bindings)) {
+                entry.short_vertex.ready.store(made, std::memory_order_release);
+                logf("vk: short vertex prepared pipeline taken");
+                return;
+            }
+        }
         // Same lifetimes as graphics_pipeline. Copy draw state only on the first request.
         struct Job {
             NvnState state;
@@ -23586,10 +23626,21 @@ bool pipe_note_at(FILE* f, int64_t at, PipeNote* out) {
     return note_sane(*out);
 }
 VkPipeline pipeline_from_caches(const Program& p, const PipeNote& n, bool* cold) {
+    static const auto defer = draw_compare_keys(getenv("RX_VK_TURNIP_SHORT_DEFER"));
+    if (!defer.empty() && short_vertex_enabled() && std::binary_search(defer.begin(), defer.end(), p.key)) {
+        *cold = true;
+        return VK_NULL_HANDLE;
+    }
     ask_start_first = true;
     *cold = false;
     const VkPipeline pl = build_graphics(p, n.s, note_targets(n), (VkPrimitiveTopology)n.topo, -1, cold);
     ask_start_first = false;
+    auto& hints = warm_short_pipelines();
+    if (pl && hints.enabled() && short_vertex_enabled() && !p.mesh && !p.fallback) {
+        hints.prepare(p.key, n.key, [&](uint64_t mask) {
+            return build_short_vertex(p, n.s, note_targets(n), (VkPrimitiveTopology)n.topo, mask, {});
+        });
+    }
     return pl;
 }
 VkPipeline compute_pipeline_from_caches(const Program& p) {

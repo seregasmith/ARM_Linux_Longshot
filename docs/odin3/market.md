@@ -870,3 +870,69 @@ present. Compare images and GPU time with timing off. If vertex work
 does not explain the cost, test the fragment stages of those draws.
 The largest compute dispatch is a separate target. Its cost changed
 little with resolution.
+
+## Shared vertex shader in ranks 2, 3 and 6
+
+The follow-up tests cover [pipeline creation order](pipeline-executables.md),
+[private memory use](market-private-memory.md) and
+[early preparation of short vertex pipelines](market-short-preparation.md).
+
+**Keep uniform reuse off.** Both tests reduced FPS at full resolution.
+The program ranks refer to the profile above. All three programs used
+identical cached vertex SPIR-V. The entry function had 133 plain uniform
+loads from 59 distinct constant addresses. The 72 calls to global read
+helpers had distinct address operands. This does not prove that the
+addresses differ at run time. We kept those calls intact.
+
+The experiment replaces a repeated constant-index access chain and
+uniform load with a copy of the earlier result in the same basic block.
+It works on the driver's input copy. The stored module does not change.
+Use `RX_VK_TURNIP_VERTEX_UNIFORM` on Turnip Adreno 830 with the three
+comma-separated 16-digit program keys from the local program report.
+Keep the keys on the device. Leave the variable unset for the control.
+
+An initial unrestricted trial changed hundreds of modules and stopped
+at the memory cutoff before measurement. We then selected only the
+three programs for both experiments. Full-block reuse removed 74 loads
+and 74 address calculations per module. The current source limits reuse
+to 16 SPIR-V instructions from the original access chain. This removed
+31 loads and 31 address calculations. The logs confirmed the expected
+counts in exactly the three programs. These are static SPIR-V counts.
+They do not measure memory transactions on the GPU.
+
+### Stationary Market on Odin 3, 22 December 2026
+
+Use the same settings as the previous GPU profile with all draws present.
+Keep 1536 × 864 input and output and the short vertex variant enabled.
+Leave the sparse and page experiments off. Run each build with reuse
+off, on, on and off. Warm each launch for at least 45 seconds. Measure
+63 seconds with pass timing off. Match 120-frame intervals by draw count
+within 0.5%, without reuse. The queue reported pressure outside the
+samples. All eight timed samples passed the pressure checks at 1050 MHz,
+with no pipeline waits, shader translation or omitted draws.
+
+| Reuse limit | Mode | Pairs | Draws/frame | FPS | GPU ms/frame | P99 ms |
+|---|---|---:|---:|---:|---:|---:|
+| Whole block | Off | 14 | 2540.6 | 17.796 | 47.871 | 75.360 |
+| Whole block | On | 14 | 2541.7 | 16.166 | 52.236 | 83.284 |
+| 16 instructions | Off | 16 | 2546.6 | 17.695 | 48.006 | 75.833 |
+| 16 instructions | On | 16 | 2538.9 | 16.127 | 52.144 | 84.001 |
+
+All 30 pairs were slower with reuse. FPS fell by 9.2% with whole-block
+reuse and 8.9% with the shorter limit. The intervals in a launch share
+the same process and are not independent launches.
+
+Two more launches with program timing on measured whole-block reuse
+and its control. In the last two 600-frame reports, the three programs
+together took 5.32 and 5.35 ms with reuse off and 9.64 and 9.69 ms with
+it on. The increase accounts for nearly all the extra GPU time. We did
+not measure register use or spills. These results cannot identify the
+compiler or hardware mechanism.
+
+For each version we scanned 17,300 cached vertex modules on the device.
+The validator accepted all 1,367 modules changed by each rewrite.
+The bridge failed to save the whole-block images. For the shorter test,
+we compared game window captures on the device. Mean absolute RGB
+channel difference was 2.43 within modes and 3.13 between modes on
+a scale of 0–255. Repeated captures within a launch can show the same
+frame. This check does not establish image equivalence.
