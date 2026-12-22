@@ -61,6 +61,10 @@
 #endif
 #include "draw_key.h"     // (the draw path's questions answered from their arguments alone: pipe_same, dyn_same, ...)
 #include "page_table_census.h"
+#include "turnip_vertex_pair.h"
+#include "turnip_vertex_range.h"
+#include "turnip_vertex_skip.h"
+#include "vertex_table_usage.h"
 #include "flat_map.h"
 #include "settings/options.h"          // (opts.anisotropy: the Anisotropic filtering row; resolution_scale)
 #include "settings/settings.h"         // (settings_now().game_aa: the Anti-aliasing row)
@@ -2801,6 +2805,9 @@ VkPrimitiveTopology pipeline_topology(const Program& p, VkPrimitiveTopology draw
 
 /// A graphics pipeline: built on a worker (vk_jobs.h); ready once pipeline is set (null: it failed)
 struct PipeEntry {
+    // Replay only. This second slot never replaces the ordinary pipeline.
+    uint64_t short_bindings = 0;
+    VkPipeline short_pipeline = VK_NULL_HANDLE;
     std::atomic<bool> ready{false};
     std::atomic<VkPipeline> pipeline{VK_NULL_HANDLE};   // (a fast-linked one first, the worker's full build over it)
     std::atomic<uint8_t> how{0};   // (the census: how play made it, UseCounters::made_how; 0: before play, or not made)
@@ -3191,7 +3198,7 @@ VkResult guarded_compute(VkPipelineCache cache, const VkComputePipelineCreateInf
 }
 #endif
 VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part = -1,
-                          bool* cold = nullptr);
+                          bool* cold = nullptr, VkShaderModule short_vertex = VK_NULL_HANDLE);
 void census_fan_made(VkPipeline pl, VkPrimitiveTopology topo);   // (FanKey's census: a whole graphics pipeline built, below)
 /// (longshot) What this thread's last build_graphics came to: the driver's VkResult, VK_ERROR_UNKNOWN for a build refused before
 /// the driver (targets out of range, the program faulted on), VK_ERROR_OUT_OF_HOST_MEMORY for one whose modules were let go for
@@ -5518,7 +5525,8 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
 /// (vk_rt.h scene_xfb_module) Set while rt_xfb_pipeline builds: the vertex module the pipeline takes in its vertex stage's place
 thread_local VkShaderModule rt_xfb_vertex = VK_NULL_HANDLE;
 
-VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, bool* cold) {
+VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, bool* cold,
+                          VkShaderModule short_vertex) {
 #ifdef TRACY_ENABLE
     HT_SCOPE("build_graphics (pipeline)");
 #endif
@@ -5537,6 +5545,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
         VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         si.stage = st.vk_stage;
         si.module = st.module;
+        if (short_vertex && st.vk_stage == VK_SHADER_STAGE_VERTEX_BIT) si.module = short_vertex;
         if (rt_xfb_vertex && st.vk_stage == VK_SHADER_STAGE_VERTEX_BIT) si.module = rt_xfb_vertex;   // (rt_xfb_pipeline)
         si.pName = "main";
         pin_subgroup(si);
@@ -7032,7 +7041,15 @@ VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_
     return bi;
 }
 
+bool short_vertex_enabled() {
+    static const bool enabled = env_on("RX_VK_TURNIP_VERTEX_SHORT") && !env_on("RX_VK_TURNIP_VERTEX_PAIR") &&
+                                !env_on("RX_VK_TURNIP_VERTEX_RANGE") && !env_on("RX_VK_TURNIP_VERTEX_SKIP");
+    return enabled && dev.null_descriptor && dev.driver_id == VK_DRIVER_ID_MESA_TURNIP &&
+           dev.props.vendorID == 0x5143 && dev.props.deviceID == 0x44050000;
+}
+
 struct DescWriter {
+    uint64_t empty_vertex_tables = 0;
     struct DepthSample {
         Texture* tex;
         size_t img_index;
@@ -7485,6 +7502,32 @@ bool program_ubo_delta_safe(const Program& p) {
     return ok;
 }
 
+// Count completed table builds, including descriptor memo hits. A reused
+// descriptor set needs no build. Give programs local numbers to keep handles,
+// addresses and program keys out of the diagnostic.
+void note_vertex_table(uint64_t key, const VkWriteDescriptorSet& write, bool writable) {
+    static_assert(Shader::Info::kGlobalTableSize <= 32);
+    static std::mutex mutex;
+    static std::unordered_map<uint64_t, unsigned> programs;
+    static std::map<std::tuple<unsigned, uint32_t, bool, uint32_t>, unsigned> counts;
+    static int64_t start = 0;
+    const auto mask = vertex_table_usage::mask(write.pBufferInfo, write.descriptorCount);
+    std::lock_guard lock(mutex);
+    const int64_t now = steady_ns();
+    if (!start) start = now;
+    if (now - start >= 1000000000) {
+        for (const auto& [id, builds] : counts) {
+            const auto [program, binding, stores, bits] = id;
+            logf("vk: vertex table ns=%lld..%lld program=%u binding=%u write=%u mask=%04x builds=%u",
+                 (long long)start, (long long)now, program, binding, unsigned(stores), bits, builds);
+        }
+        counts.clear();
+        start = now;
+    }
+    const auto program = programs.try_emplace(key, unsigned(programs.size())).first->second;
+    ++counts[{program, write.dstBinding, writable, mask}];
+}
+
 void build_descriptors(const NvnState& s, const Program& p) {
 #ifdef TRACY_ENABLE
     HT_SCOPE_DRAW("build_descriptors");
@@ -7497,6 +7540,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
     out.prog = &p;
     static thread_local uint64_t build_seq = 0;
     out.build_id = ++build_seq;
+    out.empty_vertex_tables = 0;
     out.ubo_delta_safe = program_ubo_delta_safe(p);
     desc_fp().clear(), desc_fp_dummy = false;   // (Descriptor reuse: the samplers' generation is read before the first handle,
     if (draw_overhead_lean_mode != 0 && desc_fp().capacity() < 32) desc_fp().reserve(32);
@@ -7922,6 +7966,14 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 continue;
             }
             w.pBufferInfo = &out.bufs[first];
+            static const bool log_tables = env_on("RX_VK_LOG_VERTEX_TABLES");
+            if (!P && st.vk_stage == VK_SHADER_STAGE_VERTEX_BIT && info.uses_global_memory &&
+                d.count == Shader::Info::kGlobalTableSize && w.descriptorCount == d.count) {
+                if (log_tables) note_vertex_table(p.key, w, d.is_written);
+                if (short_vertex_enabled() && !d.is_written && w.dstBinding < 64 &&
+                    !vertex_table_usage::mask(w.pBufferInfo, w.descriptorCount))
+                    out.empty_vertex_tables |= uint64_t{1} << w.dstBinding;
+            }
             out.writes.push_back(w);
         }
         // (TexelDesc) each element's view as the variant's shader reads it: texel_plan's (texel_codec.h; a count-1 descriptor may
@@ -8496,6 +8548,27 @@ VkResult extern_guarded_compute(VkPipelineCache cache, const VkComputePipelineCr
     return made ? VK_SUCCESS : p == VK_SUCCESS ? r : p;
 }
 VkResult extern_guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShaderModule* m) {
+    static const bool skip = env_on("RX_VK_TURNIP_VERTEX_SKIP");
+    static const bool range = env_on("RX_VK_TURNIP_VERTEX_RANGE");
+    static const bool pair = env_on("RX_VK_TURNIP_VERTEX_PAIR");
+    std::vector<uint32_t> words;
+    VkShaderModuleCreateInfo patched;
+    if ((skip || range || pair) && dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && dev.props.vendorID == 0x5143 &&
+        dev.props.deviceID == 0x44050000) {
+        const unsigned sites = skip ? turnip_vertex_skip::patch(ci->pCode, ci->codeSize / 4, words)
+                                     : range ? turnip_vertex_range::patch(ci->pCode, ci->codeSize / 4, words)
+                                     : turnip_vertex_pair::patch(ci->pCode, ci->codeSize / 4, words);
+        if (sites) {
+            patched = *ci;
+            patched.pCode = words.data();
+            patched.codeSize = words.size() * sizeof(uint32_t);
+            ci = &patched;
+            static std::atomic<unsigned> modules{0};
+            const unsigned total = ++modules;
+            if (total == 1 || total % 100 == 0)
+                logf("vk: Turnip vertex %s: %u modules, %u changed table entries in this module", skip ? "skip" : range ? "range" : "pair", total, sites);
+        }
+    }
     if (!journal_wanted()) return guarded_shader_module(ci, m);
     // (a --prepare-shaders run with a journal: the module's program is the one make_module has just asked
     // driver_faulted_program about on this thread; 0 for a shader of the renderer's own)
@@ -9407,6 +9480,7 @@ thread_local bool work_since_barrier = false;   // (GPU work recorded since the 
 // what the command buffer has bound (draws skip what is already there): CmdBound, below, with the types it is made of
 /// The descriptors the graphics bind point has: what they were built from
 struct DescBound {
+    uint64_t empty_vertex_tables = 0;
     bool valid = false;
     const Program* prog = nullptr;
     uint64_t bind = 0, reg = 0, ub = 0, dgen = 0;
@@ -15676,6 +15750,32 @@ static void rt_capture_draw(VkCommandBuffer cmd, NvnState& s, Program& p, const 
     else rt::scene_mesh_drop();
 }
 
+// The ordinary pipeline is ready by this point. Only the replay thread
+// touches this optional slot. Keep failure local to this pipeline state.
+static VkPipeline short_vertex_pipeline(PipeEntry& entry, const Program& p, const NvnState& s,
+                                        const Targets& at, VkPrimitiveTopology topo, uint64_t bindings) {
+    if (entry.short_bindings) return entry.short_bindings == bindings ? entry.short_pipeline : VK_NULL_HANDLE;
+    entry.short_bindings = bindings;
+    if (!program_cache_complete_graphics(p)) return VK_NULL_HANDLE;
+    for (size_t i = 0; i < p.stages.size(); ++i) {
+        if (p.stages[i].vk_stage != VK_SHADER_STAGE_VERTEX_BIT) continue;
+        std::vector<uint32_t> code, words;
+        if (!program_cache_stage_code(p, i, code)) return VK_NULL_HANDLE;
+        const unsigned removed = turnip_vertex_skip::shorten(code.data(), code.size(), words, bindings);
+        if (!removed) return VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = words.size() * sizeof(uint32_t);
+        ci.pCode = words.data();
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (guarded_shader_module(&ci, &module) != VK_SUCCESS) return VK_NULL_HANDLE;
+        entry.short_pipeline = build_graphics(p, s, at, topo, -1, nullptr, module);
+        vkDestroyShaderModule(dev.device, module, nullptr);
+        logf("vk: Turnip vertex short: %s, removed %u load entries", entry.short_pipeline ? "ready" : "failed", removed);
+        return entry.short_pipeline;
+    }
+    return VK_NULL_HANDLE;
+}
+
 /// A draw captured by transform feedback for the ray tracing scene (vk_rt.h scene_xfb_wanted): the draw's own pipeline with
 /// the vertex module the scene part made of its vertex stage (build_graphics takes rt_xfb_vertex in its place), a state each
 static VkPipeline rt_xfb_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, VkShaderModule m) {
@@ -18117,6 +18217,18 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     ps.sampled_targets |= samples;
     ps.written |= writes;
+    // A compute dispatch can overwrite dw() without changing the graphics
+    // descriptors. Reuse the proof saved with the bound set in that case.
+    const uint64_t empty_tables = same_desc && !pre_recorded ? cb.desc.empty_vertex_tables
+                                  : dw().prog == &p ? dw().empty_vertex_tables : 0;
+    if (empty_tables && !p.fallback && !p.mesh && !seg && !rt::on() && !rt_xfb_vertex) {
+        if (VkPipeline shorter = short_vertex_pipeline(*pe, p, s, at, topo, empty_tables)) {
+            pl = shorter;
+            static thread_local uint64_t uses = 0;
+            if (++uses == 1 || uses % 10000 == 0)
+                logf("vk: Turnip vertex short: %llu selections", (unsigned long long)uses);
+        }
+    }
     if (pl != cb.pipeline) {
         FINE_SCOPE(FT_BINDPL);
         FINE_N(FC_BIND_PIPE, 1);
@@ -18137,6 +18249,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         } else {
             if (!(lean_mode ? bind_descriptors_lean : bind_descriptors)(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p)) SKIP_HERE();
         }
+        cb.desc.empty_vertex_tables = empty_tables;
         cb.desc.valid = true, cb.desc.prog = &p, cb.desc.bind = s.bind_gen, cb.desc.reg = reg_gen;
         if (!ubo_delta || pre_recorded) cb.desc.depth_sampled = !dw().depth_samples.empty();   // (a delta keeps the images)
         cb.desc.ub = ub_gen, cb.desc.dgen = dgen, cb.desc.pgen = pgen;

@@ -10,6 +10,7 @@ A sample file (HOS_SAMPLE_ALL=<file>, plain or packed; a profile folder's all.tx
   cpu       sampled runs' CPU time by category, thread and function, as a publishable page (Windows captures)
 
 Other recordings:
+  overlap   GPU time and gaps between recordings, from the renderer's log
   stacks    one thread's stacks (HOS_SAMPLE=<thread> + HOS_SAMPLE_FILE=<file>): functions by inclusive and self share
   chain     a HOS_CHAIN recording: each frame's critical path, walked back from its present through waits and signals
   ab        frame traces of a run with HOS_AB (an A/B within one run): each side's frame times and their difference
@@ -23,7 +24,7 @@ without --guest-map makes the view that may be published).
 import argparse, os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from profiling import ab, analyses, chain, cpu, report, symbols  # noqa: E402
+from profiling import ab, analyses, chain, cpu, overlap, report, symbols  # noqa: E402
 
 
 def parser():
@@ -65,6 +66,9 @@ def parser():
     s.add_argument("recording")
     s.add_argument("--samples", help="the same run's HOS_SAMPLE_ALL file: the functions running on the path")
     s.add_argument("--top", type=int, default=20)
+
+    s = add("overlap", overlap, "GPU time and gaps per 600 presents", maps=False)
+    s.add_argument("log", help="longshot_log.txt")
 
     s = add("ab", ab, "an A/B within one run (HOS_AB), from its frame traces", maps=False)
     s.add_argument("frames", nargs="+", help="frame traces (logs/longshot_frames.csv, diagnostics/logs/ in an organized game folder) "
@@ -117,6 +121,8 @@ def main(argv=None):
         analyses.stacks(a.stacks, names_near(a.maps, a.stacks), a.top, a.skip, a.only)
     elif a.command == "chain":
         chain.run(a.recording, a.samples, a.top, a.maps)
+    elif a.command == "overlap":
+        overlap.run(a.log)
     elif a.command == "ab":
         ab.run(a.frames, a.boot, a.seed, a.json)
     elif a.command == "cpu":

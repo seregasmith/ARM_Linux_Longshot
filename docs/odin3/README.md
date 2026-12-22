@@ -310,7 +310,17 @@ Field comparison. These tests do not establish the cause of the memory failures.
 - The clear and draw pass tests passed after the removal. The mesh model detected all 13 intentional
   faults. Those checks do not establish visual correctness or performance on the device.
 
-Next, [profile](../dev/reference/profiling.md) the stationary Market view on the clean build. Compare
-recorder waits, submission timing, readback waits and GPU execution time during slow frames. Check for
-GPU idle time before changing submission scheduling. The earlier tests did not establish the cause
-of the stalls.
+See [Market at 14 FPS](market.md) for the player session, GPU gaps and stationary pass timings.
+Start with the main colour and depth passes. Keep the resolution fixed for the next comparison.
+
+[Paired vertex table reads](market.md#result-of-the-paired-read-test) gave 16.58 FPS off and 16.53 FPS on in stationary Market. Keep the experiment off.
+
+[One vertex address comparison per entry](market.md#result-of-the-range-test) gave 16.54 FPS off and 16.30 FPS on in stationary Market. Keep the range switch off.
+
+[Skip searches for empty vertex buffers](market.md#result-of-the-empty-buffer-test) gave 16.59 FPS off and 15.42 FPS on in matched Market intervals. Keep the switch off.
+
+[Vertex table occupancy](market.md#market-occupancy-result) found 27,172 empty tables in two Market samples. Test a shader variant that omits all 16 entries when the bound table is empty.
+
+[Short vertex pipeline](market.md#market-result-for-the-short-vertex-pipeline) raised matched Market performance from 16.04 to 17.75 FPS (+10.6%) at 1536 × 864. Use `RX_VK_TURNIP_VERTEX_SHORT=1` to test it.
+
+[Other areas, table transitions and Market stutters](vertex-transitions.md) covers the four-area test, controlled buffer bindings and two long pipeline builds during a camera turn.

@@ -20,3 +20,7 @@ ls_test(subgroup_pin_limit SOURCES subgroup_pin_limit.cpp CUTS subgroup_internal
 ls_test(shader_module_guard SOURCES shader_module_guard.cpp NO_DOCTEST CUTS guarded_shader_module NEEDS windows
         FLAGS -fms-extensions)   # (__try, as the renderer is built for Windows: build-compile toolchain.rs)
 ls_test(translation_pools SOURCES translation_pools.cpp CUTS translation_pools NO_DOCTEST INCLUDES "${REPO}/gpu/vk/eden" FLAGS -O1)
+ls_test(turnip_vertex_pair SOURCES turnip_vertex_pair.cpp NEEDS spirv_headers INCLUDES "${LS_SPIRV_HEADERS}" WARN)
+ls_test(turnip_vertex_range SOURCES turnip_vertex_range.cpp NEEDS spirv_headers INCLUDES "${LS_SPIRV_HEADERS}" WARN)
+ls_test(turnip_vertex_skip SOURCES turnip_vertex_skip.cpp NEEDS spirv_headers INCLUDES "${LS_SPIRV_HEADERS}" WARN)
+ls_test(vertex_table_usage SOURCES vertex_table_usage.cpp WARN)
