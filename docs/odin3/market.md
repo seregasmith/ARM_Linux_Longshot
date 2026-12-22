@@ -747,3 +747,126 @@ For the six available images the mean absolute RGB channel difference
 was 2.75 within modes and 2.63 between modes. The test binding is absent
 from the normal renderer. Keep both options off by default until a scene
 with readable slots and further page tests show a repeatable gain.
+
+## GPU work after the short vertex change
+
+On 22 December 2026 we tested the renderer from `1379bd14d` on the
+Odin 3 with the same Market snapshot and camera. Keep the short vertex
+switch on. Keep the sparse and page options off. Use the same settings
+as in the [stationary test](#stationary-market) above. The only changes
+are the diagnostics and the resolution test below. All data files stay
+on the device.
+
+### GPU time by task
+
+With timing off, the two control launches above gave 18.04 FPS and
+47.73 ms of GPU work per frame. The main thread used about 8.65 ms
+of CPU time and spent 46–47 ms blocked per frame. There was no frame
+pacing delay. The CPU and GPU can work at the same time.
+
+Set `RX_VK_PERF_LINES=1`. Run with `RX_VK_PASS_TIMING=1` for passes
+and then `2` for programs. The last two 600-frame reports at each
+setting gave the same graphics share to one decimal place. These
+are the last reports. The timestamps delay later commands. Use the
+figures to rank tasks. Do not add program times to pass times.
+
+| GPU task | Pass timing (ms/frame) | Share | Program timing (ms/frame) |
+|---|---:|---:|---:|
+| Graphics passes | 33.62 | 68.4% | 39.19 |
+| Compute dispatches | 8.15 | 16.6% | 8.22 |
+| Mesh fallback | 3.36 | 6.8% | 3.36 |
+| Snapdragon GSR 2 | 1.12 | 2.3% | 1.14 |
+| All timed work, including other commands and gaps | 49.17 | 100% | 54.84 |
+
+The 63-second samples gave 17.21 and 15.35 FPS respectively. Both
+passed the pressure checks at 1050 MHz. Neither had pipeline waits,
+shader translation or omitted draws. The queue reported CPU stalls
+outside the samples.
+
+The five most expensive graphics entries all used a 1536 × 864 colour
+target and depth. They took 14.25 ms together with pass timing. The
+largest compute dispatch took 2.11 ms once per frame. Mesh fallback
+ended and reopened about 36.5 passes per frame. The [earlier batching
+test](README.md#other-experiments-and-next-measurement) saved pass
+ends but gave little repeatable benefit.
+
+### Which draws to investigate
+
+Rank programs by GPU time in the final report with program timing.
+The same programs formed the top ten in two successive reports.
+The first five took 9.03 ms and the first ten took 14.44 ms per frame.
+Ranks 2, 3 and 6 used the same cached vertex shader and different
+fragment shaders. Together they took 5.34 ms in about 64 draws.
+These times include all GPU work for the draws. Sharing a vertex
+shader does not establish that the vertex stage limits them.
+
+For the diagnostic runs, turn off both timing switches. Use
+`RX_VK_SKIP_FILE` only in a private profile. Allow three seconds after
+each change and measure for 16 seconds. Restore all draws between
+groups of tests and at the end. Compare only within each launch.
+The file check adds CPU work. **Omitting draws changes the image and
+can change later work.** These results are not playable improvements.
+
+Rank 1 issued about 741 draws per frame. Omitting it twice reduced
+the average from 17.67 to 8.98 FPS. Omitting ranks 1–5 gave 9.69 FPS
+and about 2,968 draws per frame, up from 2,560. This is consistent
+with loss of visibility rejection. The test does not identify the
+mechanism. Keep rank 1 active.
+
+The second launch kept rank 1 active. The order was all draws, three
+omitted, nine omitted, all, six omitted, all, nine omitted, three
+omitted, all. The table uses only windows that passed the pressure
+checks. GPU time uses complete 120-frame intervals inside each window.
+
+| Omitted ranks | Windows | FPS | GPU ms/frame | GPU time saved (ms) |
+|---|---:|---:|---:|---:|
+| None | 4 | 17.66 | 48.32 | — |
+| 2, 3, 6 | 1 | 19.86 | 42.90 | 5.42 |
+| 2, 3, 5, 6, 9, 10 | 1 | 21.18 | 40.10 | 8.22 |
+| 2 through 10 | 1 | 22.85 | 36.95 | 11.37 |
+
+The second nine- and three-program windows reached 20.02% and 20.46%
+CPU pressure. Both exceeded the 20% limit. Those windows gave 22.70
+and 19.76 FPS. No window had pipeline waits or shader translation.
+The changes include the effect on later passes. The groups overlap.
+Do not add the savings.
+
+### Sensitivity to render resolution
+
+With all draws present and timing off, set `HOS_RES_SCALE=0.75` and
+`HOS_RES_LOG=1`. The output stays at 1536 × 864. The override suppresses
+the usual DRS status line, so the initial check failed after the run.
+We verified the fixed scale and input and output dimensions in the log
+and checked that the bridge reported dynamic resolution off.
+
+We matched nine 120-frame intervals from one reduced-resolution launch
+with the two earlier control launches by draw count within 0.5%.
+These were separate launches in the same scene. There was no alternating
+sequence for this test.
+
+| Input | Draws/frame | FPS | GPU ms/frame | P99 ms |
+|---|---:|---:|---:|---:|
+| 1536 × 864 | 2549.2 | 17.91 | 47.91 | 76.01 |
+| 1152 × 648 | 2548.4 | 19.37 | 44.06 | 69.45 |
+
+With 43.75% fewer input pixels, FPS increased by 8.2% in the matched
+intervals. Each pair was faster at the lower resolution. This test
+changes image quality. It cannot isolate fragment shader time.
+
+With pass timing on at 75% scale, graphics took 30.78 ms, compute
+7.77 ms, mesh fallback 3.35 ms and GSR 2 0.83 ms in the last report.
+The largest compute dispatch still took 2.14 ms. The two final reports
+put graphics at 67.8%. Both resolution samples passed the pressure
+checks at 1050 MHz. The full jobs had pressure warnings during other
+parts of the runs.
+
+### Next test
+
+Start with ranks 2, 3 and 6. Identify the shared vertex module on the
+device from the program timing report and the local program cache.
+Check for repeated vertex buffer and address calculations across the
+three programs. Measure one change at full resolution with all draws
+present. Compare images and GPU time with timing off. If vertex work
+does not explain the cost, test the fragment stages of those draws.
+The largest compute dispatch is a separate target. Its cost changed
+little with resolution.
