@@ -398,6 +398,13 @@ mod tests {
         Settings::from_lookup(|n| m.get(n).cloned())
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn linux_arm_target() {
+        assert_eq!(settings(&[]).arch, "aarch64");
+        assert_eq!(settings(&[("RX_TARGET", "windows")]).arch, "x86_64");
+    }
+
     #[test]
     fn the_switches_read_from_the_environment() {
         let s = settings(&[]);
