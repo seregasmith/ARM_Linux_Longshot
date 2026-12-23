@@ -1486,6 +1486,20 @@ void occ_slot_visible(uint64_t addr) {
     guest_cpu_write(addr, &kOccVisible, 8);
     occ_st.ahead++;
 }
+// A/B probe only. A positive count can cover visible detail, even for a
+// depth-only run. Never infer area from an imprecise (boolean) query.
+unsigned occ_test_min_samples(const char* value) {
+    if (!value) return 0;
+    if (!std::strcmp(value, "4")) return 4;
+    if (!std::strcmp(value, "16")) return 16;
+    if (!std::strcmp(value, "32")) return 32;
+    if (!std::strcmp(value, "48")) return 48;
+    if (!std::strcmp(value, "64")) return 64;
+    return 0;
+}
+uint64_t occ_test_count(uint64_t sum, unsigned minimum, bool precise, bool color) {
+    return precise && !color && sum < minimum ? 0 : sum;
+}
 /// The reports whose queries are done, written into the game's slots (the replay thread, as a recording begins). The
 /// queries of every waiting report are asked for at once, as one run of the ring (two calls where it wraps), without a wait;
 /// the reports from the oldest on whose queries have all ended (or whose submission the GPU has finished: a query never begun
@@ -1604,7 +1618,12 @@ void occ_collect() {
             const OccSlot& e = occ_slot(o.addr);
             static const bool dry = env_on("RX_VK_OCC_DRY");   // (a test: the queries made and read, the reports left at 4096)
             if (ts == o.ts && e.addr == o.addr && e.seq == o.seq) {
-                if (!dry) guest_cpu_write(o.addr, &sum, 8);
+                if (!dry) {
+                    static const unsigned minimum = occ_test_min_samples(std::getenv("RX_VK_OCC_MIN_SAMPLES"));
+                    const uint64_t report = occ_test_count(sum, minimum, dev.occlusion_precise, o.color);
+                    guest_cpu_write(o.addr, &report, 8);
+                }
+                // Keep the statistics on the original samples in both arms.
                 (sum ? occ_st.real : occ_st.zero)++;
                 occ_st.sum += sum, occ_st.small += sum && sum < 64;
                 if (o.color) (sum ? occ_st.creal : occ_st.czero)++;

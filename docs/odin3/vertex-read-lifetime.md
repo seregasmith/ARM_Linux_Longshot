@@ -98,3 +98,22 @@ Mean frame time fell in 8 of 8 Market pairs and 9 of 10 Kakariko pairs.
 With all clean blocks included, Market went from 19.30 to 19.57 FPS.
 All clean Kakariko blocks matched. These blocks came from one usable launch
 per mode in each scene. Repeat the launches to check the small FPS changes.
+
+## Castle Market on 4.3.0, 23 December 2026
+
+The new `address` mode also delays address calculations until their first use.
+To test it, change only `delay:` to `address:` in `RX_VK_TURNIP_VERTEX_LIFETIME`.
+Keep the same two lists. The default stays off.
+
+| Odin 3, Turnip, 1,050 MHz, GSR 2 at 1536 × 864 | Delay | Address |
+|---|---:|---:|
+| Registers | 48 | 48 |
+| Private stores + loads (compiler counts) | 152 + 132 | 113 + 107 |
+| Three programs, GPU ms/frame (separate profile) | 4.57 | 4.01 |
+| Full frame, GPU ms | 49.91 | 49.60 |
+| FPS | 14.98 | 14.97 |
+
+Spill counts fell 23%. The three programs had 65.1 and 64.0 draws per frame.
+With profiling off, four runs at the entrance in A–B–B–A order gave 13 pairs
+of 120-frame samples matched within 0.5% by draw count. GPU time fell in all
+13 pairs. FPS did not improve. Image quality is unverified.

@@ -1,10 +1,12 @@
 # Odin 3 on Armada OS — December 2026 Turnip tests
 
-Last updated 21 December 2026. Target hardware was an AYN Odin 3 running ARM64 Linux with Mesa Turnip
+Last updated 23 December 2026. Target hardware was an AYN Odin 3 running ARM64 Linux with Mesa Turnip
 27.0.0-devel. Keep the handheld preset and the fixed **1536 × 864** game picture. Gamescope reported a
 1920 × 1080 display. Use the game picture to check the render resolution.
 
 ## Start here
+
+See the [Castle Market long view](market-long-view.md) for the 4.3.0 measurements.
 
 **Use the [Odin 3 defaults](#odin-3-defaults) for the handheld profile.** The current renderer
 selects them on Turnip with Adreno 830 device ID `5143:44050000`. The earlier recorder tests below

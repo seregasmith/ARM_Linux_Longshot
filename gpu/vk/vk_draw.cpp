@@ -5570,7 +5570,7 @@ thread_local VkShaderModule rt_xfb_vertex = VK_NULL_HANDLE;
 // larger private buffer. Use the same explicit early set in both test arms.
 struct VertexLifetimeTest {
     std::vector<uint64_t> programs, early;
-    bool delay = false;
+    bool delay = false, addresses = false, short_addresses = false;
     bool selected(uint64_t key) const {
         return !programs.empty() && dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && dev.props.vendorID == 0x5143 &&
                dev.props.deviceID == 0x44050000 && std::binary_search(programs.begin(), programs.end(), key);
@@ -5585,11 +5585,13 @@ static const VertexLifetimeTest& vertex_lifetime_test() {
         if (sep == std::string::npos) return {};
         const auto mode = text.substr(0, sep);
         const auto next = text.find(':', sep + 1);
-        if ((mode != "control" && mode != "delay") || next == std::string::npos) return {};
+        const bool addresses = mode == "address" || mode == "address-short";
+        if ((mode != "control" && mode != "delay" && !addresses) || next == std::string::npos) return {};
         auto programs = draw_compare_keys(text.substr(sep + 1, next - sep - 1).c_str());
         auto early = draw_compare_keys(value + next + 1);
-        if (programs.size() != 3 || early.size() != 7 || !programs.front() || !early.front()) return {};
-        return {std::move(programs), std::move(early), mode == "delay"};
+        if (!turnip_vertex_lifetime::valid_selection(programs.size(), early.size()) ||
+            !programs.front() || !early.front()) return {};
+        return {std::move(programs), std::move(early), mode != "control", addresses, mode == "address-short"};
     }();
     return test;
 }
@@ -8666,8 +8668,10 @@ VkResult extern_guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShad
     }
     if (const uint64_t selected = std::exchange(uniform_module_program, 0)) {
         const std::vector<uint32_t> src(ci->pCode, ci->pCode + ci->codeSize / 4);
-        const bool lifetime = vertex_lifetime_test().selected(selected);
-        if (unsigned removed = lifetime ? turnip_vertex_lifetime::patch(src, words) : turnip_vertex_uniform::patch(src, words)) {
+        const auto& test = vertex_lifetime_test();
+        const bool lifetime = test.selected(selected);
+        if (unsigned removed = lifetime ? turnip_vertex_lifetime::patch(src, words, 72, test.addresses)
+                                        : turnip_vertex_uniform::patch(src, words)) {
             patched = *ci;
             patched.pCode = words.data();
             patched.codeSize = words.size() * sizeof(uint32_t);
@@ -17349,6 +17353,12 @@ static VkPipeline build_short_vertex(const Program& p, const NvnState& s, const 
         if (!removed) return VK_NULL_HANDLE;
         const unsigned pages = env_on("RX_VK_TURNIP_PAGE_READ") ? turnip_page_read::patch(words) : 0;
         if (vertex_uniform_selected(p.key) && turnip_vertex_uniform::patch(words, code)) words.swap(code);
+        // The short path starts from cached code, before the normal module's read scheduling.
+        if (vertex_lifetime_test().short_addresses && short_vertex_enabled() &&
+            turnip_vertex_lifetime::patch(words, code, 72, true)) {
+            words.swap(code);
+            logf("vk: Turnip short vertex address schedule changed");
+        }
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = words.size() * sizeof(uint32_t);
         ci.pCode = words.data();

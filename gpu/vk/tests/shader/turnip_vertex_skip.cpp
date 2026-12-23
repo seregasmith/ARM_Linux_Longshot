@@ -209,6 +209,16 @@ TEST_CASE("Only a guarded physical read with a zero miss uses the page table tai
     }
 }
 
+TEST_CASE("Turnip lifetime selections require the matching early pipeline count") {
+    using turnip_vertex_lifetime::valid_selection;
+    CHECK(valid_selection(3, 7));
+    CHECK(valid_selection(5, 9));
+    CHECK_FALSE(valid_selection(3, 9));
+    CHECK_FALSE(valid_selection(5, 7));
+    CHECK_FALSE(valid_selection(4, 8));
+    CHECK_FALSE(valid_selection(0, 0));
+}
+
 TEST_CASE("Delay vertex reads and their unpacking only as far as the first use") {
     using turnip_vertex_lifetime::patch;
     const Words prefix{SpvMagicNumber,0,0,200,0,
@@ -230,7 +240,43 @@ TEST_CASE("Delay vertex reads and their unpacking only as far as the first use")
     Words out;
     REQUIRE(patch(src, out, 2) == 2);
     CHECK(out == join({address,first,consume,second,end}));
+    // The address for the second read can follow the first consumer.
+    REQUIRE(patch(src, out, 2, true) == 2);
+    CHECK(out == join({first,consume,address,second,end}));
+    const Words base{op(SpvOpIAdd,5),2,75,24,26};
+    const Words offset{op(SpvOpIAdd,5),2,42,75,26};
+    const Words other{op(SpvOpIAdd,5),2,76,75,27};
+    const Words fence{op(SpvOpMemoryBarrier,3),23,24};
+    // Keep a shared base before its first non-address use. Do not duplicate it.
+    REQUIRE(patch(join({first,base,offset,other,second,consume,end}), out, 2, true));
+    CHECK(out == join({base,other,first,consume,offset,second,end}));
+    // Do not move any part of an address across a barrier.
+    REQUIRE(patch(join({first,base,fence,offset,second,consume,end}), out, 2, true));
+    CHECK(out == join({base,first,fence,consume,offset,second,end}));
+    // A literal component index is not a use of the address with the same ID.
+    const Words extract{op(SpvOpCompositeExtract,5),3,77,30,42};
+    REQUIRE(patch(join({first,base,offset,extract,second,consume,end}), out, 2, true));
+    CHECK(out == join({extract,first,consume,base,offset,second,end}));
     CHECK_FALSE(patch(src, out)); // Different read count from the selected modules.
+    // Short variants can reuse the original module buffer as the destination.
+    // Leave that buffer intact on a read-count mismatch.
+    Words cached = prefix;
+    for (Word count : {71u, 72u, 73u}) {
+        Words reads = prefix;
+        for (Word i = 0; i < count; ++i)
+            reads.insert(reads.end(), {op(SpvOpFunctionCall,5),3,100+i,10,20});
+        reads.insert(reads.end(), address.begin(), address.end());
+        reads.insert(reads.end(), {op(SpvOpReturn,1),op(SpvOpFunctionEnd,1)});
+        const Words before = cached;
+        if (count == 72) {
+            REQUIRE(patch(reads, cached, 72, true) == 72);
+            CHECK(cached.size() == reads.size());
+            CHECK(cached[prefix.size()] == op(SpvOpIAdd,5));
+        } else {
+            CHECK_FALSE(patch(reads, cached, 72, true));
+            CHECK(cached == before);
+        }
+    }
     auto dependent = address;
     dependent[3] = 50;
     CHECK_FALSE(patch(join({first,dependent,consume,second,end}), out, 2));

@@ -33,12 +33,15 @@ struct NvnState {
     bool occ_on = false, occ_overflow = false, occ_color = false;
     struct { uint32_t mask = 0; } chmask;   // (no colour written: the game's depth-only boxes)
 };
+struct FallbackPair;
 struct DrawArgs {
     bool indirect = false;
     int groups[3] = {0, 1, 1};
     uint32_t first_task = 0;
     VkQueryPool occ_pool = VK_NULL_HANDLE;
     uint32_t occ_query = 0;
+    FallbackPair* next_fallback = nullptr;
+    const FallbackPair* prepared_fallback = nullptr;
 };
 struct Q { uint64_t count = 0; bool avail = false; };
 std::vector<Q> gpu(1 << 16);
@@ -177,6 +180,20 @@ void ran(const std::vector<uint32_t>& q, std::vector<uint64_t> counts) {
 }
 uint64_t oldest_other(const NvnState& a, const NvnState& b) { return b.occ_on ? b.occ_first : UINT64_MAX; (void)a; }
 void begin(NvnState& s, const NvnState& other) { occ_begin_buffer(s, value, oldest_other(s, other)); }
+
+TEST_CASE("small sample experiment only changes precise depth-only counts below the selected minimum") {
+    CHECK(occ_test_min_samples(nullptr) == 0);
+    for (const char* text : {"", "0", "16x", "-4", "31", "48x", "49", "65", "128"}) CHECK(occ_test_min_samples(text) == 0);
+    for (unsigned n : {4u, 16u, 32u, 48u, 64u}) {
+        CHECK(occ_test_min_samples(std::to_string(n).c_str()) == n);
+        CHECK(occ_test_count(n - 1, n, true, false) == 0);
+        CHECK(occ_test_count(n, n, true, false) == n);
+        CHECK(occ_test_count(1, n, false, false) == 1);
+        CHECK(occ_test_count(1, n, true, true) == 1);
+        CHECK(occ_test_count(1, 0, true, false) == 1);
+        CHECK(occ_test_count(kOccVisible, n, true, false) == kOccVisible);
+    }
+}
 
 TEST_CASE("occlusion counts: summed once done, visible when not known for sure, one numbering, read from the copies") {
     occ_pool = (VkQueryPool)1;
@@ -611,7 +628,7 @@ TEST_CASE("the wiring: every draw takes its query before it is recorded; each dr
     const std::string fn = src_block(draw, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {");
     const size_t guard = src_at(fn, "OccGuard occ(cmd, d);");
     src_in_order(fn, {"StatsQuery stats_query(cmd, p, d);", "OccGuard occ(cmd, d);"});
-    src_in_order(fn, {"begin_pass(cmd, at);", "OccGuard occ(cmd, d);"});
+    src_in_order(fn, {"begin_pass(cmd, at, 0, {}, 0, nullptr, writes_color);", "OccGuard occ(cmd, d);"});
     std::string before = fn.substr(0, guard);
     for (size_t at; (at = before.find("batch.occ_pool")) != std::string::npos;) before.erase(at, 14);
     CHECK(!src_has(fn, "vkCmdBeginQuery"));

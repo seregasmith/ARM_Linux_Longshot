@@ -179,3 +179,71 @@ difference to a specific pass. For the next player run, record the
 exact camera positions, GPU clocks and available RAM alongside the
 frame timings. Check the same sightlines after warm-up and immediately
 after entry to separate sustained rendering cost from a transition.
+
+## Castle Market on 4.3.0
+
+Keep Object detail distance on Auto. At the [entrance](camera-distance.md#castle-market-on-430),
+the five selected programs used 59,002 vertex calls on Auto, 58,817 at
+75%, 66,149 at 200% and 59,146 on Auto again. At 200%, graphics time
+rose by 5 ms. The counters cannot identify individual buildings.
+
+About half of 1,000 occlusion reports per frame already returned zero.
+The diagnostic switch `RX_VK_OCC_MIN_SAMPLES` treats smaller precise
+depth-only results as zero. It affects later visibility decisions.
+It cannot save the work to draw the test geometry itself.
+
+| Minimum samples | Draws/frame | GPU ms | FPS | Mean RSS / GPU allocation, MiB |
+|---|---:|---:|---:|---:|
+| Off | 2,624 | 48.28 | 15.49 | 5745 / 5409 |
+| 4 | 2,606 | 47.66 | 15.66 | 5698 / 5403 |
+| 16 | 2,545 | 46.78 | 15.89 | 5701 / 5406 |
+| 64 | 2,398 | 44.46 | 16.56 | 5696 / 5377 |
+
+Two private runs used opposite orders, 45 seconds per setting and a
+64 MiB render target pool. Separate branch launches confirmed the GPU
+gain but used 111 MiB more RSS at 16 and 23 MiB more at 64. Memory
+use can vary between launches.
+
+**Leave the switch off for full detail.** At 64, 1.03% of pixels in 1280 × 720
+captures changed repeatedly, versus 0.009% in the control. At 16 the
+figure was 0.033%. A fixed camera cannot rule out missing objects or
+sudden changes in motion. Rendering stayed at 1536 × 864 with GSR 2.
+
+## Early rejection with shorter tree and bush distance
+
+Use [test B](market-long-view.md#what-saved-gpu-time) with VRS off.
+For the fastest tested combination, set Tree and bush distance to
+60% and `RX_VK_OCC_MIN_SAMPLES=64`. Keep Object detail distance on Auto.
+A precise depth test with fewer than `RX_VK_OCC_MIN_SAMPLES` samples
+reports zero. The game can then omit the object before vertex work
+one or two frames later. The bounding box still needs a depth test.
+
+| Tree and bush distance | Minimum samples | GPU ms | FPS | Peak RSS / GPU allocation, MiB |
+|---|---:|---:|---:|---:|
+| Auto | Off | 48.28 | 17.55 | 5671 / 5293 |
+| 60% | Off | 43.96 | 19.42 | 5624 / 5233 |
+| 60% | 48 | 41.13 | 20.58 | 5646 / 5233 |
+| 60% | 64 | 40.68 | 20.92 | 5644 / 5137 |
+
+One private launch tested Auto, 64, 48, 60% without rejection, then
+Auto. Use 3–5 clean 120-frame intervals per step. Average both Auto
+controls. Use the highest memory readings in the timing windows.
+The two memory measures overlap.
+
+At 64, the combined change saved 15.7% of GPU time. Rejection alone
+saved 7.5% at 60%. Separate branch launches gave 48.53 → 40.53 ms.
+Peak RSS varied there (5678 → 5697 MiB). Several launches stopped
+before measurement. A fixed memory limit is not guaranteed.
+
+In a separate counter run, vertex calls fell from 1.53 million on Auto
+to 1.35 million at 60% and 1.25 million at 60% with 64 samples.
+Fragment calls changed by about 1%. Each step had three counter frames.
+At 32 and 48, vertex counts were within or above the 60% control range.
+
+**Keep this optional.** A small visible part of a nearby object can
+also disappear. In a separate fixed-camera check with smaller textures,
+0.033–0.044% of pixels changed at 64 versus 0.013% with the cutoff off.
+Compare four captures with the groups immediately before and after.
+Count differences above 32/255 in any RGB channel in every comparison.
+Exclude pixels where the controls also differed. This short test does
+not cover motion or rule out the larger changes seen earlier.

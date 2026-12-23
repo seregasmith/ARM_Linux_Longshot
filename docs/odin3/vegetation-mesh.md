@@ -133,7 +133,74 @@ variation. For example, Market had 34 more draws per frame with pairing.
 Keep the original vegetation and leave pairing off. The transition
 test reduced geometry but saved less than 0.2 ms of fallback time in
 either view. This does not explain the reported 30 ms difference.
-For the next test, compare the same camera position facing toward and
-away from the long view. Group graphics time by pass and program.
-Check which groups add the most time, then compare their fragment
-invocations and depth rejection before changing visibility.
+The [camera test](camera-distance.md#castle-market-on-430) measured
+the cost of turning. The 75% slider also changes visibility distance.
+The transition test kept the outer distance inputs fixed.
+
+## Castle Market on 4.3.0, 23 December 2026
+
+Try **Tree and bush distance at 75%**. Distant vegetation and low tree
+shadows can disappear earlier. We did not check the picture in motion.
+
+| Vertex mode | Auto, GPU ms / FPS | 75%, GPU ms / FPS | 60%, GPU ms / FPS |
+|---|---:|---:|---:|
+| Delay | 49.46 / 15.14 | 46.54 / 15.62 | 45.86 / 15.63 |
+| Address | 49.05 / 15.24 | 45.70 / 15.88 | 45.16 / 15.93 |
+
+Compare settings within each row. Each launch used the stationary entrance,
+GSR 2 at 1536 × 864 and 1,050 MHz. The order differed between launches.
+The 60% setting gave at most 0.05 FPS more than 75%.
+
+A separate Address profile showed why 75% helped. Mesh vertex calls fell
+from 338,000 to 181,000 per frame. Compute and mesh fallback time together
+fell from 11.30 to 8.28 ms. Graphics passes stayed near 40 ms. The five
+most expensive passes all used full-size colour and depth targets.
+In each profile, six of the 20 most expensive programs averaged one draw
+per frame. Together they took 5.46–5.49 ms.
+
+Leave `TU_DEBUG=sysmem` unset. Its 49.27 ms per frame was within the
+48.7–49.4 ms range of the Address control with Auto distance.
+
+### Six programs at Auto distance
+
+Four draws took 4.44 of 5.46 ms. Each vertex shader had 72 global read
+calls and used 48 registers. The other two used three or four registers
+and had no vertex spills.
+
+To test the two short variants, set `RX_VK_TURNIP_VERTEX_SHORT=1` and
+change `address:` to `address-short:` in `RX_VK_TURNIP_VERTEX_LIFETIME`.
+Keep both lists. This extends [address scheduling](vertex-read-lifetime.md)
+to all short variants with 72 matching reads. The default stays off.
+
+For the two short draws, compiler spill instructions fell from 658 to
+438. Their combined time fell from 1.59 to 1.19 ms. All six draws took
+5.46 → 5.09 ms in separate 600-frame profiles.
+
+With profiling off, GPU time fell in all 13 pairs of 120-frame samples
+from four runs at the entrance. Draw counts matched within 0.5%.
+Mean GPU time fell from 49.36 to 48.94 ms. FPS varied (15.07 → 15.29).
+We excluded incomplete runs. The wider test on regular shaders hit
+the memory limit. We did not check image quality.
+
+### Two normal vertex programs
+
+Extend the device-local `address-short` lists from three programs and
+seven early pipelines to five and nine. Each extra program needs one
+early pipeline. Compiler spill instructions fell from 673 to 377.
+
+| Auto distance | GPU ms | FPS | Mean process RSS / GPU allocation, MiB |
+|---|---:|---:|---:|
+| Three programs | 48.99 | 15.29 | 5808 / 5409 |
+| Five programs | 48.13 | 15.52 | 5823 / 5468 |
+| Five with memory limits | 48.44 | 15.47 | 5786 / 5365 |
+
+Use `RX_VK_CAP_SPARE_MB=192` and `MALLOC_TRIM_THRESHOLD_=131072` with
+`MALLOC_ARENA_MAX=2` (all runs). Times use 14 matched pairs per comparison.
+Memory uses full measurement windows from two, two and four launches.
+Peak RSS fell from 6038 to 5968 MiB and sampled peak GPU allocation from
+6550 to 5836 MiB with the limits. These measures overlap. Exclude runs
+that stopped for low memory.
+
+Keep Object detail distance on Auto. At 75% it saved only 0.05 ms in
+six pairs. Tree and bush distance at 75% gave 45.33 ms and 15.93 FPS
+in one confirmed run. Distant trees and shadows can disappear earlier.

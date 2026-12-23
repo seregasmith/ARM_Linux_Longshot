@@ -11,6 +11,11 @@ namespace turnip_vertex_lifetime {
 using Word = uint32_t;
 using Words = std::vector<Word>;
 
+// The two extra single-draw programs each have one early pipeline.
+constexpr bool valid_selection(size_t programs, size_t early) {
+    return (programs == 3 && early == 7) || (programs == 5 && early == 9);
+}
+
 // Only cross pure arithmetic and ordinary reads. Other instructions, including
 // memory barriers, stores, unknown calls and changes of block, end the region.
 inline bool movable(const Word* p, Word glsl) {
@@ -76,10 +81,97 @@ inline bool inspect(const Words& src, Module& module) {
     return module.entry && !fn;
 }
 
+// The indices of a shuffle or extract and the alignment of a load are literals.
+inline Word operand_end(const Word* p) {
+    const Word code = p[0] & 65535, n = p[0] >> 16;
+    if (code == SpvOpCompositeExtract || code == SpvOpLoad || code == SpvOpArrayLength) return std::min(n, 4u);
+    if (code == SpvOpCompositeInsert || code == SpvOpVectorShuffle) return std::min(n, 5u);
+    return n;
+}
+
+// After delaying the reads, their 64-bit addresses can stay live for hundreds
+// of instructions. Within each safe region, mark the producers of addresses
+// backwards. Emit each producer only once, before its first use by any instruction.
+// Keep the read calls in their new order, even when one supplies another address.
+inline bool delay_addresses(Words& words, const Module& module) {
+    Words out(words.begin(), words.begin() + 5);
+    out.reserve(words.size());
+    std::vector<size_t> region, needed(words[3]), pending(words[3]);
+    struct Cursor {
+        size_t offset;
+        Word next;
+    };
+    std::vector<Cursor> stack;
+    auto push = [&](size_t i) {
+        stack.push_back({i, (words[i] & 65535) == SpvOpExtInst ? 5u : 3u});
+    };
+    auto emit = [&](size_t i) {
+        out.insert(out.end(), words.begin() + i, words.begin() + i + (words[i] >> 16));
+    };
+    auto flush = [&] {
+        if (region.empty()) return true;
+        const size_t tag = region.front(); // Ignore marks from other regions.
+        for (auto it = region.rbegin(); it != region.rend(); ++it) {
+            const Word* p = words.data() + *it;
+            const Word code = p[0] & 65535;
+            if (code != SpvOpFunctionCall && needed[p[2]] != tag) continue;
+            const Word end = operand_end(p);
+            for (Word j = code == SpvOpExtInst ? 5 : 3; j < end; ++j)
+                if (p[j] < needed.size()) needed[p[j]] = tag;
+        }
+        for (size_t i : region) {
+            const Word* p = words.data() + i;
+            if ((p[0] & 65535) != SpvOpFunctionCall && needed[p[2]] == tag) {
+                pending[p[2]] = i;
+                continue;
+            }
+            // Use an explicit stack for long chains. A shared input may have
+            // already been emitted for an earlier operand.
+            push(i);
+            while (!stack.empty()) {
+                const size_t at = stack.back().offset;
+                const Word* q = words.data() + at;
+                const Word end = operand_end(q);
+                Word& next = stack.back().next;
+                while (next < end && (q[next] >= pending.size() || !pending[q[next]])) ++next;
+                if (next < end) {
+                    const size_t input = pending[q[next++]];
+                    if (input >= at) return false;
+                    push(input);
+                } else {
+                    emit(at);
+                    pending[q[2]] = 0;
+                    stack.pop_back();
+                }
+            }
+        }
+        region.clear();
+        return true;
+    };
+    bool entry = false;
+    for (size_t i = 5; i < words.size(); i += words[i] >> 16) {
+        const Word* p = words.data() + i;
+        const Word code = p[0] & 65535;
+        if (code == SpvOpFunction) entry = p[2] == module.entry;
+        if (code == SpvOpFunctionEnd) entry = false;
+        const bool reader = code == SpvOpFunctionCall && (p[0] >> 16) == 5 && p[3] < words[3] && module.reader[p[3]];
+        if (entry && (reader || movable(p, module.glsl))) {
+            if (p[2] >= words[3]) return false;
+            region.push_back(i);
+        } else {
+            if (!flush()) return false;
+            emit(i);
+        }
+    }
+    if (out.size() != words.size()) return false;
+    words.swap(out);
+    return true;
+}
+
 // Keep each read and its unpacking instructions together until the first
 // consumer. A dependent address calculation is itself a consumer. Keep the
 // original order when several pending results feed the same instruction.
-inline unsigned patch(const Words& src, Words& dst, unsigned expected = 72) {
+inline unsigned patch(const Words& src, Words& dst, unsigned expected = 72, bool addresses = false) {
     Module module;
     if (&src == &dst || !inspect(src, module)) return 0;
     struct Read {
@@ -111,11 +203,8 @@ inline unsigned patch(const Words& src, Words& dst, unsigned expected = 72) {
         const bool call = code == SpvOpFunctionCall && n == 5 && p[3] < src[3] && module.reader[p[3]];
         if (entry && (call || movable(p, module.glsl))) {
             if (p[2] >= src[3]) return 0;
-            // Skip the result type, result ID and literal operands.
-            Word end = n;
-            if (code == SpvOpCompositeExtract || code == SpvOpLoad || code == SpvOpArrayLength) end = std::min(n, 4u);
-            if (code == SpvOpCompositeInsert || code == SpvOpVectorShuffle) end = std::min(n, 5u);
             needed.clear();
+            const Word end = operand_end(p);
             for (Word j = code == SpvOpExtInst ? 5 : 3; j < end; ++j) {
                 if (p[j] >= src[3]) continue;
                 const Word id = owner[p[j]];
@@ -143,6 +232,7 @@ inline unsigned patch(const Words& src, Words& dst, unsigned expected = 72) {
         emit(i);
     }
     if (live || out.size() != src.size() || pending.size() != expected || !delayed || out == src) return 0;
+    if (addresses && !delay_addresses(out, module)) return 0;
     dst.swap(out);
     return delayed;
 }

@@ -112,3 +112,39 @@ statistics queries first. If unavailable, repeat the two camera views
 at a lower internal resolution and compare the same programs at similar
 draw counts. Keep visibility and depth draws active. The current test
 cannot separate geometry, pixel coverage, overdraw and visibility.
+
+## Castle Market on 4.3.0
+
+Odin 3, 1536 × 864, GSR 2, 1,050 MHz. Use the [five programs and memory
+limits](vegetation-mesh.md#two-normal-vertex-programs). In one launch, keep
+the character at the entrance. Test Auto, then 75%, turn for 12 input
+frames, then test 75% and Auto. Each sample lasted 42 seconds.
+
+| Tree and bush distance | Entrance GPU ms / FPS | Turn GPU ms / FPS | Difference |
+|---|---:|---:|---:|
+| Auto | 48.85 / 15.20 | 31.01 / 21.50 | 17.84 ms |
+| 75% | 45.42 / 16.07 | 30.42 / 22.22 | 15.00 ms |
+
+On Auto, draws fell from 2,702 to 1,383. A separate profile showed
+why the turn helped. Vertex calls fell from 1.66 to 0.91 million.
+Fragment calls rose from 20.61 to 21.55 million. Four counter frames
+per view cannot identify individual objects or measure depth rejection.
+
+| GPU ms per frame, Auto | Entrance | Turn |
+|---|---:|---:|
+| Graphics passes | 36.42 | 23.40 |
+| Compute | 7.97 | 5.37 |
+| Mesh fallback | 3.31 | 1.85 |
+| GSR 2 | 1.18 | 1.18 |
+
+Within graphics, draws with colour writes and no depth writes fell
+from 27.59 to 17.18 ms. The five selected programs and short variants
+accounted for 4.74 ms of that drop. Depth writes without colour writes
+fell from 5.45 to 2.86 ms. These are whole draw times. The profiler
+adds overhead. Do not add these times to the pass totals.
+
+One more launch with `RX_VK_VRS=2x2_3d` gave 47.44 ms / 15.81 FPS at
+the entrance on Auto and 44.22 ms / 16.40 FPS at 75%. Draw counts
+differed between launches. This setting can reduce fine surface detail.
+We did not check image quality. The memory guard stopped one profiling
+attempt and one VRS attempt before measurement.
