@@ -223,6 +223,8 @@ impl Settings {
         let macos = !windows && cfg!(target_os = "macos");
         let arch = if macos {
             if cfg!(target_arch = "aarch64") { "arm64".into() } else { "x86_64".into() }
+        } else if !windows && cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "aarch64".into()
         } else {
             "x86_64".into()
         };
