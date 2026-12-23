@@ -51,6 +51,7 @@ typedef struct { uint64_t x[32]; } Ctx;
 enum { GWL_EXSTYLE = -20, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000,
        VK_MENU = 0x12, VK_CAPITAL = 0x14, VK_RETURN = 0x0d, VK_LEFT = 0x25, VK_UP, VK_RIGHT, VK_DOWN,
        VK_LBUTTON = 1, VK_RBUTTON = 2, VK_MBUTTON = 4, VK_XBUTTON1 = 5, VK_XBUTTON2 = 6 };
+static int popout;   /* (a pop-out window of the game's has the keyboard: popout_case) */
 static int front, menu_background, menu_open, bridge_active, bootstrap_polls, pad_merges, key_queries, mouse_queries, focus_queries, commands;
 static int focus_gain_after_query;
 static uint64_t bridge_buttons;
@@ -81,6 +82,8 @@ static uint64_t pad_after_menu, pad_raw_game;   /* (pad_raw_now stays 0 here: no
 static uint64_t bound_pad_buttons(uint64_t raw) { (void)raw; CHECK(!"a pad input waited after the menu"); return 0; }
 static LONG oc_consumed_keys[256];
 static uint64_t oc_consumed_pads;
+static uint64_t oc_replaced_sw, oc_latched_in;   /* (oc_notes: a Toggle latched before the wait, oc_pad_word) */
+static int oc_waited;
 volatile uint64_t hos_oc_note_bits;
 volatile uint64_t hos_oc_note_pad_bits;
 static int hos_oc_wait, hos_oc_last_kind;   /* (the game's note wait, as the fixture's game_note_wait answers it) */
@@ -206,6 +209,8 @@ int hos_mouse_captured_now(void) { return !capture_gone; }
 void hos_mouse_native_free(int free) { native_free = free; }
 static int native_stick = -1;   /* (what the native mouse camera was last told: the player's right stick turns the camera) */
 void hos_mouse_native_stick(int held) { native_stick = held; }
+static int right_held_still;   /* (a mod's transform with both right-stick factors 0: host/pad_mods.c) */
+void hos_pad_transform_sticks(int32_t stick[4]) { if (right_held_still) stick[2] = stick[3] = 0; }
 static int native_zr, native_wheel;   /* (#352: ZR, the aim, and L, the item wheel, held as the native camera is told) */
 void hos_mouse_native_held(int zr, int wheel) { native_zr = zr, native_wheel = wheel; }
 static void mouse_setup(void) {}
@@ -917,6 +922,28 @@ static void touch_buttons_case(void) {
     front = 1, menu_background = 0;
 }
 
+/* A mod's window popped out beside the game (Progress on a second screen), clicked: it has the keyboard, and it is the
+   game's process in front. What is typed or clicked there never reaches the game, and the controller stays the game's
+   whatever Controller in background says, but not over the Insert menu. Through the real read_input. */
+static void popout_case(void) {
+    const uint64_t zl = 1ULL << B_ZL;
+    front = controls_case = popout = 1;
+    held_keys['Z'] = 1; packet(0, 0, 0, 0);           /* a key typed in it */
+    held_keys['Z'] = 0; packet(0, 0, 0, 0);
+    physical_buttons = zl; packet(zl, 0, 0, 0);       /* the controller: the game's */
+    CHECK(hook_source == HS_SOURCE_BEHIND);
+    physical_rstick = 20000; packet(zl, 0, 0, 20000);
+    menu_open = 1; packet(0, 0, 0, 0);                /* the Insert menu open: its own */
+    menu_open = 0; packet(zl, 0, 0, 20000);
+    physical_buttons = 0, physical_rstick = 0; packet(0, 0, 0, 0);
+    hud_toggles = 0, hud_on_mouse = 1, pad_bind[HOS_KEY_TOGGLE_HUD][0] = HOS_PAD_NORTH;                /* Toggle HUD on a controller's button: still its shortcut */
+    pad_raw_game = 1ULL << HOS_PAD_NORTH; packet(0, 0, 0, 0); CHECK(hud_toggles == 1);
+    pad_raw_game = 0; packet(0, 0, 0, 0); CHECK(hud_toggles == 1);
+    hud_on_mouse = 0, popout = 0, pad_bind[HOS_KEY_TOGGLE_HUD][0] = -1;
+    held_keys['Z'] = 1; packet(zl, 0, 0, 0);          /* the game's window again: its keys too */
+    held_keys['Z'] = 0; packet(0, 0, 0, 0);
+}
+
 /* The Debug tab's Free camera takes L and R (its height) and the sticks in play, and leaves them to the game's own menus:
    there L and R turn the pause menu's pages and the stick moves its cursor. Only the Insert menu stopped it, so with
    the camera on the pause menu turned no page and its cursor did not move. Flying too, the flight never takes them
@@ -977,6 +1004,13 @@ static void background_stick_case(void) {
     packet(0, 0, 0, 0); CHECK(native_stick == 0);                              /* behind, the pad kept out: not the last held */
     front = 1;
     packet(0, 0, 0, tilt); CHECK(native_stick == 1);                           /* in front again */
+    /* a mod's transform holding the right stick at rest (input.pad.transform, both factors 0): the stick the game is
+       given turns nothing, so the mouse keeps the camera */
+    right_held_still = 1;
+    packet(0, 0, 0, tilt); CHECK(native_stick == 0);
+    right_held_still = 0;
+    packet(0, 0, 0, tilt); CHECK(native_stick == 1);
+    physical_rstick = 0; packet(0, 0, 0, 0);
     CHECK(key_queries > 0);
 }
 
@@ -1144,7 +1178,7 @@ static const struct { const char *name; void (*run)(void); } own_cases[] = {
     {"stick-directions", stick_directions_case}, {"background-stick", background_stick_case},
     {"background-stick-exclusive", background_stick_exclusive_case}, {"held-input", held_input_case},
     {"hold-taps", hold_taps_case}, {"hold-toggle", hold_toggle_case}, {"touch-buttons", touch_buttons_case},
-    {"free-camera", free_camera_case},
+    {"free-camera", free_camera_case}, {"popout", popout_case},
 };
 int input_case(const char *name) {
     CHECK(!pads_in_background(NULL, 0));   /* out of the box: the window in front only */
@@ -1195,3 +1229,4 @@ int input_case(const char *name) {
     return 0;
 }
 int hos_headset_live(void) { return 0; }   /* (host/headset_pad.c: no headset) */
+int hos_popout_focused(void) { return popout; }   /* (host/display.c, posix/display_sdl.c) */

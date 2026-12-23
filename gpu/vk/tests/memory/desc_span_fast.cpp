@@ -13,6 +13,7 @@
 #include "vk_texture.h"
 #include "cut/ds_tex_desc_memo.inc"
 #include "gpu/vk/page_marks.h"
+#include "gpu/vk/program_hooks.h"
 #include "gpu/vk/sparse_mirror.h"
 #include "gpu/vk/mac_paths.h"   // (kMacPaths: DescWriter::present's gate)
 namespace mkwvk {
@@ -73,6 +74,9 @@ static void publish_cap_ranges() {}
 static void logf(const char*, ...) {}
 static bool import_in_background(uint64_t, uint64_t) { return false; }
 static BufferRef stream_copy(const uint8_t*, uint64_t) { return {}; }
+// (RX_VK_ASYNC_IMPORT's copy, read as submitted since the map-change proposal 04's B1: never reached, import_in_background is false)
+static BufferRef async_copy_binding(uint64_t, uint64_t) { return {}; }
+[[maybe_unused]] static bool drain_may_mirror;   // (gpu_buffer_bind's lookups: bg_drain may make a mirror)
 static bool g_vmap_ok = true;
 static uint64_t g_vmap_guest = 0;
 static const uint8_t* fake_gpu_ptr(uint64_t, uint64_t* avail) {
@@ -128,6 +132,13 @@ TEST_CASE("async DLSS: a held tail binds copies of its own, and what was remembe
         CHECK(gpu_buffer_bind(p.lo + 0x800, 0x100, true).buffer == 2000);
         CHECK(bound(0x200) == 7004);
         CHECK(memory_tail_end());
+        // (a binding that may not be a copy, an indirect draw's indices: in place, never the tail's copy of the same range
+        // nor a new one, and the tail sent in order: F8 on #3412)
+        memory_tail_begin();
+        CHECK(bound(0x300) == 7005);
+        CHECK(gpu_buffer_bind(p.lo + 0x300, 0x100, false, false).buffer == 2000);
+        CHECK(g_tail_copies == 5);
+        CHECK(!memory_tail_end());
         tail_gives = nullptr;
         g_pools.clear();
     }
@@ -527,16 +538,62 @@ TEST_CASE("ub_overlay leaves at once with nothing to overlay") {
     g_epoch_reads = 0;
     g_cap_view_reads = 0;
     g_alloc_calls = 0;
-    EXPECT(ub_overlay(0x1000, 64, buf, test_alloc, 16) == UINT64_MAX);
+    EXPECT(ub_overlay(0x1000, 64, buf, test_alloc, 16, true) == UINT64_MAX);
     EXPECT(g_epoch_reads == 0 && g_cap_view_reads == 0 && g_alloc_calls == 0);
     ub_updates.push_back({1, 0x2000, {1, 2, 3, 4}});
     ub_limit = 0;
-    EXPECT(ub_overlay(0x2000, 16, buf, test_alloc, 16) == UINT64_MAX);
+    EXPECT(ub_overlay(0x2000, 16, buf, test_alloc, 16, true) == UINT64_MAX);
     EXPECT(g_epoch_reads == 0 && g_cap_view_reads == 0 && g_alloc_calls == 0);
     ub_limit = SIZE_MAX;
-    EXPECT(ub_overlay(0x2000, 16, buf, test_alloc, 16) == 0);
+    EXPECT(ub_overlay(0x2000, 16, buf, test_alloc, 16, true) == 0);
     EXPECT(g_alloc_calls == 1);
     EXPECT(buf[0] == 1 && buf[1] == 2 && buf[2] == 3 && buf[3] == 4 && buf[4] == 0xAA);
+}
+
+TEST_CASE("program hooks use private copies of shared uniform overlays") {
+    constexpr uint64_t address = 0x3000;
+    constexpr uint32_t word = 42;
+    constexpr size_t size = 44 * sizeof(float);
+    constexpr float original = 0.056f, minimum = 1.0f - 0.866f;
+    uint8_t stream[1024]{};
+    static uint64_t next;
+    auto alloc = [](uint64_t n, uint64_t align) {
+        const auto at = (next + align - 1) & ~(align - 1);
+        next = at + n;
+        return at;
+    };
+    auto read = [&](uint64_t at) {
+        REQUIRE((at < sizeof stream && size <= sizeof stream - at));
+        float value;
+        std::memcpy(&value, stream + at + word * sizeof(float), sizeof value);
+        return value;
+    };
+    program_hooks::Table hooks;
+    hooks.constants.push_back({7, 3, word, minimum, 0});
+    auto patch = [&](uint64_t at) {
+        REQUIRE((at < sizeof stream && size <= sizeof stream - at));
+        CHECK(hooks.patch(7, 3, stream + at, size, [](uint32_t, float, float) {}) == 1);
+    };
+    for (bool ordinary_first : {true, false}) {
+        next = 0;
+        rec_value_now++;
+        ub_updates.clear();
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&original);
+        ub_updates.push_back({1, address + word * sizeof(float), {bytes, sizeof original}});
+        ub_limit = SIZE_MAX;
+        uint64_t ordinary = UINT64_MAX;
+        if (ordinary_first) ordinary = ub_overlay(address, size, stream, alloc, 16, true);
+        const auto patched = ub_overlay(address, size, stream, alloc, 16, false);
+        patch(patched);
+        if (!ordinary_first) ordinary = ub_overlay(address, size, stream, alloc, 16, true);
+        CHECK(ordinary != patched);
+        CHECK(read(ordinary) == original);
+        CHECK(read(patched) == minimum);
+        CHECK(ub_overlay(address, size, stream, alloc, 16, true) == ordinary);
+        const auto again = ub_overlay(address, size, stream, alloc, 16, false);
+        CHECK(again != patched);
+        CHECK(read(again) == original);
+    }
 }
 } // namespace ub_test
 namespace ubo_test {
@@ -660,6 +717,10 @@ TEST_CASE("wiring: the switch; bind_memo before the span cache; pending heat flu
     CHECK(src_has(src_block(draw, "void desc_span_fast_begin_recording("), "host->ab_value(\"RX_VK_DESC_SPAN_FAST\", env)"));
     CHECK(src_has(draw, "bool desc_span_fast_on() {"));
     src_in_order(repo_block("gpu/vk/vk_replay.cpp", "uint64_t ub_overlay("), {"if (first == lim) return UINT64_MAX;", "ub_gap_holds("});
+    const std::string uniforms = src_block(draw, "VkDescriptorBufferInfo uniform_range(");
+    src_in_order(uniforms, {"hooks->has_constants(ub_prog_key, index, n)",
+                            "ub_overlay(u.addr, n, cur->mapped, stream_alloc, align, false)",
+                            "hooks->patch("});
     const std::string mem = read_repo_file("gpu/vk/vk_memory.cpp");
     const std::string bind = src_block(mem, "BufferRef gpu_buffer_bind(");
     src_in_order(bind, {"bind_memo_hit(", "span_memo_hit("});

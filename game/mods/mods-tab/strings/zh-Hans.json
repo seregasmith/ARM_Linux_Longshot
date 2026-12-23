@@ -134,10 +134,12 @@
  "Can draw its own shapes and labels in the game's world": "可以在游戏世界中绘制自己的图形和标签",
  "Can draw on your screen over the game": "可以在游戏上方绘制到你的屏幕上",
  "Can give you items, and keeps a list of what it gave": "可以给你道具，并记录给过的东西",
+ "Can hide or change the game's own particle effects (sparks, dust, smoke)": "可以隐藏或更换游戏自身的粒子特效（火花、尘土、烟雾）",
  "Can keep its own data on this PC": "可以在本机保存自己的数据",
  "Can make characters, enemies and things appear in your game, and take away the ones it made": "可以让角色、敌人和物体出现在你的游戏中，并移除它自己生成的那些",
  "Can move the camera, pause the game and hide its HUD": "可以移动镜头、暂停游戏并隐藏其 HUD",
  "Can add pages and buttons to the game's pause menu": "可以在游戏的暂停菜单中添加页面和按钮",
+ "Can cover the game's world with a coat of one colour (snow)": "可以用单一颜色的覆盖层覆盖游戏世界（雪）",
  "Can replace the title screen's Continue and choose which of your saves it loads": "可以替换标题画面的“继续”，并选择加载你的哪个存档",
  "Can open its own windows": "可以打开自己的窗口",
  "Can play its own sounds": "可以播放自己的声音",
@@ -182,5 +184,7 @@
  "{n} mods did not load. See why in the Mods tab.": "有 {n} 个模组未能加载。原因见“模组”页。",
  "Can draw its own markers on the map and the minimap, show or hide the game's own map icons, and move the map's cursor and floor": "可以在地图和小地图上绘制自己的标记，显示或隐藏游戏自身的地图图标，并移动地图的光标和楼层",
  "Can make Navi say one of her lines": "可以让娜薇说出她的一句台词",
- "Can make the game's characters and objects play their own sounds": "可以让游戏中的角色和物体播放它们自己的声音"
+ "Can make the game's characters and objects play their own sounds": "可以让游戏中的角色和物体播放它们自己的声音",
+ "Can change your save's story progress, chests and collectibles": "可以更改你存档的剧情进度、宝箱和收集品",
+ "{option} (changed)": "{option} (已更改)"
 }

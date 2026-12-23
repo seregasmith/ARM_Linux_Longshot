@@ -82,6 +82,7 @@ struct Host {
     key_taps: std::collections::HashSet<c_int>,
     input_taken: bool,
     ui_focus: bool,
+    popout_focus: bool,
     romfs: BTreeMap<String, Vec<u8>>,
     files: HashMap<PathBuf, Vec<u8>>,
     version: String,
@@ -561,6 +562,8 @@ struct PadHost {
     given: Option<u32>,
     torn: bool,
     set: Option<(Option<HosPad>, u32)>,
+    /// The transform handed to the host (`hos_pad_transform`): `None` none (null).
+    transform: Option<crate::ffi::HosPadTransform>,
     presses: [i64; 16],
     item_use: u8,
     menu_button: i32,
@@ -646,6 +649,12 @@ pub fn published_pad() -> Option<(Option<HosPad>, u32)> {
     with(|h| h.pad.set)
 }
 
+/// The transform the code under test last handed the host (`hos_pad_transform`): `None` none.
+#[must_use]
+pub fn published_transform() -> Option<crate::ffi::HosPadTransform> {
+    with(|h| h.pad.transform)
+}
+
 /// A press of A as the host takes one on a mod's pause menu button: counted for the button the cursor is on, true when
 /// it is on one.
 pub fn press_menu_button() -> bool {
@@ -725,6 +734,11 @@ pub fn set_input_taken(taken: bool) {
 /// Sets whether a UI window has the focus (and the player's input with it), as the renderer's UI tells the host.
 pub fn set_ui_focus(focus: bool) {
     with(|h| h.ui_focus = focus);
+}
+
+/// Sets whether the UI window with the focus is popped out beside the game, which keeps its controllers.
+pub fn set_popout_focus(focus: bool) {
+    with(|h| h.popout_focus = focus);
 }
 
 /// A file of the game's RomFS.

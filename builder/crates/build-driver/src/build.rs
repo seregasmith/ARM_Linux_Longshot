@@ -34,6 +34,8 @@ pub struct Places {
     pub work: Work,
     /// The stores.
     pub stores: Stores,
+    /// The builder's cache, pruned at the build's end (crate::storage).
+    pub cache: PathBuf,
     /// Workers.
     pub jobs: usize,
 }
@@ -54,7 +56,7 @@ impl Places {
         let jobs = build_core::jobs::chosen(o.jobs, env("LONGSHOT_JOBS").as_deref())?;
         before_tools(&work, jobs);
         let root = layout::tree_root(o.root.as_deref(), env)?;
-        Ok(Places { root, out, work, stores, jobs })
+        Ok(Places { root, out, work, stores, cache, jobs })
     }
 }
 
@@ -180,7 +182,8 @@ pub fn stage_places(
     let work = Work::at(std::path::absolute(&work).unwrap_or(work));
     let stores = Stores { root: layout::store_root(store, &cache, env) };
     let jobs = build_core::jobs::chosen(jobs, env("LONGSHOT_JOBS").as_deref())?;
-    Ok(Places { root, out: out.map_or_else(|| work.dir.join("folder"), Path::to_path_buf), work, stores, jobs })
+    let out = out.map_or_else(|| work.dir.join("folder"), Path::to_path_buf);
+    Ok(Places { root, out, work, stores, cache, jobs })
 }
 
 /// What a link's failure says when its objects are what failed: a symbol no object has, or one two objects have (an
@@ -490,6 +493,19 @@ pub fn build(o: &BuildOptions, p: &Places, st: &Stages, r: &Reporter) -> Result<
     if o.shaders_only && crate::play::game_program(&p.out).is_file() {
         return shaders_again(o, p, r);
     }
+    let started = std::time::SystemTime::now();
+    let built = build_locked(o, p, st, r)?;
+    // (the cache's one budget (crate::storage), with this build's locks let go: they hold every source and tool, those an
+    // update replaced too)
+    let at = crate::storage::Places { cache: p.cache.clone(), store: p.stores.root.clone() };
+    crate::storage::prune_said(&at, started, r);
+    let (seconds, compile_seconds, previous_seconds) = built.seconds;
+    r.send(Event::Done { folder: p.out.display().to_string(), seconds, compile_seconds, previous_seconds });
+    Ok(built)
+}
+
+/// [`build`]'s work, under the work folder's and the game folder's locks.
+fn build_locked(o: &BuildOptions, p: &Places, st: &Stages, r: &Reporter) -> Result<Built> {
     let mut clock = Clock::new();
     build_core::stay_awake(); // (a build is the best part of an hour, and sleep stopped it)
     // (before anything is made: a refused place gets no folder and no lock file)
@@ -712,7 +728,7 @@ pub fn build(o: &BuildOptions, p: &Places, st: &Stages, r: &Reporter) -> Result<
             r.stage(Stage::Compile, "Compiling the game");
             compile_opts.ir_text = lifted.ir_source();
             let outcome = st.compile.compile(&compile_opts, r);
-            lifted.note_texts(r);
+            lifted.note_texts(r, matches!(outcome, Ok(Outcome::Built(_))));
             let compiled = match outcome? {
                 Outcome::Built(b) => b,
                 Outcome::Failed(f) => {
@@ -972,7 +988,7 @@ pub fn build(o: &BuildOptions, p: &Places, st: &Stages, r: &Reporter) -> Result<
         &std::fs::read_to_string(p.root.join("game/modapi/schema/api.toml")).unwrap_or_default(),
     ));
     fsx::write_if_changed(&p.out.join("longshot_version.txt"), version.as_bytes())?;
-    // (the two the finish wrote itself, in the note beside what the swap put in: `verify` checks them too)
+    // (the ones the finish wrote itself, in the note beside what the swap put in: `verify` checks them too)
     if let Err(why) = folder::note_written(&p.out, &folder::WRITTEN) {
         r.log(format!("the note of what the builder put in the game folder could not be written ({why})"));
     }
@@ -992,10 +1008,10 @@ pub fn build(o: &BuildOptions, p: &Places, st: &Stages, r: &Reporter) -> Result<
     let total = clock.t0.elapsed().as_secs_f64();
     let compile_seconds = clock.stages.get("compile").copied().unwrap_or(0.0);
     // (the rest of the per-user folders' clean-up: what this build's own folders do not need, nothing it reads)
-    let cache = layout::cache_root(crate::env_os);
     // (only in the builder's own cache: a launcher's own folder (LONGSHOT_CACHE, --cache) may hold anything)
-    let own_cache = crate::env_os("LONGSHOT_CACHE").is_none_or(|c| c.is_empty());
-    let swept = if own_cache { layout::sweep_old_builders(&cache, crate::env_os) } else { Vec::new() };
+    let own_cache =
+        crate::env_os("LONGSHOT_CACHE").is_none_or(|c| c.is_empty()) && p.cache == layout::cache_root(crate::env_os);
+    let swept = if own_cache { layout::sweep_old_builders(&p.cache, crate::env_os) } else { Vec::new() };
     if !swept.is_empty() {
         let freed: u64 = swept.iter().map(|s| s.1).sum();
         let names: Vec<String> = swept.iter().map(|s| s.0.display().to_string()).collect();
@@ -1005,8 +1021,6 @@ pub fn build(o: &BuildOptions, p: &Places, st: &Stages, r: &Reporter) -> Result<
     if !layouts.is_empty() {
         r.log(format!("object store layouts of earlier builders let go: {}", layouts.join(", ")));
     }
-    // (the cache's one budget: the least recently used of every kind let go while it is over, crate::storage)
-    crate::storage::prune_here(Some(&p.stores.root), r);
     let stages_text: Vec<String> = clock.stages.iter().map(|(k, v)| format!("{k} {}", times::clock(*v))).collect();
     r.progress(1.0);
 
@@ -1070,13 +1084,6 @@ pub fn build(o: &BuildOptions, p: &Places, st: &Stages, r: &Reporter) -> Result<
         stages_text.join(", "),
         previous.map_or(String::new(), |p| format!(", the last one {}", times::clock(p)))
     ));
-
-    r.send(Event::Done {
-        folder: p.out.display().to_string(),
-        seconds: total,
-        compile_seconds,
-        previous_seconds: previous,
-    });
     Ok(Built { folder: p.out.clone(), exe, seconds: (total, compile_seconds, previous) })
 }
 
@@ -1267,7 +1274,7 @@ pub fn compile_only(
     c.ir_text = texts.clone().map(|t| build_compile::IrSource(t as std::sync::Arc<dyn build_compile::IrText>));
     let outcome = st.compile.compile(&c, r);
     if let Some(t) = &texts {
-        t.note(r);
+        t.note(r, matches!(outcome, Ok(Outcome::Built(_))));
     }
     match outcome? {
         Outcome::Built(b) => Ok(b),
@@ -1331,6 +1338,7 @@ echo '@@done shaders'
             out: out.clone(),
             work: Work::at(root.join("work")),
             stores: Stores { root: root.join("stores") },
+            cache: root.join("cache"),
             jobs: 1,
         };
         let mut options = BuildOptions::new(GameSource::Nup(root.join("unused.nup")), &out);
@@ -1368,6 +1376,7 @@ echo '@@done shaders'
             out: root.join("game"),
             work: Work::at(root.join("work")),
             stores: Stores { root: root.join("stores") },
+            cache: root.join("cache"),
             jobs: 1,
         };
         let notices = places.root.join("third_party/openxr");

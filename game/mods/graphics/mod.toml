@@ -24,6 +24,44 @@ abi = ["renderer"]
 place = { tab = "graphics", section = "detail", order = 20 }
 
 [[settings]]
+id = "variable_rate_shading"
+hintWhen = [
+  { when = "env.RX_VK_VRS", text = "%s is set: it chooses for this run.", vars = ["'RX_VK_VRS'"] },
+  { when = "env.RX_VK_VRS_PRESET", text = "%s is set: it chooses for this run.", vars = ["'RX_VK_VRS_PRESET'"] },
+]
+type = "choice"
+options = [
+  { label = "Off", hint = "Full shading detail across the whole picture." },
+  { label = "Quality", hint = "Light adaptive coarsening that keeps the most detail." },
+  { label = "Balanced", hint = "Balances picture detail and frame rate." },
+  { label = "Performance", hint = "Stronger coarsening on flat areas and motion for extra frame rate." },
+  { label = "Fixed focal", hint = "Keeps the middle sharp and coarsens the outer borders, with no per-frame analysis cost." },
+]
+default = 0
+label = "Variable Rate Shading"
+help = "Shades parts of the picture more coarsely to raise the frame rate when the graphics card is the limit. Quality keeps the most detail, Performance the least, and Fixed focal coarsens only the outer borders. Turning it on takes a restart; after that, changes apply at once."
+store = "options"
+restartWhen = "caps.vrs && !env.RX_VK_VRS && value > 0 && !bit(status.rowBits, 8192)"
+presetExempt = true
+needs = "vrs"
+abi = ["renderer"]
+place = { tab = "graphics", section = "detail", after = "anisotropic_filtering", order = -10 }
+
+[[settings]]
+id = "vrs_focal_protection"
+type = "toggle"
+label = "VRS focal protection"
+help = "Keeps Link, your Z-target, and Navi's attention target at full 1x1 detail while Variable Rate Shading is active."
+default = true
+store = "options"
+presetExempt = true
+needs = "vrs"
+shownIf = "variable_rate_shading"
+shownIn = [1, 2, 3]
+abi = ["renderer"]
+place = { tab = "graphics", section = "detail", after = "variable_rate_shading", order = -9 }
+
+[[settings]]
 id = "fullscreen"
 switch = "HOS_FULLSCREEN"
 type = "toggle"
@@ -1155,10 +1193,10 @@ restart = true
 abi = ["renderer"]
 place = { tab = "dlss5_settings", order = 120 }
 
-# The simulated turf around Link (#2772): the renderer's own turf, its page sim_turf_settings (the Detail heading's link,
-# game/mods/menu layout.ts), shown where the renderer can draw it (simTurf: push descriptors and the turf's pools,
-# gpu/vk/settings/sim_turf.cpp). The preset sets Density, Reach and Fade start, and shows the one they match
-# (game/crates/api/src/settings/sim_turf.rs).
+# The simulated turf around Link, or around the camera away from him (#2772, #4375): the renderer's own turf, its page
+# sim_turf_settings (the Detail heading's link, game/mods/menu layout.ts), shown where the renderer can draw it (simTurf:
+# push descriptors and the turf's pools, gpu/vk/settings/sim_turf.cpp). The preset sets Density, Reach and Fade start,
+# and shows the one they match (game/crates/api/src/settings/sim_turf.rs).
 [[settings]]
 id = "sim_turf_actor_renderer"
 type = "choice"
@@ -1231,7 +1269,7 @@ min = 1
 max = 100
 default = 41
 label = "Distance"
-help = "How far simulated grass extends around your character."
+help = "How far simulated grass extends around your character, or around the camera when it is far away."
 store = "options"
 presetExempt = true
 needs = "simTurf"

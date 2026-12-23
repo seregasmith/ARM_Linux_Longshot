@@ -544,8 +544,9 @@ fn search(a: &SearchArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
             Hit { r, o, beta, latest, held }
         })
         .filter(|h| a.include_unsafe || !h.shown().is_some_and(crate::tier::is_unsafe))
-        // (what fits: a release that loads here, and whose API this game can tell)
-        .filter(|h| !a.fits || h.latest.as_ref().and_then(repo::fits) == Some(true))
+        // (what fits: a release that loads here, unless its API is known to be another; one that names no minor stays,
+        // as a content-only mod names no API and loads on every one)
+        .filter(|h| !a.fits || h.latest.as_ref().is_some_and(|r| repo::fits(r) != Some(false)))
         .collect();
     let name = |h: &Hit| h.o.m.name.clone().unwrap_or_else(|| h.o.m.id.clone()).to_lowercase();
     match a.sort {
@@ -748,7 +749,7 @@ fn details(a: &DetailsArgs, env: &Env<'_, '_>) -> Result<Value, OpError> {
                 json!({"version": r.version, "api": r.api, "sha256": r.sha256, "size": r.size,
                    "permissions": r.permissions, "git": r.git, "files": r.files, "prerelease": r.prerelease,
                    "dependencies": r.dependencies, "api_minor": r.api_minor, "fits": repo::fits(r),
-                   "requires": r.requires, "game_builds": r.game_builds,
+                   "requires": r.requires, "min_nightly": r.min_nightly, "game_builds": r.game_builds,
                    "loads": held.is_none(), "why": held.map(|h| h.text),
                    "licence": r.licence, "withdrawn": r.withdrawn,
                    "risk": crate::tier::of(r).0, "unsafe": crate::tier::is_unsafe(r),

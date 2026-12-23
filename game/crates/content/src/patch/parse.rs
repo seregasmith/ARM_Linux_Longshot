@@ -134,6 +134,7 @@ fn new_op(op: OpKind) -> PatchOp {
         select: None,
         relative: None,
         raw: None,
+        sounds: None,
     }
 }
 
@@ -142,15 +143,16 @@ fn set_value(op: &mut PatchOp, v: &Value) {
     op.raw = Some(Arc::new(v.clone()));
 }
 
-/// `v` as a relative change, when it is an object with `"$add"` or `"$mul"`: then it is one of them, a number.
+/// `v` as a relative change, when it is an object with `"$add"`, `"$mul"` or `"$atLeast"`: then it is one of them, a
+/// number.
 fn relative_in(v: &Value) -> Result<Option<super::Relative>, Why> {
     let Value::Obj(m) = v else { return Ok(None) };
-    if !m.iter().any(|(k, _)| k == "$add" || k == "$mul") {
+    if !m.iter().any(|(k, _)| matches!(k.as_str(), "$add" | "$mul" | "$atLeast")) {
         return Ok(None);
     }
-    relative(v)
-        .map(Some)
-        .ok_or_else(|| "a relative value is {\"$add\": n} or {\"$mul\": n}, one of them, n a number".to_owned())
+    relative(v).map(Some).ok_or_else(|| {
+        "a relative value is {\"$add\": n}, {\"$mul\": n} or {\"$atLeast\": n}, one of them, n a number".to_owned()
+    })
 }
 
 /// A copy's `"set"` (a rows add's or a keys add's that copies): an object of paths inside the copy and their values, a
@@ -166,12 +168,12 @@ fn copy_set(s: &Value, inside: &str) -> Result<(), Why> {
     Ok(())
 }
 
-/// A set's or add's value: a relative change (`$add`, `$mul`) only of a set, and without a type.
+/// A set's or add's value: a relative change (`$add`, `$mul`, `$atLeast`) only of a set, and without a type.
 fn op_value(op: &mut PatchOp, v: &Value) -> Result<(), Why> {
     set_value(op, v);
     op.relative = relative_in(v)?;
     if op.relative.is_some() && op.op != OpKind::Set {
-        return Err("a relative value ($add, $mul) goes with a set op".to_owned());
+        return Err("a relative value ($add, $mul, $atLeast) goes with a set op".to_owned());
     }
     Ok(())
 }
@@ -179,7 +181,7 @@ fn op_value(op: &mut PatchOp, v: &Value) -> Result<(), Why> {
 /// A relative value keeps the type the value has: no `"type"` beside it.
 fn relative_untyped(op: &PatchOp) -> Result<(), Why> {
     if op.relative.is_some() && op.value_type.is_some() {
-        return Err("a relative value ($add, $mul) keeps the value's type: no \"type\"".to_owned());
+        return Err("a relative value ($add, $mul, $atLeast) keeps the value's type: no \"type\"".to_owned());
     }
     Ok(())
 }
@@ -654,8 +656,11 @@ fn flow_params(v: &Value, what: &str, least: usize, whole32: bool) -> Result<(),
 fn read_flow_op(o: &Value) -> Result<PatchOp, Why> {
     keys_only(
         o,
-        &["op", "id", "actor", "action", "params", "next", "before", "flag", "then", "event", "set"],
-        "op, id, actor, action, params, next, before, flag, then, event, set",
+        &[
+            "op", "id", "actor", "instance", "create", "action", "params", "next", "before", "flag", "then", "event",
+            "set",
+        ],
+        "op, id, actor, instance, create, action, params, next, before, flag, then, event, set",
     )?;
     let action = match o.get("op").and_then(Value::as_str) {
         Some("action") => true,
@@ -681,7 +686,7 @@ fn read_flow_op(o: &Value) -> Result<PatchOp, Why> {
     let (others, kind): (&[&str], &str) = if action {
         (&["before", "flag", "then", "event", "set"], "n action")
     } else {
-        (&["actor", "action", "params", "next", "event", "set"], " branch")
+        (&["actor", "instance", "create", "action", "params", "next", "event", "set"], " branch")
     };
     if let Some(other) = others.iter().find(|k| o.get(k).is_some()) {
         return Err(format!("a{kind} op has no \"{other}\""));
@@ -692,6 +697,15 @@ fn read_flow_op(o: &Value) -> Result<PatchOp, Why> {
         }
         if o.get("next").is_some() && !flow_name(o, "next") {
             return Err("an action op's \"next\" is an event's name or an id (text)".to_owned());
+        }
+        if o.get("instance").is_some() && !flow_name(o, "instance") {
+            return Err("an action op's \"instance\" is the actor's own name in the scene (text)".to_owned());
+        }
+        if !matches!(o.get("create"), None | Some(Value::Bool(_))) {
+            return Err(
+                "an action op's \"create\" is true or false: whether the game makes the actor when it is not there"
+                    .to_owned(),
+            );
         }
         if let Some(params) = o.get("params") {
             flow_params(params, "an action op's params", 0, true)?;
@@ -711,8 +725,9 @@ fn read_flow_op(o: &Value) -> Result<PatchOp, Why> {
 /// A params op: an event of the flow (an action, a switch, a subflow) by its name, and the values `set` gives some of
 /// its params. It adds no event, so it has no id; its path is the event's name.
 fn read_params_op(o: &Value) -> Result<PatchOp, Why> {
-    if let Some(other) =
-        ["id", "actor", "action", "params", "next", "before", "flag", "then"].iter().find(|k| o.get(k).is_some())
+    if let Some(other) = ["id", "actor", "instance", "create", "action", "params", "next", "before", "flag", "then"]
+        .iter()
+        .find(|k| o.get(k).is_some())
     {
         return Err(format!("a params op has no \"{other}\""));
     }
@@ -750,6 +765,104 @@ fn params_numbers(flow: &[Value]) -> Vec<Option<Why>> {
             lost.first().map(|(k, why)| format!("a params op's \"set\": \"{}\" is {why}", cut(k, 60)))
         })
         .collect()
+}
+
+/// A links op: `{"op": "fallback", "user": <set>, "use": <set>, "own"?, "voices"?, "keep"?, "drop"?, "skip"?, "map"?}`,
+/// the set `user` playing the sounds of the set `use`, its own where that set has none ([`crate::xlink`],
+/// [`super::OwnSounds`]). Its key is the set changed, its value the set it uses.
+fn read_links_op(o: &Value) -> Result<PatchOp, Why> {
+    keys_only(
+        o,
+        &["op", "user", "use", "own", "voices", "keep", "drop", "skip", "map"],
+        "op, user, use, own, voices, keep, drop, skip, map",
+    )?;
+    if o.get("op").and_then(Value::as_str) != Some("fallback") {
+        return Err("a links op is \"fallback\" (a sound set given another's sounds, its own where that set has none)"
+            .to_owned());
+    }
+    let set = o.get("use").filter(|v| v.as_str().is_some_and(|s| name_ok(s, KEY_MAX)));
+    let (Some(user), Some(set)) = (name_at(o, "user"), set) else {
+        return Err("a fallback op names its \"user\" (the sound set changed) and \"use\" (the set whose sounds it \
+                    plays), each a sound set's name"
+            .to_owned());
+    };
+    if Some(user) == set.as_str() {
+        return Err("a fallback op's \"use\" is another set than its \"user\"".to_owned());
+    }
+    let mut op = new_op(OpKind::Set);
+    set_value(&mut op, set);
+    key_path(&mut op, user, None)?;
+    op.sounds = own_sounds(o)?.map(Box::new);
+    Ok(op)
+}
+
+/// A links op's `"own"`, `"voices"`, `"keep"`, `"drop"`, `"skip"` and `"map"` (`None` when it has none of them).
+fn own_sounds(o: &Value) -> Result<Option<super::OwnSounds>, Why> {
+    if ["own", "voices", "keep", "drop", "skip", "map"].iter().all(|k| o.get(k).is_none()) {
+        return Ok(None);
+    }
+    let own = match o.get("own") {
+        None => super::Own::default(),
+        Some(v) => v.as_str().and_then(super::Own::of).ok_or_else(|| {
+            "a fallback op's \"own\" is \"moves\" (its own sounds for the moments the used set has none for), \"all\" \
+             (for every trigger it lacks) or \"none\""
+                .to_owned()
+        })?,
+    };
+    let voices = match o.get("voices") {
+        None => super::Voices::default(),
+        Some(v) => v.as_str().and_then(super::Voices::of).ok_or_else(|| {
+            "a fallback op's \"voices\" is \"own\" (its own voice lines as \"own\" plays its sounds) or \"theirs\" \
+             (only the used set's, but those \"keep\" or \"map\" names)"
+                .to_owned()
+        })?,
+    };
+    let names = |k: &str| -> Result<Vec<String>, Why> {
+        let Some(v) = o.get(k) else { return Ok(Vec::new()) };
+        let bad = || {
+            format!(
+                "a fallback op's \"{k}\" is a list of at most {} sound names (1 to {KEY_MAX} bytes each, no control \
+                 character; `*` stands for any run of characters)",
+                super::SOUND_NAMES_MAX
+            )
+        };
+        let Value::Arr(items) = v else { return Err(bad()) };
+        if items.len() > super::SOUND_NAMES_MAX {
+            return Err(bad());
+        }
+        (items.iter())
+            .map(|x| match x {
+                Value::Str(s) if super::sound_name_ok(s) => Ok(s.clone()),
+                _ => Err(bad()),
+            })
+            .collect()
+    };
+    let map = match o.get("map") {
+        None => Vec::new(),
+        Some(v) => {
+            let bad = || {
+                format!(
+                    "a fallback op's \"map\" is an object of at most {} of its own sound names (`*` any run of \
+                     characters), each with the used set's sound it plays in its place (a name, no `*`), 1 to \
+                     {KEY_MAX} bytes each, no control character",
+                    super::SOUND_NAMES_MAX
+                )
+            };
+            let Value::Obj(m) = v else { return Err(bad()) };
+            if m.len() > super::SOUND_NAMES_MAX {
+                return Err(bad());
+            }
+            (m.iter())
+                .map(|(k, t)| match t {
+                    Value::Str(t) if super::sound_name_ok(k) && super::sound_name_ok(t) && !t.contains('*') => {
+                        Ok((k.clone(), t.clone()))
+                    }
+                    _ => Err(bad()),
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
+    Ok(Some(super::OwnSounds { own, voices, keep: names("keep")?, drop: names("drop")?, skip: names("skip")?, map }))
 }
 
 /// A texts op.
@@ -953,7 +1066,7 @@ pub(super) fn parse(text: &[u8]) -> Result<Patch, PatchError> {
     let line = 1 + text.iter().filter(|&&c| c == b'\n').count();
     let file = |why: String| PatchError::File { line, why };
     let Value::Obj(m) = &root else { return Err(file("the file is not one JSON object".to_owned())) };
-    const KNOWN: [&str; 12] = [
+    const KNOWN: [&str; 13] = [
         "target",
         "ops",
         "rows",
@@ -962,6 +1075,7 @@ pub(super) fn parse(text: &[u8]) -> Result<Patch, PatchError> {
         "flags",
         "rails",
         "flow",
+        "links",
         "column",
         "file",
         "create",
@@ -970,8 +1084,8 @@ pub(super) fn parse(text: &[u8]) -> Result<Patch, PatchError> {
     for (k, _) in m {
         if !allowed(k, &KNOWN) {
             return Err(file(format!(
-                "the key \"{}\" is not target, ops, rows, placements, texts, flags, rails, flow, column, file, create or \
-                 replace",
+                "the key \"{}\" is not target, ops, rows, placements, texts, flags, rails, flow, links, column, file, \
+                 create or replace",
                 cut(k, 60)
             )));
         }
@@ -984,10 +1098,13 @@ pub(super) fn parse(text: &[u8]) -> Result<Patch, PatchError> {
         PatchKind::Flags,
         PatchKind::Rails,
         PatchKind::Flow,
+        PatchKind::Links,
     ];
     let present: Vec<PatchKind> = kinds.into_iter().filter(|k| root.get(k.key()).is_some()).collect();
     if present.len() > 1 {
-        return Err(file("one kind of ops a file: ops, rows, placements, texts, flags, rails or flow".to_owned()));
+        return Err(file(
+            "one kind of ops a file: ops, rows, placements, texts, flags, rails, flow or links".to_owned(),
+        ));
     }
     let kind = present.first().copied().unwrap_or(PatchKind::Keys);
     let ops = root.get(kind.key());
@@ -1049,6 +1166,7 @@ pub(super) fn parse(text: &[u8]) -> Result<Patch, PatchError> {
             PatchKind::Flags => read_flag_op(o),
             PatchKind::Rails => read_rail_op(o),
             PatchKind::Flow => read_flow_op(o),
+            PatchKind::Links => read_links_op(o),
         }
         .map_err(|why| PatchError::Op { op: i + 1, why })?;
         if let Some(Some(why)) = numbers.get(i) {
@@ -1172,12 +1290,12 @@ mod tests {
         assert_eq!(err("[1]"), "line 1: the file is not one JSON object");
         assert_eq!(
             err("{\"target\": \"a\",\n \"x\": 1}"),
-            "line 2: the key \"x\" is not target, ops, rows, placements, texts, flags, rails, flow, column, file, create or \
-             replace"
+            "line 2: the key \"x\" is not target, ops, rows, placements, texts, flags, rails, flow, links, column, file, \
+             create or replace"
         );
         assert_eq!(
             err(r#"{"target": "a", "ops": [], "rows": []}"#),
-            "line 1: one kind of ops a file: ops, rows, placements, texts, flags, rails or flow"
+            "line 1: one kind of ops a file: ops, rows, placements, texts, flags, rails, flow or links"
         );
         assert_eq!(err(r#"{"target": "/a", "ops": [1]}"#).split(':').next(), Some("line 1"));
         assert_eq!(
@@ -1457,19 +1575,19 @@ mod tests {
         );
         assert_eq!(
             bad("rows", r#"{"op": "set", "key": "A", "path": "L", "value": {"$add": "1"}}"#),
-            "op 1: a relative value is {\"$add\": n} or {\"$mul\": n}, one of them, n a number"
+            "op 1: a relative value is {\"$add\": n}, {\"$mul\": n} or {\"$atLeast\": n}, one of them, n a number"
         );
         assert_eq!(
             bad("ops", r#"{"op": "set", "path": "L", "value": {"$add": 1, "$mul": 2}}"#),
-            "op 1: a relative value is {\"$add\": n} or {\"$mul\": n}, one of them, n a number"
+            "op 1: a relative value is {\"$add\": n}, {\"$mul\": n} or {\"$atLeast\": n}, one of them, n a number"
         );
         assert_eq!(
             bad("ops", r#"{"op": "add", "path": "L", "value": {"$add": 1}}"#),
-            "op 1: a relative value ($add, $mul) goes with a set op"
+            "op 1: a relative value ($add, $mul, $atLeast) goes with a set op"
         );
         assert_eq!(
             bad("ops", r#"{"op": "set", "path": "L", "value": {"$add": 1}, "type": "int"}"#),
-            "op 1: a relative value ($add, $mul) keeps the value's type: no \"type\""
+            "op 1: a relative value ($add, $mul, $atLeast) keeps the value's type: no \"type\""
         );
     }
 

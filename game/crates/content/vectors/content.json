@@ -716,12 +716,15 @@
       "model": "M7fcf5528_Lantern",
       "params": {
        "ModelInfo": {
-        "Scale/X": 2
+        "Scale/X": 2,
+        "/FmdbName": "ignored",
+        "/ModelProjectName": "ignored"
        }
       },
       "rows": {
        "ActorInfo": {
         "FmdbName": "ignored",
+        "/FmdbName": "ignored",
         "CalcRadius": 3
        }
       }
@@ -849,12 +852,15 @@
         "model": "M7fcf5528_Lantern",
         "params": {
          "ModelInfo": {
-          "Scale/X": 2
+          "Scale/X": 2,
+          "/FmdbName": "ignored",
+          "/ModelProjectName": "ignored"
          }
         },
         "rows": {
          "ActorInfo": {
           "FmdbName": "ignored",
+          "/FmdbName": "ignored",
           "CalcRadius": 3
          }
         }
@@ -4445,7 +4451,7 @@
      "error": "a patch: op 1: the op \"put\" is not set, add or remove"
     },
     {
-     "error": "a patch: line 1: one kind of ops a file: ops, rows, placements, texts, flags, rails or flow"
+     "error": "a patch: line 1: one kind of ops a file: ops, rows, placements, texts, flags, rails, flow or links"
     },
     {
      "error": "a patch: line 1: \"create\" (true or false) goes with \"texts\""
@@ -4585,6 +4591,8 @@
         "op": "action",
         "id": "Hum",
         "actor": "Link",
+        "instance": "Link_1",
+        "create": false,
         "action": "PlayAnim",
         "params": {
          "Name": "Hum",
@@ -4815,7 +4823,7 @@
      "error": "a patch: op 1: a branch op names \"before\" and \"then\" (events' names or ids) and its \"flag\" (a bool flag's name)"
     },
     {
-     "error": "a patch: op 1: an op has the key \"to\", which is not one of op, id, actor, action, params, next, before, flag, then, event, set"
+     "error": "a patch: op 1: an op has the key \"to\", which is not one of op, id, actor, instance, create, action, params, next, before, flag, then, event, set"
     },
     {
      "error": "a patch: op 1: a params op has no \"id\""
@@ -4839,6 +4847,8 @@
        "op": "action",
        "id": "Hum",
        "actor": "Link",
+       "instance": "Link_1",
+       "create": false,
        "action": "PlayAnim",
        "params": {
         "Name": "Hum",
@@ -4879,6 +4889,8 @@
           "op": "action",
           "id": "Hum",
           "actor": "Link",
+          "instance": "Link_1",
+          "create": false,
           "action": "PlayAnim",
           "params": {
            "Name": "Hum",
@@ -7154,6 +7166,636 @@
        "def": {
         "from": "Made/Stream.bwav",
         "to": "Sound/Resource/Stream/BGM_Made_Field.bwav"
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "a changed game actor plays another's sounds, its own where that one has none (sounds); refusals",
+   "mod": "local/shadow-voice",
+   "defaultLanguage": "USen",
+   "game": {
+    "mals": [],
+    "soundLinks": "SLink2/slink2.Product.1.bslnk.zs",
+    "soundLists": "Sound/ResourceListPack/BarslistPack.Product.1.byml.zs"
+   },
+   "decls": [
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Hero_Adult",
+      "sounds": "Enemy_Shadow"
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Bird",
+      "sounds": {
+       "use": "Enemy_Shadow",
+       "own": "all",
+       "voices": "theirs",
+       "keep": [
+        "Swim*"
+       ],
+       "drop": [
+        "Noise",
+        "Vo_*"
+       ],
+       "skip": [
+        "Death_Omen",
+        "Death_Water*"
+       ],
+       "map": {
+        "Damage_*": "Vo_Damage",
+        "Grunt": "Vo_Grunt"
+       }
+      },
+      "range": 50
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Twin",
+      "sounds": "Npc_Twin"
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Frog",
+      "sounds": "Enemy_Shadow",
+      "components": {
+       "SLink": {
+        "UserName": "Enemy_Shadow"
+       }
+      }
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Owl",
+      "sounds": "Enemy_Shadow",
+      "remove": [
+       "SLink"
+      ]
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Eel",
+      "sounds": "Enemy_Shadow",
+      "components": {
+       "SLink": {
+        "/UserName": "Enemy_Shadow"
+       }
+      }
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Ant",
+      "sounds": "Enemy_Shadow",
+      "add": [
+       {
+        "ref": "SLinkRef",
+        "from": "Enemy_Shadow"
+       }
+      ]
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Cat",
+      "sounds": "Obj_M1a2b3c4d_Pet"
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Dog",
+      "sounds": 7
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Mole",
+      "sounds": {
+       "use": "Enemy_Shadow",
+       "own": "some"
+      }
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Bat",
+      "sounds": {
+       "use": "Enemy_Shadow",
+       "keep": "Swim"
+      }
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Rat",
+      "sounds": {
+       "use": "Enemy_Shadow",
+       "loud": true
+      }
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Elk",
+      "sounds": {
+       "use": "Enemy_Shadow",
+       "map": [
+        "Damage_*"
+       ]
+      }
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Gnu",
+      "sounds": {
+       "use": "Enemy_Shadow",
+       "map": {
+        "Damage_*": "Vo_*"
+       }
+      }
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Ox",
+      "sounds": {
+       "use": "Enemy_Shadow",
+       "voices": "none"
+      }
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Cow",
+      "sounds": {
+       "use": "Enemy_Shadow",
+       "skip": "Death_Omen"
+      }
+     }
+    },
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Yak",
+      "sounds": {
+       "own": "all"
+      }
+     }
+    }
+   ],
+   "results": [
+    {
+     "result": "Hero_Adult"
+    },
+    {
+     "result": "Npc_Bird"
+    },
+    {
+     "error": "Npc_Twin's \"sounds\" names another actor than itself"
+    },
+    {
+     "error": "Npc_Frog: \"sounds\" or its SLink's UserName changed, or the SLink replaced, added or removed, not both"
+    },
+    {
+     "error": "Npc_Owl: \"sounds\" or its SLink's UserName changed, or the SLink replaced, added or removed, not both"
+    },
+    {
+     "error": "Npc_Eel: \"sounds\" or its SLink's UserName changed, or the SLink replaced, added or removed, not both"
+    },
+    {
+     "error": "Npc_Ant: \"sounds\" or its SLink's UserName changed, or the SLink replaced, added or removed, not both"
+    },
+    {
+     "error": "Npc_Cat's \"sounds\": Obj_M1a2b3c4d_Pet is a mod's actor"
+    },
+    {
+     "error": "a changed actor's \"sounds\" is the game's actor whose sounds it plays"
+    },
+    {
+     "error": "Npc_Mole's \"sounds\": \"own\" is \"moves\""
+    },
+    {
+     "error": "Npc_Bat's \"sounds\": \"keep\" is a list of at most 256 sound names"
+    },
+    {
+     "error": "Npc_Rat's \"sounds\" has \"use\", \"own\", \"voices\", \"keep\", \"drop\", \"skip\" and \"map\", not \"loud\""
+    },
+    {
+     "error": "Npc_Elk's \"sounds\": \"map\" is an object of at most 256 of its own sound names"
+    },
+    {
+     "error": "Npc_Gnu's \"sounds\": \"map\" is an object of at most 256 of its own sound names"
+    },
+    {
+     "error": "Npc_Ox's \"sounds\": \"voices\" is \"own\""
+    },
+    {
+     "error": "Npc_Cow's \"sounds\": \"skip\" is a list of at most 256 sound names"
+    },
+    {
+     "error": "a changed actor's \"sounds\" is the game's actor whose sounds it plays"
+    }
+   ],
+   "outputs": {
+    "packs/Npc_Bird.txt": "longshot content pack 1\nname Npc_Bird\nfrom Npc_Bird\n",
+    "patches/sounds-links.json": {
+     "description": "the content stage: changed actors' sounds, the sound links",
+     "target": "SLink2/slink2.Product.1.bslnk.zs",
+     "links": [
+      {
+       "op": "fallback",
+       "user": "Hero_Adult",
+       "use": "Enemy_Shadow"
+      },
+      {
+       "op": "fallback",
+       "user": "Npc_Bird",
+       "use": "Enemy_Shadow",
+       "own": "all",
+       "voices": "theirs",
+       "keep": [
+        "Swim*"
+       ],
+       "drop": [
+        "Noise",
+        "Vo_*"
+       ],
+       "skip": [
+        "Death_Omen",
+        "Death_Water*"
+       ],
+       "map": {
+        "Damage_*": "Vo_Damage",
+        "Grunt": "Vo_Grunt"
+       }
+      }
+     ]
+    },
+    "patches/sounds-lists.json": {
+     "description": "the content stage: changed actors' sounds, the sound lists",
+     "target": "Sound/ResourceListPack/BarslistPack.Product.1.byml.zs",
+     "links": [
+      {
+       "op": "fallback",
+       "user": "Hero_Adult",
+       "use": "Enemy_Shadow"
+      },
+      {
+       "op": "fallback",
+       "user": "Npc_Bird",
+       "use": "Enemy_Shadow",
+       "own": "all",
+       "voices": "theirs",
+       "keep": [
+        "Swim*"
+       ],
+       "drop": [
+        "Noise",
+        "Vo_*"
+       ],
+       "skip": [
+        "Death_Omen",
+        "Death_Water*"
+       ],
+       "map": {
+        "Damage_*": "Vo_Damage",
+        "Grunt": "Vo_Grunt"
+       }
+      }
+     ]
+    },
+    "plan.json": {
+     "content": 1,
+     "mod": "local/shadow-voice",
+     "decls": [
+      {
+       "kind": "changeActor",
+       "def": {
+        "actor": "Hero_Adult",
+        "sounds": "Enemy_Shadow"
+       }
+      },
+      {
+       "kind": "changeActor",
+       "def": {
+        "actor": "Npc_Bird",
+        "sounds": {
+         "use": "Enemy_Shadow",
+         "own": "all",
+         "voices": "theirs",
+         "keep": [
+          "Swim*"
+         ],
+         "drop": [
+          "Noise",
+          "Vo_*"
+         ],
+         "skip": [
+          "Death_Omen",
+          "Death_Water*"
+         ],
+         "map": {
+          "Damage_*": "Vo_Damage",
+          "Grunt": "Vo_Grunt"
+         }
+        },
+        "range": 50
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "mod": "local/shadow-voice",
+   "defaultLanguage": "USen",
+   "name": "a changed actor's sounds in a game with no sound links fail the outputs",
+   "game": {
+    "mals": []
+   },
+   "decls": [
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Hero_Adult",
+      "sounds": "Enemy_Shadow"
+     }
+    }
+   ],
+   "results": [
+    {
+     "result": "Hero_Adult"
+    }
+   ],
+   "outputsError": "the sounds of Hero_Adult: this game has no sound links or sound lists",
+   "outputs": {}
+  },
+  {
+   "mod": "local/shadow-voice",
+   "defaultLanguage": "USen",
+   "name": "a changed actor's sounds of an actor with no sound set fail the outputs",
+   "game": {
+    "mals": [],
+    "soundLinks": "SLink2/slink2.Product.1.bslnk.zs",
+    "soundLists": "Sound/ResourceListPack/BarslistPack.Product.1.byml.zs",
+    "soundSets": {
+     "Obj_Rock": null
+    }
+   },
+   "decls": [
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Hero_Adult",
+      "sounds": "Obj_Rock"
+     }
+    }
+   ],
+   "results": [
+    {
+     "result": "Hero_Adult"
+    }
+   ],
+   "outputsError": "the sounds of Hero_Adult: Obj_Rock has no sound set",
+   "outputs": {}
+  },
+  {
+   "mod": "local/shadow-voice",
+   "defaultLanguage": "USen",
+   "name": "a changed actor's sounds of an actor with its own sound set fail the outputs",
+   "game": {
+    "mals": [],
+    "soundLinks": "SLink2/slink2.Product.1.bslnk.zs",
+    "soundLists": "Sound/ResourceListPack/BarslistPack.Product.1.byml.zs",
+    "soundSets": {
+     "Npc_Twin_B": "Npc_Twin"
+    }
+   },
+   "decls": [
+    {
+     "kind": "changeActor",
+     "def": {
+      "actor": "Npc_Twin",
+      "sounds": "Npc_Twin_B"
+     }
+    }
+   ],
+   "results": [
+    {
+     "result": "Npc_Twin"
+    }
+   ],
+   "outputsError": "the sounds of Npc_Twin: Npc_Twin_B plays the sound set Npc_Twin already",
+   "outputs": {}
+  },
+  {
+   "name": "static mesh on an actor and a skinned item",
+   "mod": "local/model-test",
+   "game": {
+    "mals": [],
+    "tables": {
+     "ActorInfo": "Tables/Actor.byml",
+     "GameActorInfo": "Tables/Game.byml",
+     "PouchActorInfo": "Tables/Items.byml"
+    }
+   },
+   "decls": [
+    {
+     "kind": "actor",
+     "def": {
+      "id": "Stand",
+      "mesh": {
+       "file": "meshes/stand.lsmesh",
+       "shape": "Body"
+      },
+      "rows": {
+       "ActorInfo": {
+        "FmdbName": "ignored",
+        "/FmdbName": "ignored",
+        "CalcRadius": 3
+       }
+      },
+      "from": "Obj_Template"
+     }
+    },
+    {
+     "kind": "item",
+     "def": {
+      "id": "Hat",
+      "mesh": {
+       "file": "meshes/hat.lsmesh",
+       "shape": "Hat"
+      },
+      "skin": {
+       "Color": "color.png"
+      },
+      "from": "Obj_Template"
+     }
+    },
+    {
+     "kind": "actor",
+     "def": {
+      "id": "Bad",
+      "mesh": {
+       "file": "../outside.lsmesh",
+       "shape": "Body"
+      },
+      "from": "Obj_Template"
+     }
+    }
+   ],
+   "results": [
+    {
+     "result": "Obj_M63841875_Stand"
+    },
+    {
+     "result": "Obj_M63841875_Hat"
+    },
+    {
+     "error": "an actor's mesh needs a .lsmesh file and a template shape name (letters, digits, _ . -)"
+    }
+   ],
+   "outputs": {
+    "patches/rows-ActorInfo.json": {
+     "description": "the content stage: new actors' rows",
+     "target": "Tables/Actor.byml",
+     "rows": [
+      {
+       "op": "add",
+       "key": "Obj_M63841875_Stand",
+       "from": "Obj_Template",
+       "set": {
+        "ModelProjectName": "M63841875_Stand",
+        "CalcRadius": 3
+       }
+      },
+      {
+       "op": "add",
+       "key": "Obj_M63841875_Hat",
+       "from": "Obj_Template",
+       "set": {
+        "ModelProjectName": "M63841875_Hat"
+       }
+      }
+     ]
+    },
+    "patches/rows-GameActorInfo.json": {
+     "description": "the content stage: new actors' rows",
+     "target": "Tables/Game.byml",
+     "rows": [
+      {
+       "op": "add",
+       "key": "Obj_M63841875_Stand",
+       "from": "Obj_Template"
+      },
+      {
+       "op": "add",
+       "key": "Obj_M63841875_Hat",
+       "from": "Obj_Template"
+      }
+     ]
+    },
+    "patches/rows-PouchActorInfo.json": {
+     "description": "the content stage: new actors' rows",
+     "target": "Tables/Items.byml",
+     "rows": [
+      {
+       "op": "add",
+       "key": "Obj_M63841875_Hat",
+       "from": "Obj_Template"
+      }
+     ]
+    },
+    "meshes/Obj_M63841875_Stand.lsmesh": {
+     "from": "meshes/stand.lsmesh"
+    },
+    "packs/Obj_M63841875_Stand/ModelInfoRef.json": {
+     "target": "component",
+     "ops": [
+      {
+       "op": "set",
+       "path": "ModelProjectName",
+       "value": "M63841875_Stand"
+      }
+     ]
+    },
+    "packs/Obj_M63841875_Stand.txt": "longshot content pack 1\nname Obj_M63841875_Stand\nfrom Obj_Template\ncomponent ModelInfoRef packs/Obj_M63841875_Stand/ModelInfoRef.json\nskin-model M63841875_Stand\nmesh Body meshes/Obj_M63841875_Stand.lsmesh\n",
+    "meshes/Obj_M63841875_Hat.lsmesh": {
+     "from": "meshes/hat.lsmesh"
+    },
+    "skins/Obj_M63841875_Hat/0.png": {
+     "from": "color.png"
+    },
+    "packs/Obj_M63841875_Hat/ModelInfoRef.json": {
+     "target": "component",
+     "ops": [
+      {
+       "op": "set",
+       "path": "ModelProjectName",
+       "value": "M63841875_Hat"
+      }
+     ]
+    },
+    "packs/Obj_M63841875_Hat.txt": "longshot content pack 1\nname Obj_M63841875_Hat\nfrom Obj_Template\ncomponent ModelInfoRef packs/Obj_M63841875_Hat/ModelInfoRef.json\nskin-model M63841875_Hat\nmesh Hat meshes/Obj_M63841875_Hat.lsmesh\nskin Color auto skins/Obj_M63841875_Hat/0.png\n",
+    "plan.json": {
+     "content": 1,
+     "mod": "local/model-test",
+     "decls": [
+      {
+       "kind": "actor",
+       "def": {
+        "id": "Stand",
+        "mesh": {
+         "file": "meshes/stand.lsmesh",
+         "shape": "Body"
+        },
+        "rows": {
+         "ActorInfo": {
+          "FmdbName": "ignored",
+          "/FmdbName": "ignored",
+          "CalcRadius": 3
+         }
+        },
+        "from": "Obj_Template"
+       }
+      },
+      {
+       "kind": "item",
+       "def": {
+        "id": "Hat",
+        "mesh": {
+         "file": "meshes/hat.lsmesh",
+         "shape": "Hat"
+        },
+        "skin": {
+         "Color": "color.png"
+        },
+        "from": "Obj_Template"
        }
       }
      ]

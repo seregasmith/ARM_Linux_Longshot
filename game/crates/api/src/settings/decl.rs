@@ -220,6 +220,7 @@ pub const CAPABILITIES: &[&str] = &[
     "simTurf",
     "sgsr2",
     "rayTracing",
+    "vrs",
 ];
 
 /// The capabilities' numbers a declaration's values may stop at (`"choiceTop"`): `dlssFgMost`, the most frames DLSS
@@ -545,6 +546,9 @@ pub struct SettingDecl {
     pub shown_if: Option<Cow<'static, str>>,
     /// The row locked while another setting is on (`"lockedBy"`: [`crate::manifest::setting::LockedBy`]).
     pub locked_by: Option<crate::manifest::setting::LockedBy>,
+    /// The row locked at a preset's value while that preset is chosen (`"presetValues"`:
+    /// [`crate::manifest::setting::PresetValues`]).
+    pub preset_values: Option<crate::manifest::setting::PresetValues>,
     /// How a slider's or a number's value reads on its row (no effect on other kinds).
     pub format: Format,
     /// What Longshot's own area mods say of it (empty for any other mod's).
@@ -642,6 +646,7 @@ pub fn decl_of(s: &SettingSpec) -> SettingDecl {
         renamed_from: s.renamed_from.clone(),
         shown_if: s.shown_if.clone().map(Cow::Owned),
         locked_by: s.locked_by.clone(),
+        preset_values: s.preset_values.clone(),
         format: Format {
             unit: Cow::Owned(unit.unwrap_or("").to_owned()),
             default_text: s.default_text.clone().map(Cow::Owned),

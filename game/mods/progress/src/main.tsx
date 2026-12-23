@@ -14,32 +14,38 @@
 // is mounted when it opens. Open, it follows the lines' changes (the game reads the save's values once a second) and
 // works the lists out again only when one of them changed.
 
-import { Box, Canvas, Icon, Image, List, Pressable, Text, Window, styles, useEffect, useMemo, useState }
+import { Box, Canvas, Icon, Image, List, Pressable, Text, Window, styles, useEffect, useMemo, useRef, useState }
   from "longshot/ui";
-import type { Draw, UiNode } from "longshot/ui";
+import type { UiNode } from "longshot/ui";
 import { Divider, HintBar, Tabs } from "longshot/ui/kit";
 import { t } from "longshot/i18n";
 import { action } from "longshot/input";
 import settings, { readChanged } from "longshot/settings";
-import { flags, flagsChanged, state as gameState } from "longshot/game";
-import { state as cameraState } from "longshot/camera";
+import { flagsChanged, state as gameState } from "longshot/game";
 import { global as store } from "longshot/storage";
 import { every } from "longshot/time";
-import { areaMapChoices, areaMapChoicesNow, areaPlaces, areaPlacesNow, brokenWhy, catalogueNow, clearMarks, closeWindow, follow, hereNow,
-  isMarked, linkSeenNow, load, markCount, markedSpot, onChange, onMarks, openWindow, placeName, poesCaughtNow, statesNow, textsNow,
+import { areaKnown, areaMapChoices, areaMapChoicesNow, areaPlaces, areaPlacesNow, brokenWhy, catalogueNow, clearMarks,
+  closeWindow, follow, hereNow, isMarked, linkSeenNow, load, markCount, markedSpot, onChange, onMarks, openWindow, placeName, poesCaughtNow, statesNow, textsNow,
   toggleMark, windowOpen }
   from "./shared.ts";
 import type { AreaMap, Place } from "./shared.ts";
 import { KIND_ICONS, SHOWS, STORY, WINDOW_LEAST, areaMaps, bestMap, cell, current, drawnWith, firstView, fitted, floorAt, floorOf,
-  groups, headingOn, kindCount, kindOf, mapAreaOf, mapIconOf, mapPoints, nextStep, onFrame, placeIn, poeSpots, pointMarked, pointsIn, spotOf, WOODS, WOODS_AREA, woodsFit, woodsFlags, woodsHidden, woodsLabelBox, zones }
+  groups, kindCount, kindOf, mapAreaOf, mapIconOf, mapPoints, nextStep, onFrame, placeIn, poeSpots, pointMarked, pointsIn, spotOf, WOODS, WOODS_AREA, woodsFit, woodsFlags, woodsHidden, zones }
   from "./view.ts";
 import type { Catalogue, MapPoint, Show, State, Zone } from "./view.ts";
 import { hideCorner } from "./companions.tsx";
 import { pausePage } from "./pause.tsx";
+import { LINK, drawLink, linkOn } from "./link.ts";
+import { drawWoods, hasItem, woodsLabels } from "./woods.tsx";
 
 const ZONE_ROW = 52;
-/** How often the open window looks at Link's age, seconds */
+/** How often the open window looks at Link's age, map and area, seconds */
 const AGE_EVERY = 0.5;
+/** How often the Map tab looks where Link is and turns, seconds; and what it draws his arrow again for: a move this
+ *  long, px, or a turn this wide, radians */
+const LINK_EVERY = 0.1;
+const LINK_MOVED = 0.5;
+const LINK_TURNED = 0.02;
 const ROW = 52;
 const TEXT = "$text.body";
 const SMALL = "$text.small";
@@ -230,22 +236,27 @@ const s = styles({
 });
 
 /** The lines' states as the game read them last, Link's area and whether he is an adult: read again when a line's
- *  state changed, which the window follows while it is open (Link does not move meanwhile: the window has the input),
- *  or his age did */
+ *  state changed, which the window follows while it is open, or his age, map or area did (Link plays on beside a window
+ *  popped out) */
 function useGame(c: Catalogue, who: string): { states: State[] | null; here: string; adult: boolean } {
   const isAdult = (): boolean => gameState().age === "adult";
   const [now, setNow] = useState(() => ({ states: statesNow(), here: hereNow(c), adult: isAdult() }));
   useEffect(() => {
     // (the window popped out and the Select menu's tab can be up together: each its own follower)
     follow(who, true);
-    const read = (): void => setNow({ states: statesNow(), here: hereNow(c), adult: isAdult() });
+    // (a map just entered, its placements not read yet: the area would be the one the save was made in, so the last one
+    //  stays till they are)
+    const read = (): void => setNow((old) => ({ states: statesNow(), here: areaKnown(c) ? hereNow(c) : old.here,
+      adult: isAdult() }));
     const change = onChange(read);
-    // (his age can change with no line's state, while a popped-out window shows the map (a time travel, the Debug tab's
-    //  Switch age): looked at AGE_EVERY, game.state() alone)
-    let adult = isAdult();
+    // (they can change with no line's state, beside a popped-out window (a door, a time travel, the Debug tab's Switch
+    //  age): looked at AGE_EVERY)
+    const where = (): string => `${isAdult()}/${gameState().map ?? ""}/${areaKnown(c) ? hereNow(c) : ""}`;
+    let was = where();
     const age = every(AGE_EVERY, () => {
-      if (isAdult() !== adult) {
-        adult = !adult;
+      const at = where();
+      if (at !== was) {
+        was = at;
         read();
       }
     });
@@ -876,7 +887,6 @@ function MapPicture({ c, states, chosen, frame, floor, box, points, picked, arri
   const level = frame.floors[floor];
   const pictures = level ? [frame.picture, level.back, level.main] : [frame.picture];
   const at = pointsIn(points.map((p): [number, number] => [r.x + p.x * r.w, r.y + p.y * r.h]), box.width, box.height, POINT);
-  const link = linkOn(frame, chosen, r, floor);
   return (
     <>
       {pictures.map((name, i) => name ? (
@@ -905,12 +915,7 @@ function MapPicture({ c, states, chosen, frame, floor, box, points, picked, arri
         );
       })}
       {/* (inert: drawn over the points, its box takes no click from the one under it) */}
-      {link ? (
-        <Box inert style={[s.abs, { inset: { left: link.x - LINK.x, top: link.y - LINK.y },
-          size: { width: LINK.w, height: LINK.h } }]}>
-          <Canvas style={{ size: { width: LINK.w, height: LINK.h } }} onDraw={(d) => drawLink(d, link.angle)} />
-        </Box>
-      ) : null}
+      <LinkArrow frame={frame} chosen={chosen} r={r} floor={floor} />
       {picked && points.includes(picked) ? (() => {
         // (the name beside its point, on the side with the more room)
         const [x, y] = at[points.indexOf(picked)], right = x < box.width / 2, gap = POINT / 2 + 6;
@@ -923,111 +928,31 @@ function MapPicture({ c, states, chosen, frame, floor, box, points, picked, arri
     </>
   );
 }
-
-/** WOODS drawn over the Lost Woods' picture laid at `r`: the picture darkened, the clearings, the ways off the way
- *  through in grey, the exits back to Kokiri Forest crossed in red, then the ways to
- *  Goron City and Zora's River (each unless `hidden`, WOODS.locked) and the way through */
-function drawWoods(d: Draw, frame: AreaMap["frame"], r: { x: number; y: number; w: number; h: number },
-  hidden: ReadonlySet<string>): void {
-  const P = ([x, z]: readonly [number, number]): [number, number] => {
-    const [u, v] = onFrame(frame, [x, 0, z]);
-    return [r.x + u * r.w, r.y + v * r.h];
-  };
-  const line = (pts: readonly (readonly [number, number])[], color: string, w: number): void => {
-    d.path({ points: pts.map(P), stroke: "#1b140b", lineWidth: w + 4 });
-    d.path({ points: pts.map(P), stroke: color, lineWidth: w });
-  };
-  d.rect({ x: 0, y: 0, w: 4000, h: 4000, fill: "#1b140b80" });
-  for (const at of WOODS.clearings) {
-    const [px, py] = P(at), [qx] = P([at[0] + 7, at[1]]);
-    d.circle({ x: px, y: py, r: qx - px, fill: "#2c4420", stroke: "#a8c98a", lineWidth: 2 });
-  }
-  for (const way of WOODS.side)
-    line(way, "#cfc6b0", 3);
-  for (const at of WOODS.back) {
-    const [px, py] = P(at), k = 5;
-    d.line({ x1: px - k, y1: py - k, x2: px + k, y2: py + k, color: "#e0483e", lineWidth: 3 });
-    d.line({ x1: px - k, y1: py + k, x2: px + k, y2: py - k, color: "#e0483e", lineWidth: 3 });
-  }
-  if (!hidden.has("GoronCity"))
-    line(WOODS.goron, "#f0a030", 5);
-  if (!hidden.has("ZoraRiver"))
-    line(WOODS.zora, "#4aa8f0", 5);
-  line(WOODS.way, "#5ed36a", 5);
-}
-
-const WOODS_PILL = { padding: { left: 8, right: 8, top: 1, bottom: 2 }, borderRadius: 6, background: "$surfaceSunken", border: 1,
-  borderColor: "$border" };
-
-/** Whether the save played has an item: its IsGet flag set (false when the game can't tell) */
-function hasItem(flag: string): boolean {
-  try {
-    return flags.has(flag) && flags.get(flag) !== 0;
-  } catch {
-    return false;
-  }
-}
-
-/** WOODS' names beside their places but those `hidden`, and what a red cross is, over the picture laid at `r` in `box` */
-function woodsLabels(frame: AreaMap["frame"], r: { x: number; y: number; w: number; h: number },
-  box: { width: number; height: number }, hidden: ReadonlySet<string>): UiNode {
-  return (
-    <Box inert style={[s.abs, { inset: { left: 0, top: 0 }, size: { width: box.width, height: box.height } }]}>
-      {WOODS.labels.filter((l) => !hidden.has(l[6] ?? "")).map(([x, z, name, color, side, gap, place]) => {
-        const [u, v] = onFrame(frame, [x, 0, z]);
-        const b = woodsLabelBox(side, r.x + u * r.w, r.y + v * r.h, gap, box);
-        return (
-          <Box key={`${x}:${z}`} style={{ position: "absolute", inset: { left: b.left, top: b.top }, size: { width: b.width },
-            flexDirection: "column", alignItems: b.align }}>
-            <Box style={[WOODS_PILL, { maxSize: { width: b.width } }]}><Text style={{ fontSize: 16, fontWeight: "bold", color }} maxLines={1}>{place ? placeName(place) : t(name)}</Text></Box>
-          </Box>
-        );
-      })}
-      <Box style={[WOODS_PILL, { position: "absolute", inset: { left: 10, top: 10 }, flexDirection: "row", alignItems: "center",
-        gap: 6 }]}>
-        <Text style={{ fontSize: 16, fontWeight: "bold", color: "$danger" }}>X</Text>
-        <Text style={{ fontSize: 16, color: "$ink" }} maxLines={1}>{t("An exit that leads back to {place}", { place: placeName("KokiriForest") })}</Text>
-      </Box>
+/** Link's arrow on the map's picture drawn at `r`, following him (LINK_EVERY): he plays on beside a popped-out window.
+ *  Alone drawn again as he moves, never the map and its points */
+function LinkArrow({ frame, chosen, r, floor }: { frame: AreaMap["frame"]; chosen: string;
+  r: { x: number; y: number; w: number; h: number }; floor: number }): UiNode {
+  const [, again] = useState(0);
+  const link = linkOn(frame, chosen, r, floor);
+  const drawn = useRef(link);
+  drawn.current = link;
+  useEffect(() => {
+    const follow = every(LINK_EVERY, () => {
+      const was = drawn.current, now = linkOn(frame, chosen, r, floor);
+      const still = was && now ? Math.hypot(now.x - was.x, now.y - was.y) < LINK_MOVED
+        && (now.angle === null || was.angle === null ? now.angle === was.angle : Math.abs(now.angle - was.angle) < LINK_TURNED)
+        : was === now;
+      if (!still)
+        again((n) => n + 1);
+    });
+    return () => follow.off();
+  }, [frame, chosen, r.x, r.y, r.w, r.h, floor]);
+  return link ? (
+    <Box inert style={[s.abs, { inset: { left: link.x - LINK.x, top: link.y - LINK.y },
+      size: { width: LINK.w, height: LINK.h } }]}>
+      <Canvas style={{ size: { width: LINK.w, height: LINK.h } }} onDraw={(d) => drawLink(d, link.angle)} />
     </Box>
-  );
-}
-
-/** Where Link is on the picture drawn at `r`, and the angle he looks at (the camera's, radians; null: unknown); null
- *  when he is not in the area's maps, off its picture, or not on the dungeon's `floor` shown (-1: the whole dungeon) */
-function linkOn(frame: AreaMap["frame"], chosen: string, r: { x: number; y: number; w: number; h: number },
-  floor: number): { x: number; y: number; angle: number | null } | null {
-  // (his last place seen: the game's pause menus stop his own)
-  const me = linkSeenNow();
-  if (!me || (gameState().map ?? "").split("_")[0] !== mapAreaOf(chosen)
-    || (floor >= 0 && floorAt(frame.floors, me[1]) !== floor))
-    return null;
-  const [u, v] = onFrame(frame, me);
-  if (u < 0 || u > 1 || v < 0 || v > 1)
-    return null;
-  let cam;
-  try {
-    cam = cameraState();
-  } catch {
-    // (a build without camera.state: Link without his heading)
-  }
-  const dx = cam ? cam.target.x - cam.position.x : 0, dz = cam ? cam.target.z - cam.position.z : 0;
-  return { x: r.x + u * r.w, y: r.y + v * r.h, angle: Math.abs(dx) + Math.abs(dz) > 1e-3 ? headingOn(frame, r.w, r.h, dx, dz) : null };
-}
-
-/** Link's canvas: the arrow's middle in it, and its size */
-const LINK = { x: 32, y: 16, w: 64, h: 48 };
-
-/** Link on the map: a white arrow, outlined, pointing at `angle` (a dot when it is unknown), his name under it */
-function drawLink(d: Draw, angle: number | null): void {
-  if (angle === null)
-    d.circle({ x: LINK.x, y: LINK.y, r: 7, fill: "#ffffff", stroke: "#1b140b", lineWidth: 2 });
-  else {
-    const at = (a: number, len: number): [number, number] =>
-      [LINK.x + len * Math.cos(angle + a), LINK.y + len * Math.sin(angle + a)];
-    d.path({ points: [at(0, 13), at(2.5, 12), at(Math.PI, 4), at(-2.5, 12)], closed: true, fill: "#ffffff",
-      stroke: "#1b140b", lineWidth: 2 });
-  }
-  d.text(t("Link"), { x: LINK.x, y: LINK.y + 14, size: 15, weight: "bold", align: "center", color: "#9fd3ff", shadow: "#1b140b" });
+  ) : null;
 }
 
 /** A map point's key: its line, and its spawn for a Big Poe's (poeSpots) */

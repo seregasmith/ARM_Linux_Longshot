@@ -42,4 +42,7 @@ int gpu_clock_timed(uint64_t timeout_ns, Wait&& wait) {
 void gpu_clock_device_created(bool drm);
 void gpu_clock_sample(int64_t presents);   // RX_VK_GPU_CLOCK_LOG on Turnip
 
+/// Check the Vulkan render node and its driver without allocating a power context.
+bool gpu_clock_probe(bool drm);
+
 } // namespace mkwvk

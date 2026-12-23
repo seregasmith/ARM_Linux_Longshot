@@ -25,7 +25,7 @@ static const char *fr = "mals/eufr.product.110.sarc.zs";
 static const char *locale_file = "SystemGuide.sarc.zs";
 static const char *const faces[HOS_PROMPT_N] = { [HOS_PROMPT_PS5] = "ps5" };
 static const void *lay_base, *tex_base, *startup_guide;
-static int startup_guide_face, tex_n64_served, tex_n64_part;
+static int startup_guide_face;
 enum { PART_TEXTURES };
 
 typedef struct {
@@ -35,7 +35,6 @@ typedef struct {
     Run *texture_runs;
     size_t texture_count;
     uint8_t *texture_data;
-    int n64;
 } GuideStart;
 
 static LONG InterlockedCompareExchange(volatile LONG *at, LONG new_value, LONG expected) {
@@ -86,6 +85,8 @@ const int *texture_bind(int face, const int *bind, int *own) {
     assert(face == HOS_PROMPT_PS5);
     return bind;
 }
+const LsSettings *game_settings(void) { return NULL; }   /* (no game: every setting its default) */
+int hos_prompts_n64_a(void) { return 1; }
 void game_binds_read(GameBinds *out) {
     ++reads;
     memset(out->pad, -1, sizeof out->pad);
@@ -115,7 +116,8 @@ int game_prompts_guide_texts(const char *key, const char *out, int face, const i
 }
 void game_prompts_guide_free(const void *page) { assert(page == &placed); }
 static int build_textures_for(char *out, size_t cap, GuideStart *guide) {
-    assert(guide->bindings[HOS_SW_B] == -1 && guide->bindings[HOS_SW_X] == HOS_PAD_SOUTH);
+    assert(guide->bindings[HOS_SW_B] == HOS_PAD_UP && "B's Input 2 must supply the textures' icon");
+    assert(guide->bindings[HOS_SW_X] == HOS_PAD_SOUTH && guide->bindings[HOS_SW_Y] == -1);
     snprintf(out, cap, "texture");
     return 1;
 }
@@ -164,7 +166,7 @@ int main(int count, char **values) {
         open_as(fr, NULL, NULL);
         open_as(en, NULL, locale_file);
         assert(starts == 1 && reads == 1 && placed == 1 && labelled == 1);
-        assert(startup_guide_face == HOS_PROMPT_PS5 && tex_n64_served == 0);
+        assert(startup_guide_face == HOS_PROMPT_PS5);
     } else {
         if (!strcmp(scenario, "early archive")) open_as(LAYOUTS_PATH, NULL, "stock2");
         if (!strcmp(scenario, "early font override")) open_as(FONT_PATH, "custom.bfotf.zs", NULL);

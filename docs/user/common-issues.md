@@ -94,6 +94,16 @@ A false alarm on unsigned programs: Longshot isn't code-signed yet.
 
 [Search crash reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=crash) · [Search black-screen reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=black+screen)
 
+### The crash window names a mod
+
+- **"The game stopped in the code of the mod"**: turn the mod off in the launcher or look for an update of it, then
+  build the game again: a mod's code stays in the game until the next build. If the mod is up to date, report it with
+  the log, since Longshot may have built the mod's code wrong.
+- **"replaces functions of the game in a way Longshot doesn't support"**: the mod can't work here yet, and the game was
+  stopped before it opened your save. Turn the mod off and build the game again.
+
+[Search mod reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=mod)
+
 ### Windows, Intel: the game closes in the first scene
 
 The log names `igvk64.dll`, Intel's driver.
@@ -209,6 +219,31 @@ SDR: ..."), and `longshot_log.txt` has the same in its `vk: HDR:` line.
 [Search HDR reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=hdr)
 
 ## In game: performance and freezes
+
+### "Longshot could not read part of your game file", or a black, white or loading screen that never ends
+
+The game reads its files from your `.nup` while you play. When the drive can't read a part of it, the game can wait for
+good at the place that needs that part, the same place each time. The log has a line starting
+`romfs: the game file could not be read`, with the reason.
+
+1. **Check that the drive that holds the `.nup` is connected.** If it had come loose, reconnect it and start Longshot
+   again.
+2. **If the message comes back, copy the `.nup` to another drive**, then choose the copy in the launcher (**Settings →
+   Game**, **Change** beside **Your original game**). The next **Play** builds the game again from it.
+3. **If the copy fails with the drive connected, the drive may be failing.** Back up your saves and other files from that
+   drive first, then dump the game again onto another one.
+
+When the message gives another reason:
+
+- **Another program has the file locked:** close backup, sync and antivirus programs that may be using it, and start
+  Longshot again.
+- **The drive is not ready:** reconnect the drive that holds the `.nup`, and start Longshot again.
+- **The data there is damaged** (an `.nx` whose contents fail their own check): dump the game again, and build again from
+  the new file.
+- **The system refused the read:** close any program that may be using the file, and start Longshot again. If it comes
+  back, copy the `.nup` to another drive as above.
+
+[Search .nup reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=nup) · [Search black-screen reports](https://git.magicbean.dev/MagicBeanDev/Longshot/issues?q=black+screen)
 
 ### It stutters the first time you see something
 

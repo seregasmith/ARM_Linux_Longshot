@@ -23,6 +23,12 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
+/// The places of a build of `o`, its cache beside its work folder: a build prunes its cache, never the PC's own here.
+fn places(o: &BuildOptions) -> Places {
+    let cache = o.work.as_ref().unwrap().with_file_name("cache");
+    Places { cache, ..Places::of(o).unwrap() }
+}
+
 /// The image's memory: one module, `main`, f0 calling f1 calling a hooked address (builder/crates/lift's own test
 /// image), `writes` (offset from main's start, byte: a mod's patch) over it.
 fn memory(writes: &[(u64, u8)]) -> Vec<u8> {
@@ -86,6 +92,7 @@ fn bl_return_main(d: &Path) -> game_files::nso::Nso {
         symbols: vec![],
         relocs: vec![],
         eh_funcs: vec![],
+        entries: vec![],
     }
 }
 
@@ -177,6 +184,85 @@ fn two_mods_with_the_same_hook_return_in_every_switch_state() {
         assert_eq!(version.function.pcs().collect::<Vec<_>>(), [hook, exit], "{on} on alone");
         assert_eq!(version.words.get(&exit).copied().or_else(|| image.word(exit)), Some(0xd65f_03c0), "{on} on alone");
     }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// A mod's code module as a file: `code` (offset in `.text`, word) over a `.text` of 0x100 bytes that starts with
+/// `b +0x40` and the MOD0 header's offset, a `.rodata` with an empty dynamic section, a `.data` and a bss.
+fn code_module(code: &[(usize, u32)]) -> Vec<u8> {
+    let mut img = vec![0u8; 0x400];
+    let w32 = |img: &mut [u8], at: usize, v: u32| img[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    w32(&mut img, 0, 0x1400_0010); // b +0x40
+    w32(&mut img, 4, 0x10);
+    img[0x10..0x14].copy_from_slice(b"MOD0");
+    // (the dynamic section, the bss's start and end, and an empty .eh_frame_hdr, from MOD0)
+    for (k, to) in [0x200u32, 0x380, 0x3c0, 0x3c0, 0x3c0].into_iter().enumerate() {
+        w32(&mut img, 0x14 + 4 * k, to - 0x10);
+    }
+    for &(at, w) in code {
+        w32(&mut img, at, w);
+    }
+    let mut raw = vec![0u8; 0x100];
+    raw[..4].copy_from_slice(b"NSO0");
+    let mut body = Vec::new();
+    for (i, (at, size)) in [(0usize, 0x100usize), (0x100, 0x200), (0x300, 0x80)].into_iter().enumerate() {
+        raw[0x10 + 0x10 * i..0x14 + 0x10 * i].copy_from_slice(&((0x100 + body.len()) as u32).to_le_bytes());
+        raw[0x14 + 0x10 * i..0x18 + 0x10 * i].copy_from_slice(&(at as u32).to_le_bytes());
+        raw[0x18 + 0x10 * i..0x1c + 0x10 * i].copy_from_slice(&(size as u32).to_le_bytes());
+        raw[0x60 + 4 * i..0x64 + 4 * i].copy_from_slice(&(size as u32).to_le_bytes());
+        body.extend_from_slice(&img[at..at + size]);
+    }
+    raw[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    raw.extend_from_slice(&body);
+    raw
+}
+
+/// A code module's hook (Weather and Time 2.2.0's, #4359) calls a helper with BL, and the helper never returns: it
+/// jumps back into the hook's own way out, which loads X30 again and returns once. On the console the BL is a B (its
+/// return address is never read). Lifted as a call, the helper ran the hook's way out and returned into the hook,
+/// which ran it a second time: its frame popped twice, the game's function above it with SP too high.
+#[test]
+fn a_bl_whose_return_address_nothing_reads_runs_the_hooks_way_out_once() {
+    use lift::whole::{LiftOptions, discover};
+
+    let d = scratch("bl-no-way-back");
+    let module = code_module(&[
+        (0x40, 0xa9bf_7bfd), // hook: stp x29, x30, [sp, #-16]!
+        (0x44, 0x9100_03fd), //       mov x29, sp
+        (0x48, 0x9400_0006), //       bl helper
+        (0x4c, 0xd503_201f), //       nop (after the call)
+        (0x50, 0xa8c1_7bfd), // out:  ldp x29, x30, [sp], #16
+        (0x54, 0xd65f_03c0), //       ret
+        (0x60, 0x17ff_fffc), // helper: b out
+    ]);
+    let exefs = d.join("weather").join("exefs");
+    std::fs::create_dir_all(&exefs).unwrap();
+    std::fs::write(exefs.join("subsdk9"), module).unwrap();
+    let mut files = game_files::modules::collect(&[("weather".into(), d.join("weather"), true)], &mut |_| {});
+    assert!(files.iter().all(|f| f.built), "{:?}", files.iter().map(|f| &f.note).collect::<Vec<_>>());
+    let main = game_files::nso::Nso::parse("main".into(), &nso(&memory(&[]))).unwrap();
+    let opts = image::build::Options::default();
+    let modules = image::build::layout(vec![main], &mut files, &opts, &mut |_| {}).unwrap();
+    let built = image::build::Image::build(modules, &[], &opts).unwrap();
+    let base = built.modules.iter().find(|m| m.nso.name == "mod0.subsdk9").unwrap().base;
+    let dir = d.join("image");
+    built.write(&dir).unwrap();
+    let image = image::Image::load(&dir).unwrap();
+
+    let plan = discover(&LiftOptions::new(&dir, &dir), &image).unwrap();
+    let (start, after, helper) = (base, base + 0x4c, base + 0x60);
+    let pcs: Vec<u64> = plan.functions[&start].pcs().collect();
+    assert!(!pcs.contains(&after), "the hook goes on after the helper's call, into its way out again: {pcs:x?}");
+    // (the helper stays a function of its own, which a branch through a register may reach, and runs the way out)
+    let theirs: Vec<u64> = plan.functions.get(&helper).map(|f| f.pcs().collect()).unwrap_or_default();
+    assert!(theirs.contains(&(base + 0x54)), "the helper runs the hook's way out: {theirs:x?}");
+    let lifted = lift::Program::new(&image, &plan, &Default::default()).lift(start).unwrap();
+    assert!(lifted.body.blocks().all(|(_, block)| block.pc != after));
+    let tail = format!("Tail({helper})");
+    assert!(
+        lifted.body.blocks().any(|(_, block)| format!("{:?}", block.term).contains(&tail)),
+        "the hook tail-calls the helper"
+    );
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -350,7 +436,7 @@ fn an_update_from_an_older_game_keeps_the_language_its_menu_chose() {
         let compile = FakeCompile { fail: AtomicBool::new(false) };
         let lift = build_driver::stages::LiftStage;
         let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
-        let p = Places::of(&o).unwrap();
+        let p = places(&o);
         let r = Reporter::to(Format::Json, Box::new(Buf::default()));
 
         build::build(&o, &p, &st, &r).unwrap();
@@ -407,7 +493,7 @@ fn a_menu_choice_is_kept_when_the_first_update_asks_for_the_same_language() {
     let compile = FakeCompile { fail: AtomicBool::new(false) };
     let lift = build_driver::stages::LiftStage;
     let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
-    let p = Places::of(&o).unwrap();
+    let p = places(&o);
     let r = Reporter::to(Format::Json, Box::new(Buf::default()));
 
     build::build(&o, &p, &st, &r).unwrap();
@@ -449,7 +535,7 @@ fn a_build_seeds_the_profile_s_language_when_it_has_none() {
     let compile = FakeCompile { fail: AtomicBool::new(false) };
     let lift = build_driver::stages::LiftStage;
     let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
-    let p = Places::of(&o).unwrap();
+    let p = places(&o);
     let r = Reporter::to(Format::Json, Box::new(Buf::default()));
 
     build::build(&o, &p, &st, &r).unwrap();
@@ -461,6 +547,38 @@ fn a_build_seeds_the_profile_s_language_when_it_has_none() {
     build::build(&o, &p, &st, &r).unwrap();
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), "game_language=ja\nfps=60\n", "the choice kept");
     assert!(!out.join("config/language.txt").exists(), "no language.txt");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A build's end lets go of the trees and tools an update replaced: its own lock on its work folder, which holds every one
+/// of them, is let go first. Its `done` is still its last event.
+#[test]
+fn a_build_s_end_lets_go_of_the_trees_an_update_replaced() {
+    let d = scratch("prune-at-end");
+    let cache = d.join("cache");
+    let used = |rel: &str, hours: u64| {
+        let p = cache.join(rel);
+        std::fs::create_dir_all(&p).unwrap();
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+        std::fs::File::create(p.join(build_driver::sources::USED)).unwrap().set_modified(t).unwrap();
+        p
+    };
+    let [tree_old, tree_new, tool_old, tool_new] =
+        [("sources/aaaa", 50), ("sources/bbbb", 1), ("tools/llvm-1", 50), ("tools/llvm-2", 1)]
+            .map(|(rel, hours)| used(rel, hours));
+    let mut o = BuildOptions::new(GameSource::Nup(d.join("game.nup")), d.join("Longshot"));
+    (o.root, o.work, o.store) = (Some(tree(&d)), Some(cache.join("work/game-1")), Some(d.join("store")));
+    (o.jobs, o.prepare_shaders) = (Some(2), false);
+    let game = FakeGame { romfs_done: AtomicBool::new(false) };
+    let compile = FakeCompile { fail: AtomicBool::new(false) };
+    let lift = build_driver::stages::LiftStage;
+    let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
+    let p = Places { cache: cache.clone(), ..Places::of(&o).unwrap() };
+    let buf = Buf::default();
+    build::build(&o, &p, &st, &Reporter::to(Format::Json, Box::new(buf.clone()))).unwrap();
+    assert!(!tree_old.exists() && !tool_old.exists(), "replaced, and unused for two days");
+    assert!(tree_new.is_dir() && tool_new.is_dir());
+    assert_eq!(events(&buf).last().unwrap()["type"], "done");
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -481,7 +599,7 @@ fn a_build_without_the_openxr_tool_takes_out_the_loader_an_earlier_one_installed
     let compile = LoaderCompile { loader: AtomicBool::new(true) };
     let lift = build_driver::stages::LiftStage;
     let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
-    let p = Places::of(&o).unwrap();
+    let p = places(&o);
     let r = Reporter::to(Format::Json, Box::new(Buf::default()));
     let name = loader_name(build_compile::Settings::from_env().windows);
     let loader = out.join(name);
@@ -517,7 +635,7 @@ fn a_build_an_update_and_a_failed_link() {
     let compile = FakeCompile { fail: AtomicBool::new(false) };
     let lift = build_driver::stages::LiftStage;
     let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
-    let p = Places::of(&o).unwrap();
+    let p = places(&o);
     let buf = Buf::default();
     let r = Reporter::to(Format::Json, Box::new(buf.clone()));
 
@@ -643,7 +761,7 @@ fn a_build_into_the_dump_or_with_its_work_folder_in_it_is_refused_before_anythin
     for (out, work) in [(dump.clone(), d.join("work")), (d.join("Longshot"), dump.clone())] {
         let mut o = BuildOptions::new(source.clone(), &out);
         (o.root, o.work, o.store, o.prepare_shaders) = (Some(root.clone()), Some(work), Some(d.join("store")), false);
-        let p = Places::of(&o).unwrap();
+        let p = places(&o);
         let e = build::build(&o, &p, &st, &r).unwrap_err();
         assert!(matches!(e, Error::Player { code: "game_files_overlap", .. }), "{e}");
     }
@@ -666,7 +784,7 @@ fn a_second_build_into_the_same_game_folder_from_another_work_folder_is_refused(
     let held = build_base::lock::GameLock::take(&out).unwrap(); // (the other build, in its own work folder)
     let mut o = BuildOptions::new(GameSource::Nup(d.join("game.nup")), &out);
     (o.root, o.work, o.store, o.prepare_shaders) = (Some(root), Some(d.join("work2")), Some(d.join("store")), false);
-    let p = Places::of(&o).unwrap();
+    let p = places(&o);
     let e = build::build(&o, &p, &st, &Reporter::to(Format::Json, Box::new(Buf::default()))).unwrap_err();
     assert!(matches!(e, Error::Player { code: "game_folder_busy", .. }), "{e}");
     let e = build::index_only(&o.game, &out, &st, &Reporter::to(Format::Json, Box::new(Buf::default()))).unwrap_err();
@@ -795,7 +913,7 @@ fn a_build_whose_compile_fails_leaves_the_old_build_s_assets_in_the_game_folder(
     let out = d.join("Longshot");
     let mut o = BuildOptions::new(GameSource::Nup(d.join("game.nup")), &out);
     (o.root, o.work, o.store, o.prepare_shaders) = (Some(root), Some(d.join("work")), Some(d.join("store")), false);
-    let p = Places::of(&o).unwrap();
+    let p = places(&o);
     let quiet = || Reporter::to(Format::Json, Box::new(Buf::default()));
     build::build(&o, &p, &st, &quiet()).unwrap();
     let text = out.join("data/texts/msg.sarc");
@@ -901,7 +1019,7 @@ fn switched_build(name: &str, on: bool) -> (Result<()>, PathBuf, Vec<serde_json:
     let compile = FakeCompile { fail: AtomicBool::new(false) };
     let lift = build_driver::stages::LiftStage;
     let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
-    let p = Places::of(&o).unwrap();
+    let p = places(&o);
     let buf = Buf::default();
     let built = build::build(&o, &p, &st, &Reporter::to(Format::Json, Box::new(buf.clone()))).map(|_| ());
     (built, out, events(&buf))

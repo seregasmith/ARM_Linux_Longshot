@@ -49,6 +49,13 @@ pub fn request() {
     }
 }
 
+/// The power menu's request was withdrawn before the game wrote anything for it.
+pub fn withdrawn() {
+    if let Some(notes) = notes() {
+        notes.note_on(Note::Withdrawn, host_sys::files::save_mount());
+    }
+}
+
 fn slot_note(kind: i32, rel: &str) -> Option<Note> {
     match kind {
         READ => slot_of(rel, true).map(Note::Read),
@@ -66,6 +73,7 @@ fn slot_note(kind: i32, rel: &str) -> Option<Note> {
 /// `uid` is null or a NUL-terminated account identifier valid until this call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn game_save_mount(mount: u64, uid: *const core::ffi::c_char) {
+    game_core::save_now::mount_changed();
     if let Some(notes) = notes() {
         // SAFETY: The host keeps uid valid through this call.
         notes.mounted(mount, unsafe { account_id(uid) });
@@ -126,9 +134,12 @@ pub unsafe extern "C" fn game_save_note(kind: core::ffi::c_int, rel: *const core
     }
     // SAFETY: The caller supplies a NUL-terminated path and the null case returned above.
     let rel = unsafe { core::ffi::CStr::from_ptr(rel) }.to_string_lossy();
-    if let Some(note) = slot_note(kind, &rel)
-        && let Some(notes) = notes()
-    {
+    let Some(note) = slot_note(kind, &rel) else { return };
+    // (a save read: the Cheats page's actions still waiting were asked of the save before)
+    if matches!(note, Note::Read(_) | Note::UnknownLoad) {
+        game_core::debug::save_read();
+    }
+    if let Some(notes) = notes() {
         notes.note_on(note, mount);
     }
 }
@@ -209,6 +220,24 @@ mod tests {
             ]
         );
         assert!(notes.save_write_events(&mut cursor).events.is_empty());
+    }
+
+    /// Every load reads the save's progress file, one from the pause menu too (which `save.load` does not see).
+    #[test]
+    fn a_save_read_drops_the_cheats_actions_still_waiting() {
+        use game_core::debug::{clear_queued_actions, queue_action, queued_actions};
+        let note = |kind, rel: &std::ffi::CStr| {
+            clear_queued_actions();
+            queue_action(118);
+            // SAFETY: rel is a NUL-terminated string that outlives the call.
+            unsafe { game_save_note(kind, rel.as_ptr(), 1) };
+            queued_actions()
+        };
+        assert_eq!(note(READ, c"slot_02/progress.sav"), 0, "a load");
+        assert_eq!(note(UNKNOWN_LOAD, c"slot_02/progress.sav"), 0, "a load whose slot is not known");
+        assert_eq!(note(READ, c"slot_02/caption.sav"), 1, "the list of saves reads its pictures: no load");
+        assert_eq!(note(CREATED, c"slot_02"), 1, "a new slot is a save written");
+        clear_queued_actions();
     }
 
     #[test]

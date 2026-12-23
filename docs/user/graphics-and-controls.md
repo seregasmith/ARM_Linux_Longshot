@@ -107,6 +107,7 @@ preset.
 | | HDR tone mapper | Vanilla (the game's curve), PsychoV35 (RenoDX's; with HDR set to Native). Compatible DLSS/DLAA, FSR 4/native AA, shared-chain FSR 3.1 and Snapdragon GSR 2 upscaling run automatically. Off, MAKO Scaler and the spatial/FXAA TAAU replacement support PsychoV35 directly. FSR 3.1 FG remains separately opt-in and 2x only; legacy own-input FSR upscaling remains unsupported | Vanilla |
 | Graphics | Quality preset | Custom, Minimum (4GB), Low (6GB), Balanced (8GB), High (12GB), Ultra (16GB+), Auto (this PC), Handheld | Handheld on ARM Linux, Auto (this PC) elsewhere on a first start; Custom in an options file from before it |
 | | Profile | Docked, Handheld: the console's handheld size (1536x864), at the Aspect ratio's Game's 16:9 or your monitor's shape; the Output resolution is docked only (after a restart) | Docked; a quality preset sets it (Minimum and Handheld use Handheld) |
+| | GPU performance | Balanced, Maximum performance, System managed. Steam Deck (LCD and OLED) only: other systems lock the row and keep their own clocks. [Linux AMD clock modes](steam-deck-playbook.md#the-game-already-knows-its-on-a-deck) apply after a restart. | Balanced |
 | | Game frame rate cap | Uncapped, 30, 40, 45, 48, 50, 60 (the console's), 72, 80, 90, 100, 120, 144, 165, 180, 240, Custom (changes at once) | 60 |
 | | Custom frame rate cap | 30 to 240 FPS, in steps of 1 (shown while Game frame rate cap is Custom; changes at once) | 45 FPS |
 | | FPS counter | Off, FPS, Frame time, Graph, Breakdown, Dev | Off |
@@ -126,11 +127,14 @@ preset.
 | | Ray tracing | Off, Low, Medium, High (experimental): sets the rows of the Ray tracing settings page (at once; Custom when they were set by hand). Shown only on a GPU with ray tracing (from NVIDIA, an RTX card) | Off |
 | | Ray tracing settings | A page of its own (shown only on a GPU with ray tracing, like the Ray tracing row): Ray-traced ambient occlusion (Off, Low, Medium, High, Ultra), Ray-traced sun shadows, lamp shadows, global illumination, lantern lights (needs global illumination) and reflections (each Off, On), Reflections: max roughness (Low, Medium, High, Max; Medium by default); all at once | Off |
 | | Anisotropic filtering | Game's, 2x, 4x, 8x, 16x | 16x |
+| | Variable Rate Shading | Off, Quality, Balanced, Performance, Fixed focal (one restart from Off; live afterward; shown only on a GPU with attachment VRS and storage support): adapts shading rate per tile across the whole screen, coarsening flat areas while keeping sharp edges and silhouettes at full detail; Fixed focal uses a static 1x1 center ellipse with coarser outer edges and no adaptive compute pass | Off |
+| | VRS focal protection | Off, On (applies at once; shown while adaptive Variable Rate Shading is active): keeps Link, your Z-target, and Navi's attention target at full 1x1 detail while Variable Rate Shading is active | On |
 | | Bloom resolution | 50%, 75%, Original | Original |
+| | Depth of field | Off, On: blurs distant scenery and out-of-focus areas in gameplay and cutscenes (changes at once) | On |
 | | Shadow resolution | Auto (for the card's memory), Game's (1600), High (2200), Highest (3072 at 16:9, the game's own highest; on a picture wider than 16:9 larger, 4512 at 21:9 and 5120 at 32:9): the sun's shadow maps, applies at once; Highest also keeps the nearest shadows from shimmering as much | Auto |
 | | Steady sun shadows | Off, With Highest, Always: keeps the nearest sun shadows from shimmering as you turn, by fitting them on whole texels independent of the camera; below Highest the steady square is coarser standing still, so the default keeps it to Highest | With Highest |
 | | Character shadow bias | A depth bias `<units>,<slope>` on the characters' own shadow maps, so characters and ferns do not shadow themselves black in the shade; units 0 or less: the game's own (for this run only) | `250000,0` |
-| | Sun shadow bias | A depth bias `<units>,<slope>` on the sun's shadow cascades; empty: 3,4 past 4096 texels, none below; `0,0`: the game's own (for this run only) | Empty |
+| | Sun shadow bias | A depth bias `<units>,<slope>` on the sun's shadow cascades; empty: 3,4 past 4096 texels, below only a small slope on solid objects while an upscaler shifts the camera; `0,0`: the game's own (for this run only) | Empty |
 | | View Distance & Vegetation | Scenery, decorative grass, simulated grass and sun shadows | Auto |
 | | Turn off fluid simulation | Off, On. Stops the game's fluid simulation, including the fluid effects on the original simulated turf and ground mist. Can improve performance on lower-end systems. | Off |
 | | Hide ground mist | Off, On. Hides low ground mist while its fluid simulation and simulated turf keep running. | Off |
@@ -142,7 +146,8 @@ preset.
 | | Benchmark settings | Your settings, 720p, 1080p, 1440p, 4K: what Run benchmark measures with. A preset is that output resolution with no upscaler and no frame generation, for the benchmark alone; every benchmark runs with V-Sync off and no frame rate cap ([the benchmark](#the-benchmark)) | 1080p |
 | | Run benchmark | Starts the game again into the benchmark, then back into your game with its results ([the benchmark](#the-benchmark)) | — |
 | | Last results | Shows the last benchmark's results (only once a benchmark has run) | — |
-| Gameplay | HUD layout | Screen's edges, Middle 16:9 or Custom | Screen's edges |
+| Gameplay | Christmas | Off, On: Longshot's Christmas event (shown on 24 and 25 December; the same switch as on the Seasonal events page; [Seasonal events](#seasonal-events)) | On |
+| | HUD layout | Screen's edges, Middle 16:9 or Custom | Screen's edges |
 | | Customize HUD Placement | Opens the Customize HUD Placement page: the hearts and magic, the item buttons and the minimap, each moved and sized on its own, and Reset HUD placement (shown while HUD layout is Middle 16:9 or Custom) | — |
 | | Ultrawide menus | Full width; Centred, blurred sides; Centred, black bars; Extended (with the Aspect ratio at the monitor's shape) | Centred, blurred sides |
 | | Fill title screen | Off, On: on a screen wider than 16:9, with the Aspect ratio at the monitor's shape, the title screen's movies are zoomed to the screen's width, a little of their top and bottom cut off; Off keeps them in the middle 16:9 like the story movies (changes at once) | On |
@@ -162,6 +167,7 @@ preset.
 | | Area name banner | Off, On (the place's name at the top of the screen for a few seconds as you enter a new area) | Off |
 | | Skip opening | Off, On (skips the new-game opening: the story movie and the fairy waking your character; later cutscenes and the title screen stay) | Off |
 | | Discord status | Opens the Discord status page ([Discord status](#discord-status)): Status text, Picture, Picture's text, Discord application id, Let mods set my Discord status (Off, On) | |
+| | Seasonal events | Opens the Seasonal events page: each event's switch and settings, under its name ([Seasonal events](#seasonal-events)) | — |
 | | Bug report | Saves a report into a new folder in `diagnostics/bug-reports` (`bug-reports` before 4.0) | |
 | | Open the Progress window | Any key: select it, press the key (Delete there clears it: no key; Delete on the row puts F2 back). Opens what the save being played has done and what is left, area by area; Esc, B or its close box closes it. A controller's chord (both stick presses, LS+RS) is rebound on the mod's page of the Mods tab | F2 |
 | | Side panel | Off, On entering an area, Always (at the right of the screen while you play: the lines you pinned in the Progress window first, then what you can get now in the area you are in, and the story's next step) | Off |
@@ -191,12 +197,13 @@ preset.
 | | Test microphone | Start/stop capture; the Microphone level line under it shows the level while it runs | Stopped |
 | | Microphone level | A live bar, shown while Test microphone runs: the level after the gain | |
 | Controls | Bindings | Opens the Bindings page: every binding in one list, a row each with its key and its controller button or chord (Confirm on a field, then press the key, or the button or buttons together and let go; five seconds with none pressed, or Esc, cancels; Delete clears); **…** on a row opens its details: the second key and button, Toggle where there is one, Clear and Reset | |
-| | Layout preset | Auto follows the first controller. Confirm is on the right on Switch controllers and on the bottom on Xbox, PlayStation, Steam and other PC controllers. Nintendo, Xbox / PC, Swap Face and Switch 2 Pro select a fixed layout. A face-button rebind also selects a fixed layout. | Auto |
+| | Layout preset | Auto follows the first controller. Confirm is on the right on Switch controllers and on the bottom on Xbox, PlayStation, Steam and other PC controllers. HORI's GameCube-style Battle Pad counts as an Xbox controller, here and for the button prompts, when it sends an Xbox controller's buttons (not through Steam Input). Nintendo, Xbox / PC, Swap Face and Switch 2 Pro select a fixed layout. A face-button rebind also selects a fixed layout. | Auto |
 | | Button prompts | Auto, Switch, Xbox, PlayStation 4, PlayStation 5, Steam Deck, Keyboard (on the Bindings page; changes at once where the game allows it, else after a restart) | Auto |
 | | Reset to defaults | an action, on the Bindings page: puts the game's controls and the shortcuts back to their defaults, after asking first (mods' keybinds stay) | — |
 | | Camera speed | 50% to 400%, in steps of 25 | 100% |
 | | Menu confirm button | Follow bindings, Bottom, Right, Left or Top | Follow bindings |
 | | Menu back button | Follow bindings, Bottom, Right, Left or Top | Follow bindings |
+| | N64 ocarina button prompts | Off, On (the instrument's notes shown as the N64's A and C buttons on a controller, on the staff and the line under it, whatever plays them; the icons only) | Off |
 | | Disable camera centering | Off, On | Off |
 | | Sprint | Off, On (a press of <kbd>Shift</kbd> or the left stick pressed in makes your character run, without rolling, until they stop or do something else; the Bindings page's Sprint: Toggle, on by default, turns off to sprint only while you hold it; turning Sprint on moves Shift and the left stick's press to Sprint) | Off |
 | | Controller in background | Off, On; off, and locked, while Pause in background (Gameplay) is on | Off |
@@ -206,7 +213,6 @@ preset.
 | | Invert camera Y | Off, On | Off |
 | | Invert aiming X | Same as camera, Off, On (the right stick's left and right while you aim with ZR held: the slingshot, bow, hookshot and longshot) | Same as camera |
 | | Invert aiming Y | Same as camera, Off, On (its up and down while you aim) | Same as camera |
-| | Ocarina controls | Switch 2 (the notes on L, R, A, Y and X), N64 / GameCube (A plays the low D and the right stick the other four, as the C buttons did: down F, right A, left B, up the high D; while the instrument is out the stick plays notes instead of turning the camera, and L, R, Y and X play none). The note bindings still play with either | Switch 2 |
 | | Vibration | Auto, Basic, Off | Auto |
 | | Vibration strength | 25% to 200%, in steps of 25 | 100% |
 | | Test vibration | an action: Confirm buzzes the controller used last; the value says what plays it | Motors |
@@ -244,7 +250,7 @@ preset.
 | | Tap tag | Holds the chosen tag to the game's reader | |
 | | Remove tag | Takes it off the reader | |
 | | Scan tag on controller | Reads a tag you own with the supported console's Pro Controller (USB) and saves it in your NFC folder | |
-| Debug | Enable cheats | The only row of Debug's **Cheats** page while it is off: Off, On (while on, the cheats below it: Inventory, then your character's (Heart protection, Damage taken, Invincible, Movement speed, Fast-forward toggle and speed, Switch age), **Movement** (No-clip flight, Double-tap to fly, Free camera, Mark position, Return to mark) and **World** (Time of day, Teleport)) | Off |
+| Debug | Enable cheats | The only row of Debug's **Cheats** page while it is off: Off, On (while on, the cheats below it: Inventory, then your character's (Heart protection, Damage taken, Invincible, Movement speed, Fast-forward toggle and speed, Switch age), **Movement** (No-clip flight, Double-tap to fly, Free camera, Mark position, Return to mark) and **World** (Time of day, Freeze day passage, Teleport)) | Off |
 | | Autosave | On or Off. Turning Enable cheats on turns it off; turn it on again if you want it. Off skips supported autosaves, including the verified map transitions. You can still save manually. | On |
 | | Player: Damage taken | Half, Normal, Double, Quadruple (on the Cheats page, live, while Enable cheats is on; Half rounds damage up to a quarter heart; Heart protection wins) | Normal |
 | | Player: Fast-forward toggle | On: a press of the Fast-forward key or chord (Controls → Bindings) turns fast-forward on and the next one off, instead of holding it; opening the menu, a mod taking input, switching to another window, changing the binding or turning Enable cheats off turns it off | Off |
@@ -261,7 +267,9 @@ preset.
 | | Developer: ASTC as RGBA8 | Off, On (after a restart) | Off |
 | | Developer: Intel shader compiles | Auto, Side by side, One at a time (after a restart; Intel graphics on Windows only) | Auto |
 | | Developer: Intel quick compute builds | Off, On (changes at once; Intel graphics on Windows only) | On |
+| | Developer: VRS rate overlay | Off, On (changes at once; shown on a GPU with VRS, unlocked while Variable Rate Shading is active): tints the 3D scene by its live VRS shading rate (green 1x1, yellow 1x2, cyan 2x1, red 2x2) | Off |
 | | Developer: Mod inspector corner line | Off, On: a line in the screen's corner, always shown: the mods' script time and their faults (the mod inspector, <kbd>F8</kbd>, is the Mods tab's) | Off |
+| | Seasonal events: pretend the date is | A date, as 2026-12-25, or a date and time, as 2026-12-25 18:00 (your PC's time zone): the seasonal events go by it instead of your PC's clock, to try an event's start and end; empty, your PC's clock | Empty |
 | | Input recording: Record input | Records your input from the game's next update until you press it again: the controller, motion, the mouse camera, and the cheats' teleports and switches. The file goes in your folder, `recordings/`. For tests and bug reports | |
 | | Input recording: Play recording | Opens a page: Stop playback while one plays, Last recording, then your recordings, newest first. your character is taken to a recording's age and map and put where it started; your controller does nothing for the game until it ends or you stop it, and the menu turns compact so you can watch | |
 | | Input recording: Drift correction | Off, Every update, Every second, Every 5 s: how often a replay puts your character and the camera back on the recording while they are within 1 m of it | Every update |
@@ -277,9 +285,10 @@ comes through the HID fallback, and Steam keeps SDL from opening the Deck's own 
 The menu opens on the **Display** tab: the **Screen** (with **HDR**, its tuning on the **Customize HDR** page, shown
 while HDR is on), the **Output** (with NVIDIA Reflex and AMD Anti-Lag 2), **Frame generation**, the CRT filter,
 **Picture** (including ReShade presets) and **Accessibility**. The **Graphics** tab starts with **Global**: the Quality preset,
-the Profile, the frame rate cap and the **FPS counter** (its position, size and lines on the **Customize FPS Counter** page, shown while it is on); then
+the Profile, GPU performance, the frame rate cap and the **FPS counter** (its position, size and lines on the **Customize FPS Counter** page, shown while it is on); then
 **Upscaling**, **Neural Rendering** (DLSS 5, only where it runs), **Detail**, and **More graphics settings**: the graphics
-card and the **VR Headset**. The **Gameplay** tab starts with the **HUD** (each part of it moved and sized on the **Customize HUD Placement** page, shown from **Middle 16:9**
+card and the **VR Headset**. The **Gameplay** tab starts, on a seasonal event's days, with that event's switch ([Seasonal events](#seasonal-events)),
+then the **HUD** (each part of it moved and sized on the **Customize HUD Placement** page, shown from **Middle 16:9**
 on), then the menu's own size, theme and languages under **Interface**, then the game's own rows under **General**.
 
 ### The Debug tab
@@ -295,7 +304,7 @@ holds workarounds to try when a helper asks you to. The **FPS counter** is on th
 **Graphics → Benchmark → Run benchmark** measures how fast the game runs on your PC, the same way every time, so you
 can compare settings, drivers or PCs. The game starts again into a new game of its own (your saves are not opened and
 nothing is kept), skips the opening, and goes to two demanding places in turn: the **Market** with its crowd, then
-**Hyrule Field** as Link comes out of the Market. In each, at noon, Link stands still for 10 seconds, runs forward for
+**Hyrule Field** as Link comes out of the Market. In each, at 6:00 in the morning, Link stands still for 10 seconds, runs forward for
 5, stands for 10, runs for 5 and stands for 10 while every frame is timed. Then a recorded route plays: Link is taken to
 **Zora's Domain** and walks through it while it is timed. It plays at real speed, Link and the camera held to the recording, so every PC sees the same walk. Link takes no damage. It takes about three minutes, with **Benchmark v0.1** in the top left corner and the FPS counter on **Dev**; the controller, the mouse, the
 keyboard and the menu do nothing until it ends (closing the window stops it). Keep the game's window in front: a timed
@@ -368,18 +377,23 @@ results.json` to keep them as JSON). It exits with 0 when the run finished.
   | Ultra | 200% | 150% | 400% | 3× | 150% |
   | Extreme | 200% | 150% | 400% | 4× | 150% |
 
-- **Grass renderer** controls the simulated grass around your character. Auto currently uses Original. Off hides
-  simulated grass and remembers the Longshot settings. Switching to Longshot may pause briefly to prepare shaders.
-  **Grass quality** sets density, distance and fade start together. Density limits blades per full patch. Distance
-  sets the radius around your character. Fade start sets where grass begins thinning as a percentage of that radius.
+- **Grass renderer** controls the simulated grass around your character, or around the camera when it is far away
+  (a cutscene's, or the free camera's). Auto currently uses Original. Off hides simulated grass and remembers the
+  Longshot settings. Switching to Longshot may pause briefly to prepare shaders. **Grass quality** sets density,
+  distance and fade start together. Density limits blades per full patch. Distance sets the radius of that grass. Fade
+  start sets where grass begins thinning as a percentage of that radius.
   The fade can steepen automatically to stay within GPU capacity.
 - **Reset to recommended** restores Auto on this page. **Restore original game settings** restores the game's
   distances and grass renderer. Reset to recommended follows the quality tier. Restore original also resets the hidden Longshot sliders to Balanced.
 - **Auto (this PC)** chooses for the PC it runs on: the memory tier from the card's video memory (Minimum on an
   integrated GPU, a Steam Deck or a card without mesh shaders), DLSS on an NVIDIA RTX card or FSR 4 on an AMD RDNA 4 card (RX 9000)
-  where the build has them. Each tier carries its own **Render resolution** with it, on the game's own upscaler: Minimum
-  50%, Low 75%, and Balanced, High and Ultra 100%. An RTX or RDNA 4 card that gets its hardware upscaler gets that
-  upscaler's own share instead (Low: Performance at 50%, Balanced: 58%, High and up: 67%). Half is the floor, and the
+  where the build has them. An integrated GPU on a PC that reports 4 CPU threads or fewer (not a Steam Deck) gets
+  **Upscaler** Off at 33%, since the game's own upscaler has no 33% step and would run 50%. A PC already on Auto keeps its
+  old choice until Auto chooses again, which it does by itself when the card or the screen changes; to get this one now,
+  set another preset and back to **Auto (this PC)**. Each tier carries its own **Render resolution** with it, on the game's
+  own upscaler: Minimum 50%, Low 75%, and Balanced, High and Ultra 100%. An RTX or RDNA 4 card that gets its hardware
+  upscaler gets that upscaler's own share instead (Low: Performance at 50%, Balanced: 58%, High and up: 67%). The game's
+  own upscaler has a 50% floor (Off at 33% on a 4-thread integrated GPU is the one exception), and the
   reason is the cost of pixels: on an integrated GPU or a card without mesh shaders, what a frame pays for is usually the
   pixels it has to fill, and half of each side is a quarter of them. The floor is deliberately low because Auto has to be
   safe on a PC it has never seen: on an Intel i3-1115G4's integrated graphics, even Minimum's 50% measured 60 to 220 ms of
@@ -493,12 +507,18 @@ results.json` to keep them as JSON). It exits with 0 when the run finished.
 - If the renderer cannot provide simulated grass pools or push descriptors, the Grass renderer row is locked.
   The game displays Original grass and keeps your saved choice, including Off, for the next supported run.
 - **Bloom resolution** scales the image used for glow around bright lights. At 50% or 75% the glow stays on.
+  **Depth of field** toggles the blur on distant scenery and out-of-focus areas in gameplay and cutscenes.
   **Fog resolution limit** on the Volumetric Fog page caps each dimension of the fog volume at 50% or 75%.
-  Areas already below the limit keep their own resolution. Both settings start at Original and stay independent
-  of distance presets and fog density profiles.
+  Areas already below the limit keep their own resolution. All three keep the game's look by default and stay
+  independent of distance presets and fog density profiles.
 - **Anisotropic filtering** keeps the ground sharp at a slant; 16x costs little on most cards, and Game's is the
   console's own. Above Game's, a few effects can look grainy; Game's draws them as the console does.
-  **Shadow resolution** sets the sun's shadow maps: Auto picks by the card's memory (the game's 1600 up
+- **Variable Rate Shading** shades parts of the picture more coarsely to raise the frame rate when the graphics card is
+  the limit (Off, Quality, Balanced, Performance, Fixed focal; shown only on a GPU with attachment VRS and storage image
+  support). Quality keeps the most detail, Performance the least, and Fixed focal keeps the middle sharp while coarsening
+  the outer borders without per-frame analysis. Turning it on takes one restart, and that first start prepares the
+  shaders again, so it takes longer. After that you can switch between the modes, Off included, without restarting. **VRS focal protection** (on by default while an adaptive mode is active) keeps Link, the active lock-on target, and Navi's attention target at full shading detail; it changes live without restarting.
+- **Shadow resolution** sets the sun's shadow maps: Auto picks by the card's memory (the game's 1600 up
   to 6 GB, High at 8 GB, Highest from 12 GB). Highest is 3072 pixels a side at 16:9, the game's own
   highest. On a picture wider than 16:9 the view covers more ground at the sides, so Highest grows with it (4512 at 21:9,
   5120 at 32:9) to keep the shadows as sharp as at 16:9. On Highest the nearest shadows shimmer less while the camera turns or
@@ -661,6 +681,22 @@ results.json` to keep them as JSON). It exits with 0 when the run finished.
   to Sprint (B goes to <kbd>V</kbd>, when no control has V) and the left stick's press from LS to Sprint; turning it off
   puts them back. Controls you rebound yourself are left alone, and the Bindings page's **Sprint** row rebinds it.
 
+### Seasonal events
+
+Longshot has events for the time of year, each on within its own dates: **Christmas**, on 24 and 25 December,
+brings snow, lying and falling, coloured lights in the streets and decorations. While an event is on, a welcome shows
+once each time you start the game. **Seasonal events** on the Gameplay tab opens their page, with each event's switch
+and settings under its name. On an event's days, its switch is also the first row of the Gameplay tab:
+
+- **Christmas:** Christmas (the whole event, on), Falling snow (the mod's overlay) (on), Lying snow (on the ground) (on), Falling snow (the game
+  engine's) (off; after a restart).
+- **Christmas editors:** Lights helper: allow editing (off), bulb spacing and sag, and Props builder: allow editing
+  (off).
+
+Each event is a built-in mod (**Christmas**) with its own switch on the Mods tab as well; the event's switch leaves that as
+you set it. To try an event out of its dates, the Debug tab's
+Developer page has **Seasonal events: pretend the date is**.
+
 ### Discord status
 
 **Discord status** shows "Playing Longshot" with where your character is, their age, hearts, tokens and pieces of
@@ -700,11 +736,11 @@ over any gameplay action on the same key or button.
 
 **Save, restart or quit** from the power button at the banner's right end, beside the version: click it, or press
 <kbd>E</kbd> past the last tab (Right on the tab bar's last tab), then <kbd>Enter</kbd>; choose Save, Restart or Quit.
-**Save** requests an autosave. You can't save on the title screen, while the game is loading, or during a conversation or cutscene. If the game's pause menu is open, close it and try again.
+**Save** requests an autosave. You can leave the game's pause menu or its Save submenu open. The game can disable saving during play. Power menu saves are unavailable on the title screen, during loading and during events such as conversations and cutscenes.
 
-**Restart** and **Quit** let you cancel, save first, or continue without saving. If you choose to save first, the game waits for the save to finish. If saving fails, the menu explains why and cancels the restart or quit.
+**Restart** and **Quit** let you cancel, save first, or continue without saving. If you choose to save first, Longshot waits for the autosave and any per-save mod data. Cancelling stops the restart or quit. A save already in progress can still finish.
 
-If saving is delayed, the game may still save once Link reaches a safe position. For example, if he's climbing, try getting off the ladder or vine. A delayed save won't restart or quit the game. Wait for the game to finish saving, then choose **Save and Restart** or **Save and Quit** again.
+If saving takes longer than expected, the game may still finish the save. Check the save list before trying again. A late save won't restart or quit the game. If you saved while climbing, swimming or falling, the game may return Link to an earlier safe position when you load the save.
 
 **Change a binding** on the Controls tab's **Bindings** page. Every binding is there, a row each: the game's controls
 (Game), the menu's shortcuts (Shortcuts), each running mod's keybinds (Mods), and last the keys that always work
@@ -720,11 +756,29 @@ mod's keybind is the same setting as on the mod's own page in the Mods tab: a ch
 **Reset to defaults** at the bottom of the page puts the game's controls and the shortcuts back, after asking first;
 mods' keybinds stay as they are.
 
-If a new binding is already in use, the menu names the other and asks: Rebind removes it there and applies the new
-one. A row whose key or chord another binding uses says so in its help. A control's **Toggle** makes a Switch button
+If a new binding is already in use, the menu names the other and asks: Rebind swaps them, the other control taking what
+this field had (nothing, where it was empty). The game's prompts show a control's first button or key, and its second
+where the first is empty or a button with no icon (a paddle). With no icon for either, a paddle shows as the control's
+default button, for A, B, X and Y in the layout the others of the four are on; Guide and a stick's press keep the
+game's own icon in the texts. With X and Y both on paddles, A at the bottom and B on the right count as Xbox / PC,
+though Swap Face has them there too. When none of the four has an icon, it is the layout Auto gives a controller with
+the prompts shown.
+A row whose key or chord another binding uses says so in its help. A control's **Toggle** makes a Switch button
 stay held from one press to the next (off by default), and Sprint run from a press until you stop or the next press
 instead of while held (on by default), when the Controls tab's Sprint setting is On. The five note rows (the
-instrument's notes) are unset until you bind them to inputs of your own.
+instrument's notes) are unset until you bind them to inputs of your own. A bound note row plays its note instead of
+the button, in the song lessons too: its key in place of the button's keys, its pad input in place of the button's
+controller input, so a row bound on one leaves the button playing on the other. The note rows also take a direction of
+the right stick (RS up, down, left, right; no other control does), to play the notes as the N64's C buttons did, for
+example the low D on A and F, A, B and the high D on RS down, right, left and up. While the instrument is out, a note on
+the stick takes the whole right stick from the camera. The notes on the staff and the line under it show each note's
+input: its key with the keyboard's prompts, its pad input with a controller's, a disc with an arrow for a stick
+direction. Each note row's name also shows, in its brackets, the N64 button that played its note (Ocarina note (L / A):
+A for the low D, the C buttons' arrows for the others). With **N64 ocarina button prompts** on (Controls), a
+controller's prompts show the notes that way on the staff and the line under it, whatever plays them; the notes still
+play on their rows' inputs or their buttons, and the keyboard's prompts still show keys. A profile that had the old Ocarina controls setting on N64 /
+GameCube gets N64 ocarina button prompts on, once; its bindings stay as they are, so bind the note rows to the stick
+yourself to play the notes there.
 
 **Mouse in the game's menus (Windows):** the title screen, the pause menu, the map and the save dialogs free the mouse.
 Point at an entry and left-click to choose it (A), right-click to go back (B); a click on a button prompt at the bottom

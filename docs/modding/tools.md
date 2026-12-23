@@ -312,14 +312,35 @@ hash](publishing.md#the-content-hash), the same for the folder and the package.
 ### anim
 
 ```text
-Longshot.exe mod anim <file.gltf|.glb> [--out FILE] [--fps 30] [--loop] [--name NAME]
+Longshot.exe mod anim <file.gltf|.glb> [--out FILE] [--fps 60] [--loop] [--name NAME]
 ```
 
 A glTF's named animations written as an animation file the game plays (`.anim.bfres`; [assets](assets.md)): `--out`
 defaults to the glTF's name with `.anim.bfres`, `--name` (the name in the file's header) to that file's name, `--fps`
-to 30. Keep the glTF beside the file under the same name: `check` makes the file again from it to see it is your own.
+to 60, the frames a second the game plays a clip at. Keep the glTF beside the file under the same name: `check` makes
+the file again from it, at 60 or 30, to see it is your own. A file an earlier `mod anim` wrote at its old default, 30,
+plays twice as fast: write it again.
+Older animations containing rotation channels may play with their bones turned the wrong way. Regenerate them before
+packing your mod, since `check` no longer recognizes them as your own. The rotation fix leaves animations without
+rotations unchanged.
 
 Result: `{"file", "size", "animations": [{"name", "frames", "bones"}]}`.
+
+### mesh
+
+```text
+Longshot.exe mod mesh <file.glb|.gltf> [--out FILE.lsmesh] [--image FILE.png] [--height M | --scale S] [--yaw DEG] [--atlas PX]
+```
+
+A glTF you exported made a static mesh (`.lsmesh`) and its base colour image, for `prop` or an actor's `mesh`
+([assets](assets.md#static-meshes)). No game file is read. `--out` defaults to the glTF's name with `.lsmesh`,
+`--image` to the mesh's name with `_basecolor.png`. The mesh stands on its base, centred, at the glTF's own size in
+metres, `--scale`d or `--height` metres tall, turned `--yaw` degrees about Y. Several materials, or a texture that
+repeats, make one atlas of `--atlas` pixels a side (2048; at most 4096). It refuses an output that is the glTF, a file
+the glTF reads, or the other output. The glTF and its files are at most 256 MiB, its textures at most 4096 pixels a
+side and 64 of them, and the whole at most 544 MiB once read (eight textures of the largest size and the geometry).
+
+Result: `{"mesh", "image", "vertices", "triangles", "size": [x, y, z], "tiles", "notes"}`.
 
 ### skeleton
 
@@ -573,7 +594,7 @@ operations](https://git.magicbean.dev/MagicBeanDev/Longshot/src/branch/main/docs
 | `source refresh [url]` | One source fetched again, or every one: the sources list (only the one named) |
 | `source remove <url>` | A source removed (its installed mods stay); the default repo, once removed, stays removed until added again |
 | `source order <url>...` | Your order of the sources, every one once: the first that offers an id is the one used |
-| `search [words] [--tag T]... [--sort relevance\|name\|updated] [--page N] [--per-page N] [--source URL] [--unsafe] [--fits]` | The mods the sources offer, each with the release an install takes (the newest that loads here) and a newer one held back. Mods of the unsafe tier are left out unless `--unsafe`; `--fits`: only those with a release that loads here and whose API this game can tell |
+| `search [words] [--tag T]... [--sort relevance\|name\|updated] [--page N] [--per-page N] [--source URL] [--unsafe] [--fits]` | The mods the sources offer, each with the release an install takes (the newest that loads here) and a newer one held back. Mods of the unsafe tier are left out unless `--unsafe`; `--fits`: only those with a release that loads here, a content-only mod (no `api`) among them |
 | `tags [--source URL]` | The tags and categories the sources' mods have, each with how many mods |
 | `details <id> [--source URL]` | A mod's releases (each with its tier, fit, whether it loads here and why not, licence, dependencies, withdrawn, beta), readme, licences and vendored packages |
 | `install <id> [--version V] [--source URL] [--sha256 HASH] [--plan]` | A mod into the store and the profile (by default the newest release that loads here: [betas and what a release needs](publishing.md#betas-and-what-a-release-needs)), with every required dependency the profile lacks. `--plan`: only what it would fetch |
@@ -628,7 +649,7 @@ With `--output json` these are stable: keys are only ever added. `null` is a val
   listing, above; `icon` is the index's picture, else the mod's own), `latest` (`{"version", "sha256", "size",
   "prerelease"}`: the release an install takes), `held`, `beta`, that release's `risk`, `unsafe`,
   `replaces_game_files`, `fits`; and `versions`: `[{"version", "api", "api_minor", "sha256", "size", "permissions",
-  "git", "files", "prerelease", "dependencies", "requires", "game_builds", "loads", "why", "licence", "withdrawn",
+  "git", "files", "prerelease", "dependencies", "requires", "min_nightly", "game_builds", "loads", "why", "licence", "withdrawn",
   "risk", "unsafe", "replaces_game_files", "fits"}]` (`loads`: it passes the loader's check here; `why` the sentence
   when it does not). A withdrawn release is never the newest, an update or a dependency.
 - `beta`: `{"id", "beta", "changed"}`.
@@ -679,7 +700,8 @@ but what `settings --set` and `--reset` change. A launcher shows them and keeps 
 They read the game folder the profile's next play uses: `builds/<stamp>` of the version folder for the profile's code
 mods, else `builds/default` (`game.built` is `false` when the code mods have no build yet: everything with code waits
 for one). What the game knows only while it runs is not decided: the API features its build has (`requires`), its game
-build (`game.builds`), and its release when the version folder has no `longshot_version.txt`.
+build (`game.builds`), and its release when neither the game folder nor the version folder has a
+`longshot_version.txt`.
 
 Each result is a document with `"format": 1`; within a format, keys are only ever added. `game` is `{"profile",
 "version_dir", "folder", "stamp", "built"}`, or `null` while the profile is not set up: its `profile.json` names no game
@@ -715,7 +737,7 @@ and `manifest` `null`. Only `build-state` needs the game: on a profile not set u
   - `manifest`: the game's reading of its `mod.toml`, every default filled in: `{"id", "name", "version", "author",
     "description", "sourceCode", "icon", "images", "longDescription" (as the manifest gives them: paths in the mod),
     "licence", "runtime", "entry", "content", "api", "builds", "permissions": {"required", "optional"}, "net", "ipc",
-    "exports", "dependencies": [{"kind", "id", "range"}], "requires", "claims", "reads", "replaces", "multiplayer",
+    "exports", "dependencies": [{"kind", "id", "range"}], "minNightly", "requires", "claims", "reads", "replaces", "multiplayer",
     "saves", "saveFlags": [{"id", "kind", "default", "min", "max"}], "defaultLanguage", "sites", "settings", "switch"}`.
     `reads`: the other mods' settings it reads, `"<mod>:<id>"` (with the permission `settings.read`). A dependency's `kind` is `required`, `optional`, `hidden`, `incompatible` or `unordered`, its `range` `>= 1.2.0` or
     `*`. `switch` is how the player switches it: `{"system", "enabled", "required"}`, `enabled`
@@ -750,15 +772,23 @@ and `manifest` `null`. Only `build-state` needs the game: on a profile not set u
   `needs_build` a build would change what it has in the game.
 - `settings`: `{"format", "id", "version", "settings", "changed"}`, `changed` the keys `--set` and `--reset` gave. Each
   setting: `{"id", "type", "label", "help", "default", "store", "scope", "restart", "place", "presetExempt",
-  "shownIf", "lockedBy", "hints", "defaultText", "secret", "value", "text", "is_default", "editable"}` and its type's own (`options`;
+  "shownIf", "lockedBy", "presetValues", "hints", "defaultText", "secret", "group", "developer", "experimental", "heading", "readOnly", "value", "text", "is_default",
+  "editable"}` and its type's own (`options`;
   `min`, `max`, `step`, `unit`, `displayScale`; `maxLength`). A slider's or a number's `min`, `max`, `step`, `default` and
   `value` are unscaled; its `text` is the value times its `displayScale` (`null`: none), with its `unit`, as the menu's row shows it, except at its default when the setting has a `defaultText`, which the row shows instead. `store` is `options` (a line of the player's settings file: the profile's
   `settings/settings.toml`, under the mod's id), `run`, or its scope's (`global`, `profile`, `save`: the mod's settings store in the game's user
-  folder); `place` is `{"tab", "section", "after", "before", "order"}` or `null`. A choice setting's `value` is
+  folder); `place` is `{"tab", "section", "after", "before", "order"}` or `null`; `presetValues` is `{"setting", "values"}` (`values` each
+  option's label it names and the value under it; [Set by a preset](settings.md#set-by-a-preset)) or `null`, and
+  `presetChanged` is `true` on a preset's row whose option chosen fills in a row that now differs from it; `group`
+  is the tab the row goes in on
+  a launcher's page and `heading` its heading there, or `null`, and `developer`, `experimental` and `readOnly` are `true`
+  or `false` (a `readOnly` row is not `editable`, and its `--set` is refused) ([A launcher's
+  layout](settings.md#a-launchers-layout)). A choice setting's `value` is
   the index of its option (0 for the first), and `text` is that option's label, read-only; every other setting's `text`
   is its value as the menu shows it (a slider's or a number's at its default aside, as above). A `--set` value is JSON (`true`, `3`, `"#ff0000"`, `{"key": "F1", "pad": null}`),
-  else text; a choice takes the same form as its `value`, the option's index (`--set mode=1`), never its label. Refused: `bad_args` (not one of its values), `not_found`,
-  `refused` (a setting of scope `save` follows the save slot; one of `store` `run` lives for a run alone), and
+  else text; a choice takes the same form as its `value`, the option's index (`--set mode=1`), never its label (a preset's `--set` fills its rows in, as the game's does: [Set by a preset](settings.md#set-by-a-preset)). Refused: `bad_args` (not one of its values), `not_found`,
+  `refused` (a setting of scope `save` follows the save slot; one of `store` `run` lives for a run alone; a `readOnly`
+  one is the mod's to write), and
   `game_running` while the game plays the profile: the game's own Mods tab and Insert menu edit its settings live,
   holding them in memory and writing them over a change made beside it, so a running game's settings are changed
   there. `--user DIR`: the game's user folder (default the one the game chooses: `%APPDATA%\Longshot`,

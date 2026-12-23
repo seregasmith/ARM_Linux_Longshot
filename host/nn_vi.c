@@ -5,6 +5,7 @@
 #include "../game/game.h"   /* (the game's hooks: GAME_PHASE_ACQUIRE at the window acquire, hos_vi_native_acquire) */
 #include "../gpu/vk/vk_api.h"
 #include "background_pause.h"   /* (Pause in background: the game held at its frame's acquire) */
+#include "slow_stretch.h"       /* (a slow stretch's line in the log: each present counted) */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -168,6 +169,7 @@ static int fps_now;   /* (the ticker's cached cap, 0 before the first refresh: a
 static int movie_raised, menu_mhz, title_up;   /* (last refresh's state for rate-change logging: atomic relaxed) */
 typedef struct {
     int cap, movie, menu_mhz, title, loading;
+    int menu_up;   /* (a menu, the title or the Insert menu, whatever the pacing makes of it; not asked in a load) */
 } ViPacing;
 /* (the time between two presents' display times: the cap's, times the game's interval. A movie's raise is 60 a second whatever
    the interval: in Per frame the game asks for 3 or 4 for a moment after a long frame, in movies too, which over the raised
@@ -248,12 +250,14 @@ static ViPacing fps_refresh(void) {
        behind a menu keeps its raise, at least, so its pictures are all taken. Not while
        a map loads or in a run that records or plays an input recording. HOS_MENU_CAP=0: the title and every menu at
        the display's refresh, a refresh not known leaving the cap) */
-    int menu = 0, title = 0;
+    int menu = 0, title = 0, menu_up = 0;
     const int loading = game_loading();
-    if (!recorded && !loading) {
-        const int title_now = menu_cap && game_title_up(), insert = rx_menu_open();
-        if (title_now && !insert) title = 1;
-        else if (insert || game_menu_up()) {
+    if (!loading) {
+        const int insert = rx_menu_open();
+        menu_up = insert || game_menu_up();   /* (the title too) */
+        const int paces = menu_up && !recorded;
+        if (paces && !insert && menu_cap && game_title_up()) title = 1;
+        else if (paces) {
             const int refresh = rx_display_refresh_mhz();
             if (!menu_cap) menu = refresh;
             else {
@@ -267,7 +271,7 @@ static ViPacing fps_refresh(void) {
         const int hz = (menu + 500) / 1000;
         v = movie && hz < FPS_MOVIE ? FPS_MOVIE : fps_of(hz);
     }
-    const ViPacing pacing = {v, movie, menu, title, loading};
+    const ViPacing pacing = {v, movie, menu, title, loading, menu_up};
     const int was_movie = __atomic_exchange_n(&movie_raised, movie, __ATOMIC_RELAXED);
     const int was_menu = __atomic_exchange_n(&menu_mhz, menu, __ATOMIC_RELAXED);
     const int was_title = __atomic_exchange_n(&title_up, title, __ATOMIC_RELAXED);
@@ -485,10 +489,45 @@ int hos_vi_present_trace_enabled(void) {
 static SRWLOCK present_trace_lock = SRWLOCK_INIT;
 static FILE *present_trace_file;
 static int present_trace_started;   /* tried to open, or the stop worker has sealed the stream */
+/* (the rows not written yet, and whether a second of them is due: a writer thread writes them. The presenting thread holds a
+   guest core, and its once-a-second fflush to a busy disk held it 99-372 ms in 10 of 62 Market runs, the game's workers
+   pinned to that core and the frame waiting behind it. The presenting thread no longer writes the file) */
+static CONDITION_VARIABLE present_trace_due_cv = CONDITION_VARIABLE_INIT;
+static char *present_trace_rows;
+static size_t present_trace_len, present_trace_cap;
+static int present_trace_due;
+static SRWLOCK present_trace_write_lock = SRWLOCK_INIT;   /* (the file's writes in order: the writer's and the end's) */
+
+/* the rows so far to the file; end: the file closed too, and later presents rejected */
+static void present_trace_write(int end) {
+    AcquireSRWLockExclusive(&present_trace_write_lock);
+    AcquireSRWLockExclusive(&present_trace_lock);
+    char *rows = present_trace_rows;
+    const size_t n = present_trace_len;
+    FILE *f = present_trace_file;
+    present_trace_rows = NULL, present_trace_len = present_trace_cap = 0, present_trace_due = 0;
+    if (end) present_trace_started = 1, present_trace_file = NULL;
+    ReleaseSRWLockExclusive(&present_trace_lock);
+    if (f && n) fwrite(rows, 1, n, f);
+    if (f && end) fclose(f);
+    else if (f) fflush(f);
+    free(rows);   /* (inside the lock: an end, then ExitProcess, never stops the writer in the allocator) */
+    ReleaseSRWLockExclusive(&present_trace_write_lock);
+}
+static DWORD WINAPI present_trace_main(void *p) {
+    (void)p;
+    for (;;) {
+        AcquireSRWLockExclusive(&present_trace_lock);
+        while (!present_trace_due) SleepConditionVariableSRW(&present_trace_due_cv, &present_trace_lock, INFINITE, 0);
+        ReleaseSRWLockExclusive(&present_trace_lock);
+        present_trace_write(0);
+    }
+}
+void hos_vi_present_trace_end(void);
 
 static void present_trace(int64_t frame, int64_t now, const int64_t phases[4]) {
-    static char buffer[64 * 1024];
     static int64_t last, flushed;
+    static int write_here;   /* (no writer thread: written here, as before) */
     if (!hos_vi_present_trace_enabled()) return;
 
     AcquireSRWLockExclusive(&present_trace_lock);
@@ -501,34 +540,42 @@ static void present_trace(int64_t frame, int64_t now, const int64_t phases[4]) {
             if (path && *path) hos_log("vi: could not open present trace %s", path);
             return;
         }
-        setvbuf(present_trace_file, buffer, _IOFBF, sizeof buffer);
         fputs("frame,return_ns,interval_ns,present_begin_ns,renderer_begin_ns,renderer_end_ns,vcore_back_ns\n",
-              present_trace_file);
+              present_trace_file);   /* (into the stream's buffer: out with the first rows) */
         flushed = now;
+        const HANDLE writer = CreateThread(NULL, 0, present_trace_main, NULL, 0, NULL);
+        if (writer) CloseHandle(writer);
+        else write_here = 1;
+        atexit(hos_vi_present_trace_end);   /* (the rows still held, at an exit through the C runtime) */
     }
+    int write_now = 0;
     if (present_trace_file) {
-        fprintf(present_trace_file, "%lld,%lld,%lld,%lld,%lld,%lld,%lld\n", (long long)frame, (long long)now,
-                (long long)(frame > 1 ? now - last : 0), (long long)phases[0], (long long)phases[1],
-                (long long)phases[2], (long long)phases[3]);
+        char row[192];
+        const int k = snprintf(row, sizeof row, "%lld,%lld,%lld,%lld,%lld,%lld,%lld\n", (long long)frame, (long long)now,
+                               (long long)(frame > 1 ? now - last : 0), (long long)phases[0], (long long)phases[1],
+                               (long long)phases[2], (long long)phases[3]);
+        if (k > 0 && present_trace_len + (size_t)k > present_trace_cap) {   /* (a stuck writer: the rows wait in memory) */
+            const size_t cap = present_trace_cap ? 2 * present_trace_cap : 64 * 1024;
+            char *grown = (char *)realloc(present_trace_rows, cap);
+            if (grown) present_trace_rows = grown, present_trace_cap = cap;
+            else write_now = 1;   /* (no memory: this row is lost, the rows held are written here) */
+        }
+        if (k > 0 && present_trace_len + (size_t)k <= present_trace_cap)
+            memcpy(present_trace_rows + present_trace_len, row, (size_t)k), present_trace_len += (size_t)k;
         last = now;
         if (now - flushed >= 1000000000LL) {
-            fflush(present_trace_file);
             flushed = now;
+            present_trace_due = 1;
+            WakeConditionVariable(&present_trace_due_cv);
+            write_now |= write_here;
         }
     }
     ReleaseSRWLockExclusive(&present_trace_lock);
+    if (write_now) present_trace_write(0);
 }
 
 /* TerminateProcess skips CRT cleanup. Drain only this stream and reject late presents, even if none opened it. */
-void hos_vi_present_trace_end(void) {
-    AcquireSRWLockExclusive(&present_trace_lock);
-    present_trace_started = 1;
-    if (present_trace_file) {
-        fclose(present_trace_file);
-        present_trace_file = NULL;
-    }
-    ReleaseSRWLockExclusive(&present_trace_lock);
-}
+void hos_vi_present_trace_end(void) { present_trace_write(1); }
 void hos_vi_native_presented(const int64_t phases[4]) {
     static long long scan_n;
     scan_dt(++scan_n);
@@ -540,6 +587,7 @@ void hos_vi_native_presented(const int64_t phases[4]) {
     const int64_t now = hos_now_ns();
     const ViPacing pacing = fps_refresh();   /* (this present keeps its own cap and screen state) */
     hos_vi_game_pause_notice();
+    hos_slow_stretch_present(pacing.cap, !pacing.movie && !pacing.loading && !pacing.menu_up);
     const int cap = pacing.cap, interval = __atomic_load_n(&present_interval, __ATOMIC_RELAXED);
     const int64_t period = present_period(cap, interval, pacing.movie || pacing.title, pacing.menu_mhz, pacing.loading),
                   slack = present_slack(period, pacing.movie);

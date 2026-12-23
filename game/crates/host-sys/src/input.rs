@@ -143,6 +143,14 @@ pub fn pad_publish(pad: Option<&Pad>, consume: u32) {
     unsafe { crate::host::hos_pad_set(i32::from(raw.is_some()), at, consume) }
 }
 
+/// What the game reads transformed from now on, at every read (`hos_pad_transform`): its sticks, its motion sensor
+/// and the native mouse camera's motion; `None`, as read. Held until set again (it does not lapse).
+pub fn pad_transform(t: Option<&crate::ffi::HosPadTransform>) {
+    let at = t.map_or(core::ptr::null(), core::ptr::from_ref);
+    // SAFETY: at is null or points to the caller's record, which the host copies before it returns.
+    unsafe { crate::host::hos_pad_transform(at) }
+}
+
 /// The motion the game is handed now (`hos_pad_motion`): `None` while it is handed a controller lying still
 /// (Motion controls off, no controller with a gyroscope, the window behind another).
 #[must_use]
@@ -284,6 +292,13 @@ impl KeyPresses {
 pub fn input_taken() -> bool {
     // SAFETY: reads the host's flags.
     unsafe { crate::host::hos_input_taken() != 0 }
+}
+
+/// [`input_taken`] for the controllers: they stay the game's while a window popped out beside it has the keyboard.
+#[must_use]
+pub fn pads_taken() -> bool {
+    // SAFETY: reads the host's flags.
+    unsafe { crate::host::hos_pads_taken() != 0 }
 }
 
 /// A rumble on the player's controller, strength 0 to 1 (held there; a value that is no number is none), for

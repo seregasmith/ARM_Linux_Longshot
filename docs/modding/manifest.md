@@ -137,17 +137,19 @@ a mod naming itself, a default outside its own setting's bounds, and the reserve
 | `permissions` | array of strings | no | `[]` | What the mod must be granted to be enabled ([Permissions](#permissions)) |
 | `optionalPermissions` | array of strings | no | `[]` | What it may ask for while running. None may also be in `permissions` |
 | `dependencies` | array of strings | no | `[]` | Other mods and the Longshot release ([Dependencies](#dependencies)) |
+| `minNightly` | whole number | no | none | The first nightly the mod loads on: `1748` for `nightly-1748-0e5fdd4a`. It says nothing of releases ([Dependencies](#dependencies)) |
 | `requires` | array of strings | no | `[]` | API features the mod cannot run without (`"player.state.life"`, the names `has()` takes: [the reference](reference.md#features)): parts joined by `.`, each a lower-case letter followed by letters, digits and `_` (`maxLife`). A game without one keeps the mod off and says which; `Longshot.exe mod types` turns them into the mod's TypeScript types (`types/longshot-env.d.ts`) |
 | `exports` | array of strings | no | `[]` | The names of the entry module's functions other mods may call (`import { f } from "mod:<id>"`, [mods together](mods-together.md)): JavaScript names (letters, digits, `_`, `$`, not starting with a digit), not `default`, at most 1024. Only with `runtime` |
 | `net` | array of strings | no | `[]` | The servers the mod may reach ([the network](net.md)): `"wss://host[:port]"`, `"https://host[:port]"` (lower case, no path), or `"*"` for any. Each is also the permission `net:<origin>` (`net:*`), required unless `optionalPermissions` lists it. At most 64. Only with `runtime` |
 | `reads` | array of strings | no | `[]` | Other mods' settings the mod reads, read only: `"<mod id>:<setting id>"`, at most 32 ([settings](settings.md#another-mods-setting-reads)). Needs the permission `settings.read`, which needs it; the prompt and the Mods tab name each one. Only with `runtime` |
 | `ipc` | array of strings | no | `[]` | (Longshot's own system mods only, for now) the local endpoints the mod may connect to ([local IPC](ipc.md)): 1 to 32 patterns, `"unix:<path>"` or `"pipe:<name>"`, with `{a-b}` ranges and `$XDG_RUNTIME_DIR`, `$TMPDIR`, `$HOME`. Needs the permission `ipc`, which needs it. A player's mod naming either is refused. Only with `runtime` |
-| `claims` | array of strings | no | `[]` | Things only one mod may own at a time (`"camera"`, `"input.pad"`, `"items.rewards"`, `"items.prices"`): lower case letters, digits and `_ . : / -`, up to 128 bytes. Two enabled mods with one claim are both kept off. At run time the call that needs a claim takes it (`camera.override`, an exclusive `input.pad.intercept`, the first `rules.rewards.add`, the first `rules.prices.add`): one the mod did not declare is taken while no other running mod holds or declares it, else `ClaimError` names the holder ([Camera](camera.md), [Input](input.md), [Rules](rules.md#rewards)) |
+| `claims` | array of strings | no | `[]` | Things only one mod may own at a time (`"camera"`, `"input.pad"`, `"items.rewards"`, `"items.prices"`): lower case letters, digits and `_ . : / -`, up to 128 bytes. Two enabled mods with one claim are both kept off. At run time the call that needs a claim takes it (`camera.override`, an exclusive `input.pad.intercept`, the first `rules.rewards.add`, the first `rules.prices.add`). An exclusive claim (`camera`, `input.pad`) the mod did not declare is taken while no other running mod holds or declares it, else `ClaimError` names the holder ([Camera](camera.md), [Input](input.md)). `items.rewards` and `items.prices` are shared when no running mod declares them: every mod that adds a reward or a price holds them at once, each place one mod's ([Rules](rules.md#rewards)). A mod that declares one holds it alone (a randomizer): another mod's add is refused while it runs. Turned on in the Mods tab (or started again) while other running mods share the claim, it is not loaded, its page naming the claim and those mods, and it starts by itself once they give the claim back (they stop, or remove their last rule) |
 | `multiplayer` | string | no | `"local"` | Who in a room needs the mod: `"local"` (each player's choice), `"all"` (everyone, the same version), `"host"` (only the host). A mod with `state.write`, `items.grant`, `content.add`, `actors.spawn` or `actors.remove`, in either permission list, cannot be `"local"` |
 | `order` | string | no | `"normal"` | `"last"` keeps the mod at the bottom of the mod list ([loading last](#loading-last-order)) |
 | `saves` | string | no | `"shared"` | `"shared"` or `"separate"`: whether the mod's saves are the game's own slots or a set of their own |
 | `settings` | array of objects | no | `[]` | Declared settings, at most 512: each an object with an `id`, a `type` (`toggle`, `choice`, `slider`, `number`, `text`, `keybind`, `color`), a `label` and its type's fields, checked as [the settings guide](settings.md#declaring-them) says. One that breaks a rule refuses the manifest, naming the setting. The Mods tab shows a label, help and choices in the player's language from the mod's `strings/` ([In the player's language](settings.md#in-the-players-language)) |
-| `saveFlags` | array of objects | no | `[]` | The mod's own save flags, at most 256: each an `id` (1 to 64 of letters, digits, `.`, `_`, `-`), a `kind` (`switch` or `counter`), and for a counter `min` and `max` (whole numbers of 32 bits; 0 and 2147483647 when not given); `default` within them. Needs `storage`. Kept with the save slot in `storage.save` and read with `save.flags` ([storage.md](storage.md#save-flags)). One that breaks a rule refuses the manifest (field `saveFlags`) |
+| `saveFlags` | array of objects | no | `[]` | The mod's own save flags, at most 256 (`saveFlagsMax` raises it): each an `id` (1 to 64 of letters, digits, `.`, `_`, `-`), a `kind` (`switch` or `counter`), and for a counter `min` and `max` (whole numbers of 32 bits; 0 and 2147483647 when not given); `default` within them. Needs `storage`. Kept with the save slot in `storage.save` and read with `save.flags` ([storage.md](storage.md#save-flags)). One that breaks a rule refuses the manifest (field `saveFlags`) |
+| `saveFlagsMax` | integer | no | 256 | How many save flags the mod may declare, raised past 256, up to 1024 (all of them are one stored value, 256 KB at most: [storage.md](storage.md#more-than-256-save-flags)). One outside 256 to 1024 refuses the manifest (field `saveFlagsMax`) |
 | `defaultLanguage` | string | no | none | Which of the mod's languages fills in the others, a code like `"USen"` (two capitals, two lower-case letters) |
 | `gameLanguages` | array of objects | no | `[]` | Game languages the mod adds, at most 8: each an `id` (a language code none of the game's 16 is, `"sv"`, `"en-US-x-retold"`), a `name` (the Game language row's, 1 to 64 bytes) and a `base` (the game's language it is played in, `"en-US"`). Its texts are the mod's `languages/<id>/` ([game languages](i18n.md#game-languages)). Needs no permission and no `runtime` |
 | `themes` | array of strings | no | `[]` | [Menu themes](themes.md) the mod adds, at most 8: each a data file of the mod's folder, `"themes/midnight.theme.toml"`, its name ending `<id>.theme.toml`. Needs no permission and no `runtime` |
@@ -317,13 +319,27 @@ nightly; a `<`, `<=` or `=` on `longshot` does not.
 
 **Prefer `requires` to `longshot >= ...`** when the mod needs an API feature: `requires` is checked against what the
 running build has, a nightly's included, while a release number only says when a feature was first shipped. Keep
-`longshot >= ...` for a fix or a behaviour that no feature names. Either way, an install or an update takes the newest
+`longshot >= ...`, with `minNightly` (below), for a fix or a behaviour that no feature names. Either way, an install or an update takes the newest
 release of the mod that loads on the player's Longshot ([betas and what a release
 needs](publishing.md#betas-and-what-a-release-needs)).
 
 Refused, with the field `dependencies`: an id that is not `owner/name`; the mod's own id; the same id twice;
 a version on `!`; a prefix on `longshot`; `==` or any other operator; an operator without a version; a version of four
 parts.
+
+**`minNightly`** is the lowest nightly: `minNightly = 1748` keeps the mod off `nightly-1747` and older. It says nothing of
+a release, and comes on top of the `longshot` dependency, which a nightly still has to meet (`>=` and `>` always, `<`,
+`<=` and `=` never). So a mod that needs a fix made in a nightly says both, the release being the first one after that
+nightly:
+
+```toml
+dependencies = ["longshot >= 4.3.0"]
+minNightly = 1748
+```
+
+`mod check` warns of a `minNightly` with no `longshot >=` beside it. A build of a checkout has no number: it loads the mod.
+A Longshot from before this field ignores it (4.2.0, and the nightlies before the one that added it), so for those only
+`longshot >=` and `requires` hold a release back.
 
 **Load order** is dependencies first; mods that do not depend on each other keep **the order of your mod list**
 (the profile's `profile.json`, the list the launcher and the game's Mods tab show). A mod lower in that list wins a file two mods both
@@ -440,7 +456,7 @@ depends on the order the resolver happens to look at mods in, and the launcher's
    version is taken. No installed version at all: `not-installed`. A mod that is installed but off in the list, or
    not in the list, never loads and is not reported.
 2. **Check each mod against this Longshot, alone.** `api` not runnable here (see [Versions](#versions)): `api`.
-   A `longshot` dependency this release does not meet: `longshot`. `game.builds` without this game's build:
+   A `longshot` dependency this release does not meet, or a nightly before `minNightly`: `longshot`. `game.builds` without this game's build:
    `game-build`. A `requires` feature this game lacks: `feature`.
 3. **Dependencies, in rounds.** In each round, every loading mod is checked against the mods loading at the start of
    the round, and all that fail go off together; rounds repeat until one takes no mod off. A mod fails when:
@@ -515,7 +531,7 @@ numbers). Pinned to `1.0.0`: `1.0.0` loads. Pinned to `3.0.0`: off, `version-not
 | `not-installed` | No mod with this id is installed | |
 | `version-not-installed` | The list pins a version that is not installed | |
 | `api` | Written for an API version this Longshot does not run | |
-| `longshot` | Needs another Longshot release (`longshot >= ...`) | `longshot` |
+| `longshot` | Needs another Longshot release (`longshot >= ...`), or a later nightly (`minNightly`) | `longshot`, or the nightly (`nightly-1748`) |
 | `game-build` | `game.builds` does not include this game's build | the build |
 | `feature` | `requires` an API feature this game lacks | the feature |
 | `dependency-missing` | A required mod is not installed | that mod |

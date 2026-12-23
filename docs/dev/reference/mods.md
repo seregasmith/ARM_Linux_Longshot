@@ -152,13 +152,14 @@ file the game doesn't have gets an estimate unless a mod's table gives it. Two m
 The table is written to `modcache/rsizetable.zs` in the game folder. A mod file whose path is in another case than the
 game's takes the game's entry. A mod's table for another game version only raises the entries of its own mod's files.
 
-A pack a mod serves (a path ending in `.pack.zs`, including one made in `modcache/` from member files or from several
-mods' copies) is compared with the game's copy, member by member. The game loads each member as a resource of its own,
-and the stock entries fit to the byte. A member that grew has its entry raised the way a grown file's is; one the
-game's copy lacks gets an estimate; the others are left alone. The pack's own entry is raised as any file's is. A pack
-that cannot be read is named in the log, which says whether the mod's copy or the game's failed, and its members keep
-their entries. That includes a zstd frame that records no content size (some compressors write those): it cannot be
-decoded. The log names at most 16 raised members and 4 unreadable packs. The summary line counts the members and packs.
+A pack a mod serves (a path ending in `.pack.zs`, including one made in `modcache/` from member files, from another
+whole pack's changes or from several mods' copies) is compared with the game's copy, member by member. The game loads
+each member as a resource of its own, and the stock entries fit to the byte. A member that grew has its entry raised the
+way a grown file's is; one the game's copy lacks gets an estimate; the others are left alone. The pack's own entry is
+raised as any file's is. A pack that cannot be read is named in the log, which says whether the mod's copy or the game's
+failed, and its members keep their entries. That includes a zstd frame that records no content size (some compressors
+write those): it cannot be decoded. The log names at most 16 raised members and 4 unreadable packs. The summary line
+counts the members and packs.
 
 If the table can't be made, the last enabled mod's own table is served, with `host/prompts.c` merging the button
 prompts' entries into it (the larger size of each), keyed by the game's own table name; a table it cannot merge is
@@ -182,7 +183,11 @@ size of the RomFS's files.
 switches) is <file>`, `mods: <mod>: ExeFS <file>: <state>`, `mods: resource size table: ...`,
 `mods: <path> is a link to a folder: left out`, `mods: archives several mods have: ...` (how many were served as one
 archive, how many as the lowest mod's own file), `mods: <path>: <n> mods' copies served as one archive, ...`,
-`mods: <path>: <member> is changed by both <a> and <b>: <b>'s is used (lower in the list)`. A member name with a
+`mods: <path>: <member> is changed by both <a> and <b>: <b>'s is used (lower in the list)`. What a whole pack changes in
+the game's other packs: `mods: <pack>: <mod>'s changes inside it are put into the other packs that have the same files
+(...)`, `... are not put into <n> packs that lack, or cannot take, <members>: ...`, `... are not used: <mod> (lower in
+the list) puts its own in (...)`, `mods: <member> is changed by both <a> (in <pack>) and <b> (in <pack>): ...`,
+`mods: <mod> changes <member> one way in <pack> and another in <pack>: ...` (10 lines a start). A member name with a
 control character is still that one line: each such byte is `?`, and the name is cut at 160 bytes.
 
 ## The checked example
@@ -227,12 +232,29 @@ system mods the program embeds, at which version ([system mods](../../modding/sy
 No version field, dependencies, catalog or per-mod save folders. Code modules (`exefs/subsdk0` .. `subsdk9`) are
 built in when their mod is on, where the console's loader puts them: by file name in the loader's order (rtld, main,
 subsdk0..9, sdk), so a mod's `subsdk9` loads after the game's `subsdk0` and before `sdk`, which moves up
-(`builder/crates/game-files/src/modules.rs`, listed in `exefs_modules.txt`). A mod's `subsdk0` loads after the game's,
-not in its place. Of two mods' modules of one name the later in the list loads; the earlier one's module and its
-mod's code patches are left out, with why. One the build cannot take is left out, with why: it is not a module the loader reads, its
-layout or a relocation cannot be placed, it uses a system call the host does not have (including one that makes code
-memory at its start-up), or it imports a symbol nothing placed before it exports. `svcQueryMemory` reports each
-module's code, read-only data and data, so a module finds the game's `main` by walking down from its own address. A
-walk up meets `sdk`, as on the console. `HOS_QUERY_MEMORY_OLD=1` answers the whole image as one
-executable region, and that walk gives up. Removing a mod does not undo what was saved with it, and an ExeFS patch
-stays in the game until it is built again.
+(`builder/crates/game-files/src/modules.rs`, listed in `exefs_modules.txt` with where each one is in the image, from
+which a game that stops in a module's code [names its mod](crash-window.md#how-it-runs)). A mod's `subsdk0` loads after
+the game's, not in its place. A `BL` in a module's code whose return address no path from its target reads (a helper
+that jumps back into its caller's way out instead of returning) is built as a `B`, which runs as that `BL` does on the
+console: nothing reads the X30 it sets. Lifted as a call, the caller would run its way out twice. The helper stays an
+entry of the lift, which tail-calls it from the `B`. The build log says where
+(`builder/crates/game-files/src/links.rs`). A function the module only takes the address of (a hook it stores in one of
+the game's pointers) is found by that address, however far apart the code makes its two halves
+([discovery](builder.md#the-whole-lift)).
+
+A module may point one of the game's import slots at a function of its own as it starts. The lift follows a slot as it
+builds the game where the stub that reads it is a function of its own (a `BL`'s target); a stub that is part of the
+function that branches into it reads its slot as the game runs. A change of a slot of the first kind would do nothing,
+and the mod would run half on, so the game is stopped with the mod named: `gen/image.c` lists those slots in a build
+with a mod's module (`bound_slot`), and `host/mod_slots.h` compares what they hold after each module's `DT_INIT` with
+what they held before the game's first instruction (a mod's patch may have the game's own start routines call its
+module), so before `nnMain` and before the game reads any save. A slot changed after the last of them is not caught.
+
+Of two mods' modules of one name the later in the list loads; the earlier one's module and its mod's code patches are
+left out, with why. One the build cannot take is left out, with why: it is not a module the loader reads, its layout or
+a relocation cannot be placed, it uses a system call the host does not have (including one that makes code memory at
+its start-up), or it imports a symbol nothing placed before it exports. `svcQueryMemory` reports each module's code,
+read-only data and data, so a module finds the game's `main` by walking down from its own address. A walk up meets
+`sdk`, as on the console. `HOS_QUERY_MEMORY_OLD=1` answers the whole image as one executable region, and that walk
+gives up. Removing a mod does not undo what was saved with it, and an ExeFS patch stays in the game until it is built
+again.

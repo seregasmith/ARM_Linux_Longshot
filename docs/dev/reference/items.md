@@ -62,7 +62,9 @@ values that come are a load's). While Link reads as stopped otherwise (the pause
 nothing is read: a chest opened then is told once he plays. A chest the game resets gone back to 0 is only noted; a
 lasting one back to 0 is a load's, as a lasting `Bool64bitKey` flag back to 0 is (a save loaded from the pause menu
 reaches neither `save.load` nor the container, and its chest Bools change after its map's load, while Link plays):
-that poll tells `items.checksReset` and no check. A save loaded from the pause menu that only opens chests the session
+that poll tells `items.checksReset` and no check. What the Progress pages or the Inventory change by an edit
+(`items::note_edit`: a chest, a place, a song) is neither: the watch takes that one change as it is, once (waited for up to
+10 polls in play, or until a map loads), and tells `items.checksReset` alone; the flag's next change is the player's. A save loaded from the pause menu that only opens chests the session
 had shut (a later save) cannot be told from openings: each is told as a check, as its `Bool64bitKey` flags are.
 `flags.placement` and `flags.placements` read a chest by that Bool too (`GameData::placement`): when it is read, it is
 the answer whatever the chest's `Bool64bitKey` entry says. The watch runs when a mod subscribes to
@@ -434,7 +436,10 @@ These cases still need in-game verification:
 - A reward changes a pot's or an enemy's drop, its model and what reaches the pouch; an event's gift and its count
   change. A chest that appears (on a switch or a room cleared) shows and gives its reward by place. A dungeon's
   compass or Boss Key by Longshot's name in a chest inside another dungeon.
-- A shop's price set is the one shown and the one paid.
+- A shop's price set is the one shown and the one paid: seen in the Kokiri shop on Linux (#3783), two mods' prices in
+  it, one by the offer's item (its actor's name, `Shop_Weapon_Shield_Deku`) and one by the map: each shown as the shop
+  shows a changed price and paid, the item's winning over the map's. Other shops, a price by `giver`, and a price
+  added while the shop is open still need a run.
 - For event rewards (#3924), check a regular shop sale inside another dungeon if one is available. Check undo
   by disabling the mod by hand before saving. Automated Windows runs covered a business scrub inside another
   dungeon, a non-shop NPC, and undo after a scripted fault stopped the mod. The scrub sale charged once and

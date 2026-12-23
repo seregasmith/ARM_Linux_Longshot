@@ -117,6 +117,7 @@ extern thread_local bool mesh_fallback_forced;
 struct Device {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
+    bool gpu_clock_supported = false;
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memory{};
     VkPhysicalDeviceFeatures features{};
@@ -146,6 +147,11 @@ struct Device {
     std::atomic<bool> coopmat_ready{false};   // (coopmat_init finished: mma_* and left_out_path are final)
     bool float_atomic_add = false;   // (longshot) VK_EXT_shader_atomic_float's shaderBufferFloat32AtomicAdd: the translator's float adds
     bool eds3_polygon = false, eds3_clamp = false, eds3_blend = false, eds3_a2c = false;
+    bool vrs = false;   // (VK_KHR_fragment_shading_rate pipelineFragmentShadingRate, kept out of vk_state.h)
+    bool vrs_capable = false;   // (physical device supports attachment VRS + R8_UINT storage, even when off)
+    bool vrs_attach = false;   // (attachmentFragmentShadingRate + R8_UINT attachment support)
+    bool vrs_attach_storage = false;   // (R8_UINT optimal tiling supports STORAGE_IMAGE + FRAGMENT_SHADING_RATE_ATTACHMENT)
+    VkExtent2D vrs_tile{0, 0};   // (minFragmentShadingRateAttachmentTexelSize when vrs_attach is true)
     bool swapchain_colorspace = false;   // (longshot) VK_EXT_swapchain_colorspace: HDR10 surfaces are listed
     bool hdr = false;                    // (longshot) the swapchain is HDR10 (ST 2084, Rec. 2020): framegen_hdr writes it
     // (longshot) why it is SDR with HDR on, for the log and the menu's hint: written by create_swapchain and read by the menu on
@@ -225,6 +231,15 @@ struct Device {
     VkPresentModeKHR swap_mode = VK_PRESENT_MODE_FIFO_KHR;   // (the swapchain's present mode, as made)
 };
 extern Device dev;
+bool vrs_attach_overlay_ready();
+int vrs_effective_mode();
+int vrs_base_mode();
+int vrs_ab_target();
+bool vrs_focal_capture_wanted();
+const char* vrs_mode_name(int mode);
+int vrs_base_preset();
+const char* vrs_preset_name(int preset);
+void vrs_close();
 
 /// (longshot) Windows Intel's compiler (igvk64, UHD and Arc) faults when two threads hand it shaders at once (four compute
 /// pipelines can freeze the PC; on a UHD, a read of address 0x170 inside igvk64 during the first scene's compiles, outside
@@ -354,7 +369,7 @@ void memory_sync();                                   // (at each submit: pools 
 extern std::atomic<int> native_zstd_default;          // (LsRendererStatus.native_zstd: 1 or 2 once the device's policy is made, 0 before)
 extern std::atomic<int64_t> memsync_lock_wait_ns;     // (longshot, diagnostics: time memory_sync waited for its two locks; the slow-submit line)
 extern std::atomic<int64_t> memsync_part_ns[3];       // (longshot, diagnostics: submit_memory_work's memory_sync, memory_take_capture, memory_collect_written)
-BufferRef gpu_buffer(uint64_t gpu, uint64_t size);   // (empty when no pool holds the range)
+BufferRef gpu_buffer(uint64_t gpu, uint64_t size, bool written = false);   // (empty when no pool holds the range)
 // (arm64 port) [gpu, gpu + size) in a pool left in ordinary memory until the GPU binds it (RX_VK_PLACED_LATER_MB, vk_memory.cpp)
 bool memory_placed_later(uint64_t gpu, uint64_t size);
 /// (vk_memory.cpp, Linux) The DRM driver's own count of this process's memory now (fdinfo of its device files), in bytes;
@@ -365,8 +380,10 @@ int64_t driver_memory_now();
 /// either is not known
 int64_t driver_outside_heap_now();
 /// A range as a binding of the replay sees it: the pool's VRAM mirror when it has one (vk_memory.cpp), else the
-/// imported pool. written: the GPU may write it (copied back to guest memory at the submission's end).
-BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written);
+/// imported pool. written: the GPU may write it (copied back to guest memory at the submission's end). may_copy: it may be
+/// served from a copy in the recording's stream (RX_VK_ASYNC_IMPORT): false where the GPU may write it all the same (a bare
+/// storage binding) or where its device address is taken (the stream has none): those wait for the import (#3412's F2, F3)
+BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool may_copy = true);
 /// (Widen8: widen8.h) gpu_buffer_bind's read binding of a range an imported pool already holds, bound in place, and nothing else: no
 /// import, mirror or sync (widen8_before_draw: an indirect draw's extent to its buffer's end). *to_end: the buffer's bytes from the
 /// offset to its end
@@ -572,6 +589,7 @@ void seg_gather(VkCommandBuffer cmd, const SpanRef& src, const SegArenaRef& dst,
 /// buffer. Barriers, render pass and failures as seg_gather
 void seg_scatter(VkCommandBuffer cmd, const SegArenaRef& src, uint64_t at, const SpanRef& dst);
 BufferRef stream_copy(const void* src, uint64_t n);   // vk_draw.cpp: bytes in the recording's stream, as a binding
+uint64_t recording_number();   // vk_draw.cpp: the recording's own number, never reused (0: none)
 /// Authored constants in the recording's stream: never recycled until its recording completes.
 /// Fill mapped, then flush memory through binding.offset + binding.size before GPU use.
 struct UniformUpload {

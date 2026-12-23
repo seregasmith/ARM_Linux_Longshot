@@ -43,6 +43,9 @@ pub struct Wiring {
     /// Told of each save request the save trace lets through (the script mods' storage and undo journal). Any
     /// thread; cheap.
     pub save_request: fn(),
+    /// Told when the power menu's request is withdrawn before any write: what was kept for it must not go to another
+    /// save. Any thread; cheap.
+    pub save_withdrawn: fn(),
 }
 
 /// Installs every core engine callback whose site this build has (a site of another build's tables is skipped: the
@@ -116,6 +119,14 @@ pub fn callbacks() -> Vec<EngineCallback> {
         rust("text.boxDraw", on_text_box_draw),
         rust("text.boxLayout", on_text_box_layout),
         rust("font.glyphRender", on_font_glyph_render),
+        // (more effects than the game's 512 when a mod asks: list and links once, at the start; listStart one load a
+        // frame; listFull past entry 511: never without a raise, and for each effect listed with one)
+        rust("particles.list", crate::particles::on_list),
+        rust("particles.listStart", crate::particles::on_list_start),
+        rust("particles.listFull", crate::particles::on_list_full),
+        rust("particles.links", crate::particles::on_links),
+        // (each block of an ended effect: a compare, and only past the 4,096 the game's list holds more)
+        rust("particles.ended", crate::particles::on_ended),
         EngineCallback { site: "zstd.stream", handler: Handler::C(host_sys::sites::zstd_stream()) },
         EngineCallback { site: "zstd.frames", handler: Handler::C(host_sys::sites::zstd_frames()) },
         // (the gameplay angle scaled by the mods' field-of-view factors; the mods' cameras' field of view)
@@ -145,6 +156,14 @@ fn features() -> Vec<EngineCallback> {
         rust("opening.skipQuery", session::on_opening_skip_query),
         rust("event.skip", session::on_event_skip),
         rust("save.request", session::on_save_request),
+        rust("save.sideRequest", on_save_native_request),
+        rust("save.managerRequest", on_save_native_request),
+        rust("save.otherRequest", on_save_native_request),
+        rust("save.pauseWaitEarly", on_save_pause_wait_early),
+        rust("save.readinessWait", on_save_pause_allow),
+        rust("save.autoPauseWait", on_save_auto_pause_allow),
+        rust("save.pauseWaitLate", on_save_pause_wait_late),
+        rust("save.pauseRelease", on_save_pause_release),
         // ---- the game's dungeon adds a dungeon's item by Longshot's name holds (crate::rewards) ----
         rust("rewards.dungeonSmallKey", crate::rewards::on_dungeon_small_key),
         rust("rewards.dungeonMap", crate::rewards::on_dungeon_map),
@@ -225,6 +244,32 @@ fn features() -> Vec<EngineCallback> {
 }
 
 // ---- the host's features ----
+
+fn on_save_native_request(cx: &mut SiteCx<'_, '_>) -> i32 {
+    crate::save_now::requested();
+    cx.next()
+}
+
+fn on_save_pause_wait_early(cx: &mut SiteCx<'_, '_>) -> i32 {
+    i32::from(crate::save_now::pause_wait(cx.guest().x(19), false))
+}
+
+fn on_save_pause_wait_late(cx: &mut SiteCx<'_, '_>) -> i32 {
+    i32::from(crate::save_now::pause_wait(cx.guest().x(19), true))
+}
+
+fn on_save_pause_allow(cx: &mut SiteCx<'_, '_>) -> i32 {
+    i32::from(!crate::save_now::pause_allow(cx.guest().x(19), true))
+}
+
+fn on_save_auto_pause_allow(cx: &mut SiteCx<'_, '_>) -> i32 {
+    i32::from(!crate::save_now::pause_allow(cx.guest().x(19), false))
+}
+
+fn on_save_pause_release(cx: &mut SiteCx<'_, '_>) -> i32 {
+    crate::save_now::pause_release(cx.guest().w(0));
+    0
+}
 
 /// `camera.update` (entry): the player camera, before its update reads anything, to a mod's camera rig that drives
 /// the player's facing (its yaw set to the view's), else to the native mouse look. One of the two turns it, never

@@ -370,6 +370,7 @@ pub fn loader_config(game_dir: &Path, hosts: &Hosts) -> LoaderConfig {
         dev_mods: api::loader::dev_mods(paths::switch(api::loader::DEV_MODS_SWITCH).as_deref()),
         cache_dir: game_dir.join("modcache"),
         longshot: release_of(&release),
+        nightly: api::loader::resolve::nightly_of(&release),
         api: api_of(api::bindings::API_VERSION),
         game_build: (!build.is_empty()).then_some(build),
         features: api::services::features::present(groups, crate::hosts::drawn()),
@@ -564,6 +565,8 @@ fn make(main: &MainThread, start: Start) -> Option<Runtime> {
     crate::menu::set_handle(services.settings.borrow().menu());
     let _ = FLUSH.set(services.storage.borrow().flush_handle());
     // (the game's save moments: the save trace's requests and the file system's slot notes)
+    // A power menu save needs a receipt even when no mod has opened a store.
+    services.storage.borrow().watch(main);
     crate::save_notes::set(services.storage.borrow().notes());
     let loader = start.loader;
     // (the mods' last lines: one set of rings, fed by the main thread's log, the workers' and the engine's faults)

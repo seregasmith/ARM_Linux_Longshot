@@ -43,8 +43,12 @@ pub const NET_MAX: usize = 64;
 pub const READS_MAX: usize = 32;
 /// Patterns in `"ipc"`, at most.
 pub const IPC_MAX: usize = 32;
-/// Flags in `"saveFlags"`, at most.
+/// Flags in `"saveFlags"`, at most, unless `"saveFlagsMax"` raises it.
 pub const SAVE_FLAGS_MAX: usize = 256;
+/// The most `"saveFlagsMax"` may raise it to. All of a mod's flags are one stored value (its `storage.save` data's
+/// empty key), which may be 256 KB at most ([`crate::storage::VALUE_BYTES`]): 1024 flags of the longest id and value
+/// are 81 KB, and the inspector's answer listing them (`inspectSaveFlags`), one value too, about 180 KB.
+pub const SAVE_FLAGS_CEILING: usize = 1024;
 /// The most bytes of a save flag's id.
 pub const SAVE_FLAG_ID: usize = 64;
 /// Theme files one mod declares (`"themes"`), at most.
@@ -143,6 +147,9 @@ pub struct SaveFlag {
     pub min: i64,
     /// Its highest (a switch's 1; a counter's 2147483647 when not given).
     pub max: i64,
+    /// `shared = true`: the mods joined to this one by a dependency (either way) read and write it too, through
+    /// `save.flags.of(<this mod's id>)` ([`crate::storage::flags_joined`]); `false`, the mod's alone.
+    pub shared: bool,
 }
 
 /// How a system mod starts (its manifest's `"system"`; the build's table has the same).
@@ -199,6 +206,9 @@ pub struct ModManifest {
     pub optional_permissions: Vec<ManifestPermission>,
     /// Its dependencies, in order.
     pub dependencies: Vec<Dep>,
+    /// The first nightly it loads on (`"minNightly"`), `None` when not given. It says nothing of a release: that is a
+    /// `longshot` dependency's.
+    pub min_nightly: Option<u32>,
     /// The API features it requires.
     pub requires: Vec<String>,
     /// What it claims: what only one loading mod may hold.
@@ -219,6 +229,9 @@ pub struct ModManifest {
     pub saves: Saves,
     /// Its declared settings, in `mod.toml`'s order.
     pub settings: Vec<SettingSpec>,
+    /// `"saveFlagsMax"`: how many save flags it may declare, raised past [`SAVE_FLAGS_MAX`] (up to
+    /// [`SAVE_FLAGS_CEILING`]); `None` when not given.
+    pub save_flags_max: Option<usize>,
     /// Its declared save flags, in `mod.toml`'s order.
     pub save_flags: Vec<SaveFlag>,
     /// The language its texts are in when it has no other (`"USen"`).
@@ -623,6 +636,13 @@ fn read(root: &serde_json::Map<String, J>, reader: Reader) -> Result<ModManifest
             return bad("dependencies", format!("\"{}\" twice", short(t, 80)));
         }
     }
+    let min_nightly = match root.get("minNightly") {
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0) {
+            Some(n) => Some(n),
+            None => return bad("minNightly", "not a nightly's number (1748 for nightly-1748-0e5fdd4a)"),
+        },
+        None => None,
+    };
     let requires = match root.get("requires") {
         Some(v) => strings("requires", v, feature_ok, "an API feature's name")?,
         None => Vec::new(),
@@ -800,9 +820,68 @@ fn read(root: &serde_json::Map<String, J>, reader: Reader) -> Result<ModManifest
         }) {
             return bad("settings", format!("\"{}\": \"lockedBy\" names no setting of the mod", short(&s.id, 80)));
         }
+        // (a "presetValues" names a choice of the mod's own, and its options by their labels)
+        for s in &settings {
+            let Some(p) = &s.preset_values else { continue };
+            let preset = settings.iter().find(|t| t.id == p.setting).and_then(|t| match &t.kind {
+                setting::SettingType::Choice { options } => Some((t, options)),
+                _ => None,
+            });
+            let Some((preset, options)) = preset else {
+                return bad(
+                    "settings",
+                    format!("\"{}\": \"presetValues\" names no choice of the mod", short(&s.id, 80)),
+                );
+            };
+            // (a preset set by another, or by itself, would change without the player choosing it, and lose what its own
+            // Custom had)
+            if preset.preset_values.is_some() {
+                return bad(
+                    "settings",
+                    format!(
+                        "\"{}\": \"presetValues\" names \"{}\", which has \"presetValues\" of its own: a preset cannot be set by a preset",
+                        short(&s.id, 80),
+                        short(&p.setting, 80)
+                    ),
+                );
+            }
+            if let Some((label, _)) = p.values.iter().find(|(l, _)| !options.contains(l)) {
+                return bad(
+                    "settings",
+                    format!(
+                        "\"{}\": \"presetValues\" names \"{}\", no option of \"{}\"",
+                        short(&s.id, 80),
+                        short(label, 80),
+                        short(&p.setting, 80)
+                    ),
+                );
+            }
+            // (kept for the same place, or another launcher profile or save would have the preset chosen and rows that
+            // are not its own. The options file and a profile's store are both the launcher profile's, yet two files: one
+            // written without the other would do the same)
+            if s.store != preset.store {
+                return bad(
+                    "settings",
+                    format!(
+                        "\"{}\": \"presetValues\" names \"{}\", which is not kept where it is (the same \"scope\" or \"store\")",
+                        short(&s.id, 80),
+                        short(&p.setting, 80)
+                    ),
+                );
+            }
+        }
     }
+    let save_flags_max = match root.get("saveFlagsMax") {
+        None => None,
+        Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+            Some(n) if (SAVE_FLAGS_MAX..=SAVE_FLAGS_CEILING).contains(&n) => Some(n),
+            _ => {
+                return bad("saveFlagsMax", format!("a whole number from {SAVE_FLAGS_MAX} to {SAVE_FLAGS_CEILING}"));
+            }
+        },
+    };
     let save_flags = match root.get("saveFlags") {
-        Some(v) => read_save_flags(v, asks(Permission::Storage))?,
+        Some(v) => read_save_flags(v, asks(Permission::Storage), save_flags_max)?,
         None => Vec::new(),
     };
     let snapshot = match root.get("snapshot") {
@@ -883,6 +962,7 @@ fn read(root: &serde_json::Map<String, J>, reader: Reader) -> Result<ModManifest
         permissions,
         optional_permissions,
         dependencies,
+        min_nightly,
         requires,
         claims,
         replaces,
@@ -893,6 +973,7 @@ fn read(root: &serde_json::Map<String, J>, reader: Reader) -> Result<ModManifest
         multiplayer,
         saves,
         settings,
+        save_flags_max,
         save_flags,
         default_language,
         game_languages,
@@ -1022,11 +1103,24 @@ fn whole32(v: &J) -> Option<i64> {
 }
 
 /// `"saveFlags"`: the mod's own flags kept with the save slot (spec 9.6; `docs/modding/storage.md#save-flags`).
-fn read_save_flags(v: &J, storage: bool) -> Result<Vec<SaveFlag>, ManifestError> {
+/// `max`: its `"saveFlagsMax"`, when given.
+fn read_save_flags(v: &J, storage: bool, max: Option<usize>) -> Result<Vec<SaveFlag>, ManifestError> {
     let f = "saveFlags";
     let Some(a) = v.as_array() else { return bad(f, "not an array") };
-    if a.len() > SAVE_FLAGS_MAX {
-        return bad(f, format!("more than {SAVE_FLAGS_MAX} flags"));
+    match max {
+        None if a.len() > SAVE_FLAGS_MAX => {
+            return bad(
+                f,
+                format!(
+                    "{} flags, more than {SAVE_FLAGS_MAX} (raise \"saveFlagsMax\", up to {SAVE_FLAGS_CEILING})",
+                    a.len()
+                ),
+            );
+        }
+        Some(n) if a.len() > n => {
+            return bad(f, format!("{} flags, more than its \"saveFlagsMax\" ({n})", a.len()));
+        }
+        _ => {}
     }
     let mut out = Vec::with_capacity(a.len());
     for x in a {
@@ -1073,7 +1167,12 @@ fn read_save_flags(v: &J, storage: bool) -> Result<Vec<SaveFlag>, ManifestError>
                 None => return bad(f, format!("\"{id}\": its default is a whole number from {min} to {max}")),
             },
         };
-        out.push(SaveFlag { id: id.to_owned(), kind, default, min, max });
+        let shared = match x.get("shared") {
+            None => false,
+            Some(J::Bool(b)) => *b,
+            Some(_) => return bad(f, format!("\"{id}\": \"shared\" is true or false")),
+        };
+        out.push(SaveFlag { id: id.to_owned(), kind, default, min, max, shared });
     }
     if let Some(t) = twice(out.iter().map(|x| x.id.as_str())) {
         return bad(f, format!("the id \"{}\" twice", short(t, 80)));
@@ -1110,6 +1209,15 @@ mod tests {
             for says in std::iter::once(format!("\"{bad}\"")).chain(says.map(String::from)) {
                 assert!(e.message.contains(&says), "{bad}: {e} (no {says})");
             }
+        }
+    }
+
+    #[test]
+    fn min_nightly_is_a_nightlys_number() {
+        assert_eq!(toml("", "").unwrap().min_nightly, None);
+        assert_eq!(toml("minNightly = 1748", "").unwrap().min_nightly, Some(1748));
+        for bad in ["0", "-1", "1.5", "true", "4294967296", "\"nightly-1748-0e5fdd4a\""] {
+            assert_eq!(toml(&format!("minNightly = {bad}"), "").unwrap_err().field, "minNightly", "{bad}");
         }
     }
 
@@ -1197,6 +1305,94 @@ mod tests {
             let e = m(more).unwrap_err();
             assert_eq!(e.field, field, "{more}");
             assert!(e.to_string().contains(says), "{more}: {e}");
+        }
+    }
+
+    /// A row's `presetValues` names a choice of the mod's own, and each of its options by its label: checked with the
+    /// whole manifest, as a `shownIf` is.
+    #[test]
+    fn preset_values_name_a_choice_of_the_mod_and_its_options() {
+        let with = |preset: &str, values: &str| {
+            let text = format!(
+                r#"{{"id": "me/a", "name": "A", "version": "1.0.0", "settings": [{preset},
+                    {{"id": "doors", "type": "toggle", "label": "Doors",
+                     "presetValues": {{"setting": "preset", "values": {values}}}}}]}}"#
+            );
+            parse(text.as_bytes(), Reader::Player)
+        };
+        let choice = r#"{"id": "preset", "type": "choice", "label": "Preset", "options": ["Custom", "Beginner"]}"#;
+        let m = with(choice, r#"{"Beginner": true}"#).unwrap();
+        assert_eq!(m.settings[1].preset_values.as_ref().map(|p| p.setting.as_str()), Some("preset"));
+        let e = with(choice, r#"{"Expert": true}"#).unwrap_err();
+        assert_eq!(e.field, "settings");
+        assert!(e.message.contains("\"Expert\""), "{}", e.message);
+        let toggle = r#"{"id": "preset", "type": "toggle", "label": "Preset"}"#;
+        assert_eq!(with(toggle, r#"{"Beginner": true}"#).unwrap_err().field, "settings", "not a choice");
+        let other = r#"{"id": "other", "type": "choice", "label": "Other", "options": ["Beginner"]}"#;
+        assert_eq!(with(other, r#"{"Beginner": true}"#).unwrap_err().field, "settings", "no such setting");
+    }
+
+    /// A preset and the rows it sets are kept for the same place, or a change of place (another launcher profile,
+    /// another save) would leave the preset chosen and the rows not its own. The options file and a profile's store are
+    /// two files, though both the launcher profile's: one written without the other would do the same.
+    #[test]
+    fn a_preset_and_the_rows_it_sets_are_kept_for_the_same_place() {
+        let with = |preset: &str, row: &str| {
+            let text = format!(
+                r#"{{"id": "me/a", "name": "A", "version": "1.0.0", "settings": [
+                    {{"id": "preset", "type": "choice", "label": "P", "options": ["Custom", "Beginner"], {preset}}},
+                    {{"id": "doors", "type": "toggle", "label": "Doors", {row},
+                     "presetValues": {{"setting": "preset", "values": {{"Beginner": true}}}}}}]}}"#
+            );
+            parse(text.as_bytes(), Reader::Player)
+        };
+        let (options, run) = (r#""store": "options""#, r#""store": "run""#);
+        let (global, profile, save) = (r#""scope": "global""#, r#""scope": "profile""#, r#""scope": "save""#);
+        for place in [options, run, global, profile, save] {
+            assert!(with(place, place).is_ok(), "{place}");
+        }
+        for (preset, row) in [
+            (global, profile),
+            (profile, global),
+            (global, options),
+            (options, save),
+            (save, profile),
+            (run, options),
+            (options, profile),
+            (profile, options),
+        ] {
+            let e = with(preset, row).expect_err(&format!("{preset}, {row}"));
+            assert_eq!(e.field, "settings");
+            assert!(e.message.contains("\"doors\""), "{}", e.message);
+        }
+    }
+
+    /// A preset is no row of another preset, nor of itself: the other would change it, and what it sets, with no word
+    /// from the player, over its own Custom's values.
+    #[test]
+    fn a_preset_has_no_preset_values_of_its_own() {
+        let choice = |id: &str, of: &str| {
+            format!(
+                r#"{{"id": "{id}", "type": "choice", "label": "C", "options": ["Custom", "Beginner"],
+                     "presetValues": {{"setting": "{of}", "values": {{"Beginner": 1}}}}}}"#
+            )
+        };
+        let outer = r#"{"id": "outer", "type": "choice", "label": "O", "options": ["Custom", "Beginner"]}"#;
+        let row = r#"{"id": "doors", "type": "toggle", "label": "D",
+                      "presetValues": {"setting": "inner", "values": {"Beginner": true}}}"#;
+        let with = |settings: &[&str]| {
+            let list = settings.join(", ");
+            parse(
+                format!(r#"{{"id": "me/a", "name": "A", "version": "1.0.0", "settings": [{list}]}}"#).as_bytes(),
+                Reader::Player,
+            )
+        };
+        let (inner, itself) = (choice("inner", "outer"), choice("inner", "inner"));
+        assert!(with(&[outer, &inner]).is_ok(), "a choice a preset sets, itself no preset");
+        for list in [&[outer, &inner, row][..], &[row, &inner, outer], &[&itself]] {
+            let e = with(list).expect_err("nested");
+            assert_eq!(e.field, "settings");
+            assert!(e.message.contains("\"inner\"") && e.message.contains("preset"), "{}", e.message);
         }
     }
 
@@ -1303,6 +1499,29 @@ mod tests {
         let ok = m(",\"permissions\":[\"storage\"],\"saveFlags\":[{\"id\":\"met\",\"kind\":\"switch\"},{\"id\":\"n\",\"kind\":\"counter\",\"min\":5,\"max\":9}]").unwrap();
         assert_eq!(ok.save_flags[1].default, 5, "the nearer end when 0 is outside");
         assert_eq!(m(",\"saveFlags\":[{\"id\":\"met\",\"kind\":\"switch\"}]").unwrap_err().field, "saveFlags");
+    }
+
+    /// 256 save flags at most, unless `saveFlagsMax` raises it, up to 1024.
+    #[test]
+    fn save_flags_past_256_with_save_flags_max() {
+        let flags = |n: usize, max: &str| {
+            let list: Vec<String> = (0..n).map(|i| format!("{{\"id\":\"f{i}\",\"kind\":\"switch\"}}")).collect();
+            m(&format!(",\"permissions\":[\"storage\"]{max},\"saveFlags\":[{}]", list.join(",")))
+        };
+        assert_eq!(flags(256, "").unwrap().save_flags.len(), 256);
+        let e = flags(257, "").unwrap_err();
+        assert_eq!(e.field, "saveFlags");
+        assert!(e.to_string().contains("257 flags, more than 256 (raise \"saveFlagsMax\", up to 1024)"), "{e}");
+        let ok = flags(300, ",\"saveFlagsMax\":512").unwrap();
+        assert_eq!((ok.save_flags.len(), ok.save_flags_max), (300, Some(512)));
+        assert_eq!(flags(1024, ",\"saveFlagsMax\":1024").unwrap().save_flags.len(), 1024);
+        let e = flags(513, ",\"saveFlagsMax\":512").unwrap_err();
+        assert!(e.field == "saveFlags" && e.to_string().contains("more than its \"saveFlagsMax\" (512)"), "{e}");
+        for bad in ["1025", "255", "100", "300.5", "-1", "\"512\""] {
+            let e = flags(1, &format!(",\"saveFlagsMax\":{bad}")).unwrap_err();
+            assert!(e.field == "saveFlagsMax" && e.to_string().contains("from 256 to 1024"), "{bad}: {e}");
+        }
+        assert_eq!(flags(3, "").unwrap().save_flags_max, None);
     }
 }
 

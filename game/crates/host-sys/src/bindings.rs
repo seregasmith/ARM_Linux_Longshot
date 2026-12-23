@@ -49,6 +49,20 @@ pub fn has_pad(button: i32) -> bool {
     (0..32).contains(&button) && !(16..=23).contains(&button) && button != 29
 }
 
+/// Whether a control takes gamepad input `code`: the ocarina's notes take the right stick's ways too
+/// ([`binds::pad_takes`]).
+#[must_use]
+pub fn pad_takes(button: i32, code: i32) -> bool {
+    usize::try_from(button).is_ok_and(|b| b < binds::N && binds::pad_takes(b, code))
+}
+
+/// The right stick's ways (`HOS_PAD_RS_UP` to `HOS_PAD_RS_RIGHT`): inputs only the ocarina's notes take.
+pub const RS_WAYS: std::ops::RangeInclusive<i32> = binds::pad::RS_UP..=binds::pad::RS_RIGHT;
+
+/// The N64's A as an ocarina note's icon (`HOS_PAD_N64_A`): the low D's with N64 ocarina button prompts on
+/// (host/prompts_binds.c), the other notes then on [`RS_WAYS`]' discs, the C buttons' arrows. A picture, never an input.
+pub const N64_A: i32 = binds::pad::N64_A;
+
 /// Whether a control has a Toggle column: the Switch's buttons but Plus and Minus, and Sprint.
 #[must_use]
 pub fn has_toggle(button: i32) -> bool {
@@ -418,6 +432,11 @@ pub fn pad_name(code: i32, face: i32, switch2_pro: bool) -> &'static str {
             "R2",
         ],
     ];
+    // (the right stick's ways, an ocarina note's: the same on every controller)
+    const WAYS: [&str; 4] = ["RS up", "RS down", "RS left", "RS right"];
+    if RS_WAYS.contains(&code) {
+        return usize::try_from(code - RS_WAYS.start()).ok().and_then(|i| WAYS.get(i)).copied().unwrap_or("None");
+    }
     if !(0..PAD_N).contains(&code) {
         return "None";
     }

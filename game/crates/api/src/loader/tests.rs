@@ -24,6 +24,8 @@ struct Scripts {
     fired: Vec<(u16, Option<String>)>,
     reap: Vec<(ModId, crate::script::Stop)>,
     fail: Option<String>,
+    /// What the entry of `fail` threw, when not "its entry threw".
+    fail_why: Option<String>,
     /// What a reload's `check` gives (`None`: the new code compiles).
     check_fails: Option<String>,
     /// What the loader asked, in order: `fire <path> <to>`, `take <id>`, `stop <id>`, `start <id>`.
@@ -39,7 +41,7 @@ struct Scripts {
 impl ScriptHost for Scripts {
     fn start(&mut self, _: &MainThread, _: &mut Services, m: &ScriptMod) -> Result<(), StartError> {
         if self.fail.as_deref() == Some(m.id.as_str()) {
-            return Err(StartError("its entry threw".into()));
+            return Err(StartError(self.fail_why.clone().unwrap_or_else(|| "its entry threw".into())));
         }
         self.started.push(m.id.to_string());
         self.calls.push(format!("start {}", m.id));
@@ -103,6 +105,7 @@ pub(super) fn config(disk: &Arc<MemDisk>, native: &'static [NativeMod]) -> Loade
         dev_mods: Vec::new(),
         cache_dir: "/g/modcache".into(),
         longshot: Some(Version::new(0, 9, 0)),
+        nightly: None,
         api: (0, 3),
         game_build: None,
         features: Vec::new(),
@@ -655,6 +658,7 @@ fn lamp_manifest(id: &'static str, required: bool) -> Manifest {
         renamed_from: Vec::new(),
         shown_if: None,
         locked_by: None,
+        preset_values: None,
         format: Format::PLAIN,
         native: NativeUse::default(),
     };
@@ -2805,7 +2809,7 @@ impl crate::call::CallHost for StageHost {
 }
 
 /// A stand-in engine: a content module is lines of `<kind> <declaration's JSON>`, each declared as the module's call
-/// would (`throw <why>` fails it).
+/// would (`throw <why>` fails it; `if <feature> <line>` is the line where `has()` says the feature is there).
 struct Declares {
     disk: Arc<MemDisk>,
     ran: Vec<String>,
@@ -2817,12 +2821,22 @@ impl crate::script::ContentRunner for Declares {
         self.ran.push(m.id.to_string());
         let text = self.disk.text(m.root.join(m.module)).ok_or("no module")?;
         for line in text.lines() {
+            let mut host = StageHost;
+            let mut cx = crate::call::CallCx::elsewhere(crate::call::Context::Content, m.id, &mut host);
+            let line = match line.strip_prefix("if ").and_then(|l| l.split_once(' ')) {
+                Some((feature, line)) => {
+                    let feature = crate::bindings::Feature::by_name(feature);
+                    if !crate::bindings::LongshotApi::has(services, &mut cx, feature).map_err(|e| e.message)? {
+                        continue;
+                    }
+                    line
+                }
+                None => line,
+            };
             let (kind, def) = line.split_once(' ').unwrap_or((line, ""));
             if kind == "throw" {
                 return Err(def.to_owned());
             }
-            let mut host = StageHost;
-            let mut cx = crate::call::CallCx::elsewhere(crate::call::Context::Content, m.id, &mut host);
             let def = crate::value::Json::parse(def).map_err(|e| e.message)?;
             let r = match kind {
                 "item" => ContentApi::item(services, &mut cx, &def).map(drop),
@@ -2830,6 +2844,13 @@ impl crate::script::ContentRunner for Declares {
                 "patch" => ContentApi::patch(services, &mut cx, &def),
                 "sound" => ContentApi::sound(services, &mut cx, &def).map(drop),
                 "alias" => ContentApi::alias(services, &mut cx, &def).map(drop),
+                "setting" => {
+                    // (`settings.get(<def>)`, its answer said in `ran`)
+                    let id: String = serde_json::from_str(def.as_str()).map_err(|e| e.to_string())?;
+                    let v = crate::bindings::SettingsApi::get(services, &mut cx, &id).map_err(|e| e.message)?;
+                    self.ran.push(format!("setting {}", v.as_str()));
+                    Ok(())
+                }
                 "copy" => {
                     // (`{"from": <row>, "to": <row>}`: the actor table's row `from` read at the call (`read.rowSync`),
                     // its Size said in `ran` and set into the row `to` by a patch)
@@ -2957,6 +2978,77 @@ fn a_content_mod_s_item_is_declared_its_outputs_served_and_its_name_resolves() {
     l.start(&main, &mut services);
     assert_eq!(services.content_resolve(&ModId::new("other/mod"), "mooki/boots:boots"), Some(name));
     assert_eq!(l.rows()[l.row("mooki/boots").unwrap()].state, State::Content);
+    // (loaded with no code: it never runs, and the services count it loaded in this run, its save flags reached)
+    assert!(!services.runs(&id), "no code runs");
+    assert!(services.loaded_in_run(&id), "the loader told the services it is loaded");
+}
+
+/// A mod with no code that declares save flags (a campaign's data-only root) never starts: at the game's start the
+/// loader counts it loaded with its storage opened at its manifest's version, before any mod reaches its flags, so a
+/// slot a newer version of it wrote is refused as a running mod's is. One with no flags has no store.
+#[test]
+fn a_mod_with_no_code_that_declares_save_flags_has_its_storage_opened_at_its_version() {
+    let disk = Arc::new(MemDisk::new());
+    let toml = |id: &str, more: &str| {
+        format!("id = \"{id}\"\nname = \"{id}\"\nversion = \"1.2.0\"\napi = \"0.3\"\nmultiplayer = \"all\"\n{more}")
+    };
+    let flags = "permissions = [\"storage\"]\n\n[[saveFlags]]\nid = \"doorOpen\"\nkind = \"switch\"\nshared = true\n";
+    disk.put("/p/mods/c/root/mod.toml", toml("c/root", flags));
+    disk.put("/p/mods/c/plain/mod.toml", toml("c/plain", ""));
+    disk.put(
+        "/p/profile.json",
+        "{\"mods\":[{\"id\":\"c/root\",\"granted\":[\"storage\"]},{\"id\":\"c/plain\",\"granted\":[]}]}",
+    );
+    let mut l = Loader::new(config(&disk, &[]));
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.start(&main, &mut services);
+    for id in ["c/root", "c/plain"] {
+        assert_eq!(l.rows()[l.row(id).unwrap()].state, State::Content, "{id}");
+        assert!(services.loaded_in_run(&ModId::new(id)), "{id}");
+    }
+    assert_eq!(services.storage.borrow().attached_at("c/root"), Some(Version::new(1, 2, 0)));
+    assert_eq!(services.storage.borrow().attached_at("c/plain"), None, "no flags: no store");
+}
+
+#[test]
+fn an_item_whose_mesh_is_not_made_has_no_name_in_the_session() {
+    let disk = Arc::new(MemDisk::new());
+    // (the copied item's pack says no model, so the mesh has none to go into)
+    content_mod(
+        &disk,
+        "mooki/boots",
+        "item {\"id\": \"boots\", \"from\": \"Item_Boots_Iron\"}\n\
+         item {\"id\": \"lamp\", \"from\": \"Item_Boots_Iron\", \"mesh\": {\"file\": \"lamp.lsmesh\", \"shape\": \"Body\"}}",
+        "\"content.add\"",
+    );
+    disk.put("/p/mods/mooki/boots/lamp.lsmesh", "LSMESH1");
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"mooki/boots\",\"granted\":[\"content.add\"]}]}");
+    let rom = boots_game(&disk);
+    let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut l = Loader::new(config(&disk, &[]));
+    l.scan();
+    assert_eq!(l.content_stage(&mut stage, &mut run, rom.stage()), 1);
+    let id = ModId::new("mooki/boots");
+    let lamp = stage.content_resolve(&id, ":lamp").expect("declared");
+    let layers = content::layers::Layers::new();
+    l.publish_layers(&layers, Some(&rom), None);
+    assert_eq!(served(&layers, &disk, &format!("Pack/Actor/{lamp}.pack.zs")), None, "no pack of it");
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    l.start(&main, &mut services);
+    assert_eq!(services.content_resolve(&id, ":lamp"), None, "nor a name a script can spawn or grant");
+    assert!(services.content_resolve(&id, ":boots").is_some(), "the mod's other item is there");
+    // (the game name content.item() gave the module, used as it is: a reward or a grant of it is not a mod item's)
+    assert!(!services.content_item(&lamp), "not an item of the mods' by its game name");
+    assert!(!services.content_declares(&lamp), "nor declared content");
+    let boots = services.content_resolve(&id, ":boots").unwrap();
+    assert!(services.content_item(&boots) && services.content_declares(&boots), "the other item is");
+    // (a later build of the layers that makes it: its name is back)
+    services.content_not_added(std::collections::BTreeSet::new());
+    assert_eq!(services.content_resolve(&id, ":lamp"), Some(lamp.clone()));
+    assert!(services.content_item(&lamp) && services.content_declares(&lamp));
 }
 
 /// A WAV file of 16-bit mono PCM at `rate`: `frames` samples of a ramp.
@@ -3224,6 +3316,50 @@ fn a_kept_plan_is_not_used_once_a_grant_its_declarations_need_is_taken_back() {
 }
 
 #[test]
+fn a_content_module_reads_the_other_mods_settings_its_reads_names_and_its_plan_follows_them() {
+    let disk = Arc::new(MemDisk::new());
+    disk.put(
+        "/p/mods/mooki/events/mod.toml",
+        "id = \"mooki/events\"\nname = \"e\"\nversion = \"1.0.0\"\napi = \"0.3\"\nruntime = \"js\"\nmultiplayer = \
+         \"all\"\nentry = \"main.js\"\n[[settings]]\nid = \"live\"\ntype = \"toggle\"\nlabel = \"Live\"\ndefault = false\n",
+    );
+    disk.put("/p/mods/mooki/events/main.js", "");
+    disk.put(
+        "/p/mods/mooki/snow/mod.toml",
+        "id = \"mooki/snow\"\nname = \"s\"\nversion = \"1.0.0\"\napi = \"0.3\"\nruntime = \"js\"\nmultiplayer = \
+         \"all\"\ncontent = \"content.js\"\npermissions = [\"content.patch\", \"settings.read\"]\nreads = [\"mooki/events:live\"]\n",
+    );
+    disk.put("/p/mods/mooki/snow/content.js", "setting \"mooki/events:live\"");
+    let list = |events: bool| {
+        disk.put(
+            "/p/profile.json",
+            format!(
+                "{{\"mods\":[{{\"id\":\"mooki/snow\",\"granted\":[\"content.patch\",\"settings.read\"]}},\
+                 {{\"id\":\"mooki/events\",\"on\":{events}}}]}}"
+            ),
+        );
+    };
+    let rom = boots_game(&disk);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    let mut start = |live: &'static str| {
+        let mut stage = Services::new(crate::services::ServicesConfig {
+            setting_switch: Box::new(move |id, key| (id == "mooki/events" && key == "live").then(|| live.to_owned())),
+            ..Services::config_for_tests(Arc::clone(&disk) as Arc<dyn Disk>)
+        });
+        run.ran.clear();
+        let mut l = Loader::new(config(&disk, &[]));
+        l.content_stage(&mut stage, &mut run, rom.stage());
+        run.ran.clone()
+    };
+    list(true);
+    assert_eq!(start("0"), ["mooki/snow", "setting false"]);
+    assert_eq!(start("1"), ["mooki/snow", "setting true"], "the plan made while it was off is not used");
+    assert!(start("1").is_empty(), "the kept plan is used while it stays");
+    list(false);
+    assert_eq!(start("1"), ["mooki/snow", "setting null"], "a mod switched off has no settings to read");
+}
+
+#[test]
 fn the_plan_is_kept_and_a_start_with_the_same_files_runs_no_module() {
     let disk = Arc::new(MemDisk::new());
     content_mod(&disk, "mooki/boots", "item {\"id\": \"boots\", \"from\": \"Item_Boots_Iron\"}", "\"content.add\"");
@@ -3248,6 +3384,147 @@ fn the_plan_is_kept_and_a_start_with_the_same_files_runs_no_module() {
     disk.put("/p/mods/mooki/boots/content.js", "item {\"id\": \"shoes\", \"from\": \"Item_Boots_Iron\"}");
     start(&mut run);
     assert_eq!(run.ran.len(), 2);
+}
+
+/// Longshot or the game updated, the mod the same: the module may declare otherwise there (it asks `has()`, compares
+/// the `version`, or a read answers more), so a plan another Longshot or game build made is not used (issue 4444), and
+/// the new one takes its place. The Longshot before is one whose `content.item.lateName` is taken away.
+#[test]
+fn a_kept_plan_is_not_used_by_another_longshot_or_game_build() {
+    const FEATURE: &str = "content.item.lateName";
+    host_sys::fake::reset();
+    let disk = Arc::new(MemDisk::new());
+    content_mod(
+        &disk,
+        "mooki/boots",
+        &format!("if {FEATURE} item {{\"id\": \"boots\", \"from\": \"Item_Boots_Iron\"}}"),
+        "\"content.add\"",
+    );
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"mooki/boots\",\"granted\":[\"content.add\"]}]}");
+    let rom = boots_game(&disk);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    // (whether the module's item is declared after a start of the Longshot `longshot`, without the features `lacks`, on
+    // the game build `build`)
+    let start = |run: &mut Declares, longshot: &str, build: &str, lacks: &[&str]| {
+        host_sys::fake::set_build(longshot, build);
+        let mut stage = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+        stage.set_removed_features(lacks.iter().map(|f| (*f).to_owned()).collect());
+        let mut l = Loader::new(config(&disk, &[]));
+        assert_eq!(l.content_stage(&mut stage, run, rom.stage()), 1);
+        stage.content_resolve(&ModId::new("mooki/boots"), ":boots").is_some()
+    };
+    let (old, new) = ("v1.0.0 (source aaaa)", "v1.1.0 (source bbbb)");
+    assert!(!start(&mut run, old, "b1", &[FEATURE]), "has() is false: nothing declared");
+    assert!(!start(&mut run, old, "b1", &[FEATURE]));
+    assert_eq!(run.ran.len(), 1, "the same Longshot: the kept plan is used");
+    assert!(start(&mut run, new, "b1", &[]), "updated, the feature there: the module runs again, its item declared");
+    assert_eq!(run.ran.len(), 2);
+    assert!(start(&mut run, new, "b1", &[]));
+    assert_eq!(run.ran.len(), 2, "and its plan is kept from then on");
+    start(&mut run, new, "b2", &[]);
+    assert_eq!(run.ran.len(), 3, "another game build: the module runs again");
+    start(&mut run, "v1.1.0 (source cccc)", "b2", &[]);
+    assert_eq!(run.ran.len(), 4, "the release's name the same, its source another: the module runs again");
+    assert!(!start(&mut run, old, "b1", &[FEATURE]), "back on the Longshot before: never the plan of the one after");
+    assert_eq!(run.ran.len(), 5);
+    let plans = disk.list(Path::new("/g/modcache/content/plans")).unwrap();
+    assert_eq!(plans.len(), 1, "an update leaves no old plan behind");
+    host_sys::fake::reset();
+}
+
+/// A module that ran on the Longshot before and fails on this one: its content is not added, its old plan is not used
+/// in silence, and the player is told: in its row, and in the count of the start's notice.
+#[test]
+fn a_module_that_fails_on_another_longshot_is_told_to_the_player() {
+    const FEATURE: &str = "content.item.lateName";
+    host_sys::fake::reset();
+    let main = MainThread::for_tests();
+    let disk = Arc::new(MemDisk::new());
+    content_mod(
+        &disk,
+        "mooki/boots",
+        &format!("if {FEATURE} throw it broke\nitem {{\"id\": \"boots\", \"from\": \"Item_Boots_Iron\"}}"),
+        "\"content.add\"",
+    );
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"mooki/boots\",\"granted\":[\"content.add\"]}]}");
+    let rom = boots_game(&disk);
+    let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+    // (after a start of the Longshot `longshot`, the entry of the mod `fail` throwing: whether the module's item is
+    // there, what its row says, whether the list says Not loaded, and the notice's count)
+    let start = |run: &mut Declares, longshot: &str, lacks: &[&str], fail: Option<&str>| {
+        host_sys::fake::set_build(longshot, "b1");
+        let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+        services.set_removed_features(lacks.iter().map(|f| (*f).to_owned()).collect());
+        let mut l = Loader::new(config(&disk, &[]));
+        l.content_stage(&mut services, run, rom.stage());
+        let there = services.content_resolve(&ModId::new("mooki/boots"), ":boots").is_some();
+        l.start(&main, &mut services);
+        let mut s = Scripts { fail: fail.map(str::to_owned), ..Scripts::default() };
+        for _ in 0..3 {
+            l.frame(&main, &mut services, &mut s);
+        }
+        let snap = l.tab().snapshot(false);
+        let row = snap.rows.iter().find(|r| r.id == "mooki/boots").unwrap();
+        let not_loaded = row.page.as_ref().unwrap().status == tab::PageStatus::NotLoaded;
+        (there, row.note.clone(), not_loaded, snap.startup_failed)
+    };
+    let (there, note, not_loaded, failed) = start(&mut run, "v1.0.0", &[FEATURE], None);
+    assert!(there && !not_loaded && !note.contains("not added"), "{note}");
+    assert_eq!(failed, Some(0));
+    let (there, note, not_loaded, failed) = start(&mut run, "v1.1.0", &[], None);
+    assert!(!there, "the plan of the Longshot before is not used");
+    assert!(not_loaded, "the list says so where the notice sends the player");
+    assert!(
+        note.contains("not added") && note.contains("it broke") && note.contains("tell the mod's author"),
+        "{note}"
+    );
+    assert_eq!(failed, Some(1), "counted in the notice as play begins");
+    // (with an entry script: one that runs, then one that throws too)
+    let toml = disk.text("/p/mods/mooki/boots/mod.toml").unwrap();
+    disk.put("/p/mods/mooki/boots/mod.toml", format!("entry = \"main.js\"\n{toml}"));
+    disk.put("/p/mods/mooki/boots/main.js", "");
+    let (_, note, not_loaded, failed) = start(&mut run, "v1.1.0", &[], None);
+    assert!(note.starts_with("Running.") && note.contains("it broke") && not_loaded, "{note}");
+    assert_eq!(failed, Some(1));
+    let (_, note, _, failed) = start(&mut run, "v1.1.0", &[], Some("mooki/boots"));
+    assert!(note.contains("Did not start") && note.contains("it broke"), "both reasons: {note}");
+    assert_eq!(failed, Some(1), "counted once");
+    host_sys::fake::reset();
+}
+
+/// A content module's error of any length, its entry's before it too: the player still reads that it failed and whom to
+/// tell, in the bytes the Mods tab's page and its help may hold (a Text over its cap throws in the tab itself).
+#[test]
+fn a_content_modules_long_error_is_cut_in_the_mods_tab() {
+    let main = MainThread::for_tests();
+    let disk = Arc::new(MemDisk::new());
+    // (two bytes a character: 400 less the three of the "…" falls inside one)
+    let long = "é".repeat(3000);
+    content_mod(&disk, "a/fails", &format!("throw {long}"), "\"content.add\"");
+    disk.put("/p/profile.json", "{\"mods\":[{\"id\":\"a/fails\",\"granted\":[\"content.add\"]}]}");
+    let rom = boots_game(&disk);
+    let check = |starts: &str| {
+        let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+        let mut run = Declares { disk: Arc::clone(&disk), ran: Vec::new() };
+        let mut l = Loader::new(config(&disk, &[]));
+        assert_eq!(l.content_stage(&mut services, &mut run, rom.stage()), 0);
+        l.start(&main, &mut services);
+        let mut s = Scripts { fail: Some("a/fails".into()), fail_why: Some(long.clone()), ..Scripts::default() };
+        for _ in 0..3 {
+            l.frame(&main, &mut services, &mut s);
+        }
+        let row = tab::row_of(&l, l.row("a/fails").unwrap(), Some(&services));
+        for text in [&row.page.as_ref().unwrap().state, &row.note] {
+            assert!(text.len() < game_ui::caps::HELP_BYTES, "{starts} {} bytes", text.len());
+            assert!(text.starts_with(starts) && text.contains("module failed (éé"), "{text}");
+            assert!(text.ends_with("Please tell the mod's author."), "{text}");
+        }
+    };
+    check("On.");
+    let toml = disk.text("/p/mods/a/fails/mod.toml").unwrap();
+    disk.put("/p/mods/a/fails/mod.toml", format!("entry = \"main.js\"\n{toml}"));
+    disk.put("/p/mods/a/fails/main.js", "");
+    check("Did not start: éé");
 }
 
 /// content's notes: a copy of a character whose Animation component lists no files has no way of standing; the note
@@ -3323,6 +3600,7 @@ fn a_content_module_that_fails_or_lacks_its_grant_adds_nothing() {
     assert_eq!(run.ran, ["a/fails"], "a module whose permissions are not granted is not run");
     assert!(!stage.content_staged(), "nothing of a failed module is kept");
     assert!(l.rows().iter().all(|r| r.content_out.is_none()));
+    assert!(l.rows()[l.row("a/fails").unwrap()].content_note.contains("it broke"), "the Mods tab says why");
 }
 
 #[test]
@@ -6915,4 +7193,317 @@ fn a_pages_settings_are_in_the_menus_language_from_the_mods_strings() {
     let crate::manifest::SettingType::Choice { options } = &page.settings[0].spec.kind else { panic!("a choice") };
     assert_eq!(options, &["Slow", "Fast"], "a word its new strings lack: as written");
     fake_set(None, None);
+}
+
+/// A mod with no script (it only loads: no runtime, nothing started) declares no settings at its start, but choosing
+/// a preset on its page in the Mods tab still fills in the rows it sets (`presetValues`), from its manifest: every row
+/// stays editable, and Custom's own values come back. Switched off, its page fills in the same.
+#[test]
+fn a_mod_with_no_script_fills_in_the_rows_its_preset_sets() {
+    let disk = Arc::new(MemDisk::new());
+    disk.put(
+        "/p/mods/a/rando/mod.toml",
+        "id = \"a/rando\"\nname = \"R\"\nversion = \"1.0.0\"\n\n[[settings]]\nid = \"preset\"\ntype = \"choice\"\n\
+         label = \"Preset\"\noptions = [\"Custom\", \"Beginner\"]\n\n[[settings]]\nid = \"count\"\ntype = \"choice\"\n\
+         label = \"Count\"\noptions = [\"One\", \"Two\", \"Three\"]\n\
+         presetValues = { setting = \"preset\", values = { Beginner = 2 } }\n",
+    );
+    disk.put("/p/profile.json", r#"{"v":1,"mods":[{"id":"a/rando","on":true}]}"#);
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.start(&main, &mut services);
+    let mut s = Scripts::default();
+    let frames = |l: &mut Loader, services: &mut Services, s: &mut Scripts| {
+        for _ in 0..2 {
+            l.frame(&main, services, s);
+        }
+    };
+    frames(&mut l, &mut services, &mut s);
+    assert_eq!(l.rows()[l.row("a/rando").unwrap()].state, State::Content, "it loads, nothing started");
+    assert!(s.started.is_empty());
+    let row = |l: &mut Loader, services: &mut Services, s: &mut Scripts, key: &str| {
+        let _ = l.tab().snapshot(true);
+        l.frame(&main, services, s);
+        let snap = l.tab().snapshot(false);
+        let page = snap.rows.iter().find(|r| r.id == "a/rando").and_then(|r| r.page.clone()).expect("its page");
+        let row = page.settings.iter().find(|r| r.spec.id == key).cloned().expect("its row");
+        (row.value, row.editable, row.preset_changed)
+    };
+    let set = |l: &mut Loader, services: &mut Services, s: &mut Scripts, key: &str, json: &str| {
+        l.tab().edit(Edit::Setting { id: "a/rando".into(), key: key.into(), json: Some(json.into()) });
+        frames(l, services, s);
+    };
+    // (Custom: the player's Two)
+    set(&mut l, &mut services, &mut s, "count", "1");
+    assert_eq!(row(&mut l, &mut services, &mut s, "count"), ("1".into(), true, false));
+    // (Beginner: Three filled in, still editable; changed after, the preset's row says so)
+    set(&mut l, &mut services, &mut s, "preset", "1");
+    assert_eq!(row(&mut l, &mut services, &mut s, "count"), ("2".into(), true, false), "Beginner's Three");
+    set(&mut l, &mut services, &mut s, "count", "0");
+    assert_eq!(row(&mut l, &mut services, &mut s, "count").0, "0", "the player's change taken");
+    assert!(row(&mut l, &mut services, &mut s, "preset").2, "Beginner (changed)");
+    // (switched off, at the next start: Beginner again fills in, Custom brings Two back)
+    l.tab().edit(Edit::Switch { id: "a/rando".into(), on: false });
+    frames(&mut l, &mut services, &mut s);
+    assert!(services.storage.get_mut().wait_written(5_000_000_000), "written before the next start reads it");
+    drop((l, services));
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.start(&main, &mut services);
+    frames(&mut l, &mut services, &mut s);
+    assert_eq!(l.rows()[l.row("a/rando").unwrap()].state, State::Off, "off at the next start");
+    set(&mut l, &mut services, &mut s, "preset", "1");
+    assert_eq!(row(&mut l, &mut services, &mut s, "count"), ("2".into(), true, false), "off: Beginner fills in");
+    set(&mut l, &mut services, &mut s, "preset", "0");
+    assert_eq!(row(&mut l, &mut services, &mut s, "count"), ("1".into(), true, false), "Custom: the player's Two");
+}
+
+/// Two mods sharing `items.rewards` (their rewards took it shared) and `r/rando`, which declares it in its manifest,
+/// listed off: the disk and the running loader, after the start's frames.
+fn sharers_and_a_declarer(rando_on: bool) -> (Arc<MemDisk>, Services, Loader, Scripts) {
+    sharers_and_a_declarer_of(rando_on, false)
+}
+
+/// The same, `r/rando` with files of its own the start serves when `files`: a script mod whose switch needs a restart
+/// of the game (its row is not live).
+fn sharers_and_a_declarer_of(rando_on: bool, files: bool) -> (Arc<MemDisk>, Services, Loader, Scripts) {
+    let disk = Arc::new(MemDisk::new());
+    if files {
+        disk.put("/p/mods/r/rando/romfs/UI/x.bin", "x");
+    }
+    for id in ["a/chests", "b/prizes"] {
+        disk.put(format!("/p/mods/{id}/mod.toml"), script_mod(id, ""));
+        disk.put(format!("/p/mods/{id}/main.js"), "");
+    }
+    disk.put("/p/mods/r/rando/mod.toml", format!("{}claims = [\"items.rewards\"]\n", script_mod("r/rando", "")));
+    disk.put("/p/mods/r/rando/main.js", "");
+    disk.put(
+        "/p/profile.json",
+        format!(
+            r#"{{"v":1,"mods":[{{"id":"a/chests","on":true}},{{"id":"b/prizes","on":true}},{{"id":"r/rando","on":{rando_on}}}]}}"#
+        ),
+    );
+    let main = MainThread::for_tests();
+    let mut services = Services::for_tests(Arc::clone(&disk) as Arc<dyn Disk>);
+    let mut l = Loader::new(config(&disk, &[]));
+    l.start(&main, &mut services);
+    let mut s = Scripts { fail: rando_on.then(|| "r/rando".to_owned()), ..Scripts::default() };
+    for _ in 0..4 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    for id in ["a/chests", "b/prizes"] {
+        let i = l.row(id).expect("its row");
+        assert_eq!(l.rows()[i].state, State::Running, "{id}: {}", l.rows()[i].why);
+    }
+    (disk, services, l, s)
+}
+
+/// F1 of #3783: a mod that declares a shared claim (`items.rewards`, a randomizer) turned on in the Mods tab while
+/// other running mods share that claim is kept off: not loaded, never started, its reason naming the claim and the
+/// mods that share it, and the claim not declared for it (the sharers go on adding places). Once they stop it starts
+/// by itself, the claim declared for it again (another mod's take refused naming it).
+#[test]
+fn a_declarer_turned_on_while_others_share_its_claim_is_kept_off_until_they_stop() {
+    let main = MainThread::for_tests();
+    let (_disk, mut services, mut l, mut s) = sharers_and_a_declarer(false);
+    for id in ["a/chests", "b/prizes"] {
+        services.claims.get_mut().take_shared(&main, id, "items.rewards").unwrap();
+    }
+    let r = l.row("r/rando").expect("its row");
+    l.tab().edit(Edit::Switch { id: "r/rando".into(), on: true });
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::NotLoaded, "{}", l.rows()[r].why);
+    let why = &l.rows()[r].why;
+    assert!(why.contains("items.rewards") && why.contains("a/chests") && why.contains("b/prizes"), "{why}");
+    assert!(!s.calls.iter().any(|c| c == "start r/rando"), "never started: {:?}", s.calls);
+    assert_eq!(services.claims.borrow().declarer("items.rewards", "c/other"), None, "not declared for it");
+    services.claims.get_mut().take_shared(&main, "a/chests", "items.rewards").expect("the sharers go on");
+    // (the sharers stop: it starts, the claim its alone)
+    for id in ["a/chests", "b/prizes"] {
+        l.tab().edit(Edit::Switch { id: id.into(), on: false });
+    }
+    for _ in 0..4 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(services.claims.borrow().holders("items.rewards"), Vec::<&str>::new(), "given back as they stopped");
+    assert_eq!(l.rows()[r].state, State::Running, "{}", l.rows()[r].why);
+    let e = services.claims.get_mut().take_shared(&main, "c/other", "items.rewards").unwrap_err();
+    assert_eq!(e.fields[1].as_deref(), Some("r/rando"), "declared for it again");
+}
+
+/// The same at a declarer's Start again (its start failed): kept off while other mods share the claim, and started
+/// once they stop with its claim declared again (a stop undeclares it; before, a restarted declarer ran undeclared
+/// and shared the claim it declares).
+#[test]
+fn a_declarer_started_again_while_others_share_its_claim_is_kept_off_and_declared_once_it_starts() {
+    let main = MainThread::for_tests();
+    let (_disk, mut services, mut l, mut s) = sharers_and_a_declarer(true);
+    let r = l.row("r/rando").expect("its row");
+    assert_eq!(l.rows()[r].state, State::Failed, "{}", l.rows()[r].why);
+    services.claims.get_mut().take_shared(&main, "a/chests", "items.rewards").unwrap();
+    s.fail = None;
+    assert!(l.restart("r/rando"));
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::NotLoaded, "{}", l.rows()[r].why);
+    assert!(l.rows()[r].why.contains("a/chests"), "{}", l.rows()[r].why);
+    assert!(!s.calls.iter().any(|c| c == "start r/rando"), "never started: {:?}", s.calls);
+    l.tab().edit(Edit::Switch { id: "a/chests".into(), on: false });
+    for _ in 0..4 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::Running, "{}", l.rows()[r].why);
+    let e = services.claims.get_mut().take_shared(&main, "b/prizes", "items.rewards").unwrap_err();
+    assert_eq!(e.fields[1].as_deref(), Some("r/rando"), "declared for it again");
+}
+
+/// A declarer's Start again (its start failed) with no other mod holding its claim: it starts with the claim declared
+/// for it again, so another mod's take is refused naming it (a stop undeclares its claims; before, it ran undeclared
+/// and shared the claim it declares).
+#[test]
+fn a_declarer_started_again_declares_its_claim_again() {
+    let main = MainThread::for_tests();
+    let (_disk, mut services, mut l, mut s) = sharers_and_a_declarer(true);
+    let r = l.row("r/rando").expect("its row");
+    assert_eq!(l.rows()[r].state, State::Failed, "{}", l.rows()[r].why);
+    s.fail = None;
+    assert!(l.restart("r/rando"));
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::Running, "{}", l.rows()[r].why);
+    let e = services.claims.get_mut().take_shared(&main, "a/chests", "items.rewards").unwrap_err();
+    assert_eq!(e.fields[1].as_deref(), Some("r/rando"), "declared for it again");
+}
+
+/// F12 of #3783: a declarer whose switch needs a restart of the game (a script mod with files the start serves: no
+/// switch pass starts its row), its start failed, started again while other mods share its claim: kept off as the
+/// others are, and the Start again is kept for it, tried again when the claim is given back (the sharers remove
+/// their last rule, or stop). Before, the Start again was used up: the row stayed not loaded for the session, and
+/// its page offered no Start again.
+#[test]
+fn a_restart_kept_off_by_sharers_is_tried_again_for_a_mod_whose_switch_needs_a_restart() {
+    let main = MainThread::for_tests();
+    let (_disk, mut services, mut l, mut s) = sharers_and_a_declarer_of(true, true);
+    let r = l.row("r/rando").expect("its row");
+    assert!(!l.rows()[r].live, "its files are the start's: its switch needs a restart of the game");
+    assert_eq!(l.rows()[r].state, State::Failed, "{}", l.rows()[r].why);
+    for id in ["a/chests", "b/prizes"] {
+        services.claims.get_mut().take_shared(&main, id, "items.rewards").unwrap();
+    }
+    s.fail = None;
+    assert!(l.restart("r/rando"));
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::NotLoaded, "{}", l.rows()[r].why);
+    let why = l.rows()[r].why.clone();
+    assert!(why.contains("items.rewards") && why.contains("a/chests") && why.contains("b/prizes"), "{why}");
+    assert!(!s.calls.iter().any(|c| c == "start r/rando"), "never started: {:?}", s.calls);
+    // (one of the two gives it back: the other still shares it, the row waits on)
+    services.claims.get_mut().release(&main, "a/chests", "items.rewards");
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::NotLoaded, "{}", l.rows()[r].why);
+    assert!(!s.calls.iter().any(|c| c == "start r/rando"), "never started: {:?}", s.calls);
+    // (the last gives it back, still running: the Start again kept for it is done now, the claim its alone)
+    services.claims.get_mut().release(&main, "b/prizes", "items.rewards");
+    for _ in 0..4 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::Running, "{}", l.rows()[r].why);
+    assert_eq!(s.calls.iter().filter(|c| *c == "start r/rando").count(), 1, "started, once: {:?}", s.calls);
+    let e = services.claims.get_mut().take_shared(&main, "a/chests", "items.rewards").unwrap_err();
+    assert_eq!(e.fields[1].as_deref(), Some("r/rando"), "declared for it again");
+}
+
+/// The same when the sharers stop (the claim is free as the last of them goes), and a Start again the player takes
+/// back by switching the mod off (off at the next start) is not done behind them.
+#[test]
+fn a_restart_kept_off_by_sharers_is_done_when_they_stop_and_dropped_when_the_mod_is_switched_off() {
+    let main = MainThread::for_tests();
+    let (_disk, mut services, mut l, mut s) = sharers_and_a_declarer_of(true, true);
+    let r = l.row("r/rando").expect("its row");
+    services.claims.get_mut().take_shared(&main, "a/chests", "items.rewards").unwrap();
+    s.fail = None;
+    assert!(l.restart("r/rando"));
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::NotLoaded, "{}", l.rows()[r].why);
+    l.tab().edit(Edit::Switch { id: "a/chests".into(), on: false });
+    for _ in 0..4 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::Running, "{}", l.rows()[r].why);
+    let e = services.claims.get_mut().take_shared(&main, "b/prizes", "items.rewards").unwrap_err();
+    assert_eq!(e.fields[1].as_deref(), Some("r/rando"), "declared for it again");
+
+    // (switched off while it waits: the claim given back starts nothing)
+    let (_disk, mut services, mut l, mut s) = sharers_and_a_declarer_of(true, true);
+    let r = l.row("r/rando").expect("its row");
+    services.claims.get_mut().take_shared(&main, "a/chests", "items.rewards").unwrap();
+    s.fail = None;
+    assert!(l.restart("r/rando"));
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::NotLoaded, "{}", l.rows()[r].why);
+    l.tab().edit(Edit::Switch { id: "r/rando".into(), on: false });
+    l.frame(&main, &mut services, &mut s);
+    services.claims.get_mut().release(&main, "a/chests", "items.rewards");
+    for _ in 0..4 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_ne!(l.rows()[r].state, State::Running, "{}", l.rows()[r].why);
+    assert!(!s.calls.iter().any(|c| c == "start r/rando"), "never started: {:?}", s.calls);
+}
+
+/// F12 of #3783 (review 7556): a Start again asked of a mod already switched off for the next game start (its switch
+/// needs a restart of the game, so it is still this session's mod, and a Start again with no sharer starts it now) and
+/// kept off by the mods that share its claim is done once they give it back, as it would have been at once: it is not
+/// left waiting behind a switch that only says what the next start loads. It stays off for that start.
+#[test]
+fn a_restart_kept_off_by_sharers_is_done_for_a_mod_already_switched_off_for_the_next_start() {
+    let main = MainThread::for_tests();
+    // (no sharer: a Start again of a mod switched off for the next start starts it in this session)
+    let (_disk, mut services, mut l, mut s) = sharers_and_a_declarer_of(true, true);
+    let r = l.row("r/rando").expect("its row");
+    l.tab().edit(Edit::Switch { id: "r/rando".into(), on: false });
+    l.frame(&main, &mut services, &mut s);
+    assert!(!l.rows()[r].live && !l.rows()[r].enabled, "switched off for the next start");
+    s.fail = None;
+    assert!(l.restart("r/rando"));
+    for _ in 0..4 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::Running, "with no sharer: {}", l.rows()[r].why);
+
+    // (the same, kept off by a sharer: done when the claim is given back)
+    let (_disk, mut services, mut l, mut s) = sharers_and_a_declarer_of(true, true);
+    let r = l.row("r/rando").expect("its row");
+    l.tab().edit(Edit::Switch { id: "r/rando".into(), on: false });
+    l.frame(&main, &mut services, &mut s);
+    services.claims.get_mut().take_shared(&main, "a/chests", "items.rewards").unwrap();
+    s.fail = None;
+    assert!(l.restart("r/rando"));
+    for _ in 0..3 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::NotLoaded, "{}", l.rows()[r].why);
+    assert!(l.rows()[r].why.contains("a/chests"), "{}", l.rows()[r].why);
+    services.claims.get_mut().release(&main, "a/chests", "items.rewards");
+    for _ in 0..4 {
+        l.frame(&main, &mut services, &mut s);
+    }
+    assert_eq!(l.rows()[r].state, State::Running, "kept off, then given the claim back: {}", l.rows()[r].why);
+    assert_eq!(s.calls.iter().filter(|c| *c == "start r/rando").count(), 1, "started, once: {:?}", s.calls);
+    let e = services.claims.get_mut().take_shared(&main, "b/prizes", "items.rewards").unwrap_err();
+    assert_eq!(e.fields[1].as_deref(), Some("r/rando"), "declared for it again");
+    assert!(!l.rows()[r].enabled, "still off for the next start");
 }

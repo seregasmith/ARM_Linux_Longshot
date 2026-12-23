@@ -134,10 +134,12 @@
  "Can draw its own shapes and labels in the game's world": "Kann eigene Formen und Beschriftungen in die Spielwelt zeichnen",
  "Can draw on your screen over the game": "Kann über dem Spiel auf deinen Bildschirm zeichnen",
  "Can give you items, and keeps a list of what it gave": "Kann dir Items geben und führt eine Liste, was es gegeben hat",
+ "Can hide or change the game's own particle effects (sparks, dust, smoke)": "Kann die eigenen Partikeleffekte des Spiels ausblenden oder ändern (Funken, Staub, Rauch)",
  "Can keep its own data on this PC": "Kann eigene Daten auf diesem PC behalten",
  "Can make characters, enemies and things appear in your game, and take away the ones it made": "Kann Figuren, Gegner und Dinge in deinem Spiel erscheinen lassen und die selbst erzeugten wieder entfernen",
  "Can move the camera, pause the game and hide its HUD": "Kann die Kamera bewegen, das Spiel pausieren und sein HUD ausblenden",
  "Can add pages and buttons to the game's pause menu": "Kann dem Pausenmenü des Spiels Seiten und Schaltflächen hinzufügen",
+ "Can cover the game's world with a coat of one colour (snow)": "Kann die Spielwelt mit einer einfarbigen Schicht bedecken (Schnee)",
  "Can replace the title screen's Continue and choose which of your saves it loads": "Kann „Fortsetzen“ auf dem Titelbildschirm ersetzen und wählen, welcher deiner Spielstände geladen wird",
  "Can open its own windows": "Kann eigene Fenster öffnen",
  "Can play its own sounds": "Kann eigene Geräusche abspielen",
@@ -182,5 +184,7 @@
  "{n} mods did not load. See why in the Mods tab.": "{n} Mods wurden nicht geladen. Mehr im Tab „Mods“.",
  "Can draw its own markers on the map and the minimap, show or hide the game's own map icons, and move the map's cursor and floor": "Kann eigene Markierungen auf der Karte und der Minikarte zeichnen, die Kartensymbole des Spiels ein- oder ausblenden und den Cursor und das Stockwerk der Karte bewegen",
  "Can make Navi say one of her lines": "Kann Navi einen ihrer Sätze sagen lassen",
- "Can make the game's characters and objects play their own sounds": "Kann die Figuren und Objekte des Spiels ihre eigenen Geräusche abspielen lassen"
+ "Can make the game's characters and objects play their own sounds": "Kann die Figuren und Objekte des Spiels ihre eigenen Geräusche abspielen lassen",
+ "Can change your save's story progress, chests and collectibles": "Kann den Story-Fortschritt, die Truhen und Sammelobjekte deines Spielstands ändern",
+ "{option} (changed)": "{option} (geändert)"
 }

@@ -317,7 +317,12 @@ block = "void jitter_sample(MkwVkJitter* out)"
 source = "host/rx_backend.c"
 block = "int hos_dlss_jitter_clip("
 
-# (test_upscale_fallback: upscale_stub with the gameplay networks' and the fixed shares' keys, finish_upscale_picture, and dispatch's stub branch)
+# (upscale_fallback: upscale_stub with the gameplay networks' and the fixed shares' keys, finish_upscale_picture, and
+# dispatch's stub branch)
+[upfb_rejected]
+source = "gpu/vk/vk_draw.cpp"
+block = "static bool temporal_rejected_network(VkCommandBuffer cmd, uint64_t key, Texture* src, const nvn_tex* in, Texture* dst,\n                                      const nvn_tex* out) {"
+
 [upfb_stub]
 source = "gpu/vk/vk_draw.cpp"
 parts = [{block = "bool gameplay_network(uint64_t key)"}, {block = "bool fixed_share_network(uint64_t key)"}, {block = "bool upscale_stub("}, {block = "static void finish_upscale_picture("}]
@@ -345,7 +350,7 @@ source = "gpu/vk/vk_draw.cpp"
 between = ["if (stub_picture)", "return void(st_dispatches++);"]
 end_first = true
 
-# (test_upscale_independent: the window scaler and its init)
+# (upscale_independent: the window scaler and its init)
 [upind_drop_pipe]
 source = "gpu/vk/vk_framegen.cpp"
 block = "void drop_pipe("
@@ -371,6 +376,85 @@ parts = [{between = ["const float kMaxLobe", "float distance_at("]}, {block = "f
 [sharpen_make]
 source = "gpu/vk/vk_sharpen.cpp"
 parts = [{block = "bool packed_stores() {"}, {block = "bool make_format(State& s, bool rgba) {"}]
+
+# (fsr3fi_made_failure: a made frame's image refused by the device)
+[fsr3fi_mf_image]
+source = "gpu/vk/vk_fsr3fi.cpp"
+block = "struct Image {"
+
+[fsr3fi_mf_state]
+source = "gpu/vk/vk_fsr3fi.cpp"
+block = "struct State {"
+
+[fsr3fi_mf_fns]
+source = "gpu/vk/vk_fsr3fi.cpp"
+parts = [{block = "bool optical_flow_half_res("}, {block = "std::vector<Image*> display_images()"},
+         {block = "std::vector<Image*> render_images()"}, {block = "std::vector<Image*> all_images()"},
+         {block = "void start_wait("}, {block = "bool ensure_made("}, {block = "bool prepare("}, {block = "void off()"},
+         {block = "void release()"}]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "off keeps a refused made frame's cap"
+replace = [["    g.made_most = kMaxMade;   // (a made frame refused, as many as asked not made: that too is forgotten)\n", ""]]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "off keeps a refused first made frame's wait"
+replace = [["void off() {\n    g.retry_in = g.retry_wait = 0;\n", "void off() {\n"]]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "a refused made frame skips the history passes"
+replace = [["g.made_most = i;\n            return true;", "g.made_most = i;\n            return false;"]]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "a made frame refused after some were made caps the size for good"
+replace = [["        if (g.retry_in && --g.retry_in) return true;", "        if (g.made_most || (g.retry_in && --g.retry_in)) return true;"]]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "a refused first made frame drops the history"
+replace = [["            g.ready = g.made_most = i;\n", "            if (!i) for (Image* t : all_images()) drop_image(*t);\n            g.ready = g.made_most = i;\n"]]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "another size waits out the old size's refusal"
+replace = [["        g.retry_in = g.retry_wait = 0;   // (another size: as many as asked tried at once, and the wait starts again)", "        {}"]]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "another presented format waits out the old format's refusal"
+replace = [[" || g.refused_format != present_format", ""]]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "the wait of a refusal that lasts grows without end"
+replace = [["std::min(g.retry_wait * 2, 3600u)", "g.retry_wait * 2"]]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "another size refused too waits twice as long as the old size did"
+replace = [["        g.retry_in = g.retry_wait = 0;   // (another size:", "        g.retry_in = 0;   // (another size:"]]
+
+[[fsr3fi_mf_fns.mutant]]
+name = "a refused full rebuild keeps the images made before the refusal"
+replace = [["waits %u presents\", uw, uh, g.retry_wait);\n        for (Image* t : all_images()) drop_image(*t);\n", "waits %u presents\", uw, uh, g.retry_wait);\n"]]
+
+# (how many of a set generate makes, once prepare has gone through)
+[fsr3fi_mf_clamp]
+source = "gpu/vk/vk_fsr3fi.cpp"
+between = ["    // (a set past the most made frames this size could have", "    const UniformUpload uniforms"]
+
+[[fsr3fi_mf_clamp.mutant]]
+name = "a set past the cap is made short, for nothing"
+replace = [["    if (count > g.made_most) count = 0;\n", ""]]
+
+# (upscale_stub_known: the gameplay networks, and the definition of the pass FSR 3.1 or the temporal upscaler draws where a
+# network did not translate)
+[upsk_gameplay]
+source = "gpu/vk/vk_draw.cpp"
+block = "bool gameplay_network(uint64_t key)"
+
+[upsk_rejected]
+source = "gpu/vk/vk_draw.cpp"
+block = "static bool temporal_rejected_network(VkCommandBuffer cmd, uint64_t key, Texture* src, const nvn_tex* in, Texture* dst,\n                                      const nvn_tex* out) {"
+
+[[upsk_rejected.mutant]]
+name = "the full-size pass offered to the upscalers as an unknown network (known = false)"
+replace = [["const bool known = gameplay_network(key);", "const bool known = false;"]]
 
 # (game_upscale_policy: the key file vk_shader.cpp keeps in the game's cache, the left-out networks and the kept ones on the software
 # multiplies; the check gives it a file, and a device that is up)

@@ -31,6 +31,8 @@ pub const TEXT_DEFAULT: usize = 256;
 pub const KEY_MAX: usize = 32;
 /// A slider's steps from its min to its max, at most (the menu moves it a step a press).
 pub const STEPS_MAX: f64 = 10_000.0;
+/// The most characters of a setting's `group` (a launcher's tab name) and its `heading`.
+pub const GROUP_MAX: usize = 64;
 
 /// Where a setting's value is kept: the mod's storage scopes, in storage's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -175,6 +177,9 @@ pub struct SettingSpec {
     /// Its row is locked while another setting is on (`"lockedBy"`): shown greyed out with a reason, the player's
     /// changes refused, and showing [`LockedBy::value`] meanwhile. `None`: never.
     pub locked_by: Option<LockedBy>,
+    /// Its value under each option of a preset setting (`"presetValues"`): choosing one of those options fills it in.
+    /// `None`: no preset sets it.
+    pub preset_values: Option<PresetValues>,
     /// A choice's line of help per option, shown under its row (`"hints"`; empty for none).
     pub hints: Vec<String>,
     /// A slider's or a number's own text at its default (`"defaultText"`: `"100% (original)"`).
@@ -190,6 +195,28 @@ pub struct SettingSpec {
     pub renamed_from: Vec<String>,
     /// (Longshot's own area mods only) who reads it natively and how it is written: [`NativeUse`].
     pub native: NativeUse,
+    /// How a launcher lays its row out on the mod's settings page: [`SettingLayout`].
+    pub layout: SettingLayout,
+}
+
+/// How a launcher lays a setting's row out on the mod's settings page (`"group"`, `"heading"`, `"developer"`,
+/// `"experimental"`, `"readOnly"`). The game's own rows (the Insert menu's, the Mods tab's) read only `read_only`,
+/// and the Mods tab `group`; `mod settings` gives it all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingLayout {
+    /// The tab its row is in (`"group"`: `"World"`), rows keeping their declared order within it; `None` for none.
+    pub group: Option<String>,
+    /// A small heading inside its tab (`"heading"`: `"Doors"`), drawn before the first of a run of rows with it; `None`
+    /// for none.
+    pub heading: Option<String>,
+    /// A developer's or a test's row (`"developer"`), shown only when the player asks for those rows. (Not `"hidden"`:
+    /// that is the built-in area mods' own field, a setting with no row, refused in a player's mod.)
+    pub developer: bool,
+    /// Not yet well tested (`"experimental"`): its row carries a badge saying so.
+    pub experimental: bool,
+    /// The mod writes it and the player only reads it (`"readOnly"`): a launcher shows its value to copy, the Mods tab's
+    /// row is greyed out, and the player's changes are refused. No `"place"`: nothing in the Insert menu to change.
+    pub read_only: bool,
 }
 
 /// A setting's `"lockedBy"`: `{ setting = <id, or "owner/name:id">, why = <text>, value? = <a value of the setting> }`.
@@ -204,6 +231,19 @@ pub struct LockedBy {
     pub why: String,
     /// The value the row shows while it is locked, in its canonical JSON form; `None` its own.
     pub value: Option<J>,
+}
+
+/// A setting's `"presetValues"`: `{ setting = <a choice of the mod's own, by its id>, values = { <option's label> = <a
+/// value of this setting>, ... } }`. A suggestion, not a lock: when the player chooses one of those options the row is
+/// filled in with that option's value, and stays the player's to change (the preset's row then says it is changed).
+/// A field of its own rather than a key of `lockedBy`, which every release before it refuses another key in: an older
+/// Longshot ignores it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresetValues {
+    /// The preset: a choice of the mod's own, by its id.
+    pub setting: String,
+    /// Each option's label it names and this setting's value under it, in its canonical JSON form.
+    pub values: Vec<(String, J)>,
 }
 
 impl SettingSpec {
@@ -749,6 +789,24 @@ fn read_fields(f: &Fields, system: bool, store: Option<Store>, id: String) -> Re
         }
     }
     let unit = f.short("unit", UNIT_MAX)?;
+    // (a launcher's names counted in characters, as the schema's maxLength counts them: an editor and the game agree)
+    let name = |field: &str| {
+        f.text(
+            field,
+            |s| !s.is_empty() && s.chars().count() <= GROUP_MAX && setting_text_ok(s, usize::MAX),
+            || format!("\"{field}\" is one line of 1 to {GROUP_MAX} characters"),
+        )
+    };
+    let layout = SettingLayout {
+        group: name("group")?,
+        heading: name("heading")?,
+        developer: f.flag("developer")?,
+        experimental: f.flag("experimental")?,
+        read_only: f.flag("readOnly")?,
+    };
+    if layout.read_only && place.is_some() {
+        return Err("a \"readOnly\" setting has no \"place\": the Insert menu's rows are the player's to change".into());
+    }
     let mut spec = SettingSpec {
         id,
         label,
@@ -762,17 +820,67 @@ fn read_fields(f: &Fields, system: bool, store: Option<Store>, id: String) -> Re
         preset_exempt,
         shown_if,
         locked_by: None,
+        preset_values: None,
         hints,
         default_text,
         display_scale,
         legacy_id,
         renamed_from,
         native: NativeUse::default(),
+        layout,
     };
     (spec.kind, spec.default) = kind_of(f, ty, &mut spec, unit, secret)?;
     spec.native = native_of(f, system, &spec)?;
     spec.locked_by = locked_by_of(f, &spec)?;
+    spec.preset_values = preset_values_of(f, &spec)?;
     Ok(spec)
+}
+
+/// A setting's `"presetValues"` ([`PresetValues`]), checked: its preset a setting's id as the mod's own settings take
+/// one (not this one; that it is a choice of the mod's, and each label one of its options, is checked with the whole
+/// manifest), and 1 to [`OPTIONS_MAX`] values, each one this setting takes. Not for a button, nor a `readOnly` setting.
+fn preset_values_of(f: &Fields, spec: &SettingSpec) -> Result<Option<PresetValues>, String> {
+    let Some(v) = f.get("presetValues") else { return Ok(None) };
+    let shape = || {
+        "\"presetValues\" is { setting = <a choice of the mod's own, by its id>, values = { <option> = <a value>, ... } }"
+            .to_owned()
+    };
+    let o = v.as_object().ok_or_else(shape)?;
+    if o.keys().any(|k| !matches!(k.as_str(), "setting" | "values")) {
+        return Err(shape());
+    }
+    if matches!(spec.kind, SettingType::Button) {
+        return Err("\"presetValues\" is for a setting with a value, not a button".into());
+    }
+    if spec.layout.read_only {
+        return Err(
+            "a \"readOnly\" setting has no \"presetValues\": a preset is the player's change, and it takes none".into(),
+        );
+    }
+    let setting = o.get("setting").and_then(J::as_str).filter(|s| id_ok(s, true)).ok_or_else(shape)?.to_owned();
+    if setting == spec.id {
+        return Err("\"presetValues\" names another setting, not this one".into());
+    }
+    let table =
+        o.get("values").and_then(J::as_object).filter(|t| (1..=OPTIONS_MAX).contains(&t.len())).ok_or_else(|| {
+            format!(
+                "\"presetValues\"' \"values\" is a table of 1 to {OPTIONS_MAX} of the preset's options and a value each"
+            )
+        })?;
+    let mut values = Vec::with_capacity(table.len());
+    for (label, v) in table {
+        if !text_ok(label, LABEL_MAX) {
+            return Err("\"presetValues\"' \"values\" are named by the preset's options' labels".into());
+        }
+        value_ok(spec, v).map_err(|m| format!("\"presetValues\"' value under \"{}\": {m}", clipped(label)))?;
+        values.push((label.clone(), serde_json::from_str(&json_of(spec, v)).unwrap_or_else(|_| v.clone())));
+    }
+    Ok(Some(PresetValues { setting, values }))
+}
+
+/// Up to 64 characters of a text named in a message.
+fn clipped(s: &str) -> String {
+    s.chars().take(64).collect()
 }
 
 /// A setting's `"lockedBy"` ([`LockedBy`]), checked: its setting named as a `"shownIf"` names one, its reason text of 1
@@ -1394,6 +1502,137 @@ mod tests {
         }
         let b = read(&json!({"id": "b", "type": "button", "label": "B", "legacyId": 4}), true).unwrap();
         assert_eq!((b.kind, b.default, b.legacy_id), (SettingType::Button, J::Null, Some(4)));
+    }
+
+    /// A launcher lays a mod's settings page out by its rows' `group` (a tab), `developer` (a developer's or a test's row)
+    /// and `experimental` (a badge): read on any type, absent ones the plain row's.
+    #[test]
+    fn a_rows_layout_its_group_developer_and_experimental() {
+        let s = spec(json!({"id": "t", "type": "toggle", "label": "T", "group": "World", "developer": true,
+                            "experimental": true}))
+        .unwrap();
+        let world =
+            SettingLayout { group: Some("World".into()), developer: true, experimental: true, ..Default::default() };
+        assert_eq!(s.layout, world);
+        let k = spec(json!({"id": "go", "type": "keybind", "label": "Go", "group": "Controls"})).unwrap();
+        assert_eq!(k.layout, SettingLayout { group: Some("Controls".into()), ..Default::default() });
+        let plain = spec(json!({"id": "t", "type": "toggle", "label": "T"})).unwrap();
+        assert_eq!(plain.layout, SettingLayout::default());
+        // (`hidden` stays the built-in area mods' own: no row at all, refused in a player's mod, as in every release)
+        assert!(spec(json!({"id": "t", "type": "toggle", "label": "T", "hidden": true})).is_err());
+        let long = "g".repeat(GROUP_MAX + 1);
+        for bad in [
+            json!({"group": ""}),
+            json!({"group": long}),
+            json!({"group": "Two\nlines"}),
+            json!({"group": 3}),
+            json!({"developer": "yes"}),
+            json!({"experimental": 1}),
+        ] {
+            let mut x = json!({"id": "t", "type": "toggle", "label": "T"});
+            for (k, v) in bad.as_object().unwrap() {
+                x[k] = v.clone();
+            }
+            let e = spec(x).expect_err(&bad.to_string());
+            assert!(e.starts_with("\"t\": "), "{e}");
+        }
+    }
+
+    /// A preset setting's value for a row, one an option of that setting (`presetValues`): checked as the row's own
+    /// values are, the preset named by its id as any of the mod's own settings may be (`preset-mode` too). A field of
+    /// its own, not a key of `lockedBy`, which every release refuses more keys in.
+    #[test]
+    fn a_rows_preset_values_are_values_it_takes_under_options_of_another_setting() {
+        let row = |p: J| {
+            spec(json!({"id": "doors", "type": "choice", "label": "D", "options": ["Shut", "Open"],
+                                     "presetValues": p}))
+        };
+        let s = row(json!({"setting": "preset", "values": {"Beginner": 1, "Standard": 0}})).unwrap();
+        let p = s.preset_values.expect("its preset values");
+        assert_eq!(p.setting, "preset");
+        let mut values = p.values.clone();
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(values, [("Beginner".to_owned(), json!(1)), ("Standard".to_owned(), json!(0))]);
+        let dashed = row(json!({"setting": "preset-mode", "values": {"Beginner": 1}})).unwrap();
+        assert_eq!(dashed.preset_values.unwrap().setting, "preset-mode", "an id a stored setting may have");
+        let c = spec(json!({"id": "tint", "type": "color", "label": "T",
+                            "presetValues": {"setting": "preset", "values": {"Dark": "#ABCDEF"}}}))
+        .unwrap();
+        assert_eq!(c.preset_values.unwrap().values, [("Dark".to_owned(), json!("#abcdef"))], "its canonical form");
+        assert_eq!(spec(json!({"id": "t", "type": "toggle", "label": "T"})).unwrap().preset_values, None);
+        for bad in [
+            json!(true),
+            json!({"values": {"Beginner": 1}}),
+            json!({"setting": "preset"}),
+            json!({"setting": "preset", "values": {}}),
+            json!({"setting": "preset", "values": [1]}),
+            json!({"setting": "preset", "values": {"Beginner": 2}}),
+            json!({"setting": "preset", "values": {"Beginner": "Open"}}),
+            json!({"setting": "preset", "values": {"": 1}}),
+            json!({"setting": "preset", "why": "Set by the preset.", "values": {"Beginner": 1}}),
+            json!({"setting": "preset", "values": {"Beginner": 1}, "more": 1}),
+            json!({"setting": "other/mod:preset", "values": {"Beginner": 1}}),
+            json!({"setting": "Not an id", "values": {"Beginner": 1}}),
+            json!({"setting": "doors", "values": {"Beginner": 1}}),
+        ] {
+            let e = row(bad.clone()).expect_err(&bad.to_string());
+            assert!(e.starts_with("\"doors\": "), "{e}");
+        }
+        assert!(
+            read(
+                &json!({"id": "b", "type": "button", "label": "B",
+                         "presetValues": {"setting": "preset", "values": {"A": null}}}),
+                true
+            )
+            .is_err(),
+            "a button has no value"
+        );
+        // (a preset is the player's change: a row that takes none has no preset's value)
+        let e = spec(json!({"id": "code", "type": "text", "label": "C", "readOnly": true,
+                            "presetValues": {"setting": "preset", "values": {"Beginner": "x"}}}))
+        .unwrap_err();
+        assert!(e.contains("readOnly"), "{e}");
+    }
+
+    /// A row's `heading` (a small heading inside its tab) and `readOnly` (the mod writes it, the player reads it); a
+    /// `group` and a `heading` are counted in characters, as the schema's `maxLength` counts them, so the editor and the
+    /// game agree on a name in any script. A read-only row has no place in the Insert menu: nothing there to change.
+    #[test]
+    fn a_rows_heading_and_read_only_and_names_counted_in_characters() {
+        let s = spec(json!({"id": "t", "type": "text", "label": "T", "group": "Seed", "heading": "Share",
+                            "readOnly": true}))
+        .unwrap();
+        let want = SettingLayout {
+            group: Some("Seed".into()),
+            heading: Some("Share".into()),
+            read_only: true,
+            ..Default::default()
+        };
+        assert_eq!(s.layout, want);
+        // (64 characters of three bytes each: taken; one more: refused, in the schema too)
+        let wide = "\u{9580}".repeat(GROUP_MAX);
+        let wider = "\u{9580}".repeat(GROUP_MAX + 1);
+        for field in ["group", "heading"] {
+            let mut ok = json!({"id": "t", "type": "toggle", "label": "T"});
+            ok[field] = json!(wide);
+            assert!(spec(ok.clone()).is_ok(), "{field}: 64 characters, 192 bytes");
+            ok[field] = json!(wider);
+            assert!(spec(ok).is_err(), "{field}: 65 characters");
+        }
+        for bad in [
+            json!({"heading": ""}),
+            json!({"heading": "Two\nlines"}),
+            json!({"heading": 3}),
+            json!({"readOnly": "yes"}),
+            json!({"readOnly": true, "place": {"tab": "gameplay"}}),
+        ] {
+            let mut x = json!({"id": "t", "type": "toggle", "label": "T"});
+            for (k, v) in bad.as_object().unwrap() {
+                x[k] = v.clone();
+            }
+            let e = spec(x).expect_err(&bad.to_string());
+            assert!(e.starts_with("\"t\": "), "{e}");
+        }
     }
 
     #[test]

@@ -171,6 +171,9 @@ unsafe extern "C" {
     pub fn hos_note_slept(ns: i64);
     /// The calling thread's spin before a wait sleeps, in nanoseconds (HOS_SPIN_US, HOS_SPIN_OTHER_US; host/hos_thread.c).
     pub fn hos_spin_ns() -> i64;
+    /// 1 while the calling guest thread holds a virtual core and another guest thread waits for one: a spin ends then, and the
+    /// wait sleeps with the core given up.
+    pub fn hos_vcore_has_waiter() -> c_int;
     /// A lock of the guest mutex `key` has waited 10 s: the log line naming the waiter and the holder `owner`
     /// (host/nn_os_sync_native_hle.h). `owner` is any number: the host names it only when it is one of its live threads'
     /// (hos_thread_name_live), and reads nothing through it until then.
@@ -225,7 +228,9 @@ unsafe extern "C" {
     /// host/nn_fs.c: the save folder's host path into `out`, held until `hos_fs_save_end`: 1, or 0 before the game
     /// mounted it.
     pub fn hos_fs_save_root(out: *mut c_char, cap: usize) -> c_int;
-    /// host/nn_fs.c: lets go of what `hos_fs_save_root` held.
+    /// host/nn_fs.c: pin the active game save folder for slot inspection, including an in-place mount.
+    pub fn hos_fs_game_save_root(out: *mut c_char, cap: usize) -> c_int;
+    /// host/nn_fs.c: release either successful save root lookup.
     pub fn hos_fs_save_end();
     /// host/nn_fs.c: the 32-character UID of the last writable account save mount, available during shutdown.
     pub fn hos_fs_save_user(out: *mut c_char, cap: usize) -> c_int;
@@ -390,6 +395,8 @@ unsafe extern "C" {
     pub fn hos_hid_tap(presses: *const c_char);
     /// 1 while the player's input is not the game's (the Insert menu is open, or another window is in front).
     pub fn hos_input_taken() -> c_int;
+    /// hos_input_taken for the controllers: 0 too while a pop-out window of the game's has the keyboard.
+    pub fn hos_pads_taken() -> c_int;
     /// 1 while the key of this Windows key code (1 to 255) is down for the game; 0 while the input is not the game's.
     pub fn hos_key_down(vk: c_int) -> c_int;
     /// 1 while the key is down, the input the game's or not.
@@ -625,6 +632,10 @@ unsafe extern "C" {
     pub fn hos_pad_press(button: c_int, until_ns: i64);
     /// A button held for the game until exactly `until_ns` (0: let go).
     pub fn hos_pad_press_set(button: c_int, until_ns: i64);
+    /// What the game reads transformed from now on, at every read (host/pad_mods.c): its sticks after the mods' replacement,
+    /// its six-axis states and the custom gyro aim's readings (host/nn_hid.c, host/gyro_aim.c), the native mouse camera's
+    /// motion (host/mouse_native.c); null, none. Held until set again: it does not lapse.
+    pub fn hos_pad_transform(t: *const HosPadTransform);
     /// A mod takes the mouse's movement (1): the mouse look leaves it while held.
     pub fn hos_pointer_hold(on: c_int);
     /// The mouse's movement since the last call, the sensitivity applied: 1 while the window captures the mouse.
@@ -766,6 +777,7 @@ pub(crate) mod stub {
     pub unsafe extern "C" fn hos_chain_note(_: c_int, _: u64, _: u64) {}
     pub unsafe extern "C" fn hos_note_slept(_: i64) {}
     pub unsafe extern "C" fn hos_spin_ns() -> i64 { 0 }
+    pub unsafe extern "C" fn hos_vcore_has_waiter() -> c_int { 0 }
     pub unsafe extern "C" fn hos_sync_native_stuck(_: u64, _: u64, _: u32) {}
     pub unsafe extern "C" fn hos_sync_native_store_word(_: *mut u32, _: u32) {}
     pub unsafe extern "C" fn hos_sync_native_drop_c(_: u64) {}
@@ -782,6 +794,7 @@ pub(crate) mod stub {
     pub unsafe extern "C" fn hos_zs_content_size(_: *const c_char) -> u64 { 0 }
     pub unsafe extern "C" fn hos_zs_write(_: *const c_char, _: *const u8, _: usize) -> c_int { 0 }
     pub unsafe extern "C" fn hos_fs_save_root(_: *mut c_char, _: usize) -> c_int { 0 }
+    pub unsafe extern "C" fn hos_fs_game_save_root(_: *mut c_char, _: usize) -> c_int { 0 }
     pub unsafe extern "C" fn hos_fs_save_end() {}
     pub unsafe extern "C" fn hos_fs_save_user(_: *mut c_char, _: usize) -> c_int { 0 }
     pub unsafe extern "C" fn hos_fs_save_mount() -> u64 { 0 }
@@ -841,6 +854,7 @@ pub(crate) mod stub {
     pub unsafe extern "C" fn hos_prompts_face() -> c_int { 0 }
     pub unsafe extern "C" fn hos_hid_tap(_: *const c_char) {}
     pub unsafe extern "C" fn hos_input_taken() -> c_int { 0 }
+    pub unsafe extern "C" fn hos_pads_taken() -> c_int { 0 }
     pub unsafe extern "C" fn hos_key_down(_: c_int) -> c_int { 0 }
     pub unsafe extern "C" fn hos_key_held(_: c_int) -> c_int { 0 }
     pub unsafe extern "C" fn hos_key_take_presses(_: *mut u8) {}
@@ -919,6 +933,7 @@ pub(crate) mod stub {
     pub unsafe extern "C" fn hos_pad_set(_: c_int, _: *const HosPad, _: u32) {}
     pub unsafe extern "C" fn hos_pad_press(_: c_int, _: i64) {}
     pub unsafe extern "C" fn hos_pad_press_set(_: c_int, _: i64) {}
+    pub unsafe extern "C" fn hos_pad_transform(_: *const HosPadTransform) {}
     pub unsafe extern "C" fn hos_pointer_hold(_: c_int) {}
     pub unsafe extern "C" fn hos_pointer_motion(_: *mut c_double, _: *mut c_double) -> c_int { 0 }
     pub unsafe extern "C" fn hos_rumble_mod(_: c_double, _: c_int) {}

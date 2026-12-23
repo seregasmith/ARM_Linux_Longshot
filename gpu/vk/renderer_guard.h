@@ -64,6 +64,7 @@ inline void guard_renderer(MkwVkRenderer& t) {
     MKWVK_GUARD(pipeline_list);
     MKWVK_GUARD(display_refresh_mhz);
     MKWVK_GUARD(nvn_pool_finalized);
+    MKWVK_GUARD(pipeline_builds);
 #undef MKWVK_GUARD
 }
 

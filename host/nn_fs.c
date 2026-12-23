@@ -190,16 +190,58 @@ static uint64_t mount_serial;
 /* Retain the last writable account mount through shutdown so its queued events can still be consumed. */
 static SaveMount active_save;
 static SRWLOCK mount_lock = SRWLOCK_INIT;
+
+/* The caller checks that access is live under mount_lock. The account generation stays
+   current even if its newest name closes while an older writable name is still in use. */
+static int save_active_owner(SaveMount access) {
+    return active_save.serial && access.mode == active_save.mode &&
+           access.owner == active_save.owner;
+}
+
 static void slot_unmount(SaveMount access);
 static const char *save_mount_uid(SaveMount access);
 
-static int mount_entry(const char *name, const char *root, int writable, Save *owner, int mode) {
-    AcquireSRWLockExclusive(&mount_lock);
+static int mount_index(const char *name) {
     int i;
     for (i = 0; i < nmounts && strcmp(mounts[i].name, name); i++) {}
+    return i;
+}
+
+/* Keep the account generation while a writable name survives. After the last name closes,
+   resume the newest surviving account or retain the identity for the shutdown drain. */
+static void save_resume(SaveMount removed) {
+    if (!removed.serial || !save_active_owner(removed)) return;
+    SaveMount newest = {0};
+    for (int i = 0; i < nmounts; i++) {
+        SaveMount m = mounts[i].access;
+        if (m.serial && save_active_owner(m)) return;
+        if (m.mode != MOUNT_PLAIN && m.serial > newest.serial) newest = m;
+    }
+    if (newest.serial) {
+        active_save = newest;
+        game_save_mount(active_save.serial, save_mount_uid(active_save));
+    }
+}
+
+static int mount_entry(const char *name, const char *root, int writable, Save *owner, int mode, int save_held) {
+    AcquireSRWLockExclusive(&mount_lock);
+    int i = mount_index(name);
+    /* A plain mount can replace an account name. Wait in the same lock order as unmount. */
+    const int wait = !save_held && i < nmounts && mounts[i].access.owner;
+    int away = 0;
+    if (wait) {
+        ReleaseSRWLockExclusive(&mount_lock);
+        away = hos_vcore_away();
+        AcquireSRWLockExclusive(&save_lock);
+        AcquireSRWLockExclusive(&mount_lock);
+        i = mount_index(name);
+    }
+    SaveMount previous = i < nmounts ? mounts[i].access : (SaveMount){0};
     if (i == nmounts) {
         if (nmounts == 16) {
             ReleaseSRWLockExclusive(&mount_lock);
+            if (wait) ReleaseSRWLockExclusive(&save_lock);
+            if (away) hos_vcore_back();
             hos_log("fs: %s: not mounted (16 mounts already)", name);
             return 0;
         }
@@ -218,8 +260,10 @@ static int mount_entry(const char *name, const char *root, int writable, Save *o
         const char *uid = save_mount_uid(active_save);
         unidentified = !uid;
         game_save_mount(active_save.serial, uid);
-    }
+    } else save_resume(previous);
     ReleaseSRWLockExclusive(&mount_lock);
+    if (wait) ReleaseSRWLockExclusive(&save_lock);
+    if (away) hos_vcore_back();
     if (unidentified)
         hos_log("fs: save: cannot verify the account folder for %s: mod save data unavailable on this mount", name);
     if (writable && mode == MOUNT_PLAIN) CreateDirectoryA(root, NULL);
@@ -227,7 +271,7 @@ static int mount_entry(const char *name, const char *root, int writable, Save *o
     return 1;
 }
 
-static int mount(const char *name, const char *root, int writable) { return mount_entry(name, root, writable, NULL, MOUNT_PLAIN); }
+static int mount(const char *name, const char *root, int writable) { return mount_entry(name, root, writable, NULL, MOUNT_PLAIN, 0); }
 
 static int mount_contains(SaveMount access) {   /* mount_lock is held */
     for (int i = 0; i < nmounts; i++)
@@ -235,6 +279,11 @@ static int mount_contains(SaveMount access) {   /* mount_lock is held */
     return 0;
 }
 
+static int save_active_mounted(void) {
+    for (int i = 0; i < nmounts; i++)
+        if (mounts[i].access.serial && save_active_owner(mounts[i].access)) return 1;
+    return 0;
+}
 
 static int mount_current(SaveMount access) {
     if (!access.serial) return 1;
@@ -423,12 +472,6 @@ static int slot_part(const char *path) {
 }
 
 enum { SAVE_READ = 1, SAVE_CREATED = 3, SAVE_DELETED = 4, SAVE_UNKNOWN_LOAD = 5 };
-/* The caller checks that access is live under mount_lock. The account generation stays
-   current even if its newest name closes while an older writable name is still in use. */
-static int save_active_owner(SaveMount access) {
-    return active_save.serial && access.mode == active_save.mode &&
-           access.owner == active_save.owner;
-}
 
 static void save_slot_note(SaveMount access, int kind, const char *relative) {
     AcquireSRWLockShared(&mount_lock);
@@ -1228,6 +1271,92 @@ static int save_publish(Save *s, SaveMount access) {
     return ok;
 }
 
+/* ---- the game's own file unreadable (longshot, issue 4227). The .nup is read in place, so a bad block of its drive is met
+   only when the game asks for what is there: the game then waited for good on a black, white or loading screen, with nothing
+   in the log on why. The log has the place and the system's error, and the player is told what to do, once a run */
+/* (whose fault it is. OURS: the process's own, such as no memory for the read, where nothing is wrong with the file: the log
+   alone. Every other error is told, OTHER with the words for one not known here) */
+enum { FAULT_OURS, FAULT_DRIVE, FAULT_AWAY, FAULT_LOCKED, FAULT_DAMAGED, FAULT_OTHER, FAULTS };
+/* error in words, and whose fault; windows: one of GetLastError's, else errno's. The words are the builder's
+   (builder/crates/game-files/src/nup.rs), with the errors a drive has in play: a time out, unplugged */
+static const char *game_file_fault(int windows, unsigned long error, int *fault) {
+    *fault = FAULT_DAMAGED;
+    if (error == ROMFS_DAMAGED) return "the data there is damaged";
+    *fault = FAULT_DRIVE;
+    if (windows) switch (error) {
+        case 23: return "a read failed its data check";
+        case 27: return "the drive could not find a sector";
+        case 30: return "the drive could not read";
+        case 31: return "the drive stopped responding";
+        case 121: return "the drive did not answer in time";
+        case 483: case 1117: return "the drive reported an I/O error";
+        case 1392: return "the file is corrupted and unreadable";
+        case 21: case 433: case 1006: case 1167: *fault = FAULT_AWAY; return "the drive is not ready (unplugged, or asleep)";
+        case 32: case 33: *fault = FAULT_LOCKED; return "another program has that part of the file locked";
+        /* (ERROR_NOT_ENOUGH_MEMORY, _OUTOFMEMORY, _COMMITMENT_LIMIT) */
+        case 8: case 14: case 1455: *fault = FAULT_OURS; return "there was no memory for it";
+        /* (ERROR_INVALID_HANDLE, _INVALID_PARAMETER, _OPERATION_ABORTED, _NOACCESS, _NO_SYSTEM_RESOURCES, _WORKING_SET_QUOTA,
+           _NOT_ENOUGH_QUOTA) */
+        case 6: case 87: case 995: case 998: case 1450: case 1453: case 1816: *fault = FAULT_OURS; break;
+        default: *fault = FAULT_OTHER;
+    }
+    else switch (error) {
+        case 5: return "the drive reported an I/O error";   /* (EIO) */
+        case 6: case 19: *fault = FAULT_AWAY; return "the drive is not ready (unplugged, or asleep)";   /* (ENXIO, ENODEV) */
+        case 12: *fault = FAULT_OURS; return "there was no memory for it";   /* (ENOMEM) */
+        case 4: case 9: case 14: case 22: *fault = FAULT_OURS; break;   /* (EINTR, EBADF, EFAULT, EINVAL) */
+        default: *fault = FAULT_OTHER;
+    }
+    return "the system refused the read";
+}
+/* the notice's text for error */
+static void game_file_text(char *out, size_t cap, int windows, unsigned long error) {
+    int fault;
+    const char *why = game_file_fault(windows, error, &fault), *todo;
+    char code[32] = "";
+    if (error != ROMFS_DAMAGED) snprintf(code, sizeof code, " (error %lu)", error);
+    if (fault == FAULT_LOCKED) todo = "Close backup, sync and antivirus programs that may be using the file, then start Longshot again.";
+    else if (fault == FAULT_AWAY) todo = "Reconnect the drive that holds the game file, then start Longshot again.";
+    else if (fault == FAULT_DAMAGED) todo = "Dump the game again, then build Longshot again from the new file.";
+    else if (fault == FAULT_DRIVE)   /* (EIO, and some of Windows', come from a drive unplugged too) */
+        todo = "Close Longshot and check that the drive that holds the game file is connected. Then copy the game file to another "
+               "drive, and build Longshot again from the copy.\n\n"
+               "If the copy fails with the drive connected, the drive may be failing: back up your saves and other files from it, "
+               "and dump the game again onto another drive.";
+    else todo = "Close any program that may be using the file, then start Longshot again. If this comes back, copy the game file to "
+                "another drive and build Longshot again from the copy.";
+    snprintf(out, cap, "Longshot could not read part of your game file: %s%s. The game may now stay on a black, white or "
+                       "loading screen.\n\n%s", why, code, todo);
+}
+#ifdef _WIN32
+enum { ON_WINDOWS = 1 };
+#else
+enum { ON_WINDOWS = 0 };
+#endif
+static char told_text[768];   /* (the notice's: written by the one thread that shows it, before it starts) */
+static DWORD WINAPI game_file_notice(LPVOID unused) {
+    (void)unused;
+    MessageBoxA(NULL, told_text, "Longshot: the game file can't be read", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+    return 0;
+}
+/* the times a line about a failing read is written: the first 8, then one in 256 (the game may ask many times a second) */
+static int say_failed(LONG n) { return n <= 8 || (n & 255) == 0; }
+void hos_romfs_unreadable(uint64_t at, uint64_t n, unsigned long error) {
+    static volatile LONG times[FAULTS], told;   /* (each kind counted alone: many of one leave another's first in the log) */
+    int fault;
+    const char *why = game_file_fault(ON_WINDOWS, error, &fault);
+    const LONG k = InterlockedIncrement(&times[fault]);
+    if (say_failed(k))
+        hos_log("romfs: the game file could not be read at %llu MB (%llu bytes at %llu): %s (error %lu) (%ld so far)",
+                (unsigned long long)(at >> 20), (unsigned long long)n, (unsigned long long)at, why, error, (long)k);
+    if (fault == FAULT_OURS || env_on("HOS_HEADLESS") || InterlockedCompareExchange(&told, 1, 0)) return;
+    game_file_text(told_text, sizeof told_text, ON_WINDOWS, error);
+    /* (on a thread of its own, as the out-of-memory notice: mkw_glue.c) */
+    HANDLE t = CreateThread(NULL, 0, game_file_notice, NULL, 0, NULL);
+    hos_log("romfs: %s", t ? "the player is told that the game file can't be read" : "no thread to tell the player that the game file can't be read");
+    if (t) CloseHandle(t);
+}
+
 /* ---- mounts --------------------------------------------------------------------------------------------------- */
 HLE(_ZN2nn2fs22QueryMountRomCacheSizeEPm) { G64(ARG(0)) = 0x10000; RET(0); }
 HLE(_ZN2nn2fs8MountRomEPKcPvm) {
@@ -1250,17 +1379,21 @@ static Save *save_current_staged(void) {
     return s;
 }
 
-int hos_fs_save_root(char *out, size_t cap) {
+static int save_root_held(char *out, size_t cap, int gameplay) {
     AcquireSRWLockShared(&save_lock);
     AcquireSRWLockShared(&mount_lock);
-    Save *s = save_current_staged();
+    Save *s = gameplay && active_save.mode == MOUNT_DIRECT ? active_save.owner : save_current_staged();
     DWORD at;
-    const int have = s && save_attr(s->journal, &at) && at == INVALID_FILE_ATTRIBUTES && strlen(s->committed) < cap;
+    const int have = s && (!gameplay || (save_active_mounted() && save_mount_uid(active_save) &&
+                     save_attr(s->committed, &at) && at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY))) &&
+                     save_attr(s->journal, &at) && at == INVALID_FILE_ATTRIBUTES && strlen(s->committed) < cap;
     if (have) snprintf(out, cap, "%s", s->committed);
     ReleaseSRWLockShared(&mount_lock);
     if (!have) ReleaseSRWLockShared(&save_lock);
     return have;
 }
+int hos_fs_save_root(char *out, size_t cap) { return save_root_held(out, cap, 0); }
+int hos_fs_game_save_root(char *out, size_t cap) { return save_root_held(out, cap, 1); }
 void hos_fs_save_end(void) { ReleaseSRWLockShared(&save_lock); }
 
 static const char *save_mount_uid(SaveMount access) {
@@ -1331,7 +1464,7 @@ static int user_mount(const char *name, const char *sub) {
     Save *owner = NULL;
     if (is_save && snprintf(work, sizeof work, "%s\\save-work\\%s", hos_saves_root(), sub + 5) < (int)sizeof work)
         owner = save_record(root, work);
-    const int ok = mount_entry(name, root, 1, owner, MOUNT_PLAIN);
+    const int ok = mount_entry(name, root, 1, owner, MOUNT_PLAIN, is_save);
     if (is_save) ReleaseSRWLockExclusive(&save_lock);
     return ok;
 }
@@ -1371,7 +1504,7 @@ static int save_mount(const char *name, const char *uid) {
     ReleaseSRWLockShared(&mount_lock);
     if (s && s->handles) live = 1;
     if (direct && !live) {
-        int mounted = mount_entry(name, committed, 1, s, MOUNT_DIRECT);
+        int mounted = mount_entry(name, committed, 1, s, MOUNT_DIRECT, 1);
         ReleaseSRWLockExclusive(&save_lock);
         return mounted;
     }
@@ -1434,7 +1567,7 @@ static int save_mount(const char *name, const char *uid) {
     if (!owned) pending = 1;
     if (busy) hos_log("fs: save: another running copy of the game has this save; refusing mount");
     else if (!ok) hos_log("fs: save: work copy unavailable%s", pending ? "; journal recovery must finish before mounting" : "; using the committed folder");
-    int mounted = !pending && mount_entry(name, ok ? work : committed, 1, s, ok ? MOUNT_STAGED : MOUNT_DIRECT);
+    int mounted = !pending && mount_entry(name, ok ? work : committed, 1, s, ok ? MOUNT_STAGED : MOUNT_DIRECT, 1);
     if (mounted && !ok && s) {
         AcquireSRWLockExclusive(&mount_lock);
         s->direct = 1;
@@ -1518,6 +1651,7 @@ HLE(_ZN2nn2fs7UnmountEPKc) {
             if (access.serial != mounts[j].access.serial || access.owner != mounts[j].access.owner) continue;
             slot_unmount(access);
             mounts[j] = mounts[--nmounts];
+            save_resume(access);
             break;
         }
         ReleaseSRWLockExclusive(&mount_lock);
@@ -1569,7 +1703,7 @@ HANDLE hos_fs_open_read(const char *path) {
     return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
-static void fs_overlay_path(const char *guest, char *path, size_t cap) {
+static int fs_overlay_path(const char *guest, char *path, size_t cap) {
     static const char *overlay = "";
     const char *ov = __atomic_load_n(&overlay, __ATOMIC_RELAXED);
     if (ov && !*ov) {
@@ -1584,8 +1718,10 @@ static void fs_overlay_path(const char *guest, char *path, size_t cap) {
             GetFileAttributesA(alt) != INVALID_FILE_ATTRIBUTES) {
             hos_log("fs: OpenFile(%s): from the overlay", guest);
             snprintf(path, cap, "%s", alt);
+            return 1;
         }
     }
+    return 0;
 }
 
 /* Resolve a stand-in with the same mod, overlay and mounted game-file precedence. */
@@ -1636,7 +1772,7 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
       char alt[HOS_FS_PATH];
       if (!want_write && hos_ultrawide_redirect(g, alt, sizeof alt)) snprintf(path, sizeof path, "%s", alt); }
     if (!want_write && hos_blank_cached_icon(g, path)) { if (away) hos_vcore_back(); RET(R_PATH_NOT_FOUND); return; }
-    if (!want_write) fs_overlay_path(g, path, sizeof path);
+    const int overlay = !want_write && fs_overlay_path(g, path, sizeof path);
     { int hos_stand_in_damaged(const char *guest, char *path, size_t cap);   /* (game-core's fixes/damaged_files.rs: an incomplete dump) */
       if (!want_write) hos_stand_in_damaged(g, path, sizeof path); }
     Save *save = resolved == 2 ? access.owner : NULL;
@@ -1648,7 +1784,13 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
         if (away) hos_vcore_back();
         RET(R_PATH_NOT_FOUND); return;
     }
-    const char *in_romfs = !want_write && !access.owner ? romfs_rel(path) : NULL;
+    // Another instance may evict a cached pack. Keep the original path until the replacement opens.
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (!want_write && !writable && !access.owner && !saving && !overlay) {
+        char fixed[HOS_FS_PATH];
+        if (hos_fix_pack(g, path, fixed, sizeof fixed)) h = hos_fs_open_read(fixed);
+    }
+    const char *in_romfs = h == INVALID_HANDLE_VALUE && !want_write && !access.owner ? romfs_rel(path) : NULL;
     HosRomfsFile *rom = in_romfs ? hos_romfs_open(in_romfs) : NULL;   /* (longshot) the RomFS: romfs.h */
     if (in_romfs && !rom) {
         if (away) hos_vcore_back();
@@ -1656,8 +1798,10 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
         RET(R_PATH_NOT_FOUND);
         return;
     }
-    HANDLE h = rom ? NULL : CreateFileA(path, GENERIC_READ | (want_write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (rom) h = NULL;
+    else if (h == INVALID_HANDLE_VALUE)
+        h = CreateFileA(path, GENERIC_READ | (want_write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     const int aliased = h != INVALID_HANDLE_VALUE && want_write && access.owner && !save &&
                         (save_path_aliased(access.owner, relative) || save_file_aliased(h));
     if (!saving && away) hos_vcore_back();
@@ -1789,7 +1933,9 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
         const int64_t got = hos_romfs_file_read(fh->rom, (uint64_t)off, GP(buf), size);
         if (got < 0) {
             *error = 0x2EE202;
-            hos_log("fs: RomFS read failed for %s at %lld, %llu bytes", fh->path, (long long)off, (unsigned long long)size);
+            static volatile LONG failed;
+            if (say_failed(InterlockedIncrement(&failed)))
+                hos_log("fs: RomFS read failed for %s at %lld, %llu bytes", fh->path, (long long)off, (unsigned long long)size);
         } else done = (uint64_t)got;
     }
     if (fh->save) AcquireSRWLockShared(&save_lock);

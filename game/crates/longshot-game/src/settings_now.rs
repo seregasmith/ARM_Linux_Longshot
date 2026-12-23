@@ -44,6 +44,21 @@ use crate::{fog_profiles, settings_file};
 const WRITE_AFTER: Duration = Duration::from_millis(500);
 /// Index of Auto in the Layout preset row. The manual presets keep their original indices.
 const AUTO_LAYOUT: i64 = 5;
+/// The Ocarina controls row's line, retired (#4349): 1 played the notes as an N64's A and C buttons did, A and the right
+/// stick (kingo's, #1303). Its N64 / GameCube is read once as [`N64_OCARINA_PROMPTS`] on: the N64's icons, the notes left
+/// on their own rows' inputs, which a player sets (the right stick's ways among them).
+const OLD_OCARINA_CONTROLS: &str = "ocarina_controls";
+/// The N64 ocarina button prompts row (the Controls page's General): the notes drawn as the N64's A and C buttons
+/// (host/prompts_binds.c).
+const N64_OCARINA_PROMPTS: &str = "ocarina_n64_prompts";
+
+/// Whether the retired Ocarina controls row's line says N64 / GameCube: its choice's name, as the file saved it
+/// (`n64-gamecube`, api's `choice_name` of its label), its label, or its number (1).
+fn old_ocarina_n64(text: &str) -> bool {
+    const LABEL: &str = "N64 / GameCube";
+    let t = text.trim().trim_matches('"').trim();
+    t == "1" || t.eq_ignore_ascii_case(LABEL) || t.eq_ignore_ascii_case(&api::settings::choice_name(LABEL))
+}
 const FACE_CONTROLS: [usize; 4] = [binds::control::A, binds::control::B, binds::control::X, binds::control::Y];
 
 fn controller_preset() -> i64 {
@@ -916,6 +931,19 @@ impl DocOptions {
             && let Some(preset) = self.line("layout_preset")
         {
             table.apply_preset(options_store::atoi(&preset));
+        }
+        // (the retired Ocarina controls row, OLD_OCARINA_CONTROLS: its N64 / GameCube as N64 ocarina button prompts on,
+        // once, no binding changed (a player's own bindings stay theirs); its line read and left out, as the profile's
+        // file is written again)
+        let old = self.doc().value_text(OLD_OCARINA_CONTROLS).map(old_ocarina_n64);
+        if let Some(n64) = old {
+            self.doc().remove(OLD_OCARINA_CONTROLS);
+            lock(&self.owners).remove(OLD_OCARINA_CONTROLS);
+            if n64 && self.doc().value_text(N64_OCARINA_PROMPTS).is_none() {
+                self.doc().set(N64_OCARINA_PROMPTS, "1");
+                host_sys::log::info("game: Ocarina controls N64 / GameCube: N64 ocarina button prompts on");
+            }
+            self.dirty.store(true, Ordering::Release);
         }
         *lock(&self.binds) = table;
     }
@@ -1926,6 +1954,53 @@ fullscreen = true
         assert_eq!(face(&doc("", &[])), [pad::EAST, pad::SOUTH], "Switch");
         set_pad_device(5);
         assert_eq!(face(&doc("", &[])), [pad::EAST, pad::SOUTH], "keyboard and mouse");
+    }
+
+    /// The retired Ocarina controls row's N64 / GameCube: N64 ocarina button prompts on, once, every binding as it was
+    /// (the notes on their buttons: a player's own bindings are never moved), its line gone; Switch 2 (0) leaves the
+    /// prompts off. The line is never written back, and a prompts row already set wins.
+    #[test]
+    fn the_old_ocarina_controls_row_turns_the_n64_prompts_on_and_binds_nothing() {
+        let _one = lock(&FAKE_LINK);
+        use binds::{Set, control};
+        host_sys::fake::set_pad_device(0);
+        let notes = |d: &DocOptions| {
+            d.with_binds(|t| {
+                (control::NOTE_FIRST..=control::NOTE_LAST).map(|i| t.binding(Set::Pad, i, 0)).collect::<Vec<_>>()
+            })
+        };
+        let toml =
+            |v: &str| format!("[\"system/controls\"]\nlayout_preset = \"Nintendo (Def)\"\nocarina_controls = {v}\n");
+        // (as players' files hold it: the choice's name; the number too)
+        let number = DocOptions::from_file(&toml("1"), None, options_store::area_decls(), &[]);
+        let d = DocOptions::from_file(&toml("\"n64-gamecube\""), None, options_store::area_decls(), &[]);
+        for d in [&number, &d] {
+            assert_eq!(notes(d), [-1; 5], "the notes on their buttons, no binding made");
+            assert_ne!(d.snapshot().ocarina_n64_prompts, 0, "N64 ocarina button prompts on");
+            assert_eq!(d.file_line(N64_OCARINA_PROMPTS).as_deref(), Some("1"), "as a toggle keeps it");
+        }
+        assert_eq!(d.file_line(OLD_OCARINA_CONTROLS), None, "the line read and gone");
+        assert!(d.dirty.load(Ordering::Acquire), "written again");
+        let text = d.file_text();
+        assert!(!text.contains("ocarina_controls"), "{text}");
+        assert!(text.contains("ocarina_n64_prompts = true"), "written as the toggle's line\n{text}");
+        let again = DocOptions::from_file(&text, None, options_store::area_decls(), &[]);
+        assert_ne!(again.snapshot().ocarina_n64_prompts, 0, "kept on");
+        assert_eq!(notes(&again), [-1; 5]);
+        for other in ["\"switch-2\"", "0", "\"garbage\""] {
+            let switch2 = DocOptions::from_file(&toml(other), None, options_store::area_decls(), &[]);
+            assert_eq!(notes(&switch2), [-1; 5], "{other}: the notes on their buttons");
+            assert_eq!(switch2.snapshot().ocarina_n64_prompts, 0, "{other}: the prompts off");
+            assert!(!switch2.file_text().contains("ocarina_controls"), "{other}: the line gone");
+        }
+        // (the prompts row already in the file, off: the player's, kept)
+        let off = DocOptions::from_file(
+            &format!("{}ocarina_n64_prompts = false\n", toml("1")),
+            None,
+            options_store::area_decls(),
+            &[],
+        );
+        assert_eq!(off.snapshot().ocarina_n64_prompts, 0, "the row's own line wins");
     }
 
     #[test]

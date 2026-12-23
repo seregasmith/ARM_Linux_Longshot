@@ -1,6 +1,6 @@
 //! Resolve with the same versions, API and features as a game, including a release not yet installed.
 use super::*;
-use crate::handle::resolve::longshot_release;
+use crate::handle::resolve::longshot_name;
 use api::loader::resolve::{self, Input, ListEntry};
 use serde::Deserialize;
 
@@ -42,21 +42,46 @@ pub(super) fn current(cx: &BuilderCx<'_>, version: Option<&str>) -> Value {
             .as_ref()
             .and_then(|r| r["version"].as_str())
             .map(str::to_owned)
-            .or_else(|| longshot_release(dir).map(|v| v.to_string()))
+            // (a release's number or a nightly's whole name; a build of a checkout's says neither)
+            .or_else(|| {
+                let name = longshot_name(&crate::mods_state::Places::of(cx, cx.profile_dir.clone()))?;
+                match resolve::release_of(&name) {
+                    resolve::UNRELEASED => resolve::nightly_of(&name).map(|_| name),
+                    release => Some(release.to_string()),
+                }
+            })
     });
-    let features = api::services::features::present(
-        true,
-        api::services::host::Drawn {
-            prompts: true,
-            effects: true,
-            world: true,
-            models: true,
-            programs: true,
-            map: false,
-        },
-    );
-    json!({"version":version.or(local.as_deref()).unwrap_or("main"),"api":api::bindings::API_VERSION,"features":features,"system_mods":systems(),"game_build":game_files::checks::SUPPORTED_BUILD})
+    json!({"version":version.or(local.as_deref()).unwrap_or("main"),"api":api::bindings::API_VERSION,"features":features(),"system_mods":systems(),"game_build":game_files::checks::SUPPORTED_BUILD})
 }
+
+/// The features a player's game of the supported build has with this release, as the game judges them at its start
+/// ([`api::services::features::present`]). No game runs here, so the stand-in host poses as that build: its id, which
+/// places the sites its site table names, and the named locations the site tables give it, which the lift checks the
+/// game has. It does so on a thread of its own, leaving the caller's stand-in as it was.
+fn features() -> Vec<String> {
+    let build = game_files::checks::SUPPORTED_BUILD_ID;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            host_sys::fake::set_build("", build);
+            game_core::locations::fake::set_for_build(build);
+            api::services::features::present(
+                true,
+                api::services::host::Drawn {
+                    prompts: true,
+                    effects: true,
+                    world: true,
+                    models: true,
+                    programs: true,
+                    coat: true,
+                    map: false,
+                },
+            )
+        })
+        .join()
+    })
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 pub(super) fn number(s: &str) -> Option<Version> {
     Version::parse(s.trim_start_matches('v'), false)
 }
@@ -104,6 +129,7 @@ fn resolve_list(info: &Info, list: &[ListEntry<'_>], mods: &[ModManifest]) -> Re
         installed: &installed,
         list,
         longshot: version.unwrap_or(resolve::UNRELEASED),
+        nightly: resolve::nightly_of(&info.version),
         api: (api.0.parse().map_err(failed)?, api.1.parse().map_err(failed)?),
         game_build: info.game_build.as_deref(),
         features: Some(&features),

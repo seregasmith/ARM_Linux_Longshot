@@ -134,10 +134,12 @@
  "Can draw its own shapes and labels in the game's world": "Может рисовать свои фигуры и подписи в мире игры",
  "Can draw on your screen over the game": "Может рисовать на вашем экране поверх игры",
  "Can give you items, and keeps a list of what it gave": "Может выдавать вам предметы и ведёт список выданного",
+ "Can hide or change the game's own particle effects (sparks, dust, smoke)": "Может скрывать или заменять эффекты частиц игры (искры, пыль, дым)",
  "Can keep its own data on this PC": "Может хранить свои данные на этом ПК",
  "Can make characters, enemies and things appear in your game, and take away the ones it made": "Может создавать в вашей игре персонажей, врагов и предметы и убирать созданные им",
  "Can move the camera, pause the game and hide its HUD": "Может двигать камеру, ставить игру на паузу и скрывать её HUD",
  "Can add pages and buttons to the game's pause menu": "Может добавлять страницы и кнопки в меню паузы игры",
+ "Can cover the game's world with a coat of one colour (snow)": "Может покрывать мир игры слоем одного цвета (снег)",
  "Can replace the title screen's Continue and choose which of your saves it loads": "Может заменить «Продолжить» на титульном экране и выбрать, какое из ваших сохранений загрузить",
  "Can open its own windows": "Может открывать свои окна",
  "Can play its own sounds": "Может проигрывать свои звуки",
@@ -182,5 +184,7 @@
  "{n} mods did not load. See why in the Mods tab.": "Не загрузились моды: {n}. Причина на вкладке «Моды».",
  "Can draw its own markers on the map and the minimap, show or hide the game's own map icons, and move the map's cursor and floor": "Может рисовать свои метки на карте и мини-карте, показывать или скрывать значки карты игры, а также перемещать курсор и этаж карты",
  "Can make Navi say one of her lines": "Может заставить Нави произнести одну из её фраз",
- "Can make the game's characters and objects play their own sounds": "Может заставлять персонажей и объекты игры воспроизводить их собственные звуки"
+ "Can make the game's characters and objects play their own sounds": "Может заставлять персонажей и объекты игры воспроизводить их собственные звуки",
+ "Can change your save's story progress, chests and collectibles": "Может изменять сюжетный прогресс, сундуки и коллекционные предметы вашего сохранения",
+ "{option} (changed)": "{option} (изменено)"
 }

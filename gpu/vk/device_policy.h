@@ -149,6 +149,13 @@ inline uint64_t mirror_budget(uint64_t vram) {
     return mirror_rule::auto_bytes(vram);
 }
 
+/// Whether the pool mirrors are sparse by default (vk_memory.cpp mirror_sparse_on, RX_VK_MIRROR_SPARSE unset), from the
+/// largest device-local heap: under 16 GB of VRAM. A 16 GB card's heap is 15.6-16 GiB, hence the 14 GiB line. On a larger
+/// card the ~0.5 GB the sparse mirrors spare is not short, and making their buffers, memory and binds at an area change
+/// cost an RTX 5080 16 GB 3-5 frames of 50 ms or more per eight-area tour. Where the device has no strict sparse
+/// residency for buffers the mirrors are whole whatever this says
+inline bool mirror_sparse(uint64_t vram) { return vram < 14 * kGB; }
+
 /// An integrated GPU's texture budget from its share of the allowance (texture_budget.h integrated_bytes) and the PC's
 /// RAM, which it draws from (vk_texture.cpp texture_frame): a third of the RAM is left to the game and the system (8 GB at
 /// least, 16 at most), then a cap by the RAM (1.5 GB at 8, 2 at 12, 2.5 at 16, 3.5 at 24, 4 at 32, 6 above; when ASTC is
@@ -747,11 +754,7 @@ struct DevicePolicy {
     // < 60 MB peak compile RAM measured on RX 6700 XT and Radeon 860M) may build with 256 MiB of commit memory to spare,
     // not 8 GiB; other compilers keep 8 GiB until measured there. Read (vk_fsr4.cpp build_want)
     bool fsr4_compact_builds = false;
-    // The Steam Deck's own APU, on Linux (the clock is asked through amdgpu's context ioctl there; on Windows nothing is
-    // asked: vk_gpu_clock.cpp): GPU clock Auto is Adapt's rule, the standard state and the peak while the game waits for the
-    // GPU (the peak +8% to +46% for about 4 W against automatic clocks; Adapt against the peak held, the OLED uncapped:
-    // 1% lows +5.1%, CPU time -2.7%). Read (vk_gpu_clock.cpp gpu_clock_device_created, as gpu_clock::Facts auto_adapt; the
-    // power level and the render thread still decide there, at the start: gpu_clock.h choose). RX_VK_GPU_CLOCK over it
+    // Auto uses Balanced on the Deck's APU on Linux. Keep the policy flag's existing name.
     bool gpu_clock_adapt = false;
     // The Steam Deck and the handhelds Steam runs as one (auto_profile's hw.handheld): a CPU read of GPU results whose writer
     // is the newest submission handed out is read without its wait, a frame late (readback_late.h `newest`), on top of the

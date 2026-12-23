@@ -37,6 +37,7 @@
 //! the rows ([`Job`]), runs a changed content module's stage itself, and takes in the outcome at a later frame's
 //! [`Loader::rebuild_poll`]. One rebuild runs at a time: what changes meanwhile is looked at once it is in.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -78,9 +79,10 @@ impl Wait {
 }
 
 /// The content stage as a hot reload found it, before its modules were staged anew: each staged module's outputs'
-/// folder, and every module's declarations. Put back whole when the reload's rebuild holds a path back or fails.
+/// folder and what its row says of it, and every module's declarations. Put back whole when the reload's rebuild holds
+/// a path back or fails.
 pub(super) struct Staged {
-    outs: Vec<(String, Option<PathBuf>)>,
+    outs: Vec<(String, Option<PathBuf>, String)>,
     kept: Vec<(ModId, content::plan::Content)>,
 }
 
@@ -145,6 +147,8 @@ struct Serving {
     reverted: Vec<String>,
     /// The archives served as one of several mods' copies: a held path's stay what they were.
     archives: SharedArchives,
+    /// The mods' new actors the layers leave out.
+    not_added: BTreeSet<String>,
 }
 
 /// What a job is for.
@@ -291,7 +295,7 @@ impl Inputs {
                 return Err(Wait::Failed);
             }
         };
-        let (.., mut archives) =
+        let (_, _, merged, mut archives) =
             build_layers(disk, &self.cache_dir, sources, Some(&serving.from), &mut b, Some(host.rom()));
         let changes = b.changes();
         let held: Vec<Held> = self
@@ -378,6 +382,7 @@ impl Inputs {
         serving.held = held;
         serving.reverted = reverted;
         serving.archives = archives;
+        serving.not_added = merged.map(|m| m.not_added).unwrap_or_default();
         done.served += served;
         log(&format!(
             "mods: hot reload: {names}: rebuilt while the game runs, {served} paths served anew from their next load, \
@@ -489,7 +494,8 @@ impl Loader {
                 continue;
             }
             let mid = ModId::new(id.as_str());
-            before.outs.push((id.to_string(), self.rows[i].content_out.clone()));
+            let r = &self.rows[i];
+            before.outs.push((id.to_string(), r.content_out.clone(), r.content_note.clone()));
             if host.stage(self, &id) {
                 let kept = self.content_kept.iter().find(|(k, _)| k == &mid).map(|(_, c)| c.clone());
                 declared.push((mid, kept));
@@ -698,6 +704,7 @@ impl Loader {
                 held: self.held.clone(),
                 reverted: self.reverted.clone(),
                 archives: self.archives.clone(),
+                not_added: self.not_added.clone(),
             },
             what,
         };
@@ -784,6 +791,8 @@ impl Loader {
         self.held = serving.held;
         self.reverted = serving.reverted;
         self.archives = serving.archives;
+        self.not_added = serving.not_added;
+        services.content_not_added(self.not_added.clone());
         // (a texture pack's numbers are those of the files served: worked out again over the new ones)
         self.textures_changed |= !self.textures_from.is_empty() && served > 0;
         for (mid, kept) in declared {
@@ -819,9 +828,10 @@ impl Loader {
     fn staged_put_back(&mut self, before: Staged) {
         let Staged { outs, kept } = before;
         self.content_kept = kept;
-        for (id, out) in outs {
+        for (id, out, note) in outs {
             if let Some(i) = self.row(&id) {
                 self.rows[i].content_out = out;
+                self.rows[i].content_note = note;
             }
             if !self.content_waits.contains(&id) {
                 self.content_waits.push(id);

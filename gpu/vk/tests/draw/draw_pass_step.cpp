@@ -30,13 +30,16 @@ struct Targets {
     uint32_t width = 0, height = 0;
     uint64_t rt_serial = ~0ull;
 };
-struct Program { bool fallback = false; };
+struct Program { bool fallback = false, writes = false; };
 struct DrawArgs { bool mesh = false; };
 #define FINE_SCOPE(x) ((void)0)
 #include "cut/draw_pass_keeps.inc"
 Pass ps;
 bool mesh_batch_opens = false, opens_in_call = false;
 int begins = 0, mismatches = 0, checks = 0;
+uint64_t barrier_epoch = 0, shader_write_barrier_epoch = UINT64_MAX;   // (vk_texture.cpp's last barrier, vk_draw.cpp's last writing draw)
+bool fallback_narrow_barriers_on() { return true; }
+uint64_t barrier_last_epoch() { return barrier_epoch; }
 bool cmd_fast = false;
 [[maybe_unused]] bool cmd_fast_on() { return cmd_fast; }
 void begin_pass(VkCommandBuffer, const Targets& at, VkImageAspectFlags, VkClearDepthStencilValue, uint8_t,
@@ -44,17 +47,15 @@ void begin_pass(VkCommandBuffer, const Targets& at, VkImageAspectFlags, VkClearD
     ++begins, opens_in_call = mesh_batch_opens;
     if ((!ps.no_color_store || !writes_color) && pass_keeps(ps, at)) return;
     ps.no_color_store = false;
+    ++barrier_epoch;   // (a pass-start barrier)
     ps.open = true, ps.n = at.n, ps.depth = at.depth_view, ps.depth_layout = at.depth ? at.depth_layout : VK_IMAGE_LAYOUT_UNDEFINED;
     ps.width = at.width, ps.height = at.height, ps.rt_serial = at.rt_serial;
     for (int i = 0; i < 8; i++) ps.color[i] = i < at.n ? at.color_view[i] : VK_NULL_HANDLE;
 }
 [[maybe_unused]] void draw_lean_note_check(const char*, bool ok, bool = false, uint64_t = 0, uint64_t = 0) { ++checks, mismatches += !ok; }
 [[maybe_unused]] bool mesh_batch_on() { return true; }
-[[maybe_unused]] bool writes_memory(const Program&) { return false; }
+[[maybe_unused]] bool writes_memory(const Program& p) { return p.writes; }
 bool omit_color_store_on() { return false; }
-bool fallback_narrow_barriers_on() { return false; }
-uint64_t shader_write_barrier_epoch = 0;
-uint64_t barrier_last_epoch() { return 0; }
 void Step(VkCommandBuffer cmd, const Program& p, const DrawArgs& d, const Targets& at, int lean_mode) {
     constexpr unsigned writes = 1;
     const bool joined = false, batched = false;
@@ -95,6 +96,18 @@ TEST_CASE("draw() begins a pass only for other targets under RX_VK_DRAW_OVERHEAD
         CHECK(mismatches == 0);
         CHECK_MESSAGE(checks == (lean == 2 ? 5 : 0), "check mode compares each draw's decision, the others none");
     }
+}
+
+TEST_CASE("a draw whose shaders write memory notes the barrier its own pass start made, any other draw none") {
+    VkCommandBuffer cmd = H<VkCommandBuffer>(1);
+    Targets a{};
+    a.n = 1, a.color_view[0] = H<VkImageView>(0x11);
+    ps = Pass{}, barrier_epoch = 4, shader_write_barrier_epoch = UINT64_MAX, cmd_fast = false;
+    Step(cmd, Program{}, DrawArgs{}, a, 1);
+    CHECK(shader_write_barrier_epoch == UINT64_MAX);
+    ps = Pass{};
+    Step(cmd, Program{false, true}, DrawArgs{}, a, 1);
+    CHECK_MESSAGE(shader_write_barrier_epoch == 6, "the epoch after begin_pass, not before it");
 }
 
 TEST_CASE("draw()'s lean pass step trusts the targets' serial under RX_VK_CMD_FAST, in the same depth layout only") {

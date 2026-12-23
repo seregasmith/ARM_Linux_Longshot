@@ -85,13 +85,14 @@ static volatile LONG pad_count_now;   /* (the controllers connected at the last 
 static volatile LONG keyboard_dropped_noted;   /* (Auto's note said once a run) */
 
 static int keyboard_counts(int vk) {
+    int hos_popout_focused(void);   /* (display.c, posix/display_sdl.c) */
     if (vk >= 0x01 && vk <= 0x06 && vk != 0x03) return 1;   /* (VK_LBUTTON to VK_XBUTTON2 but VK_CANCEL: the mouse's buttons) */
     const int mode = HOS_SETTING(keyboard, 1);   /* (On before the game's snapshot: the row's default) */
     const int no_pad = __atomic_load_n(&pad_count_now, __ATOMIC_ACQUIRE) == 0;   /* (pads_read stores it atomically) */
     /* (no controller and the menu open: the keyboard drives the menu whatever the row says, or Off would leave a player
        without a mouse unable to set it back to On. Gameplay's key() refuses the keyboard while the menu is open, so this
        is the menu's input alone.) */
-    if (no_pad && hos_input_held()) return 1;
+    if (no_pad && (hos_input_held() || hos_popout_focused())) return 1;   /* (a pop-out window's keys too) */
     return mode == 1 ? 1 : mode == 2 ? 0 : no_pad;
 }
 /* (the row is dropping the keyboard's keys: say so once a run, where a press arrives, so a bug report shows why the
@@ -105,7 +106,10 @@ void hos_keyboard_note_dropped(void) {
 /* The menu shares gameplay's keyboard policy, even while the connected controller is idle. */
 int hos_keyboard_counts(int vk) { return keyboard_counts(vk); }
 /* (the Insert menu takes the keyboard while it is open) */
-static int key(int vk) { return !hos_input_held() && keyboard_counts(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static int key(int vk) {
+    int hos_popout_focused(void);   /* (a pop-out window's keys are its own) */
+    return !hos_input_held() && !hos_popout_focused() && keyboard_counts(vk) && (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 
 int hos_mouse_take(int32_t *dx, int32_t *dy);   /* display.c */
 
@@ -425,7 +429,10 @@ static int mouse_stick(int32_t *rx, int32_t *ry, int pointing) {
     return 1;
 }
 
+/* Whether the player's keyboard and mouse are the game's: its window in front, not one it popped out (whose keys and
+   clicks are its own; the controllers are still the game's: pads_in_background) */
 static int game_in_front(void) {
+    int hos_popout_focused(void);   /* (display.c, posix/display_sdl.c) */
     DWORD pid = 0;
     HWND w = GetForegroundWindow();
     if (w) GetWindowThreadProcessId(w, &pid);
@@ -448,7 +455,7 @@ static int game_in_front(void) {
         was_front = front;
     }
 #endif
-    return front;
+    return front && !hos_popout_focused();
 }
 
 /* HOS_INPUT_SCRIPT, and HOS_INPUT_LIVE=<file>: lines appended to that file while the game runs are presses in the
@@ -720,6 +727,10 @@ volatile uint64_t hos_oc_note_bits;
 volatile uint64_t hos_oc_note_pad_bits;   /* (the notes the pads alone play: behind other windows, oc_pad_word) */
 static LONG oc_consumed_keys[256];
 static uint64_t oc_consumed_pads;
+/* (the note buttons whose row replaces an input of theirs, and the Toggle latches the wait began with and still holds:
+   oc_notes; such a latch plays no note, oc_pad_word) */
+static uint64_t oc_replaced_sw, oc_latched_in;
+static int oc_waited;
 
 /* The shortcut owns its physical inputs. Keep the other assignments so clearing the shortcut restores them. */
 static uint64_t hud_pad_mask(void) {
@@ -964,33 +975,35 @@ static int xbox_mode_on(int64_t now) {
 #endif
 }
 
-/* (longshot) The right stick pushed past half way, by its main axis, as an input of its own (HOS_PAD_RS_*), the way the
-   player holds it: the Invert camera rows undone, so up is up. Only the Ocarina controls row's N64 / GameCube plays them
-   (oc_notes); no control binds them */
+/* (longshot) A stick pushed one way, as an input of its own: the bit of up, down, left or right from `up` on (HOS_PAD_LS_UP
+   or HOS_PAD_RS_UP, both in that order). x and y as the player holds it (y up). A way is taken once the stick is past
+   half its travel, the way it leans most, and held (held: the last read's) until that axis comes back under 30 percent,
+   so a stick resting near the line or turning toward a diagonal does not press again */
+static uint64_t stick_way(int32_t x, int32_t y, uint64_t held, int up) {
+    enum { ON = 16384, OFF = 9830 };
+    const int down = up + 1, left = up + 2, right = up + 3;
+    if (held & 1ULL << up && y > OFF) return 1ULL << up;
+    if (held & 1ULL << down && y < -OFF) return 1ULL << down;
+    if (held & 1ULL << left && x < -OFF) return 1ULL << left;
+    if (held & 1ULL << right && x > OFF) return 1ULL << right;
+    const int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
+    if (ax <= ON && ay <= ON) return 0;
+    return 1ULL << (ax > ay ? (x > 0 ? right : left) : (y > 0 ? up : down));
+}
+
+/* (longshot) The right stick's ways (HOS_PAD_RS_*), as the player holds it: the Invert camera rows undone, so up is up.
+   Only the Ocarina note rows bind them (game/crates/binds: pad_takes), and they play the notes (oc_notes); held: the
+   last read's (pad_raw_now) */
 static uint64_t pad_right_stick_way(const int32_t s[4]) {
     int32_t x = s[2], y = s[3];
     if (HOS_SETTING(invert_camera_x, 0)) x = -x;
     if (HOS_SETTING(invert_camera_y, 0)) y = -y;
-    const int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
-    if (ax <= 16384 && ay <= 16384) return 0;
-    return 1ULL << (ax > ay ? (x > 0 ? HOS_PAD_RS_RIGHT : HOS_PAD_RS_LEFT) : (y > 0 ? HOS_PAD_RS_UP : HOS_PAD_RS_DOWN));
+    return stick_way(x, y, (uint64_t)(uint32_t)pad_raw_now & HOS_PAD_RS_MASK, HOS_PAD_RS_UP);
 }
 
-/* (longshot) The left stick pushed one way, as an input of its own (HOS_PAD_LS_*) the Insert menu moves on as on the
-   D-pad (gpu/vk/vk_ui_keys.h pad_ways); no control binds it. x and y as the game has them (dead zone and range applied,
-   y up). A way is taken once the stick is past half its travel, the way it leans most, and held (held: the last read's)
-   until that axis comes back under 30 percent, so a stick resting near the line or turning toward a diagonal does not
-   press again */
-static uint64_t pad_left_stick_way(int32_t x, int32_t y, uint64_t held) {
-    enum { ON = 16384, OFF = 9830 };
-    if (held & 1ULL << HOS_PAD_LS_UP && y > OFF) return 1ULL << HOS_PAD_LS_UP;
-    if (held & 1ULL << HOS_PAD_LS_DOWN && y < -OFF) return 1ULL << HOS_PAD_LS_DOWN;
-    if (held & 1ULL << HOS_PAD_LS_LEFT && x < -OFF) return 1ULL << HOS_PAD_LS_LEFT;
-    if (held & 1ULL << HOS_PAD_LS_RIGHT && x > OFF) return 1ULL << HOS_PAD_LS_RIGHT;
-    const int32_t ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
-    if (ax <= ON && ay <= ON) return 0;
-    return 1ULL << (ax > ay ? (x > 0 ? HOS_PAD_LS_RIGHT : HOS_PAD_LS_LEFT) : (y > 0 ? HOS_PAD_LS_UP : HOS_PAD_LS_DOWN));
-}
+/* (longshot) The left stick's ways (HOS_PAD_LS_*), which the Insert menu moves on as on the D-pad (gpu/vk/vk_ui_keys.h
+   pad_ways); no control binds them. x and y as the game has them (dead zone and range applied, y up) */
+static uint64_t pad_left_stick_way(int32_t x, int32_t y, uint64_t held) { return stick_way(x, y, held, HOS_PAD_LS_UP); }
 
 /* (longshot) On a mod's page of the pause or Select menu the arrow keys are the left stick, as W, A, S and D are by their
    bindings: in play they are the camera's, which a page has none of. The stick itself, if pushed, stays. */
@@ -1057,7 +1070,8 @@ static void pads_read(uint64_t *buttons, int32_t stick[4], int *deck_builtin_inp
     }
     raw |= pad_right_stick_way(s);
     raw |= pad_left_stick_way(s[0], s[1], (uint64_t)(uint32_t)pad_raw_now & HOS_PAD_LS_MASK);
-    /* (while the ocarina waits for a note and the stick plays them: the stick is the notes', not the camera's) */
+    /* (while the ocarina waits for a note and a note row is on a way of the right stick: the stick is the notes', not the
+       camera's, as on the N64, whose C buttons played them) */
     if (oc_consumed_pads & HOS_PAD_RS_MASK) s[2] = s[3] = 0;
     InterlockedExchange(&pad_raw_now, (LONG)raw);
     ff_pad_poll(raw);   /* (a trigger going down at this poll is a press of Fast-forward toggle's) */
@@ -1086,9 +1100,12 @@ static uint64_t pads_touch_buttons(void) {
 
 /* Whether the controllers count while another window is in front: HOS_INPUT_BACKGROUND=1 or 0 decides when it is set,
    otherwise the Insert menu's "Controller in background" row, or (longshot) the headset's controllers being there: the
-   player is in the headset, not at the desktop, so they count, with the pads (host/headset_pad.c) */
+   player is in the headset, not at the desktop, so they count, with the pads (host/headset_pad.c). A pop-out window of the
+   game's in front always leaves them to the game: a click in a tracker beside it must not stop Link */
 static int pads_in_background(const char *env, int menu) {
     int hos_headset_live(void);
+    int hos_popout_focused(void);
+    if (hos_popout_focused()) return 1;
     return env ? !env_value_off(env) : menu != 0 || hos_headset_live();
 }
 
@@ -1406,8 +1423,9 @@ static int free_camera_on(void) {
 static int flight_jump_shortcut(uint64_t *buttons, int mode, int menu_open, int free_camera) {
     static int64_t first_press;
     static int held, consume_jump;
+    int hos_popout_focused(void);   /* (beside a pop-out window the controller plays on) */
     if (mode < 0 || !game_setting_get("double-tap_to_fly") || menu_open || free_camera || game_note_wait() ||
-        !game_flight_shortcut_ready() || !game_in_front()) {
+        !game_flight_shortcut_ready() || !(game_in_front() || hos_popout_focused())) {
         first_press = 0;
         held = 1;
         consume_jump = 0;
@@ -1474,35 +1492,42 @@ static void oc_notes(void) {
        cancelled does not keep eating the shared keys; the game side ends it and logs the change) */
     const int wait = game_note_wait_poll();
     memset(oc_consumed_keys, 0, sizeof oc_consumed_keys);
-    oc_consumed_pads = 0;
+    oc_consumed_pads = oc_replaced_sw = 0;
     uint64_t bits = 0, pad_bits = 0;
     if (wait != 1) {
         hos_oc_note_bits = hos_oc_note_pad_bits = 0;
+        oc_latched_in = 0, oc_waited = 0;
         return;
     }
+    /* (the last read's latches, hold_toggle_apply: at the wait's first read those it began with, then those still held) */
+    oc_latched_in = oc_waited ? oc_latched_in & toggles.latched : toggles.latched;
+    oc_waited = 1;
+    /* (a row's pad input may be a way of the right stick, HOS_PAD_RS_*: only the note rows take one, binds pad_takes) */
     const uint64_t raw = pad_raw_now & ~(pad_after_menu | hud_pad_mask());
-    /* (longshot) the Ocarina controls row's N64 / GameCube (kingo's, #1303): the right stick's way that plays each note
-       row (L, R, A, Y, X). The remake's notes rise L, R, A, Y, X (low D, F, A, B, high D: Saria's Song is R A Y), so as
-       the C buttons did: R (F) down, A (A) right, Y (B) left, X (high D) up; L (low D) is the A button's, as on the N64
-       (oc_pad_word). -1: none */
-    static const signed char oc_stick_note[5] = {-1, HOS_PAD_RS_DOWN, HOS_PAD_RS_RIGHT, HOS_PAD_RS_LEFT, HOS_PAD_RS_UP};
-    const int stick = HOS_SETTING(ocarina_controls, 0) == 1;
     for (int i = 0; i < 5; i++) {
         const int row = HOS_KEY_OC_NOTE_L + i;
         int pad = 0;
         for (int k = 0; k < 2 && !pad; k++)
             if (sampled_pad(row, k) >= 0 && (raw >> sampled_pad(row, k) & 1)) pad = 1;
-        if (!pad && stick && oc_stick_note[i] >= 0 && (raw >> oc_stick_note[i] & 1)) pad = 1;
         if (pad || bound_down(row, 0)) bits |= 1ULL << i;
         if (pad) pad_bits |= 1ULL << i;
     }
-    if (stick) oc_consumed_pads |= HOS_PAD_RS_MASK;   /* (the stick is the notes' while the ocarina waits: pads_read) */
+    /* (a row's column replaces its note's Switch button in that column alone, in every wait, the song lesson's too: a pad
+       input set takes the button's pad inputs, a key set its keys, the mouse's buttons among them; the other column's
+       inputs of the button play its note on, oc_pad_word) */
+    static const int note_sw[5] = {HOS_SW_L, HOS_SW_R, HOS_SW_A, HOS_SW_Y, HOS_SW_X};
     for (int i = 0; i < 5; i++) {
         const int row = HOS_KEY_OC_NOTE_L + i;
+        const int pads = sampled_pad(row, 0) >= 0 || sampled_pad(row, 1) >= 0;
+        const int keys = sampled_key(row, 0) > 0 || sampled_key(row, 1) > 0;
+        if (pads || keys) oc_replaced_sw |= 1ULL << note_sw[i];
         for (int k = 0; k < 2; k++) {
             if (sampled_pad(row, k) >= 0) oc_consumed_pads |= 1ULL << sampled_pad(row, k);
             const int vk = sampled_key(row, k);
             if (vk > 0 && mouse_vk_slot(vk) < 0) oc_consumed_keys[vk] = 1;
+            const int sw_pad = sampled_pad(note_sw[i], k), sw_vk = sampled_key(note_sw[i], k);
+            if (pads && sw_pad >= 0) oc_consumed_pads |= 1ULL << sw_pad;
+            if (keys && sw_vk > 0) oc_consumed_keys[sw_vk] = 1;
         }
     }
     hos_oc_note_bits = bits, hos_oc_note_pad_bits = pad_bits;
@@ -1532,26 +1557,12 @@ static uint64_t oc_pad_word(uint64_t buttons) {
     const uint64_t notes = front ? hos_oc_note_bits : hos_oc_note_pad_bits;
     static const uint64_t note_to[5] = {1ULL << HOS_SW_L, 1ULL << HOS_SW_R, 1ULL << HOS_SW_A,
                                         1ULL << HOS_SW_Y, 1ULL << HOS_SW_X};
-    /* (longshot) the Ocarina controls row's N64 / GameCube (kingo's, #1303): only the N64's layout plays, in every wait,
-       the song lesson's too: the A button the low D (the L note), the right stick the other four (oc_notes), and the note
-       rows the player bound. The Switch 2 note buttons play nothing, so a lesson can't take an L, R, Y or X pressed for
-       something else */
-    if (HOS_SETTING(ocarina_controls, 0) == 1) {
-        uint64_t n64 = buttons & ~(note_to[0] | note_to[1] | note_to[2] | note_to[3] | note_to[4]);
-        if (buttons & note_to[2]) n64 |= note_to[0];
-        for (int i = 0; i < 5; i++)
-            if (notes & (1ULL << i)) n64 |= note_to[i];
-        return n64;
-    }
-    uint64_t w = buttons;
-    for (int i = 0; i < 5; i++) {
-        const int row = HOS_KEY_OC_NOTE_L + i;
-        if (sampled_pad(row, 0) < 0 && sampled_pad(row, 1) < 0 && !sampled_key(row, 0) && !sampled_key(row, 1))
-            continue;   /* (unset: that button plays on) */
-        /* (kind 2, the song lesson, teaches the game's own note buttons: the remap adds to them, never replaces) */
-        if (game_note_kind() != 2) w &= ~note_to[i];
+    /* (the Switch buttons' inputs a row replaces never reached buttons: oc_notes marked them consumed, so the rows' notes
+       go over the rest. A Toggle latched on such a button before the wait, which the toggles put back after, plays no
+       note: it was no press of the note) */
+    uint64_t w = buttons & ~(oc_latched_in & oc_replaced_sw);
+    for (int i = 0; i < 5; i++)
         if (notes & (1ULL << i)) w |= note_to[i];
-    }
     return w;
 }
 
@@ -1587,6 +1598,33 @@ static void aim_invert(uint64_t buttons, int32_t stick[4]) {
    Controls tab's Walk mode on Toggle), to the Walk speed row's share of the way. Only the movement keys: the camera keys,
    the mouse, the controllers and scripted input keep their tilt. The host reads the key (readable 0 while the keys are
    not the game's: the menu open, the window behind another one) and hands it over; the mod decides */
+/* (longshot) The pads read for the game: into *buttons and stick, but not while the Insert menu or a mod's window has
+   them, as the keyboard (key()). After it closes each input it had waits until it is let go (the press that closed it
+   never reaches the game); the others and the sticks count again at once, so one input that stays down (a worn trigger, a
+   second pad) no longer keeps the rest from the game. Returns the buttons read, ps their sticks */
+static uint64_t pads_for_game(uint64_t *buttons, int32_t stick[4], int32_t ps[4], int *deck_builtin_input) {
+    uint64_t pb = 0;
+    pads_read(&pb, ps, deck_builtin_input);
+    pad_raw_player_set((uint32_t)pad_raw_now, PAD_PLAYER_PADS);
+    static int menu_was;
+    const int menu = hos_input_held();
+    uint64_t next_after = __atomic_load_n(&pad_after_menu, __ATOMIC_RELAXED);
+    if (menu || menu_was) next_after |= (uint32_t)pad_raw_now;   /* (the first read after the close too) */
+    else next_after &= (uint32_t)pad_raw_now;
+    /* Publish pad_after_menu atomically so readers on other threads, such as
+       hos_fast_forward_held(), can inspect it without a data race (no lock
+       guards it since #3108 removed pad_bind_lock). */
+    __atomic_store_n(&pad_after_menu, next_after, __ATOMIC_RELAXED);
+    menu_was = menu;
+    if (!menu) {
+        *buttons |= next_after ? bound_pad_buttons(pad_raw_game & ~next_after) : pb;
+        pads_stick_in(stick, ps);   /* (the axes the pads win: Invert aiming's, once the toggles are applied; a scripted or
+                                       bridge tilt already in stick stays as it is) */
+        sprint_now = pad_sprint_down();
+    }
+    return pb;
+}
+
 /* *taps: the host's own presses (hos_hid_tap), apart from the rest */
 static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4], int *reorder) {
     static int pause_chord_held;
@@ -1617,6 +1655,7 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4], int 
         memset(mouse_counts, 0, sizeof mouse_counts);   /* (the player's mouse is not read in this one: no press counts, and the click that brings it back is nobody's) */
         memset(mouse_armed, 0, sizeof mouse_armed);
         mouse_carried = 0;
+        oc_consumed_pads = 0;   /* (no notes read in this one: the right stick the camera's again, pads_read) */
         goto done;
     }
     oc_notes();   /* (marks the note rows' inputs consumed before the pads and keys below are read) */
@@ -1650,22 +1689,19 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4], int 
             hos_log("hid: HOS_INPUT_SCRIPT_BACKGROUND is no longer needed: scripted and control-bridge presses count with "
                     "the game's window behind another one, and the player's keyboard and mouse stay out");
     }
+    int hos_popout_focused(void);
     input_in_front = game_in_front();
     if (!input_in_front) {   /* (the pads alone, when the player asked for them behind other windows) */
         static const char *env;
         static int looked;
         if (!looked) looked = 1, env = getenv("HOS_INPUT_BACKGROUND");
         if (pads_in_background(env, PADS_IN_BACKGROUND_SETTING)) {
-            uint64_t pb = 0;
             int32_t ps[4] = {0};
-            pads_read(&pb, ps, NULL);
-            pad_raw_player_set((uint32_t)pad_raw_now, PAD_PLAYER_PADS);
             input_source = HS_SOURCE_BEHIND;
-            *buttons |= pb | pads_touch_buttons();
-            pads_stick_in(stick, ps);   /* (as in front: a scripted or bridge tilt already in stick stays as it is) */
-            sprint_now = pad_sprint_down();
+            pads_for_game(buttons, stick, ps, NULL);
+            *buttons |= pads_touch_buttons();
         }
-        hud_shortcut(0, 0);
+        hud_shortcut(hos_popout_focused() && !hos_input_held(), 0);   /* (its controller input, beside a pop-out window) */
         memset(mouse_counts, 0, sizeof mouse_counts);   /* (behind: a held press stops counting; the click that brings the window back is nobody's) */
         memset(mouse_armed, 0, sizeof mouse_armed);
         mouse_carried = 0;
@@ -1684,30 +1720,9 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4], int 
     int deck_builtin_input = 0;   /* (longshot) the Deck's built-in controls give gameplay input: its mouse must not */
     uint64_t down = 0;   /* (the pads' buttons and the bound keys down at this read) */
     input_source = HS_SOURCE_FRONT;   /* (longshot) in front: the pads read for the game just below, and the keys */
-    {   /* (longshot) while the Insert menu is open the pads are its own, as the keyboard is (key()), and after it
-           closed each input it had waits until it is let go (the press that closed it never reaches the game); the
-           others and the sticks count again at once, so one input that stays down (a worn trigger, a second pad)
-           no longer keeps the rest from the game */
-        uint64_t pb = 0;
+    {
         int32_t ps[4] = {0};
-        pads_read(&pb, ps, &deck_builtin_input);
-        pad_raw_player_set((uint32_t)pad_raw_now, PAD_PLAYER_PADS);
-        down = pb;
-        static int menu_was;
-        const int menu = hos_input_held();
-        uint64_t next_after = __atomic_load_n(&pad_after_menu, __ATOMIC_RELAXED);
-        if (menu || menu_was) next_after |= (uint32_t)pad_raw_now;   /* (the first read after the close too) */
-        else next_after &= (uint32_t)pad_raw_now;
-        /* Publish pad_after_menu atomically so readers on other threads, such as
-           hos_fast_forward_held(), can inspect it without a data race (no lock
-           guards it since #3108 removed pad_bind_lock). */
-        __atomic_store_n(&pad_after_menu, next_after, __ATOMIC_RELAXED);
-        menu_was = menu;
-        if (!menu) {
-            *buttons |= next_after ? bound_pad_buttons(pad_raw_game & ~next_after) : pb;
-            pads_stick_in(stick, ps);   /* (the axes the pads win: Invert aiming's, once the toggles are applied) */
-            sprint_now = pad_sprint_down();
-        }
+        down = pads_for_game(buttons, stick, ps, &deck_builtin_input);
         if (ps[0] > 12000 || ps[0] < -12000 || ps[1] > 12000 || ps[1] < -12000 || ps[2] > 12000 || ps[2] < -12000 ||
             ps[3] > 12000 || ps[3] < -12000)
             player_used();
@@ -1801,8 +1816,11 @@ done:
     /* (longshot, mouse_native.c) the keys and the pads are the right stick too: while they turn the camera, its angles are
        the native mouse's new start, so the two do not undo each other. On every way out, behind another window too: there
        the pads alone (Controller in background) turned it, and the native camera put its angles back each frame, so the
-       stick only wiggled it (Longshot #3334) */
-    hos_mouse_native_stick(stick[2] != 0 || stick[3] != 0);
+       stick only wiggled it (Longshot #3334). The stick as the game will be given it: one a mod's transform holds at rest
+       (input.pad.transform, both factors 0) turns nothing, so it leaves the mouse its camera */
+    int32_t given_stick[4] = {stick[0], stick[1], stick[2], stick[3]};
+    hos_pad_transform_sticks(given_stick);
+    hos_mouse_native_stick(given_stick[2] != 0 || given_stick[3] != 0);
     return;   /* (the report still needs this snapshot for oc_pad_word) */
 }
 
@@ -2087,6 +2105,7 @@ HLE(_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxi
        moved on past the last number handed out; each entry is its own reading, with the time since the one before) */
     static int64_t six_sampling, six_base;
     static int was_live;
+    static HosMotionRenumber renumber;
     const uint64_t out = ARG(0);
     int count = (int)ARG(1) < 1 ? 0 : (int)ARG(1) > HOS_MOTION_HISTORY ? HOS_MOTION_HISTORY : (int)ARG(1);
     if (!hos_guest_range(out, (uint64_t)count * 0x60)) count = 0;   /* (longshot: the states in guest memory, or none) */
@@ -2100,6 +2119,14 @@ HLE(_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxi
     const int counts = motion_counts(game_in_front(), background_env, PADS_IN_BACKGROUND_SETTING) &&
                        !hos_gyro_aim_owns_sensor() && !hos_input_movie_playing();
     int live = count && counts ? hos_sdl_motion_history(h, count) : 0;
+    int sign[3], reflect = 0;   /* (a mod's transform reverses some of the controller's axes: the readings as a mirror shows
+                                   them, before a recording takes them, so a replay hands out what was handed out;
+                                   host/pad_mods.c, host/hos_motion.h) */
+    if (live && hos_pad_transform_motion(sign)) {
+        for (int i = 0; i < live; i++) hos_motion_reflect(&h[i].st, sign);
+        reflect = (sign[0] < 0) | (sign[1] < 0) << 1 | (sign[2] < 0) << 2;
+    }
+    if (live) hos_motion_renumber(&renumber, reflect, h, live);
     if (hos_input_movie_active()) {   /* (HOS_INPUT_RECORD / HOS_INPUT_PLAY: the readings handed out, recorded, or the recording's) */
         MovieMotion mm[HOS_MOTION_HISTORY];
         for (int i = 0; i < live; i++) {
@@ -2115,7 +2142,7 @@ HLE(_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxi
             }
     }
     /* (each switch between live and at rest moves the numbers a whole history past the last ones given out, so no entry
-       of one ever has a number an entry of the other had) */
+       of one ever has a number an entry of the other had; a change of a mod's reflection is moved on before (renumber)) */
     if (live) {
         if (!was_live || six_base + h[0].n < six_sampling) six_base = six_sampling + HOS_MOTION_HISTORY - h[0].n;
         six_sampling = six_base + h[0].n;

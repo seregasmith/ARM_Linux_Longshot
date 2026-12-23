@@ -240,7 +240,11 @@ namespace probe {
 uint64_t* guest_pages = nullptr;
 using TableRun = PageTableRun;
 std::vector<TableRun> table_pending;
-std::vector<std::vector<TableRun>> table_flushed;
+struct TableFlushed { uint64_t value; std::vector<TableRun> runs; };
+std::vector<TableFlushed> table_flushed;
+uint64_t* guest_pages_cpu = nullptr;
+std::atomic<bool> table_copy_on{false};
+std::atomic<uint32_t> table_marking{0};
 std::mutex table_flushed_mu, pools_mu;
 std::atomic<uint32_t> table_generation{1}, table_changed_16m[kPageTableEntries / 4096]{},
                       table_changed_64k[kPageTableEntries / 16]{};
@@ -265,10 +269,18 @@ TEST_CASE("a read-only probe reports mismatches and conflicts without changing t
     CHECK(memory_table_cover(128 * GB, 4, probe_address, true) == TableCover::Outside);
     CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::Mismatch);
     CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::Mismatch);
-    table_flushed = {{{0, 1, probe_address + 4 * KB}}};
+    table_flushed = {{1, {{0, 1, probe_address + 4 * KB}}}};
     CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::Conflict);
     CHECK((entries.front() == 0 && table_writes == 0));
     table_flushed.clear();
+    uint64_t copy = probe_address;
+    guest_pages_cpu = &copy;
+    table_copy_on = true;
+    CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::Held);
+    CHECK((entries.front() == 0 && table_writes == 0));
+    table_copy_on = false;
+    guest_pages_cpu = nullptr;
+    table_changed_16m[0] = table_changed_64k[0] = ++table_generation;
     CHECK(memory_table_cover(probe_gpu, 4, probe_address, false) == TableCover::Written);
     CHECK(memory_table_cover(probe_gpu, 4, probe_address, true) == TableCover::Held);
     CHECK((entries.front() == probe_address && table_writes == 1));

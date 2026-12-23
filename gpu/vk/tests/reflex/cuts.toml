@@ -27,3 +27,11 @@ replace = [["static const bool v = env_on_or(\"RX_VK_REFLEX_OFF_PACED\", 1);", "
 [[reflex_consumers.mutant]]
 name = "a destroyed swapchain is still marked and slept on"
 replace = [["    r.swapchain = VK_NULL_HANDLE;\n    r.latency = false;", "    r.latency = false;"]]
+
+[[reflex_consumers.mutant]]
+name = "a frame's id does not go past the presenter's own"
+replace = [["if (!framegen_on() && r.id <= r.handed) r.id = r.handed + 1;", ""]]
+
+[[reflex_consumers.mutant]]
+name = "frame generation's ids moved too"
+replace = [["if (!framegen_on() && r.id <= r.handed)", "if (r.id <= r.handed)"]]

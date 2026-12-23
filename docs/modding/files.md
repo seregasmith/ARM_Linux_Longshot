@@ -71,6 +71,32 @@ mods/
   of the pack are made one, the copy that changed the member decides, not the lowest copy.
 - A member file whose archive no mod and not the game has goes nowhere; the Mods tab says so.
 
+**A mod that ships a whole pack** (a mod made for emulators, usually) gets the same: each file its pack changes from the
+game's goes into the game's other packs that carry that file, so the mod works whichever of them the game reads first.
+For example, adult and child Link share most of their behaviour files: a mod that ships `Player_Adult.pack.zs` with one
+of those changed changes it for both.
+
+- A file goes only into the packs whose copy in the unmodified game is the same as the one the mod changed. A file the
+  mod adds, or leaves out, stays its own pack's.
+- A mod's changed files go into a pack together or not at all, since they may need each other. They stay out of a pack
+  that has its own copy of one of them or that a mod took one of them out of, and of one that lacks a file of the mod's
+  pack or the game's packs that one of them now names (by its path or its name) and the game's copy does not: the game
+  can stop loading for good at a file that is not there. Nor do they go where one of them lost to a mod lower in the
+  list whose changes stay out for such a reason. The log says so. To have the changes in such a pack too, ship it whole
+  as well, with every file they need.
+- That includes the mod's own packs: one that still has the game's copy of the file gets the changed one.
+- A pack a `romfs_ext/<path>.ips` patch is applied to gets no file from other packs, and what the patch changes stays
+  in it.
+- A mod with a pack that Longshot cannot read (see the end of this page) has none of its changes put into other packs,
+  since what that pack changes is not known.
+- Of two mods that change one such file, through whichever packs, member files or patches, the mod lower in the list
+  wins it in all of those packs. When a whole pack's change loses, the log names both mods.
+- A mod whose own packs change a file in different ways has them served as they are, and the log says so. No whole
+  pack's change of that file by a mod above it in the list goes into other packs either. The game still keeps the copy
+  it reads first.
+- The log names the packs whose changes went into others. It says the first ten such lines, the changes that lost first,
+  and how many more there are.
+
 Longshot writes each changed pack on your PC, in `modcache/files/`, and serves it in the game's pack's place. The first
 start after a change looks into the game's packs once to find which carry the members (a few seconds), and keeps what it
 found in `modcache/members.txt`. A start with the same files makes nothing again.
@@ -199,8 +225,8 @@ them as left out.)
     { "op": "add", "path": "Entries/-", "from": "Entries/0", "set": { "Name": "MyEntry", "Trans/1": { "$add": 2 } } }
     ```
   - `remove` takes the value at `path` out.
-  - A `set`'s value `{ "$add": n }` or `{ "$mul": n }` changes the number there instead: plus or times `n`
-    ([relative values](#deferred-ops-where-and-relative-values)).
+  - A `set`'s value `{ "$add": n }`, `{ "$mul": n }` or `{ "$atLeast": n }` changes the number there instead: plus or
+    times `n`, or up to `n` when it is less ([relative values](#deferred-ops-where-and-relative-values)).
 - Any other key is an error, except `description` and keys starting with `$`.
 - An op that does not apply (its path is not in the file, its value does not fit) is left out, the others are applied,
   and the log and the Mods tab say so. A file that is not a patch file is named, with the line and what is wrong.
@@ -400,8 +426,10 @@ value's size: its strings' and keys' bytes, and 8 bytes a value inside it, times
 `remove` writes nothing): an op past that applies to none of its matches either. A `where` that matches nothing is no
 error, nor is one on a map without `Actors` or `Rails`: the log names it (`op 1's "where" matches nothing in <file>`).
 
-**Relative values**: a `set`'s value `{ "$add": n }` or `{ "$mul": n }` (one of them, `n` a number) changes the number
-at the path: plus `n`, or times `n`. It works in `ops`, `rows` (also in a copied row's `"set"`), `placements` and
+**Relative values**: a `set`'s value `{ "$add": n }`, `{ "$mul": n }` or `{ "$atLeast": n }` (one of them, `n` a number)
+changes the number at the path: plus `n`, times `n`, or `n` when it is less than `n` (a number that is enough already
+stays, so of several mods' `$atLeast` the greatest holds, in any order; an int, or a float that cannot hold `n` itself,
+is raised to the next number above `n`). It works in `ops`, `rows` (also in a copied row's `"set"`), `placements` and
 `rails`. The number keeps its type: an int is rounded to the nearest (half away from zero) and clamped to its type's
 range, a float stays a float; `type` is not given beside it. An int changed by a whole `n` is changed exactly, by the
 `n` written (`{ "$add": -9007199254740993 }` takes 9007199254740993 to 0), past 2^53 too. A path the file lacks, a value
@@ -437,6 +465,27 @@ new values for their params, by the flow's own event names, so the mod ships no 
   scene it finds by name (`"actor": "Animal_Epona_Adult"` in a flow that never named her); an action an actor of the flow
   does not have is added to that actor's list, after the game's own. Nothing is added for an op that does not apply. The
   name must be one the game knows for that actor: an action the game has no code for does nothing, or stops the event.
+
+  The game brings in a flow's actors as it loads the flow, before any of its events run, and loads with it every flow
+  it calls: an actor you add to a song's flow is brought in as Link takes out the ocarina, whichever song he plays. By
+  default the game makes the actor then if it is not in the scene, so it appears. `"create": false` beside `actor`
+  leaves it out instead, and its events do nothing while it is not there (as Saria's Song does with Saria):
+
+  ```json
+  { "op": "action", "id": "Off", "actor": "Animal_Epona_Adult", "create": false, "action": "EventGoOffstageForUser",
+    "params": { "IsWaitEnd": true } }
+  ```
+
+  It goes on the first op that names the actor. It is refused for an actor the flow has already that the game makes.
+
+  `"instance"` beside `actor` names one actor by its own name in the scene, where several may be loaded: Link's own horse
+  is the actor's name and `_Owned` (`"actor": "Animal_Epona_Adult", "instance": "Animal_Epona_Adult_Owned"`). Every op
+  that means that one gives it. An op without it means the first actor of that name in the game's own flow, else the one
+  a patch added without it.
+
+  A mod that uses `create` or `instance` adds `"content.patch.flowActor"` to [`requires`](manifest.md#dependencies): an
+  older Longshot refuses the whole patch, and so keeps the mod's last release that loads there. (nightly-1748 has the two
+  keys and not yet the name.)
 - **`branch`** checks a bool game flag before an event: whatever went to `before` goes to the check instead (the events
   before it, a switch's cases, a fork's branches, an entry point that started there), which goes on to `before` while the
   flag is clear and to `then` while it is set. (It is the game's own check, `EventQueryIsGameDataBool`, which answers 0
@@ -493,6 +542,86 @@ To see a flow's events and their names, read your own copy of the file with any 
 [evfl](https://github.com/leoetlino/evfl) library prints them). The patched flow is written by Longshot's own writer,
 keeping every byte of the game's file as it is and adding the new events (and an event's new params) after it
 (`game/crates/content/src/evfl.rs` has how).
+
+### Sound sets
+
+Each of the game's actors plays its sounds through a **sound set** of the sound links
+(`SLink2/slink2.Product.<n>.bslnk.zs`, an xlink2 database): for each thing that sets a sound off (an action, a
+property's value, a sound it always plays) the set names the sound to play. A `"links"` patch gives a set another
+set's sounds, its own kept for each of those the other has no sound for. Most mods give it with `changeActor`'s
+[`sounds`](content.md#sounds-of-another-actor), which writes these patches itself; by hand it is two files, one for the
+sound links and one for the sound lists (`Sound/ResourceListPack/BarslistPack.Product.<n>.byml.zs`, which say the
+archives each set loads), each with the same op:
+
+```json
+{ "target": "SLink2/slink2.Product.111.bslnk.zs",
+  "links": [ { "op": "fallback", "user": "Player_Adult", "use": "Enemy_MiddleBoss_DarkLink" } ] }
+```
+
+```json
+{ "target": "Sound/ResourceListPack/BarslistPack.Product.111.byml.zs",
+  "links": [ { "op": "fallback", "user": "Player_Adult", "use": "Enemy_MiddleBoss_DarkLink" } ] }
+```
+
+- **`fallback`** is the one op: `user` is the set changed, `use` the set whose sounds it plays, each a set's name (an
+  actor's SLink component's `UserName`, most often the actor's own name), not the same. It may say which of `user`'s own
+  sounds play beside `use`'s, as `changeActor`'s [`sounds`](content.md#sounds-of-another-actor) does: `own`, `"moves"`
+  (the default), `"all"` or `"none"`; `voices`, `"own"` (the default) or `"theirs"`; `keep` and `drop`, lists of at most
+  256 of its own sound names (`*` any run of characters), and `skip`, likewise of `use`'s sound names (`*` any run of
+  characters); `map`, an object of at most 256 of its own sound names (`*` any run of characters), each with the name of
+  `use`'s sound it plays in its place (no `*`). The sound lists' op reads them and changes nothing for them: the
+  archives loaded are the same.
+- **In the sound links**, `user`'s set is made again: every sound `use`'s set names, then its own as `own` says. By
+  `"moves"`, its own for each moment `use` has no sound for: an action `use` has under any of its slots' names is
+  `use`'s alone, and of an action of its own where one of its sounds is one `use` has (the same key), only that one, at
+  `use`'s; its properties `use` lacks; its always-on sounds whose key `use` does not play always. By `"all"`, its own
+  for each action (by slot and name), property and always-on sound `use` lacks by that name, though `use` may sound the
+  same moment under another name. By `"none"`, none. Then every trigger of a `keep` name (into `use`'s action or
+  property where `use` has it too) and none of a `drop` one. Its own sounds the triggers name are kept by their key
+  where `use` has none of that key (one its own action plays straight out of a group `use` replaced too), and so are its
+  other top-level sounds, which the game's code asks for by key (by `"none"`, only `keep` names; never a `drop` one),
+  with its own parameters. A top-level sound of its own that a `map` entry takes (the first that does; not a `drop`
+  name, nor a key `use` has) is written instead as a copy of `use`'s sound the entry names, under its own key, with
+  copies of that sound's group members, so the game's code asking for it by key plays `use`'s sound, and so does a
+  trigger of it written as `own` says (by `"none"`, of a `keep` name); an entry naming a sound `use` has not (or only a
+  member of one of its groups) refuses the op whole. By `voices: "theirs"`, a voice line of its own (an asset whose
+  `GroupName` ends in `Voice`, such as `PlayerVoice`, or a group all of whose members are), of a key `use` lacks,
+  neither a `keep` name nor one a `map` entry takes, is not kept, and no trigger of its own plays it. A trigger of
+  `use`'s whose sound is a `skip` name is not written, nor one of its own that would play such a sound of `use`'s; the
+  sound stays in the set, for the game's code asking for it by key, and a `map` copy of it plays. When the only sounds
+  `use` has in an action of its own are skipped or dropped, its own other sounds play there (`"moves"`). A trigger of
+  its own that would play a sound of `use`'s (by its key, a `map` copy of it, or the same sound: a copy an earlier op's
+  `map` made, or one the two sets share) where `use` plays that sound itself (its action of that name in any slot, its
+  property of that name, always) is not written: no trigger plays a sound twice at once (the game's code asking for a
+  sound by key plays it whatever else plays); its own two triggers of one sound in a moment stay, two moments. A sound
+  kept whole keeps its group members, whatever `drop`, `voices` or `map` say of a member. An action or property left
+  with no sound, and a slot left with no action, is not written: the game's file has none, and the game does not take
+  one. The new set is written after the file's sets, and no other set moves or changes. What changes is the set, not one
+  actor: every actor whose SLink names `user` plays the new set. A set the file has not, or a file of a format this does
+  not read (other than the game's version 0x21 or 0x22), is refused, the op whole.
+- **In the sound lists**, `user`'s set loads `use`'s archives and choice assets too: each of `use`'s lists' names it has
+  not added at the end of its own list. A set with no line of its own gets one.
+- **The links only where the lists applied**: an op applies to the sound links only where the game's sound lists
+  (`Sound/ResourceListPack/BarslistPack.Product.<n>.byml.zs`, of the same game version `<n>` as the sound links; a copy
+  elsewhere never counts), as they are served, hold its half (from any mod's patch of them), so a set never plays sounds
+  of archives it does not load. Its half is what the used set loads at that point of the sound links: its lists in the
+  game's file (or the copy a mod lower in the list ships whole), with the names the links ops applied before it gave it.
+  So a mod lower in the list that gives the used set another set's sounds later asks nothing more of it, and one that
+  did so earlier asks for that set's names too. A sound links op that no sound lists patch has, or whose lists' half is
+  not used (a mod lower in the list serves the sound lists whole, the made lists cannot be written to the cache, or
+  another mod's patch of the lists takes the names away again), is not applied, and the log says why. The sound lists
+  count only as a file of their own, as the game has them: a links patch on sound lists put into a pack never lets the
+  links op apply. The other way round, a lists op whose links half is not applied (refused, or a mod lower in the list
+  serves the sound links whole) still makes the set load the other's archives: memory, never a silent sound.
+- The patches of a file are applied in the order of the mods in the list, each on what the ones before it made: two
+  mods' fallbacks of one set chain, the later mod's set first, and the later op's `own`, `voices`, `keep`, `drop` and
+  `map` apply to all the set holds after the earlier op (its sounds included). They are never a conflict.
+- A links patch applies to the sound links and the sound lists alone: one aimed at another file fails by itself, and
+  that file's other patches still apply.
+
+The new set is written by Longshot's own writer (`game/crates/content/src/xlink.rs` has how and the format it reads,
+after [dt-12345/xlink2](https://github.com/dt-12345/xlink2) and
+[shadowninja108/WoomLink](https://github.com/shadowninja108/WoomLink)).
 
 ## The merged-file cache
 

@@ -38,7 +38,7 @@ struct BufferRef {
     explicit operator bool() const { return buffer != VK_NULL_HANDLE; }
 };
 struct { VkDevice device{}; VkPhysicalDeviceProperties props{}; bool null_descriptor = false; } dev;
-uint64_t frame_no = 1, mem_rec_value = 1, mem_completed = 0, mapping = 0x1000;
+uint64_t frame_no = 1, mem_rec_value = 1, mem_completed = 0, mapping = 0x1000, mirror_epoch = 7;
 bool mapped = true;
 bool identity = false;   // (TexelDesc cases: a guest address is its own; the original cases map every one to `mapping`)
 bool strict = false;     // (TexelDesc cases: a range lies in one pool or in none)
@@ -54,6 +54,8 @@ struct Pool {
     uint64_t lo = 0, hi = 0, last_value = 0, retired_value = 0;
     VkBuffer buffer{}; VkDeviceMemory memory{}; std::vector<VkDeviceMemory> pieces;
     VkDeviceAddress address = 0;
+    uint64_t direct_write_value = 0;
+    uint64_t direct_write_epoch = 0;
 };
 Pool first_pool{0x1000, 0x2000, 0, 0, handle<VkBuffer>(1), {}, {}, 0x100000};
 Pool second_pool{0x2000, 0x3000, 0, 0, handle<VkBuffer>(2), {}, {}, 0x200000};
@@ -523,6 +525,20 @@ void run(const std::string& test) {
         dev.null_descriptor = true;
         nvn_view v{44}; assert(!get(tex, &v)); assert(!get(tex, &v, true));
         assert(creates == 0 && lookups == 0 && writes == 0);
+    } else if (test == "unsupported-carrier") {   // (the view's format is the one checked: RGB32F has no texel buffers here, its
+        // R32_UINT carrier has, and the carrier's plan gets its view, uniform and storage, with or without nullDescriptor;
+        // the view RGB32F itself, 12 bytes a texel as the carrier's 3 elements)
+        nvn_view v{VK_FORMAT_R32G32B32_SFLOAT};
+        for (const bool null_descriptor : {true, false})
+            for (const bool storage : {false, true}) {
+                dev.null_descriptor = null_descriptor;
+                texel_codec::Plan p{};   // (the plan TexelDesc's rule 5 makes on such a device: the 4-byte carrier, 3 a texel)
+                p.view = VK_FORMAT_R32_UINT, p.codec = texel_codec::carrier_codec(VK_FORMAT_R32G32B32_SFLOAT);
+                p.elements = 3, p.element_bytes = 4;
+                const VkBufferView a = texel_buffer_view(&tex, &v, storage, p);
+                assert(a && live.at(a).format == VK_FORMAT_R32_UINT && live.at(a).buffer != handle<VkBuffer>(9));
+            }
+        assert(dummy_buffers == 0 && writes == 2);
     } else if (test == "unsupported-dummy") {   // (no nullDescriptor: a valid view, never VK_NULL_HANDLE, VUID 02995)
         nvn_view v{44}; const VkBufferView a = get(tex, &v), s = get(tex, &v, true);
         assert(a && a == s && live.at(a).format == VK_FORMAT_R32_SFLOAT && live.at(a).buffer == handle<VkBuffer>(9));
@@ -587,8 +603,12 @@ void run(const std::string& test) {
         } else if (test == "storage") {
             assert(get(tex, nullptr, true) == first); assert(creates == 1 && writes == 1);
             assert(written_gpu == tex.gpu && written_size == 64 && lookups == 2);
+            assert(first_pool.direct_write_value == mem_rec_value);   // (a store in place: no growth beside it, import_grow.h)
+            // (and its part noted: no mirror made of the pool, nor of one that takes it in, in this part: BeanBot's L2 on #3412)
+            assert(first_pool.direct_write_epoch == mirror_epoch);
         } else {
             assert(test == "healthy" && get(tex) == first && creates == 1 && lookups == 2);
+            assert(first_pool.direct_write_value == 0 && first_pool.direct_write_epoch == 0);   // (a read writes nothing)
         }
     }
     release_all();
@@ -598,7 +618,8 @@ static int run_case(const char* name) { return fixture::run(name), 0; }
 TEST_CASE("texel buffer views: cached by binding, released with their import, failures not cached for good") {
   for (const char* c : {"healthy", "remap", "offset", "format", "range", "liveness", "late-map", "host-oom", "device-oom", "other-error",
                         "registry-commit", "view-commit", "cached-after-failure", "independent", "retirement", "eviction", "reuse-handle",
-                        "storage", "alignment", "zero-limit", "clamped-range", "invalid", "unsupported", "unsupported-dummy", "concurrent"}) {
+                        "storage", "alignment", "zero-limit", "clamped-range", "invalid", "unsupported", "unsupported-carrier", "unsupported-dummy",
+                        "concurrent"}) {
     const SelfRun r = run_self(c);
     CHECK_MESSAGE(r.status == 0, c, ": ", r.out);
   }

@@ -10,6 +10,7 @@ animations are [Assets](assets.md).
 | The stage's declarations, the names they gave, `content.read` | `game/crates/api/src/services/content.rs`; the stage run by `api::loader` |
 | The plan: declarations checked, mod-owned names, the outputs | `game/crates/content/src/plan/` |
 | Typed patches (rows, texts, placements, rails, flags) applied to the game's files | `game/crates/content/src/patch/` |
+| The sound links (xlink2) and a sound set's fallback (`"links"` patches, `changeActor`'s `sounds`) | `game/crates/content/src/xlink.rs` |
 | A path's curve: the rail made of a mod's points | `game/crates/content/src/plan/curve.rs` |
 | The RomFS layers | `game/crates/content/src/layers.rs` |
 | The reader of `content.read` | `game/crates/content/src/read.rs`, `game/crates/longshot-game/src/reader.rs` |
@@ -22,7 +23,12 @@ A mod's content module runs once while the game starts, before the game opens it
 `game_init` (`content_begin`, the module run in the `content` context, `content_end`, or `content_abort` when it fails).
 Its calls declare what the mod adds into a `content::plan::Content`; the loader makes the outputs from it, and a later
 start with the same files takes the plan from the cache instead of running the module (one whose module read the
-game's data at the call: only while what it read is the same, [the ordered view](#the-ordered-view)). Every mod's declarations are
+game's data at the call: only while what it read is the same, [the ordered view](#the-ordered-view)). A plan's first
+line says which Longshot and game build made it (`plan_stamp`: the version, the build id, the schema's hash): the first
+start on another Longshot or game build runs the module again, and the new plan takes the old one's place. A module that
+fails adds nothing, and the player is told: its row says why (`Row::content_note`), and the notice as play begins counts
+it (`startup_failed`). Two development builds of one commit that differ only in `game/`'s Rust have the same stamp:
+delete `modcache/content/plans/` to run the modules again. Every mod's declarations are
 given to the runtime's services at the first acquire phase and kept for the session, so `items.grant("owner/name:id")`,
 `actors.list` and the others resolve a mod's own names, and the declarations are features (`has()`) from then on.
 
@@ -38,7 +44,7 @@ placement's SRTHash is not known: the FNV-1a 32 of its scale, rotation and posit
 **The outputs**, in the stage's folder (`modcache/content/<key>/`): typed patches (`patches/rows-<table>.json`,
 `texts-<code>-<n>.json`, `place-<n>.json`, `change-<n>.json`, `rails-<n>.json`, `anchors-<n>.json`, `walk-<n>.json`,
 `schedule-<n>.json`,
-`flags.json`, `patch-<n>.json`, `pouch.json`), each new or changed actor's pack spec (`packs/`), behaviour-tree changes (`trees/`), the mod's files copied or made on the player's
+`flags.json`, `patch-<n>.json`, `pouch.json`, `sounds-links.json`, `sounds-lists.json`), each new or changed actor's pack spec (`packs/`), behaviour-tree changes (`trees/`), the mod's files copied or made on the player's
 PC by a recipe (`skins/`, `romfs/`: `bntx:`, `bwav:`, `zs:`), the player's own game files an alias copies
 (`romfs/<to>` from `game:<from>`, read whole and written again, a zstd frame for a `.zs`), and `plan.json` last.
 
@@ -60,6 +66,72 @@ save's offsets. Declaring a saved flag needs `save.flags`. A name whose hash the
 log says so.
 
 `has("content.flag.saved")` stays false until a game run has shown the cases below.
+
+## Sound sets
+
+An actor's sounds are a **sound set** (an xlink2 *user*) of the sound links, `SLink2/slink2.Product.<n>.bslnk.zs`,
+named by its SLink component's `UserName`; the archives the set loads are its line of the sound lists,
+`Sound/ResourceListPack/BarslistPack.Product.<n>.byml.zs` (`BarslistTable/<set>/Bars` and `ChoiceAsset`). A changed
+actor's `sounds` gives it another actor's set with its own as the fallback: the stage reads both actors' sets from
+their packs (`GameFiles::sound_set`, the SLink component's `UserName` through the ActorParam's parents) and writes one
+`"links"` patch of each file, a `fallback` op an actor. The merge applies them to the player's own files at the start:
+
+- **The sound links** (`xlink::fallback`, `merged_user`): the set is written again as a new user at the end of the users
+  (before the condition table): every call of the set it uses, then its own top-level calls whose key that set has no
+  top-level call of, with their children and every call in a kept container's range, and a call its own written trigger
+  plays straight out of a container that set's call replaced, whose key that set lacks; that set's action slots and
+  actions, then its own written ones, each trigger pointing at the call of its key (that set's where it has one); both
+  sets' properties likewise; that set's always triggers, then its own written ones, pointed likewise; its own user
+  parameters. Which of its own are written is the op's choice (`patch::OwnSounds`, the op's `own`, `keep` and `drop`,
+  `changeActor`'s `sounds` object): by `Own::Moves` (the default) an action that set has under no slot's name, and in
+  one of those, where a trigger written (not of a `skip` or `drop` name) plays a key that set has, only the triggers of
+  such keys, since the game fires one moment of the actor under several slots and the two sets name it differently; by
+  `Own::All` an action that set lacks by slot and name (both sets may sound one moment); by `Own::None` none; and by
+  `Moves` and `All` a property that set lacks and an always trigger whose key that set does not play always. Then every
+  trigger of a `keep` name (into that set's action or property of the same name where it has one) and none of a `drop`
+  name (`patch::glob`, `*` any run); an own trigger whose call (a map copy counting as the call it copies) that set's
+  actions of that name (any slot), property or always triggers play already is left out, its own repeats kept; by `None`
+  its top-level calls are kept only for `keep` names, and a `drop` name's call is never kept. The op's `map` (own name
+  pattern to a key of that set) writes an own top-level call it takes (the first entry; not dropped, of a key that set
+  lacks) as a copy of that set's call of the key under its own key and CRC-32, a container's children copied after it
+  level by level (each container's range its own run, as `User::read` wants), and its triggers written by the rule (or
+  `keep`) point there; a target that set lacks refuses the op. A mapped call that a kept call's range holds stays its
+  own (the key once in the user). A kept container keeps all its children and range whatever `drop`, `voices` or `map`
+  say of a member. By `Voices::Theirs` an own voice line (`User::voiced`, read for that op alone: an asset whose
+  `GroupName` asset parameter, found by name in the parameter definitions (`Db::voice`), is a name ending in `Voice`, or
+  a container all of whose children are) of a key that set lacks, neither kept nor mapped, is neither kept nor written
+  by a trigger. The op's `skip` (that set's key patterns) leaves out of the new user every trigger of that set whose
+  call's key it takes, and every own trigger written at such a call of that set (`writes`, the own always triggers); the
+  call itself stays. No action or property of no trigger, nor slot of no action, is written: the game's file has none,
+  and one (an action `skip` emptied) took the game down. Every actor whose SLink names the set plays the new one. The
+  user's offset names the new block and no other user moves, so only the header's size and the positions of the
+  condition and name tables change; nothing a call names outside the user (asset parameters, conditions, property and
+  enum indices into the shared tables) needs remapping. The format is read after
+  [dt-12345/xlink2](https://github.com/dt-12345/xlink2) and
+  [shadowninja108/WoomLink](https://github.com/shadowninja108/WoomLink); a file of another version, a container of a
+  type it does not size (grid, jump), or a call that names one out of its range is refused, never read past.
+- **The sound lists** (`apply_sound_list` in `patch/apply.rs`): the set's lists take the names of the other's it lacks,
+  at their ends, so the game loads both sets' archives with it.
+- **The links only where the lists applied**: the merge patches the sound lists' targets before the sound links'
+  (`Step::patches`). Once the game's lists file (`Sound/ResourceListPack/BarslistPack.Product.<n>.byml.zs` exactly, the
+  name the game loads, `is_sound_lists`; a copy elsewhere never counts) is made and served, it keeps the file before its
+  patches, the file as served and the (set, used set) ops of its links patches, by the game version in its name
+  (`Step::record_lists`, `SoundLists`, `product`): a lists file counts for the sound links of its own version alone.
+  `xlink::apply` asks for each links op, in the links' own order, whether those lists hold its half
+  (`SoundLists::holds`): the lists' patches have the op, and every name of the used set's lists, in the file before its
+  patches with the links ops applied so far (`patch::sound_list_needs`, `apply_sound_list_op`), is in the set's list as
+  served (`sound_list_holds`). An op the links refuse (for this, or because its sets cannot be merged) is left out of
+  what the next ones are judged by. A lists member of a pack is never kept: it is put in later, by `Step::write_packs`,
+  which can still fail. So a set never names sounds of archives it does not load. The other way is not held (a lists op
+  whose links op is refused only loads archives nothing plays).
+
+Two mods' fallbacks of one set chain, the later mod's set first, and are never a conflict. Swapping the SLink's
+`UserName` instead gives the other set alone: a trigger it has no call for plays nothing. **Seen in a run** (Windows,
+adult Hyrule Field, `HOS_FS_TRACE=1`): `Player_Adult` given `Enemy_MiddleBoss_DarkLink`'s set loads `Player.bars`,
+`Player_Adult.bars`, `Enemy.bars`, `Enemy_MiddleBoss_DarkLink.bars` and Dark Link's choice assets, and Link's own
+streams (`SE_Player_Adult_*` swimming and water, `Vo_PlAdult_*` voice) open as he swims, rolls and is hit. The same run
+with the `UserName` swapped instead never loads `Player_Adult.bars` and opens none of them. The short sounds inside
+the archives play from memory, so no file trace shows which set's sound played: that is for a listening run.
 
 ## Paths and patrols
 
@@ -153,7 +225,7 @@ patch so resolved (`Applied::resolved`, the matches that applied); `patch::confl
 out. `apply::matches` keeps only each match's key and hash, at most one past the ops left, and the matches are applied
 by one op keyed in turn, its value (`PatchOp::raw`, an `Arc`) shared, so a large value times many matches is never
 copied. It matches what a keyed op reaches (the first of a key or hash), and a map without `Actors` or `Rails` has
-nothing to match. A `where` that matches nothing is logged, not counted as a failure. A relative value (`$add`, `$mul`)
+nothing to match. A `where` that matches nothing is logged, not counted as a failure. A relative value (`$add`, `$mul`, `$atLeast`)
 is applied by `patch::Relative::change`, which `changeActor`'s components share (`pack.rs`): an integer by a whole
 number in checked `i128` arithmetic, exact past 2^53 and clamped to the integer type's bounds, else through a double
 and rounded once (`f64::round`); a float's result that is not finite refused. The operand (`patch::Operand`) and a
@@ -255,12 +327,13 @@ the list were on.
   read of a path; the last `view::RECENT` made are kept (not every file of the run: a module reading every map would
   hold them all), and a table is indexed once and kept for the module's run. A copy that cannot be read serves nothing,
   as in the merge (`patch_file`: its patches are not applied, the layers serve the copy). Not in the view: `romfs_ext/`
-  (IPS patches and stubs), and member files, archives several mods ship whole and new packs, which change archives the
-  sync reads do not read. `Banc/`'s folders and `RSDB/`'s tables are the game's and those the layers above add, found
-  by `served::banc_folders` and `served::table_files` over the reader's `Served::folder`, as the game's reader finds
-  them over the served layers (a new table a mod adds is read by both). A file is there where the merge serves one: a
-  whole copy, or the game's own file (an asset patch alone makes none, and one that does not apply leaves the game's);
-  a path whose asset patch serves nothing is noted itself, so a repaired patch reads otherwise.
+  (IPS patches and stubs), and member files, archives several mods ship whole, what a whole pack changes in other packs
+  and new packs, which change archives the sync reads do not read. `Banc/`'s folders and `RSDB/`'s tables are the game's
+  and those the layers above add, found by `served::banc_folders` and `served::table_files` over the reader's
+  `Served::folder`, as the game's reader finds them over the served layers (a new table a mod adds is read by both). A
+  file is there where the merge serves one: a whole copy, or the game's own file (an asset patch alone makes none, and
+  one that does not apply leaves the game's); a path whose asset patch serves nothing is noted itself, so a repaired
+  patch reads otherwise.
 - **The read set.** Every file the view serves, and the `Banc/` and `RSDB/` listings, is noted with the hash of its
   inputs (`StageView::identity`): the game's build (`Rom::game_build`, the main module's build id: a game update that
   keeps a file's size still reads otherwise), each layer copy's and asset patch's mod, path, size and last write (its
@@ -315,6 +388,9 @@ Built from reading the game's files; the feature tests are its only runs in the 
 - A new item and a new actor copied from the game's appear and behave as the copied one; a changed game actor takes its
   changes. **Seen in a run** (Windows, adult Hyrule Field): `Player_Adult` changed to Dark Link's model (`modelOf`, and
   its ModelInfo and ActorInfo row set by `components` and `rows`) is drawn with it and runs with Link's animations.
+- A changed actor's `sounds`: **seen in a run** (Windows, adult Hyrule Field, [sound sets](#sound-sets)): both sets'
+  archives load and the actor's own streams play where the other set has none. Still to hear, by ear: the other set's
+  short sounds (steps, rolls, swings) played from its archive.
 - An item of a mod in a pause menu slot shows its icon.
 - A placement of a mod's appears in its map, and a changed placement takes its change.
 - New texts show, with the named control tags (`color`, `icon`, `page`) drawn as the game draws its own.

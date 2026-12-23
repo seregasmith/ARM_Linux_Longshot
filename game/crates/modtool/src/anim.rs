@@ -7,7 +7,7 @@
 //! The file's layout is the game's own animation files' (docs/dev/reference/assets.md says which parts and how sure):
 //! the header `FRES    ` 10.4.0 with no model; skeletal animations (FSKA, 0x50 bytes each: flags 0x2200, quaternion
 //! rotations; bones bound by name, the bind index 0xffff) of bone animations (0x38 bytes: base values scale, rotation,
-//! translation; curves); curves of 0x30 bytes, frames as 1/32 frames (16 bits), keys floats: a value and its slope a
+//! translation; curves; a bone with a rotation marked as a quaternion's, which the game otherwise reads as Euler angles); curves of 0x30 bytes, frames as 1/32 frames (16 bits), keys floats: a value and its slope a
 //! key for scale and translation (Hermite), a quaternion a key for rotation; the names in a string pool, the
 //! animations by name in a dictionary (`nn::util::ResDic`'s radix tree) and every pointer in the relocation table.
 //! Nothing here comes from the game. Numbers are worked in `f64` and written as `f32`, as the JavaScript did.
@@ -17,7 +17,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
-/// The most frames an animation may have (34 s at 30 frames a second).
+/// The rate the game plays an animation's frames at: 60 a second, as it runs (a clip of a glTF's seconds written at 30
+/// a second played twice as fast in a run). `mod anim` samples a glTF at it unless `--fps` says another.
+pub(crate) const FPS: f64 = 60.0;
+/// The most frames an animation may have (17 s at 60 frames a second).
 const FRAMES_MAX: usize = 1023;
 /// A glTF's buffers' bytes at most.
 const BUFFER_MAX: usize = 256 << 20;
@@ -289,7 +292,7 @@ pub(crate) fn sample_gltf(g: &Gltf, fps: f64, file: &str) -> Result<Vec<Anim>, S
         let frames = ((end * fps).round() as usize).max(1);
         if frames > FRAMES_MAX {
             return Err(format!(
-                "{file}: animation {name} is {frames} frames: at most {FRAMES_MAX} (34 s at 30 frames a second)"
+                "{file}: animation {name} is {frames} frames: at most {FRAMES_MAX} (17 s at 60 frames a second)"
             ));
         }
         let mut bones: Vec<Bone> = Vec::new();
@@ -396,6 +399,9 @@ fn res_dic(names: &[&str]) -> Result<Vec<Node>, String> {
 
 // ---- the file ----
 
+/// A bone's flag: its rotation is a quaternion (the base value and one curve of four values a key). Without it the game
+/// reads the rotation as Euler angles, as its own files' bones of three curves have it.
+const QUATERNION: u32 = 1 << 20;
 const SCALE_ONE: u32 = 1 << 24;
 const VOLUME_ONE: u32 = 1 << 25;
 const ROTATE_ZERO: u32 = 1 << 26;
@@ -529,8 +535,9 @@ pub(crate) fn write_anim_file(anims: &[Anim], name: &str, looping: bool) -> Resu
                     }
                 }
             }
+            // (a bone's rotation is a quaternion, its base value and its curve: marked, or the game reads it as Euler angles)
             let mut flags = (if bone.s.is_some() { 0x08 } else { 0 })
-                | (if bone.r.is_some() { 0x10 } else { 0 })
+                | (if bone.r.is_some() { 0x10 | QUATERNION } else { 0 })
                 | (if bone.t.is_some() { 0x20 } else { 0 });
             for c in &list {
                 flags |= 1 << c.bit;
@@ -683,9 +690,13 @@ pub(crate) fn name_of(out: &Path) -> String {
     base.strip_suffix(".anim.bfres").unwrap_or(base).to_owned()
 }
 
+/// The rates [`authored`] makes a file again at: [`FPS`], then 30, `mod anim`'s default before it, so a file written at
+/// that rate (by default then, or with `--fps 30` now) is still the author's.
+const AUTHORED_FPS: [f64; 2] = [FPS, 30.0];
+
 /// Whether the `.anim.bfres` at `path` is the author's own: `mod anim`'s output of the glTF beside it (the same
-/// name, `.gltf` or `.glb`), made again here byte for byte (30 frames a second, looping or not, named by its file).
-/// Then it holds only the author's curves, nothing of the game's. The glTF's name when it is.
+/// name, `.gltf` or `.glb`), made again here byte for byte (at each of [`AUTHORED_FPS`], looping or not, named by its
+/// file). Then it holds only the author's curves, nothing of the game's. The glTF's name when it is.
 #[must_use]
 pub(crate) fn authored(path: &Path) -> Option<String> {
     let file = path.file_name()?.to_str()?;
@@ -700,10 +711,14 @@ pub(crate) fn authored(path: &Path) -> Option<String> {
         if !src.is_file() {
             continue;
         }
-        let anims = read_gltf(&src).and_then(|g| sample_gltf(&g, 30.0, &src.display().to_string())).ok()?;
-        for looping in [false, true] {
-            if write_anim_file(&anims, stem, looping).ok()? == have {
-                return Some(format!("{stem}{ext}"));
+        let Ok(g) = read_gltf(&src) else { continue };
+        for fps in AUTHORED_FPS {
+            // (a clip too long at one rate may still be the author's at another)
+            let Ok(anims) = sample_gltf(&g, fps, &src.display().to_string()) else { continue };
+            for looping in [false, true] {
+                if write_anim_file(&anims, stem, looping).is_ok_and(|b| b == have) {
+                    return Some(format!("{stem}{ext}"));
+                }
             }
         }
     }
@@ -721,7 +736,9 @@ mod tests {
     #[test]
     fn the_examples_animation_is_made_again_byte_for_byte() {
         let g = read_gltf(&example().join("puff.gltf")).expect("the glTF");
-        let anims = sample_gltf(&g, 30.0, "puff.gltf").expect("its animations");
+        let anims = sample_gltf(&g, FPS, "puff.gltf").expect("its animations");
+        // (its clip is a second long: 60 frames, as the game plays them)
+        assert_eq!(anims[0].frames, 60);
         let made = write_anim_file(&anims, "puff", true).expect("written");
         let have = std::fs::read(example().join("puff.anim.bfres")).expect("the example's file");
         let other = write_anim_file(&anims, "puff", false).expect("written");
@@ -729,6 +746,30 @@ mod tests {
         assert_eq!(authored(&example().join("puff.anim.bfres")).as_deref(), Some("puff.gltf"));
         // (the game's reader takes it)
         assert!(content::assets::anim_check(&have, None).is_ok());
+    }
+
+    #[test]
+    fn a_file_written_at_30_frames_a_second_is_still_the_authors() {
+        // (the example's puff made 20 s long: 600 frames at 30, too long at 60)
+        let gltf = std::fs::read_to_string(example().join("puff.gltf")).expect("the glTF");
+        let long = gltf.replacen("AAAAAAAAAD8AAIA/", "AAAAAAAAIEEAAKBB", 1);
+        assert_ne!(long, gltf);
+        let s = crate::testing::Scratch::new("anim-30");
+        let src = s.write("long.gltf", &long);
+        let g = read_gltf(&src).expect("read");
+        assert!(sample_gltf(&g, FPS, "long.gltf").is_err(), "1200 frames: too long at 60");
+        let anims = sample_gltf(&g, 30.0, "long.gltf").expect("its animations at 30");
+        assert_eq!(anims[0].frames, 600);
+        let b = write_anim_file(&anims, "long", true).expect("written");
+        let file = s.path().join("long.anim.bfres");
+        std::fs::write(&file, &b).expect("written");
+        assert_eq!(authored(&file).as_deref(), Some("long.gltf"));
+        // (and a clip that is not what its glTF makes at either rate is not)
+        let mut changed = b;
+        let at = changed.len() - 9;
+        changed[at] ^= 0x40;
+        std::fs::write(&file, &changed).expect("written");
+        assert_eq!(authored(&file), None);
     }
 
     #[test]
@@ -747,6 +788,29 @@ mod tests {
         let pool = b.windows(4).position(|w| w == b"_STR").expect("the pool");
         assert!(pool > 0xffff);
         assert_eq!(usize::from(u16::from_le_bytes([b[0x16], b[0x17]])), pool & 0xffff);
+        assert_eq!(content::assets::anim_check(&b, None).expect("the game's reader takes it").count, 1);
+    }
+
+    #[test]
+    fn a_rotation_is_marked_as_a_quaternion() {
+        // (one bone turning, one held turned, one only moving: the first two are quaternions, the third has no rotation)
+        let frames = 4;
+        let turning = (0..=frames).map(|f| vec![0.0, (f as f64 / 10.0).sin(), 0.0, (f as f64 / 10.0).cos()]).collect();
+        let held = vec![vec![0.6, 0.0, 0.0, 0.8]; frames + 1];
+        let moving = (0..=frames).map(|f| vec![0.25 * f as f64, 0.5, 0.75]).collect();
+        let bones = vec![
+            Bone { name: "Turning".into(), s: None, r: Some(turning), t: None },
+            Bone { name: "Held".into(), s: None, r: Some(held), t: None },
+            Bone { name: "Moving".into(), s: None, r: None, t: Some(moving) },
+        ];
+        let b = write_anim_file(&[Anim { name: "Wait".into(), frames, bones }], "marks", true).expect("written");
+        let at = |o: usize| usize::try_from(u64::from_le_bytes(b[o..o + 8].try_into().unwrap())).unwrap();
+        let first = at(at(0x58) + 0x28);
+        let flags: Vec<u32> =
+            (0..3).map(|i| u32::from_le_bytes(b[first + 0x38 * i + 0x28..][..4].try_into().unwrap())).collect();
+        assert_ne!(flags[0] & QUATERNION, 0, "the turning bone");
+        assert_ne!(flags[1] & QUATERNION, 0, "the bone held turned");
+        assert_eq!(flags[2] & QUATERNION, 0, "the bone with no rotation");
         assert_eq!(content::assets::anim_check(&b, None).expect("the game's reader takes it").count, 1);
     }
 

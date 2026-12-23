@@ -41,6 +41,7 @@
 mod curve;
 mod declare;
 mod outputs;
+pub mod prop;
 mod raw;
 #[cfg(test)]
 mod vectors;
@@ -304,6 +305,9 @@ struct Decl {
     def: String,
     json: Json,
     spans: raw::Span,
+    /// A prop's declaration as the mod gave it (`content.prop`, which the plan keeps): `def` is then the actor it is
+    /// made as ([`prop`]).
+    given: Option<String>,
 }
 
 impl Decl {
@@ -378,7 +382,13 @@ impl Content {
     /// One declaration of `kind`, `def` its JSON text (an object): its result (a game name, a placement id, a label, a
     /// message file; a patch's is ""), or why it is refused (which field, and what is wrong).
     pub fn declare(&mut self, kind: &str, def: &[u8]) -> Result<String, DeclareError> {
-        let k = Kind::from_name(kind).ok_or_else(|| DeclareError::UnknownKind { kind: kind.to_owned() })?;
+        // (a prop is declared as the actor it is made as, sharing the items' and actors' ids)
+        let is_prop = kind == "prop";
+        let k = if is_prop {
+            Kind::Actor
+        } else {
+            Kind::from_name(kind).ok_or_else(|| DeclareError::UnknownKind { kind: kind.to_owned() })?
+        };
         if self.decls.len() >= DECLS {
             return Err(DeclareError::TooMany);
         }
@@ -404,11 +414,32 @@ impl Content {
                 return Err(DeclareError::IdTaken { id: id.to_owned(), kind: e.kind.name() });
             }
         }
+        if is_prop {
+            let id = id.unwrap_or_default().to_owned();
+            let (name, actor) = prop::check(self, raw::Src { text: &text, json: &d, spans: &spans }, &id)
+                .map_err(|why| DeclareError::Invalid { why })?;
+            let json = json::parse(actor.as_bytes()).map_err(DeclareError::NotJson)?;
+            let spans = raw::spans(actor.as_bytes()).unwrap_or_default();
+            self.decls.push(Decl { kind: k, id, name: name.clone(), def: actor, json, spans, given: Some(text) });
+            return Ok(name);
+        }
         let checked = declare::check(self, k, raw::Src { text: &text, json: &d, spans: &spans })?;
         let id = if k.has_id() { id.unwrap_or_default().to_owned() } else { checked.own_id };
         let name = checked.name.clone();
-        self.decls.push(Decl { kind: k, id, name: checked.name, def: text, json: d, spans });
+        self.decls.push(Decl { kind: k, id, name: checked.name, def: text, json: d, spans, given: None });
         Ok(name)
+    }
+
+    /// Several declarations of `kind` as one: all of them, or none when one is refused.
+    pub fn declare_all(&mut self, kind: &str, defs: &[String]) -> Result<(), DeclareError> {
+        let had = self.decls.len();
+        for def in defs {
+            if let Err(e) = self.declare(kind, def.as_bytes()) {
+                self.decls.truncate(had);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// The declarations as `plan.json`'s text, in their order: the content module's output, read back with
@@ -431,9 +462,9 @@ impl Content {
         for (i, e) in self.decls.iter().enumerate() {
             b.push_str(if i > 0 { "," } else { "" });
             b.push_str("\n  {\"kind\": \"");
-            b.push_str(e.kind.name());
+            b.push_str(if e.given.is_some() { "prop" } else { e.kind.name() });
             b.push_str("\", \"def\": ");
-            b.push_str(&e.def);
+            b.push_str(e.given.as_deref().unwrap_or(&e.def));
             b.push('}');
         }
         b.push_str("\n]}\n");
@@ -649,6 +680,21 @@ mod tests {
         assert_eq!(path_hash("a/b", file, "p"), 0xfdeb_fbb4_34d4_82bb);
         assert_eq!(path_point_hash(7, 2), 0x17ff_e2a3_69a3_a8a8);
         assert_eq!(anchor_hash("a/b", "f", 9, 3), 0xc43b_2e42_24d4_a429);
+    }
+
+    /// `particleLimit`'s two patches: with room for one alone neither is declared, and what stood stays.
+    #[test]
+    fn declarations_made_as_one_are_all_there_or_none() {
+        let patch = |k: usize| format!(r#"{{"target": "t", "ops": [{{"op": "set", "path": "K{k}", "value": 1}}]}}"#);
+        let mut c = Content::new("a/b", "");
+        for k in 0..DECLS - 1 {
+            c.declare("patch", patch(k).as_bytes()).expect("room");
+        }
+        let two = [patch(DECLS), patch(DECLS + 1)];
+        assert!(matches!(c.declare_all("patch", &two), Err(DeclareError::TooMany)));
+        assert_eq!(c.decls.len(), DECLS - 1, "neither of the two");
+        c.declare_all("patch", &two[..1]).expect("room for one");
+        assert_eq!(c.decls.len(), DECLS);
     }
 
     #[test]

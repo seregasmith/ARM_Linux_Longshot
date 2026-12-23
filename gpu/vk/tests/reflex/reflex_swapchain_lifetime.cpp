@@ -41,7 +41,7 @@ struct Reflex {
     uint32_t interval_us = 0;
     TestMutex mu;
     PresentId pid;
-    uint64_t pid_value = 0, presenting = 0, last_present_id = 0;
+    uint64_t pid_value = 0, presenting = 0, last_present_id = 0, handed = 0;
     VkSwapchainLatencyCreateInfoNV latency_info;
     void (*marker)(int, uint64_t, const VkSetLatencyMarkerInfoNV*) = marker_call;
     int (*sleep)(int, uint64_t, const VkLatencySleepInfoNV*) = sleep_call;
@@ -84,9 +84,21 @@ int vkWaitSemaphores(int, const VkSemaphoreWaitInfo* wait, uint64_t) {   // (wha
 static void reset() {
     state.swapchain = 42, state.swapchain_generation = 0, state.ready = state.latency = state.latency_next = state.frame_marked = true;
     state.wake_value = 0, state.id = 1, state.mode = 1, markers = sleeps = modes = 0, invalid = fg = false, wanted = 1;
-    before_lock = nullptr, action = Keep, state.pid_value = state.presenting = state.last_present_id = 0, marked_id = 0;
+    before_lock = nullptr, action = Keep, state.pid_value = state.presenting = state.last_present_id = state.handed = 0, marked_id = 0;
     reflex_present_frame = kReflexThisFrame;
 }
+// The present ids the driver gets: as the presenter picks them (vk_replay.cpp presenter_loop), Reflex's when it goes up from
+// the last, else the next of its own
+struct PresenterIds {
+    uint64_t last = 0;
+    bool reflex = false;
+    uint64_t present() {
+        int next = 1;
+        const uint64_t ours = reflex_present_id(&next) == &next ? 0 : state.pid_value;
+        reflex = ours > last;
+        return last = reflex ? ours : last + 1;
+    }
+};
 static void retire_before_lock() { reflex_swapchain_destroyed(); }
 
 TEST_CASE("Reflex across swapchain retirement, frame generation, submit tags and the row Off") {
@@ -191,4 +203,26 @@ TEST_CASE("Reflex across swapchain retirement, frame generation, submit tags and
         CHECK(reflex_submit_id(&next) == &next);
         streamline = false;
     }
+}
+
+TEST_CASE("Reflex's markers name the present the driver gets, from a swapchain's second present on") {
+    for (const int row : {0, 1}) {   // (the row Off, its calls made by default, and On)
+        CAPTURE(row);
+        reset(), wanted = row, state.id = 1, reflex_swapchain_created(7);
+        PresenterIds presenter;
+        CHECK((presenter.present() == 1 && !presenter.reflex));   // (the first present: made before any frame was marked)
+        for (int frame = 0; frame < 5; frame++) {
+            CAPTURE(frame);
+            reflex_sleep();
+            const uint64_t shown = presenter.present();
+            CHECK((presenter.reflex && shown == state.id && marked_id == shown));
+        }
+        reflex_swapchain_created(8), presenter = {};   // (made again: the presenter's ids from 1, ours go on)
+        CHECK((presenter.present() == 1 && !presenter.reflex));
+        reflex_sleep();
+        CHECK((presenter.present() == state.id && presenter.reflex));
+    }
+    // frame generation running: the frame's id is left as it is
+    reset(), fg = true, state.id = 3, state.handed = 9, reflex_sleep();
+    CHECK(state.id == 4);
 }

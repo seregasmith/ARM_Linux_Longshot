@@ -32,6 +32,7 @@ static inline int mkw_vk_key_press_counts(int taken, int focused) {
 #ifdef __cplusplus
 #endif
 
+/* LsSettings.gpu_clock defaults to Balanced (2), reserving Auto (0), Standard (3) and Adaptive (4). Maximum performance is 5. */
 /* The interface's version: the first 32 bits of the SHA-256 of this file and every header of the tree it includes
    (game/game.h and its settings_abi.h and settings_caps.h, gpu/render/rx_nvn.h, ...), line ends aside, which the
    builder gives to the two files that compare it, host/rx_backend.c and gpu/vk/vk_main.cpp
@@ -43,7 +44,9 @@ static inline int mkw_vk_key_press_counts(int taken, int focused) {
 /* Semantic contract: LsSettings.resolution and LsCapabilities.auto_resolution carry monotonic twelfths (0, 4..=12);
    LsSettings.dlss, LsCapabilities.auto_upscaler, and LsRendererStatus.running_upscaler use dense Upscaler enum 0..=7
    with 100% Native AA unified on resolution=12; LsRendererStatus.picture_size[2] replaces render_size[10][2], and
-   running_upscaler is active upscaler ID + 1 (0 unknown). */
+   running_upscaler is active upscaler ID + 1 (0 unknown). MkwVkHost.focal_state returns up to 4 normalized screen-space
+   focal ellipses (u, v, rx, ry) and cut_reset for automatic content-adaptive VRS protection (0 ellipses when paused). */
+/* Semantic contract: GAME_HOOK_CONSTANT accepts power 0 to set a minimum on a positive uniform word. */
 #ifndef MKWVK_API_VERSION
 #define MKWVK_API_VERSION 0u
 #endif
@@ -57,6 +60,17 @@ typedef struct MkwVkWideSides {
     int32_t possible;/* 1 when the sides may show: the scale pass kept ready */
     int32_t world;   /* 1 when the frame drew the game's world (the output effects' worldDrawn and when) */
 } MkwVkWideSides;
+typedef struct MkwVkFocalEllipse {
+    float u;
+    float v;
+    float rx;
+    float ry;
+} MkwVkFocalEllipse;
+typedef struct MkwVkFocalState {
+    MkwVkFocalEllipse ellipses[4];
+    uint32_t ellipse_count;
+    uint32_t cut_reset;
+} MkwVkFocalState;
 typedef struct MkwVkMonitor {
     char id[512];             /* opaque persistent preference; never a runtime handle or list index */
     char name[256];           /* UTF-8 label, may collide: the UI also shows dimensions */
@@ -99,9 +113,9 @@ enum { HOS_PAD_SOUTH, HOS_PAD_EAST, HOS_PAD_WEST, HOS_PAD_NORTH, HOS_PAD_BACK, H
           binds them and the game never sees them */
        HOS_PAD_LS_UP = 22, HOS_PAD_LS_DOWN, HOS_PAD_LS_LEFT, HOS_PAD_LS_RIGHT,
        HOS_PAD_LS_MASK = 1 << HOS_PAD_LS_UP | 1 << HOS_PAD_LS_DOWN | 1 << HOS_PAD_LS_LEFT | 1 << HOS_PAD_LS_RIGHT,
-       /* (longshot) the right stick pushed one way (host/nn_hid.c pads_read), for the Ocarina controls row's N64 /
-          GameCube, where it plays the notes as the C buttons did: bits of their own past HOS_PAD_N, as the touchpad's
-          below, so no control binds them */
+       /* (longshot) the right stick pushed one way (host/nn_hid.c pads_read): bits of their own past HOS_PAD_N, as the
+          touchpad's below, which only the ocarina's note rows bind (game/crates/binds pad_takes), so a note plays on the
+          stick as on the N64's C buttons */
        HOS_PAD_RS_UP = 26, HOS_PAD_RS_DOWN, HOS_PAD_RS_LEFT, HOS_PAD_RS_RIGHT,
        HOS_PAD_RS_MASK = 1 << HOS_PAD_RS_UP | 1 << HOS_PAD_RS_DOWN | 1 << HOS_PAD_RS_LEFT | 1 << HOS_PAD_RS_RIGHT };
 /* (longshot) the inputs that have prompt artwork (host/prompts.c, builder/crates/build-assets/src/prompts's PADS): the prompt font's code
@@ -399,6 +413,9 @@ typedef struct MkwVkHost {
        presents) */
     const GameProgramHookList *(*game_program_hooks)(void);
     void (*game_programs_seen)(const uint64_t *programs, const int64_t *ago, uint32_t n);
+    /* (longshot) a mod's coat over what faces the sky, snow (gfx.coat; gpu/vk/vk_coat.h): copied into the caller's
+       memory, its shelter map when that is not the one of `have`; 0, 1 or 2 as game/game.h's game_coat says. Any thread */
+    int (*game_coat)(GameCoat *coat, uint64_t have, uint16_t *shelter);
     /* (version 73, longshot) whether the scene buffer is RGBA16F now, not the game's R11G11B10F (host/nn_vi.c
        hos_scene_rgba16f, the hook site render.sceneFormat): a mod asks for it, and the host takes it with Native HDR
        alone (HDR on Native). The upscalers take that scene then. Any thread */
@@ -407,7 +424,8 @@ typedef struct MkwVkHost {
        report's "Changes from the defaults" (game/game.h game_settings_changed) */
     void (*game_settings_changed)(char *out, size_t cap);
     /* (version 81) Link's current world position, in game units (game/game.h game_turf_actor_position). Returns zero before
-       play and when the actor has not been updated recently. Independent of the active camera (#2772) */
+       play, and from the title or the file select until his first update after it; else his last place, also while he
+       is not updated (a paused game, a load in play). Independent of the active camera (#2772) */
     int (*turf_actor_position)(float position[3]);
     /* (version 83, #2434) the language the game plays in, as the host chose it at the start (host/nn_applet.c
        hos_game_language: HOS_LANGUAGE, the settings' Game language, a mod's game language's base, language.txt, else
@@ -477,6 +495,8 @@ typedef struct MkwVkHost {
        pool's mapping held through the copy, and no page faulted in or committed (one the game gave back fails it). 1 with every
        byte copied, else 0. Any thread */
     int (*nvn_gpu_snapshot)(uint64_t gpu, void *dst, uint64_t n);
+    /* Automatic normalized screen-space focal ellipses for adaptive VRS: 1 filled, 0 unavailable. Any thread. */
+    int (*focal_state)(MkwVkFocalState *out);
 #if defined(__APPLE__)
     /* (macOS, version 109) the library SDL loaded before its window, retained for the process; and SDL's instance
        extensions captured on the main thread before the renderer starts (1: success, 0: headless) */
@@ -629,6 +649,10 @@ typedef struct MkwVkRenderer {
        it goes back into ordinary memory before the game uses the memory again (gpu/vk/vk_memory.cpp, where the driver takes
        neither host pointers nor dma-bufs of the guest window) */
     void (*nvn_pool_finalized)(uint64_t gpu, uint64_t size);
+    /* The shader work under way, 0 none: the workers' jobs queued or running (translations and pipeline builds, mostly) and the
+       driver's builds of the game's pipelines on any thread; in *built most pipelines made so far, compiled or from a cache.
+       Any thread */
+    int (*pipeline_builds)(int64_t *built);
 } MkwVkRenderer;
 
 /* the DLL's one export: null when Vulkan is not usable (the executable then draws nothing) */

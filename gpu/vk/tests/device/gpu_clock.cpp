@@ -259,10 +259,25 @@ TEST_CASE("the GPU clock's rules and its thread") {
     expect(deck_variant(DECK_ID_LCD, "AMD Custom GPU 0932 (RADV VANGOGH)") == kDeckLcd &&
            deck_variant(DECK_ID_OLED, "AMD Custom GPU 0405 (RADV VANGOGH)") == kDeckOled,
            "the two answers disagree: the machine's own model name wins over the driver's");
+    // (the clock rules are measured on the Steam Deck only: its own APU as the integrated GPU, by the name its driver
+    // reports for it, on a machine whose firmware does not name another computer. Every other machine keeps the
+    // driver's clocks, whatever its firmware or name says)
+    expect(measured_deck(true, false, "AMD Custom GPU 0405 (RADV VANGOGH)") &&
+           measured_deck(true, false, "AMD Custom GPU 0932 (RADV VANGOGH)") &&
+           measured_deck(true, false, "Mesa preview AMD Custom GPU 0932 (RADV VANGOGH)"),
+           "measured_deck: the Steam Deck LCD and OLED by the GPU's name, integrated, with no firmware naming another machine");
+    expect(!measured_deck(true, false, "AMD Ryzen Z1 Extreme (RADV PHOENIX)") &&
+           !measured_deck(true, false, "AMD Radeon RX 6600 (RADV NAVI23)") &&
+           !measured_deck(true, false, "Intel Arc A750") && !measured_deck(true, false, nullptr),
+           "measured_deck: another GPU is not the Steam Deck, whatever its firmware says or does not say");
+    expect(!measured_deck(true, true, "AMD Custom GPU 0405 (RADV VANGOGH)") && !measured_deck(true, true, "AMD Custom GPU 0932 (RADV VANGOGH)"),
+           "measured_deck: the Deck APU's name inside a machine whose firmware names another computer is not the Steam Deck");
+    expect(!measured_deck(false, false, "AMD Custom GPU 0405 (RADV VANGOGH)") && !measured_deck(false, false, "AMD Custom GPU 0932 (RADV VANGOGH)"),
+           "measured_deck: the Deck APU's name on a discrete GPU is not the Deck's integrated GPU");
     Facts unset;
     unset.amd = true, unset.deck = true, unset.auto_adapt = true, unset.level = "auto";
-    expect(choose(unset).pstate == STANDARD && choose(unset).adapt && looked_at(unset),
-           "unset on the Deck's APU, its level auto: Adapt's rule by default, from the standard");
+    expect(choose(unset).pstate == PEAK && !choose(unset).adapt && looked_at(unset),
+           "unset on the Deck's APU, its level auto: balanced by default");
     unset.render_thread = true;
     expect(choose(unset).pstate == PEAK && !choose(unset).adapt && looked_at(unset),
            "unset on the Deck's APU with the render thread: the peak held, not adaptive");
@@ -316,8 +331,16 @@ TEST_CASE("the GPU clock's rules and its thread") {
     expect(!choose(asked).adapt, "RX_VK_GPU_CLOCK=peak: held, not adaptive");
     asked.env = "standard";
     expect(choose(asked).pstate == STANDARD && !choose(asked).adapt, "RX_VK_GPU_CLOCK=standard: held, not adaptive");
-    asked.level = "manual", asked.env = "peak";
-    expect(choose(asked).pstate == PEAK, "asked by name: whatever the level");
+    asked.env = "maximum";
+    expect(choose(asked).pstate == PEAK && looked_at(asked), "maximum uses the AMD peak profile outside SteamOS");
+    for (const char* mode : {"maximum", "standard", "peak"}) {
+        asked.env = mode;
+        asked.level = "manual";
+        expect(choose(asked).pstate == NONE, "performance choices respect a manual clock");
+        asked.level = nullptr;
+        expect(choose(asked).pstate == NONE, "performance choices require a known automatic level");
+    }
+    asked.level = "manual";
     asked.env = "1";
     expect(choose(asked).pstate == NONE, "RX_VK_GPU_CLOCK=1 with a level someone chose: left alone");
     asked.env = "yes";
@@ -551,7 +574,7 @@ TEST_CASE("the GPU clock's rules and its thread") {
     expect(choose(asked).pstate == NONE && !choose(asked).adapt, "adaptive with the render thread, not AMD (deck set): nothing");
     Facts by_default = deck;
     by_default.env = nullptr;
-    expect(choose(by_default).pstate == STANDARD && choose(by_default).adapt, "unset on the Deck: adaptive by default");
+    expect(choose(by_default).pstate == PEAK && !choose(by_default).adapt, "unset on the Deck: balanced by default");
     by_default.env = "peak";
     expect(choose(by_default).pstate == PEAK && !choose(by_default).adapt, "peak on the Deck: held, not adaptive (the old default)");
     const int64_t s = 1'000'000'000;
@@ -1111,24 +1134,29 @@ TEST_CASE("the GPU clock's rules and its thread") {
     {
         Facts deck;
         deck.amd = deck.deck = deck.auto_adapt = true;
+        FakeStart balanced;
+        start(balanced, deck);
+        expect(balanced.calls == "nlrfcsh" && balanced.asked == PEAK && balanced.adapted == NONE,
+               "Deck Auto holds peak without the render thread");
+        deck.env = "adaptive";
         FakeStart io;
         start(io, deck);
         expect(io.calls == "nlrfcsha" && io.asked == STANDARD && io.state_fd == 7 &&
                    io.state_id == 42 && io.adapted == STANDARD && io.adapt_fd == 7 && io.adapt_id == 42 && io.closed == -1 &&
                    io.held_level == "auto",
-               "start, the Deck's Auto, its level auto: the node, the level and the render thread, then the standard asked on "
+               "start, the Deck's Adaptive, its level auto: the node, the level and the render thread, then the standard asked on "
                "the context made on the node's file, held, kept open, and the rule's thread last");
         expect(!io.confirm, "start, the level read back as asked: the rule's thread begins at once");
         FakeStart elsewhere;
         elsewhere.held_ok = Readback::other;
         start(elsewhere, deck);
         expect(elsewhere.calls == "nlrfcsh" && elsewhere.asked == STANDARD && elsewhere.adapted == NONE && elsewhere.closed == -1,
-               "start, the Deck's Auto, the level read back someone else's: said, no rule's thread (it would take it for its own)");
+               "start, the Deck's Adaptive, the level read back someone else's: said, no rule's thread (it would take it for its own)");
         FakeStart unread_back;
         unread_back.held_ok = Readback::unread;
         start(unread_back, deck);
         expect(unread_back.calls == "nlrfcsha" && unread_back.adapted == STANDARD && unread_back.confirm && unread_back.closed == -1,
-               "start, the Deck's Auto, the level not read back: the rule's thread, to read it first (BeanBot L1)");
+               "start, the Deck's Adaptive, the level not read back: the rule's thread, to read it first (BeanBot L1)");
         FakeStart rt;
         rt.rt = true;
         start(rt, deck);
@@ -1179,8 +1207,8 @@ TEST_CASE("the GPU clock's rules and its thread") {
         FakeStart asked;
         asked.lvl = "manual";
         start(asked, peak);
-        expect(asked.calls == "nlrfcsh" && asked.asked == PEAK && asked.held_level == "manual",
-               "start, RX_VK_GPU_CLOCK=peak: the peak whatever the level, held");
+        expect(asked.calls == "nlro" && asked.own_level == "manual",
+               "start, RX_VK_GPU_CLOCK=peak: the manual level stays");
         FakeStart fd0;
         fd0.fd = 0;   // (a valid file: descriptor 0 free when the node is opened)
         start(fd0, deck);
@@ -1197,8 +1225,8 @@ TEST_CASE("the GPU clock's rules and its thread") {
         FakeStart peak_unread;
         peak_unread.lvl = nullptr;
         start(peak_unread, peak);
-        expect(peak_unread.calls == "nlrfcsh" && peak_unread.asked == PEAK && peak_unread.held_level == "(null)",
-               "start, RX_VK_GPU_CLOCK=peak with the level unread: the peak asked all the same");
+        expect(peak_unread.calls == "nlro" && peak_unread.asked == NONE,
+               "start, RX_VK_GPU_CLOCK=peak with the level unread: no state requested");
         Facts standard = deck;
         standard.env = "standard";
         FakeStart held_standard;
@@ -1208,8 +1236,8 @@ TEST_CASE("the GPU clock's rules and its thread") {
         FakeStart standard_unread;
         standard_unread.lvl = nullptr;
         start(standard_unread, standard);
-        expect(standard_unread.calls == "nlrfcsh" && standard_unread.asked == STANDARD,
-               "start, RX_VK_GPU_CLOCK=standard with the level unread: the standard asked all the same");
+        expect(standard_unread.calls == "nlro" && standard_unread.asked == NONE,
+               "start, RX_VK_GPU_CLOCK=standard with the level unread: no state requested");
         Facts off = deck;
         off.env = "0";
         FakeStart deck_off;

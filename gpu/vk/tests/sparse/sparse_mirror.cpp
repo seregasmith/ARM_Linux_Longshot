@@ -1,4 +1,4 @@
-// Sparse VRAM mirrors (sparse_mirror.h; RX_VK_MIRROR_SPARSE, on by default): the header's block rules, sparse_release (cut)
+// Sparse VRAM mirrors (sparse_mirror.h; RX_VK_MIRROR_SPARSE, on by default under 16 GB of VRAM): the header's block rules, sparse_release (cut)
 // letting idle blocks go, and vk_memory.cpp's use of them wherever a block with no memory could be reached or waited for.
 #include "check.h"
 #include "src_rules.h"
@@ -156,14 +156,14 @@ TEST_CASE("sparse_release lets an idle block go (not with sparse_keep), keeps th
 
 TEST_CASE("vk_memory.cpp: no block with no memory is reached, copied or read; the binds never waited for on the CPU") {
     const std::string mem = read_repo_file("gpu/vk/vk_memory.cpp");
-    src_has_all(src_block(mem, "bool mirror_sparse_on()"), {"getenv(\"RX_VK_MIRROR_SPARSE\")", "const bool asked = !v || !env_value_off(v);",
+    src_has_all(src_block(mem, "bool mirror_sparse_on()"), {"getenv(\"RX_VK_MIRROR_SPARSE\")", "const bool asked = v ? !env_value_off(v) : policy_rule::mirror_sparse(device_vram_bytes());",
                                                             "residencyNonResidentStrict", "sparseResidencyBuffer", "return asked && can;"});
-    const std::string make = src_block(mem, "bool mirror_make(Pool& pool) {");
+    const std::string make = src_block(mem, "bool mirror_make(Pool& pool, VkBuffer made, VmaAllocation made_alloc) {");
     src_has_all(make, {"sparse_mirror::live_blocks(p->lo, p->hi", "sparse_fill(*p, sparse_buf, sparse_req, live)",
                        "sparse_table(*p, ma, 0, p->has.size())", "sparse_mirror::clip(", "sparse_mirror::cut_src(out, pending)",
                        "cap_pages_over(*p, p->lo, p->hi, over)", "mirror_bytes += mirror_size(*p);"});
     src_in_order(make, {"if (p->sparse) {   // (the blocks with memory)", "vkCmdCopyBuffer(upload_command_buffer(), p->buffer, p->mirror, 1, &all)"});
-    const std::string bind = src_block(mem, "BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {");
+    const std::string bind = src_block(mem, "BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool may_copy) {");
     const size_t lock = src_at(bind, "std::lock_guard lk(pools_mu);");
     src_has_all(bind.substr(0, lock), {"sparse_has(*p, off, size)", "sparse_touch(*p, off, size);"});
     const std::string slow = bind.substr(lock);

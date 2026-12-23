@@ -106,12 +106,27 @@ fn a_second_instance_reuses_only_matching_successful_shader_preparation() {
         get,
         &reporter
     ));
+    assert_eq!(shaders::in_use_by_a_game_folder(&cache), Some(true), "a reused preparation's game folder is noted");
     assert!(stale(&second), "an old key cannot certify the shared cache for another installation");
     shaders::remember(&first, None, cfg!(windows), CompileShaders::Most, get);
     assert!(
         !stale(&second),
         "a fresh folder with identical inputs and completed shared caches should skip preparation"
     );
+    // The second installation reuses it too: the cache is its own as well once the first is gone.
+    assert!(shaders::prepare_unless_kept(
+        &second.join("no executable"),
+        &second,
+        None,
+        cfg!(windows),
+        CompileShaders::Most,
+        1,
+        get,
+        &reporter
+    ));
+    fs::rename(&first, root.join("away")).unwrap();
+    assert_eq!(shaders::in_use_by_a_game_folder(&cache), Some(true), "the second installation still uses it");
+    fs::rename(root.join("away"), &first).unwrap();
     assert!(shaders::would_prepare(&second, None, cfg!(windows), CompileShaders::All, get));
     // The HDR mod still replaces the curve when the scene format is forced off.
     let profile = root.join("profile-curve");
@@ -158,11 +173,12 @@ while [ $# -gt 0 ]; do
 done
 cat "$LONGSHOT_PROFILE/settings/settings.ini" >> "$LONGSHOT_SHADER_CACHE/seen"
 if [ -f "$LONGSHOT_SHADER_CACHE/retry" ] && [ "$from" = 0 ]; then
-    echo 'vk: preparation: PsychoV35 cache ready for the noted pipelines'
+    echo 'vk: preparation: RGBA16F scene cache ready for the noted pipelines'
     printf 'run 10de 0a0b0c0d 0\nb 1 compute 10de 0a0b0c0d 00000000000000aa 0000000000000000\n' >> "$journal"
     kill -9 $$
 fi
 if [ -f "$LONGSHOT_SHADER_CACHE/ready" ]; then
+    # (as a renderer from before the line was renamed says it; the crashed attempt above says it as today's does)
     echo 'vk: preparation: PsychoV35 cache ready for the noted pipelines'
 fi
 echo '@@done shaders'

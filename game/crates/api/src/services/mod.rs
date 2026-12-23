@@ -18,7 +18,7 @@
 //! services, each checked against the permissions its manifest declares exactly as the script bindings check them.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -46,6 +46,7 @@ pub mod audio_mix;
 mod benchmark;
 pub mod calls;
 pub mod camera;
+pub mod coat;
 pub mod content;
 pub mod curve;
 mod dev;
@@ -82,9 +83,11 @@ pub mod notices;
 pub mod ogg;
 pub mod output;
 pub mod pad_routes;
+mod particles;
 mod pause_menu;
 pub mod poses;
 mod progress;
+mod progress_host;
 pub mod recordings;
 pub mod renderer_reasons;
 pub mod restart_note;
@@ -163,10 +166,14 @@ pub struct Services {
     pub settings: RefCell<Settings>,
     manifests: RefCell<BTreeMap<ModId, Arc<ModManifest>>>,
     running: RefCell<BTreeMap<ModId, bool>>,
+    /// The mods loaded in this run with no code (no entry: the loader's `Content` rows, their content and data alone).
+    loaded_no_code: RefCell<BTreeSet<ModId>>,
     log: RefCell<longshot::LogState>,
     /// The running mods in the order they started (the load order): timers and events go in it. Shared, so that a
     /// step that walks it while it calls the mods (who may start or stop one) takes it for one count, not a copy.
     load_order: RefCell<Rc<Vec<ModId>>>,
+    /// The handles of `storage.save.flags.of`: each the id of the mod whose flags it reaches.
+    save_flags_of: RefCell<slots::Slots<String>>,
     frame_no: Cell<u64>,
     game_events: RefCell<game::GameEvents>,
     writes: RefCell<writes::Writes>,
@@ -188,12 +195,15 @@ pub struct Services {
     progress: RefCell<progress::ProgressService>,
     settings_host: RefCell<settings_host::SettingsHostService>,
     mods_host: RefCell<mods_host::ModsHostService>,
+    progress_host: RefCell<progress_host::ProgressHostService>,
     memory: RefCell<memory::MemoryService>,
     hooks: RefCell<hooks::HooksService>,
     /// The host's parts, given once at start ([`Services::set_hosts`]): shared, so a service takes one for a count.
     hosts: RefCell<Rc<host::Hosts>>,
     gfx: RefCell<gfx::GfxService>,
     programs: RefCell<gfx_programs::ProgramsService>,
+    coat: RefCell<coat::CoatService>,
+    particles: RefCell<particles::ParticlesService>,
     pad: RefCell<pad_routes::PadRoutesService>,
     models: RefCell<models::ModelsService>,
     files: RefCell<files::FilesService>,
@@ -216,6 +226,8 @@ pub struct Services {
     pub(crate) natives: RefCell<BTreeMap<ModId, &'static crate::mods::Manifest>>,
     /// The save profile the run plays in (`storage.saves`), as `game_init` chose it ([`Services::set_saves`]).
     pub(crate) saves: RefCell<crate::profiles::Run>,
+    /// What `storage.saves.slots()` read of the saves' play times, kept for its next call.
+    pub(crate) play_times: RefCell<crate::save_start::PlayTimes>,
     /// Features a fake game took away ([`Services::set_removed_features`]).
     removed_features: RefCell<Vec<String>>,
     /// Preview features a fake game has ([`Services::set_previews_on`]).
@@ -267,8 +279,10 @@ impl Services {
             settings: RefCell::new(Settings::new(cfg.options, cfg.setting_switch)),
             manifests: RefCell::new(BTreeMap::new()),
             running: RefCell::new(BTreeMap::new()),
+            loaded_no_code: RefCell::default(),
             log: RefCell::default(),
             load_order: RefCell::default(),
+            save_flags_of: RefCell::new(slots::Slots::new(crate::bindings::HandleType::SaveFlagsOf, store::FLAGS_OF)),
             frame_no: Cell::new(0),
             game_events: RefCell::default(),
             writes: RefCell::default(),
@@ -290,11 +304,14 @@ impl Services {
             progress: RefCell::default(),
             settings_host: RefCell::default(),
             mods_host: RefCell::default(),
+            progress_host: RefCell::default(),
             memory: RefCell::default(),
             hooks: RefCell::default(),
             hosts: RefCell::default(),
             gfx: RefCell::new(gfx::GfxService::with_shots_dir(shots_dir)),
             programs: RefCell::default(),
+            coat: RefCell::default(),
+            particles: RefCell::default(),
             pad: RefCell::default(),
             models: RefCell::default(),
             files: RefCell::default(),
@@ -311,6 +328,7 @@ impl Services {
             start: RefCell::default(),
             natives: RefCell::default(),
             saves: RefCell::default(),
+            play_times: RefCell::default(),
             removed_features: RefCell::default(),
             previews_on: RefCell::default(),
             features_here: RefCell::default(),
@@ -326,7 +344,12 @@ impl Services {
     /// Services for a test: the stores under `/u/modstore` of `disk`, an options file in memory.
     #[must_use]
     pub fn for_tests(disk: Arc<dyn Disk>) -> Self {
-        Self::new(ServicesConfig {
+        Self::new(Self::config_for_tests(disk))
+    }
+
+    /// Their configuration, for a test that changes a part of it.
+    pub fn config_for_tests(disk: Arc<dyn Disk>) -> ServicesConfig {
+        ServicesConfig {
             disk,
             storage_root: "/u/modstore".into(),
             save_storage_root: None,
@@ -336,7 +359,7 @@ impl Services {
             save_user: Box::new(|| None),
             options: Arc::new(MemOptions::default()),
             setting_switch: Box::new(|_, _| None),
-        })
+        }
     }
 
     /// A mod's manifest, as the loader chose it (the services read its settings, save flags and permissions).
@@ -374,10 +397,68 @@ impl Services {
         self.running.borrow().contains_key(id)
     }
 
+    /// Whether a mod is loaded in this run: running (its code started, not stopped), or loaded with no code (a mod with
+    /// no entry: its content and data, [`Self::set_loaded_without_code`]). The one rule for what reaches a mod that need not
+    /// run (its save flags: `storage.save.flags.of`, `save.flagChanged`, the inspector's): a mod with an entry is
+    /// loaded only while it runs, so a stopped one is not.
+    #[must_use]
+    pub fn loaded_in_run(&self, id: &ModId) -> bool {
+        self.runs(id) || self.loaded_no_code.borrow().contains(id)
+    }
+
+    /// The loader's mods with no code loaded in this run, given whole (the loader's `Content` rows: a switch, a removal
+    /// or a new start gives the set again), after their manifests ([`Self::set_manifest`]). Each one's storage is opened
+    /// before its flags are reached ([`Self::flags_store_without_code`]).
+    pub fn set_loaded_without_code(&mut self, main: &MainThread, ids: BTreeSet<ModId>) {
+        for id in &ids {
+            self.flags_store_without_code(main, id);
+        }
+        *self.loaded_no_code.get_mut() = ids;
+    }
+
+    /// A mod with no code loaded in this run (`true`) or not any more (the testing game's start and stop of one), its
+    /// storage opened first as [`Self::set_loaded_without_code`] opens it.
+    pub fn loaded_without_code_one(&mut self, main: &MainThread, id: &ModId, on: bool) {
+        if on {
+            self.flags_store_without_code(main, id);
+        }
+        let set = self.loaded_no_code.get_mut();
+        if on {
+            set.insert(id.clone());
+        } else {
+            set.remove(id);
+        }
+    }
+
+    /// A mod with no code never starts, so no start opens its storage ([`Self::mod_starting`]), yet its save flags are
+    /// reached once it is counted loaded (by the mods joined to it, by the inspector). So the store of one that declares
+    /// save flags is opened here first, as a start opens a running mod's: at its manifest's version, the save's moments
+    /// followed. A slot's data that a newer version of the mod wrote is then refused and kept as it is
+    /// (`NewerDataError`), and what is written is stamped with this version, where a store first made by a flag's read
+    /// would take any version's data and write it again as version 0.0.0. Given again (the loader's set, a mod updated
+    /// in the session): what it wrote stays, the version is the manifest's now. One that declares no flag has nothing
+    /// reached: no store.
+    fn flags_store_without_code(&mut self, main: &MainThread, id: &ModId) {
+        let Some(ver) = self.manifests.get_mut().get(id).filter(|m| !m.save_flags.is_empty()).map(|m| m.version) else {
+            return;
+        };
+        let storage = self.storage.get_mut();
+        storage.watch(main);
+        storage.attach(main, id.as_str(), ver);
+    }
+
     /// [`Self::runs`] by the id's text, with no id made.
     #[must_use]
     pub fn runs_id(&self, id: &str) -> bool {
         self.running.borrow().contains_key(id)
+    }
+
+    /// Whether a write to the game queued by `id` is made: it runs, or it is the live test runner of a mod that runs
+    /// (`tests:<id>`, which holds its mod's grants). A runner is live from its start to its stop, to a start that
+    /// failed, or to the next runner made ([`crate::perms::Perms::runner_parent`]).
+    #[must_use]
+    pub fn writes_from(&self, id: &ModId) -> bool {
+        self.runs(id) || self.perms.borrow().runner_parent(id.as_str()).is_some_and(|of| self.runs_id(of))
     }
 
     /// The ids of the mods that run now, in id order.
@@ -467,6 +548,8 @@ impl Services {
         self.audio_gone(main, id);
         self.together_gone(id);
         self.net_gone(id);
+        self.progress_host_gone(id);
+        self.save_flags_of.get_mut().remove_owner(id);
     }
 
     /// At the acquire phase, before the mods' frame event: the save's moments (the journal follows them), and the
@@ -474,6 +557,7 @@ impl Services {
     pub fn save_frame(&mut self, main: &MainThread, now_ns: i64, on_title: Option<bool>) {
         game_core::quick_select::invalidate_candidates();
         self.storage.get_mut().frame(main, now_ns, on_title, self.journal.get_mut());
+        self.sync_grant_slots(main);
     }
 
     /// `storage.save.loaded` (order 1, after `frame`, before `update`), when the save's data changed.
@@ -526,6 +610,7 @@ impl Services {
             if !self.holds_p(id, Permission::InputWrite) {
                 game_core::equipment::drop_owner(id.as_str());
                 game_core::quick_select::drop_owner(id.as_str());
+                self.transforms_withdrawn(id);
             }
             if !self.holds_p(id, Permission::StateWrite) {
                 game_core::magic::highlight(id.as_str(), false);

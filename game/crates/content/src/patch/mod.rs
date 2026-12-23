@@ -56,6 +56,13 @@
 //!   `action` (`"id"`, `"actor"`, `"action"`, `"params"`, `"next"`) and `branch` (`"id"`, `"before"`, `"flag"`,
 //!   `"then"`). Applied by [`crate::evfl`], not here; flow patches never conflict.
 //!
+//! - `"links"`: sound sets of the sound links (`SLink2/slink2.Product.<n>.bslnk.zs`), by name: `fallback` (`"user"`, the
+//!   set changed; `"use"`, the set whose sounds it plays, its own where that set has none; `"own"`, `"voices"`,
+//!   `"keep"`, `"drop"`, `"skip"` and `"map"`, which of its own, and which play as that set's: [`OwnSounds`]). Applied
+//!   to the sound links by [`crate::xlink`]; to the sound lists
+//!   (`Sound/ResourceListPack/BarslistPack.Product.<n>.byml.zs`) here, `user`'s lists given `use`'s names. Links
+//!   patches never conflict: two mods' fallbacks for one set chain, the later's set first.
+//!
 //! Each op of the keyed kinds has a path for conflicts and the log: the key (escaped as a JSON pointer's part), then the
 //! op's own path inside the row or placement. So two mods setting one row's field to different values conflict as two
 //! keys do.
@@ -68,9 +75,9 @@
 //! [`Applied::resolved`] gives the patch so, with the matches that applied, which is what [`conflicts`] compares. A map
 //! without `Actors` or `Rails` has none to match. A number of a `"where"` equals an integer by the whole number its
 //! text is exactly (`value::Num::whole`).
-//! A `set`'s value `{"$add": x}` or `{"$mul": x}` (a [`Relative`]) changes the number there, in every kind but texts,
-//! flags and flows: the number keeps its type (an integer rounded, as [`Relative::change`] says; changed by a whole `x`
-//! exactly as written, [`Operand`]).
+//! A `set`'s value `{"$add": x}`, `{"$mul": x}` or `{"$atLeast": x}` (a [`Relative`]) changes the number there, in every
+//! kind but texts, flags and flows: the number keeps its type (an integer rounded, as [`Relative::change`] says; changed
+//! by a whole `x` exactly as written, [`Operand`]).
 //!
 //! **JSON.** The file is read by [`strict_json`] (the C's rules, limits and wording, by
 //! [`strict_json::Rules::CONTENT`]), each number keeping how it was written (the `value` module).
@@ -81,12 +88,20 @@ mod apply;
 mod parse;
 pub(crate) mod value;
 
-pub use apply::apply;
+pub(crate) use apply::glob;
+pub use apply::{apply, apply_sound_list_op, sound_list_holds, sound_list_needs};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::byml::Node;
+/// A patch path's parts as a patch file's op reads them (a JSON pointer's: a leading `/` allowed, `~1` and `~0`
+/// unescaped); `None` when it is no path an op takes.
+#[must_use]
+pub fn path_parts(path: &str) -> Option<Vec<String>> {
+    parse::split_path(path).ok()
+}
+
 use crate::json::Json;
 use value::Value;
 
@@ -105,6 +120,17 @@ pub const DEPTH: usize = 64;
 pub const PARTS: usize = 64;
 /// A row's key, a label or a flag's name: shorter than this many bytes.
 pub const KEY_MAX: usize = 256;
+
+/// Sound names a links op's `keep`, `drop`, `skip` and `map` hold at most, each ([`OwnSounds`]).
+pub const SOUND_NAMES_MAX: usize = 256;
+
+/// A sound name of a links op's `"keep"`, `"drop"`, `"skip"` or `"map"`: 1 to [`KEY_MAX`] bytes, no control character
+/// (`*` stands for any run of characters; not in a `map` target).
+#[must_use]
+pub fn sound_name_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= KEY_MAX && !s.chars().any(char::is_control)
+}
+
 /// An enum flag's names, at most.
 pub const FLAG_VALUES: usize = 512;
 /// A string flag's bytes, its NUL included: its text is shorter.
@@ -138,6 +164,8 @@ pub enum PatchKind {
     Rails,
     /// `"flow"`: new events in an event flow, by its events' names ([`crate::evfl`]).
     Flow,
+    /// `"links"`: sound sets given another's sounds in the sound links, their own as the fallback ([`crate::xlink`]).
+    Links,
 }
 
 impl PatchKind {
@@ -152,6 +180,7 @@ impl PatchKind {
             PatchKind::Flags => "flags",
             PatchKind::Rails => "rails",
             PatchKind::Flow => "flow",
+            PatchKind::Links => "links",
         }
     }
 }
@@ -219,6 +248,83 @@ impl FlagKind {
     }
 }
 
+/// Which of a set's own sounds a links op keeps beside the sounds of the set it uses ([`crate::xlink`]): `own`, the
+/// rule, then the author's say by sound name (a name, `*` standing for any run of characters): `keep`, own sounds
+/// played wherever their trigger is, `drop`, own sounds never played (`drop` wins), and `map`, own sounds played as a
+/// sound of the used set; `skip`, the used set's sounds no trigger plays; and `voices`, whether its own voice lines
+/// play at all (`theirs`: only the used set's, but those `keep` or `map` names).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnSounds {
+    /// The rule for the set's own sounds.
+    pub own: Own,
+    /// Whether its own voice lines (the sounds of a voice group) play where the rule plays its own.
+    pub voices: Voices,
+    /// Own sounds played wherever their trigger is, beside the used set's for the same moment.
+    pub keep: Vec<String>,
+    /// Own sounds never played.
+    pub drop: Vec<String>,
+    /// The used set's sounds no trigger plays (its own triggers, nor one of this set's that would play it): sounds of
+    /// that set that would sound a moment wrongly for this actor. The game's code asking for one by name still plays
+    /// it.
+    pub skip: Vec<String>,
+    /// Own sounds played as a sound of the used set: each a name of its own (`*` any run of characters) and the used
+    /// set's sound it plays in its place, the first that takes a name its own (not a dropped one, nor one the used set
+    /// has itself).
+    pub map: Vec<(String, String)>,
+}
+
+/// The rule for a set's own sounds beside the set it uses (`"own"` of a links op).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Own {
+    /// `"moves"`: its own sounds only for the moments (an action, by its name in any slot; a property) the used set
+    /// has none for; in a moment of its own where one of its sounds is one the used set has, only that one.
+    #[default]
+    Moves,
+    /// `"all"`: its own sounds for every trigger the used set lacks (by slot and action, property, always), even where
+    /// the used set sounds the same moment under another trigger: both may play at once.
+    All,
+    /// `"none"`: none of its own, but those `keep` names.
+    None,
+}
+
+/// Whose voice lines a set plays beside the set it uses (`"voices"` of a links op). A voice line is a sound whose every
+/// sound file is in a sound group of voices (a group whose name ends in `Voice`, as the game's `PlayerVoice` and
+/// `ActorVoice`), the rest its effects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Voices {
+    /// `"own"`: its own voice lines as the rule plays its own sounds.
+    #[default]
+    Own,
+    /// `"theirs"`: none of its own voice lines (the used set's play where it has them), but those `keep` or `map`
+    /// names; its effects as the rule plays them.
+    Theirs,
+}
+
+impl Voices {
+    /// The choice `"voices"` names.
+    #[must_use]
+    pub fn of(name: &str) -> Option<Voices> {
+        match name {
+            "own" => Some(Voices::Own),
+            "theirs" => Some(Voices::Theirs),
+            _ => None,
+        }
+    }
+}
+
+impl Own {
+    /// The rule `"own"` names.
+    #[must_use]
+    pub fn of(name: &str) -> Option<Own> {
+        match name {
+            "moves" => Some(Own::Moves),
+            "all" => Some(Own::All),
+            "none" => Some(Own::None),
+            _ => None,
+        }
+    }
+}
+
 /// One op of a patch.
 #[derive(Debug, Clone)]
 pub struct PatchOp {
@@ -249,10 +355,12 @@ pub struct PatchOp {
     /// A keyed set's or remove's `"where"`: the rows, placements or rails it changes, found as it is applied. Its key
     /// is then `None`, its path's first part `*`.
     pub select: Option<Select>,
-    /// A set's value as a relative change of the number there (`{"$add": x}`, `{"$mul": x}`).
+    /// A set's value as a relative change of the number there (`{"$add": x}`, `{"$mul": x}`, `{"$atLeast": x}`).
     pub relative: Option<Relative>,
     /// The value with its numbers as written, what applying reads.
     pub(crate) raw: Option<Arc<value::Value>>,
+    /// A links op's choice of the set's own sounds (`None`: the default, [`Own::Moves`]).
+    pub sounds: Option<Box<OwnSounds>>,
 }
 
 /// A `"where"`: which rows, placements or rails of the file a set or remove changes. Each one given must match.
@@ -290,6 +398,7 @@ impl PatchOp {
             select: None,
             relative: None,
             raw: None,
+            sounds: None,
         }
     }
 }
@@ -477,8 +586,8 @@ pub struct Conflict {
 const CONFLICT_CHECKS: u64 = 4_000_000;
 
 /// The conflicts among `uses`, once a path and pair. Two adds at an array's end (`-`) both apply and are no conflict;
-/// the same set twice is none. A relative change (`$add`, `$mul`) below another write applies on top of it and is no
-/// conflict; a set below a relative change wins and is one. Read from the ops alone, so it needs no document
+/// the same set twice is none. A relative change (`$add`, `$mul`, `$atLeast`) below another write applies on top of it
+/// and is no conflict; a set below a relative change wins and is one. Read from the ops alone, so it needs no document
 /// ([`conflicts_in`] reads one): a `"where"` op is left out, and is compared once applied, by its matches
 /// ([`Applied::checked`]).
 #[must_use]
@@ -508,7 +617,9 @@ fn conflicts_in_up_to(uses: &[PatchUse<'_>], doc: Option<&crate::byml::Document>
     // set one param of one event to different values do)
     flow_conflicts(uses, max, &mut checks, &mut out);
     // (flow patches left out before the pairs: many mods' flow patches would be pairs visited outside the bound)
-    let others: Vec<usize> = (0..uses.len()).filter(|&k| uses[k].patch.kind != PatchKind::Flow).collect();
+    // (links patches chain, so none of them conflicts: crate::xlink::apply)
+    let others: Vec<usize> =
+        (0..uses.len()).filter(|&k| !matches!(uses[k].patch.kind, PatchKind::Flow | PatchKind::Links)).collect();
     for (n, &j) in others.iter().enumerate() {
         for &i in &others[..n] {
             if uses[i].layer == uses[j].layer {
@@ -637,6 +748,10 @@ pub enum Relative {
     Add(Operand),
     /// `{"$mul": x}`: the value times x.
     Mul(Operand),
+    /// `{"$atLeast": x}`: the value, or x when it is less (so of several mods' the greatest holds, in any order). Where
+    /// the value's type cannot hold x itself, the next one it holds above; past its range an integer is its greatest, and
+    /// a float is refused.
+    AtLeast(Operand),
 }
 
 /// A relative change's number as the patch wrote it.
@@ -647,6 +762,13 @@ pub struct Operand {
     /// The whole number it is exactly, however it is written (`9007199254740993`, `1e3`), when it is one and fits an
     /// `i128`: what an integer is changed by, as `value` can round it.
     pub whole: Option<i128>,
+}
+
+impl Operand {
+    /// The least double that is no less than the number written ([`Self::value`] may have rounded a whole one down).
+    fn least(self) -> f64 {
+        if self.whole.is_some_and(|w| (self.value as i128) < w) { self.value.next_up() } else { self.value }
+    }
 }
 
 impl From<f64> for Operand {
@@ -663,7 +785,7 @@ impl From<i128> for Operand {
 }
 
 /// Why [`Relative::change`] leaves a value as it was.
-const NOT_A_NUMBER: &str = "the value there is not a number ($add and $mul change numbers)";
+const NOT_A_NUMBER: &str = "the value there is not a number ($add, $mul and $atLeast change numbers)";
 
 impl Relative {
     /// The number `n` changed. It keeps its type: an integer is rounded to the nearest (half away from zero) and kept
@@ -676,9 +798,8 @@ impl Relative {
         if matches!(n, Node::Bool(_)) {
             return Err(NOT_A_NUMBER);
         }
-        let (x, mul) = match self {
-            Relative::Add(x) => (x, false),
-            Relative::Mul(x) => (x, true),
+        let x = match self {
+            Relative::Add(x) | Relative::Mul(x) | Relative::AtLeast(x) => x,
         };
         // (an integer: its value and its type's least and greatest)
         let int: Option<(i128, i128, i128)> = match *n {
@@ -694,19 +815,35 @@ impl Relative {
         if let Some((v, lo, hi)) = int
             && let Some(w) = x.whole
         {
-            let r = if mul { v.checked_mul(w) } else { v.checked_add(w) };
-            let neg = if mul { (v < 0) != (w < 0) } else { w < 0 };
+            let (r, neg) = match self {
+                Relative::Add(_) => (v.checked_add(w), w < 0),
+                Relative::Mul(_) => (v.checked_mul(w), (v < 0) != (w < 0)),
+                Relative::AtLeast(_) => (Some(v.max(w)), false),
+            };
             set_int(n, r.unwrap_or(if neg { i128::MIN } else { i128::MAX }).clamp(lo, hi));
             return Ok(());
         }
         let v = n.as_f64().ok_or(NOT_A_NUMBER)?;
-        let r = if mul { v * x.value } else { v + x.value };
+        let r = match self {
+            Relative::Add(_) => v + x.value,
+            Relative::Mul(_) => v * x.value,
+            // (enough already: left as it is, not through a double)
+            Relative::AtLeast(_) if v >= x.least() => return Ok(()),
+            // (an int: the least one that is at least x)
+            Relative::AtLeast(_) if int.is_some() => x.value.ceil(),
+            Relative::AtLeast(_) => x.least(),
+        };
         if !r.is_finite() {
             return Err(NO_NUMBER);
         }
         match n {
             Node::Float(f) => {
-                let r = r as f32;
+                let mut near = r as f32;
+                // (rounded to below what was asked: the next one up)
+                if matches!(self, Relative::AtLeast(_)) && f64::from(near) < r {
+                    near = near.next_up();
+                }
+                let r = near;
                 if !r.is_finite() {
                     return Err(NO_NUMBER);
                 }
@@ -734,7 +871,8 @@ fn set_int(n: &mut Node, v: i128) {
     }
 }
 
-/// `v` as a relative change (`{"$add": x}` or `{"$mul": x}`, a number, kept as written), `None` when it is not one.
+/// `v` as a relative change (`{"$add": x}`, `{"$mul": x}` or `{"$atLeast": x}`, a number, kept as written), `None` when
+/// it is not one.
 pub(crate) fn relative(v: &Value) -> Option<Relative> {
     let Value::Obj(m) = v else { return None };
     let [(key, Value::Num(x))] = m.as_slice() else { return None };
@@ -742,6 +880,7 @@ pub(crate) fn relative(v: &Value) -> Option<Relative> {
     match key.as_str() {
         "$add" => Some(Relative::Add(x)),
         "$mul" => Some(Relative::Mul(x)),
+        "$atLeast" => Some(Relative::AtLeast(x)),
         _ => None,
     }
 }
@@ -859,6 +998,43 @@ mod tests {
     }
 
     #[test]
+    fn at_least_raises_a_number_and_never_lowers_one() {
+        let to = |mut n: Node, x: f64| Relative::AtLeast(Operand::from(x)).change(&mut n).map(|()| n);
+        assert_eq!(relative(&value::read(br#"{"$atLeast": 7}"#).unwrap()), Some(Relative::AtLeast(Operand::from(7.0))));
+        assert_eq!(to(Node::Int(512), 2048.0), Ok(Node::Int(2048)));
+        assert_eq!(to(Node::Int(4096), 2048.0), Ok(Node::Int(4096)), "enough already");
+        assert_eq!(to(Node::Int(-3), -8.0), Ok(Node::Int(-3)));
+        assert_eq!(to(Node::Int(2), 2.4), Ok(Node::Int(3)), "an int stays one, no less than asked");
+        assert_eq!(to(Node::UInt(1), 1e20), Ok(Node::UInt(u32::MAX)), "inside its type");
+        // (past 2^53: the number there kept to the unit)
+        let big = (1_i64 << 60) + 1;
+        assert_eq!(to(Node::Int64(big), 0.5), Ok(Node::Int64(big)));
+        assert_eq!(to(Node::Float(1.5), 2.25), Ok(Node::Float(2.25)));
+        assert_eq!(to(Node::Float(1.5), 1.0), Ok(Node::Float(1.5)));
+        assert!(to(Node::Float(1.5), 1e300).is_err(), "past a float's range");
+        // (a number the type cannot hold: the next one it holds above, never the nearest below)
+        assert_eq!(to(Node::Float(16_777_216.0), 16_777_217.0), Ok(Node::Float(16_777_218.0)));
+        assert_eq!(to(Node::Float(16_777_218.0), 16_777_217.0), Ok(Node::Float(16_777_218.0)), "enough already");
+        assert_eq!(to(Node::Float(-16_777_220.0), -16_777_217.0), Ok(Node::Float(-16_777_216.0)));
+        assert_eq!(to(Node::Float(0.0), 0.7), Ok(Node::Float(0.7_f32.next_up())), "0.7 as a float is a little less");
+        assert!(to(Node::Float(1.5), f64::from(f32::MAX).next_up()).is_err(), "none it holds above");
+        let whole = |mut n: Node, x: i128| Relative::AtLeast(Operand::from(x)).change(&mut n).map(|()| n);
+        let odd = (1_i128 << 53) + 1;
+        let above = Node::Double(9_007_199_254_740_994.0);
+        assert_eq!(whole(Node::Double(9_007_199_254_740_992.0), odd), Ok(above.clone()));
+        assert_eq!(whole(above.clone(), odd), Ok(above), "enough already");
+        assert_eq!(whole(Node::Float(0.0), odd), Ok(Node::Float(9_007_200_328_482_816.0)), "a float past 2^53");
+        assert_eq!(whole(Node::Int64(1), odd), Ok(Node::Int64(9_007_199_254_740_993)), "an integer: exact");
+        assert_eq!(whole(Node::UInt64(1), odd), Ok(Node::UInt64(9_007_199_254_740_993)));
+        assert_eq!(whole(Node::UInt64(u64::MAX), odd), Ok(Node::UInt64(u64::MAX)), "enough already");
+        assert_eq!(to(Node::UInt(7), 7.5), Ok(Node::UInt(8)));
+        assert_eq!(to(Node::Double(0.0), 0.7), Ok(Node::Double(0.7)));
+        assert_eq!(to(Node::Double(0.7), 0.7), Ok(Node::Double(0.7)));
+        assert!(to(Node::Bool(true), 2.0).is_err());
+        assert!(to(Node::string("x"), 2.0).is_err());
+    }
+
+    #[test]
     fn a_relative_change_rounds_once() {
         let changed = |mut n: Node, r: Relative| r.change(&mut n).map(|()| n);
         // (0.49999999999999994 + 0.5 is 1.0 in a double: rounding by adding a half made it 1)
@@ -897,6 +1073,54 @@ mod tests {
 
     fn patch(text: &str) -> Patch {
         Patch::parse(text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_links_op_reads_its_choice_of_its_own_sounds() {
+        let links = |op: &str| format!(r#"{{"target": "a.bslnk.zs", "links": [{op}]}}"#);
+        let p = patch(&links(r#"{"op": "fallback", "user": "A", "use": "B"}"#));
+        assert_eq!(p.ops[0].sounds, None, "none given: the default");
+        let p = patch(&links(
+            r#"{"op": "fallback", "user": "A", "use": "B", "own": "none", "voices": "theirs",
+                "keep": ["Swim*", "宝箱_Voice"], "drop": ["X"], "skip": ["Death_*"],
+                "map": {"Damage_*": "Vo_Damage", "Grunt": "Vo_Grunt"}}"#,
+        ));
+        let want = OwnSounds {
+            own: Own::None,
+            voices: Voices::Theirs,
+            keep: vec!["Swim*".into(), "宝箱_Voice".into()],
+            drop: vec!["X".into()],
+            skip: vec!["Death_*".into()],
+            map: vec![("Damage_*".into(), "Vo_Damage".into()), ("Grunt".into(), "Vo_Grunt".into())],
+        };
+        assert_eq!(p.ops[0].sounds.as_deref(), Some(&want));
+        let p = patch(&links(r#"{"op": "fallback", "user": "A", "use": "B", "drop": ["X"]}"#));
+        assert_eq!(p.ops[0].sounds.as_ref().map(|s| s.own), Some(Own::Moves), "own left out: moves");
+        assert_eq!(p.ops[0].sounds.as_ref().map(|s| s.voices), Some(Voices::Own), "voices left out: its own");
+        let p = patch(&links(r#"{"op": "fallback", "user": "A", "use": "B", "voices": "own"}"#));
+        assert_eq!(p.ops[0].sounds.as_ref().map(|s| s.voices), Some(Voices::Own), "voices alone: an op of its own");
+        for (op, why) in [
+            (r#""own": "some""#, "\"own\" is \"moves\""),
+            (r#""own": 1"#, "\"own\" is \"moves\""),
+            (r#""voices": "none""#, "\"voices\" is \"own\""),
+            (r#""voices": true"#, "\"voices\" is \"own\""),
+            (r#""keep": "X""#, "\"keep\" is a list"),
+            (r#""drop": [""]"#, "\"drop\" is a list"),
+            (r#""skip": "X""#, "\"skip\" is a list"),
+            (r#""keep": ["a\nb"]"#, "\"keep\" is a list"),
+            (r#""map": ["X"]"#, "\"map\" is an object"),
+            (r#""map": {"X": "Vo_*"}"#, "\"map\" is an object"),
+            (r#""map": {"": "Vo_X"}"#, "\"map\" is an object"),
+            (r#""map": {"X": 1}"#, "\"map\" is an object"),
+            (r#""loud": true"#, "op, user, use, own, voices, keep, drop, skip, map"),
+        ] {
+            let text = links(&format!(r#"{{"op": "fallback", "user": "A", "use": "B", {op}}}"#));
+            let e = Patch::parse(text.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(why), "{op}: {e}");
+        }
+        let many: Vec<String> = (0..=SOUND_NAMES_MAX).map(|i| format!("\"S{i}\"")).collect();
+        let text = links(&format!(r#"{{"op": "fallback", "user": "A", "use": "B", "keep": [{}]}}"#, many.join(",")));
+        assert!(Patch::parse(text.as_bytes()).is_err(), "more names than a list holds");
     }
 
     #[test]

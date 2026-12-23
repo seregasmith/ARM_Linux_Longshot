@@ -91,6 +91,18 @@ pub mod pad {
     pub const NORTH: i32 = 3;
     /// The left stick's press.
     pub const LSTICK: i32 = 7;
+    /// The right stick pushed up, the first of its four ways (up, down, left, right: `HOS_PAD_RS_*`), past the inputs
+    /// every control takes ([`super::PAD_N`]): only the ocarina's notes take them ([`super::pad_takes`]).
+    pub const RS_UP: i32 = 26;
+    /// The right stick pushed down.
+    pub const RS_DOWN: i32 = 27;
+    /// The right stick pushed left.
+    pub const RS_LEFT: i32 = 28;
+    /// The right stick pushed right, the last of its ways.
+    pub const RS_RIGHT: i32 = 29;
+    /// The N64's A as an ocarina note's icon (`HOS_PAD_N64_A`, host/prompts_parts.h): a picture only, never an input,
+    /// so no control binds it (N64 ocarina button prompts, host/prompts_binds.c).
+    pub const N64_A: i32 = 30;
 }
 
 /// [`Table::faces`] over any reader of the gamepad slots (`pad(control, slot)`, -1 none).
@@ -229,9 +241,18 @@ fn is_mouse(code: i32) -> bool {
     [vk::LBUTTON, vk::RBUTTON, vk::MBUTTON, vk::XBUTTON1, vk::XBUTTON2].iter().any(|&b| i32::from(b) == code)
 }
 
-/// A pad code a slot can hold, -1 none (`None`: not one).
-fn pad_slot(code: i32) -> Option<i8> {
-    (-1..PAD_N).contains(&code).then(|| i8::try_from(code).ok()).flatten()
+/// Whether control `i` takes gamepad input `code`: every control with gamepad inputs takes the buttons, the triggers and
+/// the paddles (0 to [`PAD_N`] - 1), and the ocarina's notes the right stick's ways too ([`pad::RS_UP`] to
+/// [`pad::RS_RIGHT`]), which play them as the N64's C buttons did; while the ocarina waits for a note the stick is then
+/// the notes', not the camera's (host/nn_hid.c oc_notes).
+#[must_use]
+pub fn pad_takes(i: usize, code: i32) -> bool {
+    has_pad(i) && ((0..PAD_N).contains(&code) || (is_note(i) && (pad::RS_UP..=pad::RS_RIGHT).contains(&code)))
+}
+
+/// A pad code control `i`'s slot can hold, -1 none (`None`: not one).
+fn pad_slot(i: usize, code: i32) -> Option<i8> {
+    (code == -1 || pad_takes(i, code)).then(|| i8::try_from(code).ok()).flatten()
 }
 
 /// A line's number as C's `atoi` reads it: the leading digits, 0 when there are none.
@@ -258,8 +279,8 @@ pub struct Table {
 impl Default for Table {
     fn default() -> Self {
         let mut slots = Slots { pad: [[-1; 2]; N], key: KEY_DEFAULT };
-        for (slot, code) in slots.pad.iter_mut().zip(PAD_DEFAULT) {
-            slot[0] = pad_slot(code).unwrap_or(-1);
+        for (i, (slot, code)) in slots.pad.iter_mut().zip(PAD_DEFAULT).enumerate() {
+            slot[0] = pad_slot(i, code).unwrap_or(-1);
         }
         Self { slots, sprint_auto: 0 }
     }
@@ -279,11 +300,11 @@ impl Table {
     pub fn from_lines(line: impl Fn(&str) -> Option<String>) -> (Self, bool) {
         let mut t = Self::default();
         let mut walk_named = false;
-        let code = |text: &str| {
+        let code = |i: usize, text: &str| {
             let n = atoi(text);
             let digits = text.trim_start().trim_start_matches(['+', '-']);
             let n = if digits.starts_with(|c: char| c.is_ascii_digit()) { n } else { -1 };
-            i32::try_from(n).ok().filter(|c| (0..PAD_N).contains(c)).and_then(pad_slot).unwrap_or(-1)
+            i32::try_from(n).ok().filter(|&c| c >= 0).and_then(|c| pad_slot(i, c)).unwrap_or(-1)
         };
         let key = |text: &str| u8::try_from(atoi(text)).unwrap_or(0);
         for (i, name) in NAMES.iter().enumerate() {
@@ -291,7 +312,7 @@ impl Table {
                 && let Some(v) = line(&format!("pad_{name}"))
             {
                 let (a, b) = v.split_once(',').map_or((v.as_str(), None), |(a, b)| (a, Some(b)));
-                t.slots.pad[i] = [code(a), b.map_or(-1, code)];
+                t.slots.pad[i] = [code(i, a), b.map_or(-1, |b| code(i, b))];
             }
             if let Some(v) = line(&format!("key_{name}")) {
                 let (a, b) = v.split_once(',').map_or((v.as_str(), None), |(a, b)| (a, Some(b)));
@@ -408,7 +429,7 @@ impl Table {
         }
         match set {
             Set::Pad => {
-                let Some(new) = pad_slot(code).filter(|_| has_pad(button)) else { return };
+                let Some(new) = pad_slot(button, code) else { return };
                 if pad_swaps(button) && code >= 0 && code != self.pad(button, slot) {
                     let old = self.slots.pad[button][slot];
                     let only = |i: usize, k: usize| {
@@ -473,7 +494,7 @@ impl Table {
     /// and [`REBIND_ONE_KEY`] come in `approved`'s top bits.
     pub fn rebind(&mut self, set: Set, button: usize, slot: usize, code: i32, approved: u64) -> (bool, u64) {
         let takes = match set {
-            Set::Pad => button < N && has_pad(button) && (0..PAD_N).contains(&code),
+            Set::Pad => button < N && pad_takes(button, code),
             Set::Key => button < N && (1..=255).contains(&code) && !(is_note(button) && is_mouse(code)),
         };
         if !takes || slot > 1 {

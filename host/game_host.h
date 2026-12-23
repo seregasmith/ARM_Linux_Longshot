@@ -41,6 +41,7 @@ extern "C" {
 /* ---- the host's own, which host/'s files share through this header and the game side does not bind */
 extern volatile uint32_t hos_frame_seconds_bits;   /* the frame's seconds, a float's bits */
 extern volatile uint64_t hos_step_probe;
+extern volatile uint64_t hos_particles_pool;      /* (host/game_host.c: the mods' replacement effect names' pool, the value particles.pool) */
 extern volatile uint32_t hos_hud_lock_on_hidden;   /* (host/game_host.c: a mod hides the lock-on cursor, the value hud.lockOnHidden) */
 extern volatile int hos_fps_timing;
 extern volatile uint64_t hos_wide_scene;   /* (host/hos_main.c: the wide screen's scene size; hos_wide_out below) */
@@ -58,12 +59,18 @@ void hos_guest_store(Ctx *c, uint64_t a, unsigned size, uint64_t v);   /* as rec
 /* the frame pacing's (host/nn_vi.c), defined in host/rx_backend.c: */
 int rx_menu_open(void);   /* the Insert menu is open: 1, else 0 */
 int rx_display_refresh_mhz(void);   /* the window's display's refresh in mHz (version 98), 0 not known */
+int rx_pipeline_builds(int64_t *built);   /* the renderer's shader work under way, 0 none, and in *built the pipelines made so far. Any thread */
 
 /* ---- the mods' controller's state (host/pad_mods.c, host/pad_sdl.c). Buttons are the HID's bits (A 0, B 1, X 2, Y 3,
    LS 4, RS 5, L 6, R 7, ZL 8, ZR 9, Plus 10, Minus 11, Left 12, Up 13, Right 14, Down 15); sticks -32767 to 32767 an
    axis, y up. The game's reads (host/nn_hid.c npad_states, on whichever thread reads) take what is set below through
    the host's own hook (host/pad_mods.h) */
 typedef struct HosPad { int32_t connected; uint32_t buttons; int32_t stick[4]; } HosPad;   /* left x, y, right x, y */
+/* A transform of what the game reads (hos_pad_transform): each stick axis and the native mouse camera's motion across
+   and down times a factor (1: as read), and the motion sensor seen with some of the controller's axes reversed
+   (`motion` bits 0 to 2: x, y, z; 0 none). The sensor's x is to the controller's right, y toward its top edge, z out of
+   its face (host/hos_motion.h) */
+typedef struct HosPadTransform { float stick[4]; float mouse[2]; uint32_t motion; uint32_t reserved; } HosPadTransform;
 
 /* ---- the mods' network and local IPC's records (host/net_link.c, over host/net_engine.c's engine) */
 enum { HOS_NET_FETCH = 0, HOS_NET_WEBSOCKET = 1, HOS_NET_IPC = 2 };
@@ -245,6 +252,9 @@ void hos_chain_note(int kind, uint64_t key, uint64_t lr);
 void hos_note_slept(int64_t ns);
 /* The calling thread's spin before a wait sleeps, in nanoseconds (HOS_SPIN_US, HOS_SPIN_OTHER_US; host/hos_thread.c). */
 int64_t hos_spin_ns(void);
+/* 1 while the calling guest thread holds a virtual core and another guest thread waits for one: a spin ends then, and the
+   wait sleeps with the core given up. */
+int hos_vcore_has_waiter(void);
 /* A lock of the guest mutex `key` has waited 10 s: the log line naming the waiter and the holder `owner`
    (host/nn_os_sync_native_hle.h). `owner` is any number: the host names it only when it is one of its live threads'
    (hos_thread_name_live), and reads nothing through it until then. */
@@ -299,7 +309,9 @@ int hos_zs_write(const char *path, const uint8_t *data, size_t n);
 /* host/nn_fs.c: the save folder's host path into `out`, held until `hos_fs_save_end`: 1, or 0 before the game
    mounted it. */
 int hos_fs_save_root(char *out, size_t cap);
-/* host/nn_fs.c: lets go of what `hos_fs_save_root` held. */
+/* host/nn_fs.c: pin the active game save folder for slot inspection, including an in-place mount. */
+int hos_fs_game_save_root(char *out, size_t cap);
+/* host/nn_fs.c: release either successful save root lookup. */
 void hos_fs_save_end(void);
 /* host/nn_fs.c: the 32-character UID of the last writable account save mount, available during shutdown. */
 int hos_fs_save_user(char *out, size_t cap);
@@ -468,6 +480,8 @@ int hos_prompts_face(void);
 void hos_hid_tap(const char *presses);
 /* 1 while the player's input is not the game's (the Insert menu is open, or another window is in front). */
 int hos_input_taken(void);
+/* hos_input_taken for the controllers: 0 too while a pop-out window of the game's has the keyboard. */
+int hos_pads_taken(void);
 /* 1 while the key of this Windows key code (1 to 255) is down for the game; 0 while the input is not the game's. */
 int hos_key_down(int vk);
 /* 1 while the key is down, the input the game's or not. */
@@ -712,6 +726,10 @@ void hos_pad_set(int replace, const HosPad *pad, uint32_t consume);
 void hos_pad_press(int button, int64_t until_ns);
 /* A button held for the game until exactly `until_ns` (0: let go). */
 void hos_pad_press_set(int button, int64_t until_ns);
+/* What the game reads transformed from now on, at every read (host/pad_mods.c): its sticks after the mods' replacement,
+   its six-axis states and the custom gyro aim's readings (host/nn_hid.c, host/gyro_aim.c), the native mouse camera's
+   motion (host/mouse_native.c); null, none. Held until set again: it does not lapse. */
+void hos_pad_transform(const HosPadTransform *t);
 /* A mod takes the mouse's movement (1): the mouse look leaves it while held. */
 void hos_pointer_hold(int on);
 /* The mouse's movement since the last call, the sensitivity applied: 1 while the window captures the mouse. */

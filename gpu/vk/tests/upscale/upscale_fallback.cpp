@@ -10,6 +10,7 @@
 using VkCommandBuffer = uintptr_t;
 using VkImage = uintptr_t;
 using VkImageView = uintptr_t;
+constexpr VkImageView VK_NULL_HANDLE = 0;
 using VkPhysicalDevice = uintptr_t;
 using VkFormat = uint32_t;
 using VkFormatFeatureFlags = uint32_t;
@@ -80,6 +81,8 @@ unsigned full_size_logs = 0;
 struct {
     VkPhysicalDevice physical{};
     bool hdr = false;
+    bool vrs = false;
+    bool vrs_attach = false;
 } dev;
 struct {
     int hdr = 0;
@@ -105,24 +108,45 @@ void vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, VkFormat format, VkFo
         p->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
 }
 void end_pass(VkCommandBuffer, const char* = "renderer work", int64_t = -1) {}
-// (the temporal upscaler, off here but in the stand-in cases: upscale_stub offers it the frame first, vk_draw.cpp
-// temporal_rejected_network, which then draws the gameplay upscale in place of a network that did not translate)
-bool temporal_draws = false;
-bool temporal_wanted() { return temporal_draws; }
 bool framegen_on() { return false; }
-void temporal_note_scene_upscale(bool, Texture*, Texture*, int) {}
-bool temporal_spatial() { return false; }
+static unsigned vrs_dispatches = 0;
+static VkImageView vrs_dispatched_view = VK_NULL_HANDLE;
+static VkFormat vrs_dispatched_format = VK_FORMAT_UNDEFINED;
+struct FocalSnapshot {};
+static void vrs_dispatch_adaptive(VkCommandBuffer, const Texture *, VkImageView v = VK_NULL_HANDLE,
+                                  VkFormat fmt = VK_FORMAT_UNDEFINED, const FocalSnapshot & = {}) {
+    vrs_dispatches++;
+    vrs_dispatched_view = v;
+    vrs_dispatched_format = fmt;
+}
+static void vrs_debug_overlay(VkCommandBuffer, Texture *, const Texture *) {}
+bool temporal_draws = false, spatial_draws = false;
+unsigned temporal_upscale_calls = 0;
+bool temporal_wanted() { return temporal_draws; }
+bool temporal_spatial() { return spatial_draws; }
+bool temporal_fg_inputs() { return false; }
+int temporal_mode() { return 0; }
 bool scene_rgba16f() { return psycho; }
-namespace fsr3_inputs { bool wanted() { return false; } }   // (FSR 3.1, off here too)
+namespace fsr3_inputs {
+bool wanted() { return false; }   // (FSR 3.1, off here too)
+bool colour_pair(VkFormat, VkFormat) { return false; }
+}
+static bool fsr3_upscale(VkCommandBuffer, uint64_t, bool, Texture *, VkImageView, Texture *, VkImageView, uint32_t) {
+    return false;
+}
+static bool temporal_upscale(VkCommandBuffer, uint64_t, bool, Texture *, VkImageView, Texture *, VkImageView, uint32_t) {
+    temporal_upscale_calls++;
+    return temporal_draws || spatial_draws;
+}
 bool world_depth = false;
 unsigned world_depth_calls = 0;
+bool world_depth_known = false;   // (known as it was given: vk_temporal.cpp temporal_world_depth takes an output of the input's
+                                  // size only from a gameplay network, known)
 bool world_depth_wanted() { return world_depth; }
 void temporal_world_depth(VkCommandBuffer, bool known, const Texture *in, const Texture *out, uint32_t out_level) {
-    assert(!known && in == &src && out == &dst && out_level == 0);
+    assert(in == &src && out == &dst && out_level == 0);
+    world_depth_known = known;
     world_depth_calls++;
-}
-static bool temporal_rejected_network(VkCommandBuffer, uint64_t, Texture *, const nvn_tex *, Texture *, const nvn_tex *) {
-    return temporal_draws;
 }
 bool row_on = true;
 unsigned notes = 0;
@@ -131,6 +155,8 @@ bool skip_tail_on() { return row_on; }
 void skip_tail_note_upscale(uint64_t serial, uint64_t code) { notes++, noted_serial = serial, noted_code = code; }
 thread_local Texture *stub_picture = nullptr;   // (vk_draw.cpp: the output upscale_stub notes for frame generation's HUD mark)
 thread_local Texture *stub_input = nullptr;     // (and its input, for the Sharpness row's depth)
+thread_local VkImageView stub_input_view = VK_NULL_HANDLE;
+thread_local VkFormat stub_input_format = VK_FORMAT_UNDEFINED;
 static bool sharpen_depth_wanted() { return false; }   // (vk_sharpen.h)
 static bool scene_takers_no_engine() { return false; }   // (vk_draw.cpp: the picture noted for them, gpu/vk/tests/world/)
 bool rgba_colour_pair = false;
@@ -186,6 +212,14 @@ bool movie_upscale(VkCommandBuffer, uint64_t, uint64_t, Texture *) {
     return movie;
 }
 static bool temporal_note_scene_upscale(bool, const Texture *, const Texture *, uint32_t) { std::abort(); }
+unsigned vrs_notes = 0;
+bool vrs_noted_known = false;
+const Texture *vrs_noted_in = nullptr, *vrs_noted_out = nullptr;
+uint32_t vrs_noted_level = 99;
+static void vrs_note_upscale_pair(bool known, const Texture *in, const Texture *out, uint32_t level, bool *stamped = nullptr) {
+    vrs_notes++, vrs_noted_known = known, vrs_noted_in = in, vrs_noted_out = out, vrs_noted_level = level;
+    if (stamped) *stamped = known;
+}
 enum class ViewUse { Sample, Storage };
 VkImageView texture_view(Texture *t, const nvn_tex *, const nvn_view *v, VkImageViewType type,
                          ViewUse use, VkFormat *f, VkFormat forced = VK_FORMAT_UNDEFINED) {
@@ -225,11 +259,14 @@ void vkCmdBlitImage(VkCommandBuffer, VkImage a, VkImageLayout al, VkImage b, VkI
     blits++;
 }
 namespace upscale_route { enum class Route { Network, StandIn, Blit, Engine, Stretch }; }
-namespace upscaler_rows { enum { GAME = 0 }; }
+namespace upscaler_rows { enum { GAME = 0, FSR3 = 1 }; }
 static void route_publish(upscale_route::Route, bool, const Texture *, const Texture *, uint32_t, int = 0, bool = false) {}
+bool gameplay_network(uint64_t key);
+#include "cut/upfb_rejected.inc"
 #include "cut/upfb_stub.inc"
 static void dispatch_stub_branch(VkCommandBuffer cmd, const NvnState &s, const StubProg *cp, bool slow_network) {
     const bool stub = !cp || cp->failed || slow_network;   // (vk_draw.cpp: the admission between left out)
+    const FocalSnapshot focal_state{};
 #include "cut/upfb_stub_key.inc"
 #include "cut/upfb_stub_if.inc"
 }
@@ -253,7 +290,8 @@ static int run_case(const std::string &mode) {
     }
     if (mode == "view" || mode == "fd-view")
         override_view = true;
-    if (mode == "world-depth")
+    // (9dc-same-world-depth: the full-size pass at 100% Render resolution, not translated here, with the mods' World roots)
+    if (mode == "world-depth" || mode == "9dc-same-world-depth")
         world_depth = true;
     if (mode == "skip")
         src.skip = 1;
@@ -369,13 +407,39 @@ static int run_case(const std::string &mode) {
             src.format = dst.format = VK_FORMAT_R8G8B8A8_UNORM;
             movie = true;
             dispatch_key = 0x0123456789abcdefull;
+        } else if (mode == "finish-spatial-rejected-rgb9e5") {
+            spatial_draws = true;
+            dispatch_key = 0x6676619641320ba7ull;
         } else {
             dispatch_key = 0x0775215f8da720e6ull;
         }
+        dev.vrs = true;
         dispatch_stub_branch((VkCommandBuffer)5, state, &prog, false);
         assert(st_dispatches == 1);
+        if (mode == "finish-spatial-rejected-rgb9e5") {
+            assert(temporal_upscale_calls == 1 && typed_calls == 0 && blits == 0);
+        }
+        const bool want_vrs_known = mode != "finish-movie";
+        if (vrs_notes != 1 || vrs_noted_known != want_vrs_known || vrs_noted_in != &src || vrs_noted_out != &dst ||
+            vrs_noted_level != 0 || vrs_dispatches != (want_vrs_known ? 1u : 0u)) {
+            printf("RED: %s: vrs_note_upscale_pair (calls=%u known=%d in=%p out=%p level=%u disp=%u), want known=%d\n",
+                   mode.c_str(), vrs_notes, (int)vrs_noted_known, (const void *)vrs_noted_in, (const void *)vrs_noted_out,
+                   vrs_noted_level, vrs_dispatches, (int)want_vrs_known);
+            return 13;
+        }
+        if (want_vrs_known) {
+            const VkFormat want_vrs_fmt = (mode == "finish-b10g11r11" || mode == "finish-spatial-rejected-rgb9e5")
+                                              ? VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+                                              : VK_FORMAT_R16G16B16A16_SFLOAT;
+            if (!vrs_dispatched_view || vrs_dispatched_format != want_vrs_fmt) {
+                printf("RED: %s: vrs_dispatch_adaptive view=%p fmt=%u, want non-null fmt=%u\n",
+                       mode.c_str(), (const void *)vrs_dispatched_view, (unsigned)vrs_dispatched_format, (unsigned)want_vrs_fmt);
+                return 14;
+            }
+        }
         const unsigned want_takes = mode == "finish-movie" ? 0u : 1u;
-        const unsigned want_full = (mode == "finish-b10g11r11" || mode == "finish-rgba16f-engine") ? 1u : 0u;
+        const unsigned want_full = (mode == "finish-b10g11r11" || mode == "finish-rgba16f-engine" ||
+                                    mode == "finish-spatial-rejected-rgb9e5") ? 1u : 0u;
         if (world_layer_calls != want_takes || sharpen_calls != want_takes ||
             fx_calls != want_full || reshade_calls != want_full || hud_calls != want_full) {
             printf("RED: %s: finish_upscale_picture takers (wl=%u sh=%u fx=%u rs=%u hud=%u), want takes=%u full=%u\n",
@@ -417,9 +481,17 @@ static int run_case(const std::string &mode) {
         printf("RED: %s: upscale_stub turned the pass away, its output never written\n", mode.c_str());
         return 8;
     }
-    const bool full_size = mode == "9dc" || mode == "9dc-same" || mode == "9dc-row-off" || mode == "9dc-no-prog";
+    const bool full_size = mode == "9dc" || mode == "9dc-same" || mode == "9dc-same-world-depth" ||
+                           mode == "9dc-row-off" || mode == "9dc-no-prog";
     assert(full_size_logs == (full_size ? 1u : 0u));
-    assert(world_depth_calls == (mode == "world-depth" ? 1u : 0u));
+    assert(world_depth_calls == (world_depth ? 1u : 0u));
+    // (the World roots' depth of a gameplay network's pass is known: at 100% Render resolution its output is the input's size,
+    // which temporal_world_depth turns away from any other network)
+    if (world_depth && world_depth_known != gameplay_network(key)) {
+        printf("RED: %s: the World roots' depth test was given known=%d for network %016llx\n", mode.c_str(),
+               (int)world_depth_known, (unsigned long long)key);
+        return 13;
+    }
     const bool fixed_share_path = mode == "captured" || mode == "world-depth" || mode == "k67" || mode == "k58" ||
                                   mode == "k50" || mode == "k42" || mode == "aa-failure" || mode == "pipeline-failure";
     if (aa_calls != (fixed_share_path ? 1u : 0u)) {
@@ -470,11 +542,12 @@ TEST_CASE("each upscale case") {
     for (const char *c : {"captured", "world-depth", "k67", "k58", "k50", "k42", "near50", "near42", "aa-failure", "other", "r11", "movie", "view",
                           "skip", "mip", "swizzle", "fd", "fd-r11", "fd-view", "fd-pipeline-failure", "fd-no-storage",
                           "fd-no-e5-sample", "fd-no-e5-linear", "fd-null-input-view", "fd-null-output-view", "9dc", "9dc-same",
+                          "9dc-same-world-depth",
                           "9dc-same-r11", "9dc-same-no-storage", "9dc-smaller", "9dc-row-off", "9dc-no-prog", "same-fd", "same", "pipeline-failure", "no-storage",
                           "no-e5-sample", "no-e5-linear", "null-input-view", "null-output-view", "psycho", "psycho-mixed",
                           "psycho-view", "psycho-mip", "psycho-swizzle", "psycho-no-storage", "psycho-pipeline-failure",
                           "psycho-null-input", "psycho-null-output", "stand-in", "stand-in-row-off", "stand-in-no-prog",
-                          "finish-b10g11r11", "finish-rgba16f-game", "finish-rgba16f-engine", "finish-movie", "finish-mixed-format"}) {
+                          "finish-b10g11r11", "finish-spatial-rejected-rgb9e5", "finish-rgba16f-game", "finish-rgba16f-engine", "finish-movie", "finish-mixed-format"}) {
         CAPTURE(c);
         const SelfRun r = run_self(c);
         CAPTURE(r.out);

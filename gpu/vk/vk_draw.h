@@ -143,10 +143,17 @@ struct TurfActorSnapshot {
     bool valid = false;
     bool actor_turf = false;
 };
+struct FocalSnapshot {
+    MkwVkFocalState state{};
+    uint64_t cut_gen = 0;
+    bool valid = false;
+};
 /// indirect: the workgroup counts' GPU address (x, y, z unused)
 void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect,
-              const TurfActorSnapshot& turf_actor);
+              const TurfActorSnapshot& turf_actor, const FocalSnapshot& focal_state);
 void draw_stats(int64_t* draws, int64_t* skipped, int64_t* dispatches, int64_t* pipelines);
+int64_t pipelines_built();   // (draw_stats' pipelines alone: any thread)
+int driver_builds();   // (the driver's pipeline builds under way, on any thread: any thread)
 int turf_stats(MkwVkTurfStats* out);
 void draw_stats2(int64_t* passes, int64_t* mesh, double* pipeline_ms);
 void draw_stats3(int64_t* pending_skips, int64_t* waits, double* wait_ms);
@@ -246,8 +253,10 @@ std::string state_list_flush();
 
 /// The stream's uniform updates (UPDATE_UB, vk_replay.cpp) that overlap [addr, addr + n) and may not be in guest
 /// memory yet when the GPU reads it: a copy of the range with them applied, at the offset alloc(n, align) returns in
-/// the recording's stream (mapped at base), or UINT64_MAX when none overlaps
-uint64_t ub_overlay(uint64_t addr, uint64_t n, uint8_t* base, uint64_t (*alloc)(uint64_t n, uint64_t align), uint64_t align);
+/// the recording's stream (mapped at base), or UINT64_MAX when none overlaps. Disable cache_copy when the caller
+/// will change the copy, so earlier descriptors and subsequent reads keep the original contents.
+uint64_t ub_overlay(uint64_t addr, uint64_t n, uint8_t* base, uint64_t (*alloc)(uint64_t n, uint64_t align), uint64_t align,
+                    bool cache_copy = true);
 /// Guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
 bool ub_read(uint64_t addr, void* dst, uint64_t n);
 

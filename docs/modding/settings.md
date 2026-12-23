@@ -88,10 +88,16 @@ At most 512 settings. Every setting has:
 | `presetExempt` | no | `true`: the Quality presets leave its row alone |
 | `shownIf` | no | Its row shows only while this setting is on (not `0` or `false`): one of the mod's own by its id, or another mod's as `"<mod id>:<setting id>"` (`"system/crt:crt_filter"`). When that setting has a row of its own, this one also shows only while that row does: a row behind a hidden row is hidden too (Fast-forward toggle, behind Fast-forward trigger, behind Enable cheats) |
 | `lockedBy` | no | Its row locked while another setting is on (not `0` or `false`): `{ setting = <a setting, as shownIf names one>, why = <text>, value = <a value of this setting> }`. While locked the Insert menu shows the row greyed out with `why` (which may have [line breaks](manifest.md#line-breaks)) under its help and with `value` (its own without one), and takes no change of the player's; the value kept is left as it is, and the mod itself still sets it. Without `why`, or with a `value` this setting does not take, the manifest is refused ([Locked by another setting](#locked-by-another-setting)) |
+| `presetValues` | no | Its value under options of a preset setting: `{ setting = <a choice of the mod's own, by its id>, values = { <option's label> = <a value of this setting>, ... } }`. A suggestion: when the player chooses one of those options the row is filled in with that value, and stays the player's to change; the preset's row then says "<option> (changed)" while a row differs. A preset that is no choice of the mod, a label that is none of its options, a preset kept elsewhere than this setting, or a value this setting does not take is refused, as is `presetValues` on a `readOnly` setting ([Set by a preset](#set-by-a-preset)) |
 | `options` | choice | (choice) a list of labels, or of tables `{ label, hint, value, needs, hidden }` (Longshot's own area mods only: `value`, `needs`, `hidden`). A table carries its own line of help (`hint`), the value it stands for in the file and the snapshot (every option gives one, whole numbers one after another from any first, in any list order: the list's order is the order the Insert menu shows), the capability it needs of this PC (`needs`) and `hidden` (shown, never picked). `hints`, `choiceNeeds`, `notPickable`, `shownOrder` and `first` go in the tables, and are refused beside them. `default` names an option by its `value` |
 | `hints` | no | (choice, options as labels) a line of help an option, shown under its row in the Insert menu: as many as `options` (an empty one for none); each may have [line breaks](manifest.md#line-breaks). [`setHints`](#setting-the-hints) changes them while the mod runs |
 | `defaultText` | no | (slider, number) its row's text at its default, over the number: `"100% (original)"` |
 | `displayScale` | no | (slider, number) its row shows the value times this, with as many decimals as it has (at most 4): `0.1` with `unit = "x"` shows a multiplier kept in tenths, `10`, as `1.0x`. The value kept, read and set stays the unscaled one |
+| `group` | no | The tab a launcher shows its row in, on the mod's settings page, and its section on the mod's page in the Mods tab, translated as `label` is: one line of 1 to 64 characters (`"World"`). In the Mods tab the rows of no group come first, under Settings; the first section is open and the others shut until opened; and a label that starts with its group's name and a colon (`"Lights: spacing"`) leaves that out there. Rows keep their declared order within a tab, and the tabs the order of their first rows ([A launcher's layout](#a-launchers-layout)) |
+| `developer` | no | `true`: a developer's or a test's row, which a launcher shows only when the player asks for those rows (not `hidden`, the built-in area mods' own field: a setting with no row) |
+| `experimental` | no | `true`: not yet well tested; a launcher's row carries a badge saying so |
+| `heading` | no | A small heading inside its tab on a launcher's page, one line of 1 to 64 characters (`"Doors"`), drawn before the first of a run of rows with it |
+| `readOnly` | no | `true`: the mod writes it (`settings.set`) and the player only reads it: a launcher shows its value to copy, the Mods tab's row is greyed out, and the player's changes are refused (`mod settings` too). Not with `place` |
 | `renamedFrom` | no | Its old id, or a list of them (newest first), after a rename: a value saved under an old id, and none under its id, is read as this setting's, then saved under its id |
 | `legacyId` | no | (Longshot's own system mods only, until input movies name settings by key) its old option number, which an input movie recorded before holds |
 | `abi`, `needs`, `choiceNeeds`, `choicesFrom`, `codec`, `first`, `shownIn`, `verb`, `confirm`, `closesMenu`, `stopsAtEnds`, `wraps`, `commitOnRelease` | no | (Longshot's own area mods only: [The engine's settings](#the-engines-settings)) a player's mod that gives one is refused |
@@ -237,6 +243,54 @@ the player cannot change it, in the Insert menu, the Mods tab and a `<SettingRow
 the player's, and what reads the setting holds it to the other one itself. A lock the mod sets while it runs
 (`setLocked`, below) wins over this one's reason.
 
+### Set by a preset
+
+A mod with a preset setting (Custom, Beginner, Standard) that sets many of its other settings says, on each row it
+sets, the value under each preset. A preset is a suggestion, not a lock: choosing it fills its values in, and every
+row stays the player's to change, so a launcher needs no second table of the presets:
+
+```toml
+[[settings]]
+id = "preset"
+type = "choice"
+label = "Preset"
+options = ["Custom", "Beginner", "Standard"]
+
+[[settings]]
+id = "door_of_time"
+type = "choice"
+label = "Door of Time"
+options = ["Closed", "Open"]
+presetValues = { setting = "preset", values = { Beginner = 1, Standard = 0 } }
+```
+
+When the player chooses Beginner (in the Mods tab, the Insert menu or a launcher's `mod settings --set`), Door of
+Time is set to Open, as if the player had set it, and the mod hears `settings.changed` for it (`by` `player`).
+Choosing Beginner again puts its values back. A row the player then changes keeps the change, and the preset's row
+says "Beginner (changed)" (`presetChanged` in `mod settings`) while any row it fills in differs from Beginner's value.
+An option no row names (Custom) is the player's own: leaving it for a preset first remembers the rows' values, and
+choosing it again puts them back, so Custom's choices are never lost. When they cannot be remembered or put back (the
+mod's settings store is full, or was written by a newer version), the option is not chosen and nothing changes. Custom's values are kept beside the rows, in the same
+file, so they are written together or not at all. Choosing a preset while another is on also remembers the value of a row that has none remembered, so an update may add
+`presetValues` to rows the player already set, and a renamed row (`renamedFrom`) keeps its own. A row with
+nothing set is remembered as that: it comes back at its default of then, a mod update's or a mod pack's. A row locked at the time (`lockedBy`, `setLocked`) is filled in under its lock,
+whose value shows until it ends. The mod's own `settings.set` of the preset fills nothing in (a mod setting its preset
+itself sets the rows it wants), nor does a `<SettingRow>`, whose change is the mod's `set`; Custom's values are
+remembered then too, as they are when it is set. A mod that sets Custom itself puts nothing back: the rows as they are
+then are Custom's. A mod with no script fills in all the same: the values are its
+manifest's. A reset of every setting in `mod settings` resets the preset first, then each row, and forgets Custom's
+values.
+
+A preset and the rows it sets are kept in the same place: all `global`, all `profile`, all `save`, all for the run
+(`store = "run"`) or all in the options file (`store = "options"`). Otherwise another profile or save, or one file
+written without the other, would show the preset chosen over rows that are not its own, so such a manifest is refused.
+So is one whose preset has `presetValues` of its own: a preset set by another would change without the player choosing
+it. A `readOnly` row takes no `presetValues`: a preset is the player's change, and such a row takes none.
+
+A label names an option as `options` writes it, before any translation. The preset is one of the mod's own choices. A
+Longshot older than `presetValues` ignores it (nothing is filled in there; a mod that applies its presets itself still
+works); a mod that needs it names `settings.get.presetValues` in its `requires`, which keeps it off such a Longshot. It is not the Quality presets (`presetExempt`), the engine's own.
+
 ### Locking a row
 
 `settings.setLocked(id, why)` locks a setting's row: the Insert menu (and the Mods tab, and a `<SettingRow>`) still
@@ -354,7 +408,8 @@ so `settings.get("threshold")` is a `number`, `settings.set("style", 2)` and `se
 
 The content module (`"content"` in mod.toml, [Content](content.md)) may `get` the mod's settings too, read only: `set`
 and `changed` there are `ContextError`. A content module runs once at the start, and its declarations are kept by the
-mod's files and the values of its settings marked `restart`: a change of one of those runs it again at the next start.
+mod's files and the values of its settings marked `restart`: a change of one of those runs it again at the next start, as
+does an update of Longshot.
 Mark every setting the content module reads `restart`, so the Mods tab tells the player when a change takes effect.
 
 ## Scopes
@@ -409,6 +464,41 @@ face button is saved by the game's letter on it (`a`), any other button by its o
 the mod's [action](input.md) at once. Every mod's keybinds are also on **Controls → Bindings**, under Mods, beside the
 game's controls and the menu's shortcuts: the same value, so a change on one page is one on the other; there, one whose
 key or chord another binding uses says so in its help.
+
+### A launcher's layout
+
+A mod with many settings can sort them for a launcher's settings page with fields of each setting: `group` puts
+its row in a tab of that name, `heading` puts a small heading over a run of rows inside it, `developer` keeps a
+developer's or a test's row out of sight until the player asks for those rows (a launcher's "Show test settings"),
+`experimental` marks a row not yet well tested with a badge, so its help needs not say so, and `readOnly` marks a row
+the mod writes for the player to read and copy (a code to share).
+
+```toml
+[[settings]]
+id = "door_of_time"
+type = "choice"
+label = "Door of Time"
+options = ["Closed", "Open"]
+group = "World"
+experimental = true
+
+[[settings]]
+id = "show_plan"
+type = "toggle"
+label = "Show the plan"
+group = "World"
+heading = "Testing"
+developer = true
+```
+
+A launcher reads them in `mod settings` ([tools](tools.md)): the tabs in the order their first rows are declared, each
+tab's rows in declared order, and the rows with no `group` as today's single list (in a tab of their own when some rows
+have one). The game's own rows (the Mods tab's, the Insert menu's) read only `readOnly`. They change nothing the mod
+reads, and a Longshot older than them ignores them (fields the reader does not know are kept), so the page is simply one
+list there. A mod whose page needs them names `settings.get.layout` in its `requires`; that keeps it off a Longshot
+older than them (it does not have the feature), so a mod that should still be playable there leaves the requirement
+out and is shown as one list. `group` and `heading` are counted in characters, as the schema counts them. A
+`readOnly` row takes no change of the player's anywhere, a preset's neither; on an older Longshot it is an ordinary row.
 
 ### In the player's language
 

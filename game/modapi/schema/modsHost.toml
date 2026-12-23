@@ -45,6 +45,11 @@ export interface ModsHostSetting {
   readonly hint: string;
   /** Why its row is locked now (its mod's `setLocked`, else its `lockedBy`); empty when it is not. */
   readonly locked: string;
+  /** A preset's row (a choice other rows' `presetValues` name) whose option chosen fills in a row that is not at its
+   *  value now: shown as "<option> (changed)". */
+  readonly presetChanged: boolean;
+  /** The section of the page its row is in (its `group`), in the menu's language; null: the Settings section. */
+  readonly group: string | null;
 }
 /** A permission of a mod's page. */
 export interface ModsHostPermission {
@@ -255,8 +260,9 @@ name = "startupFailed"
 since = "0.1"
 permission = "mods.host"
 contexts = ["mod"]
-doc = """How many of the player's mods with a manifest, on at this start, did not load or start; null until every mod of \
-the start has had its start. Taken once, then the same for the session: a mod switched or added later changes nothing. \
+doc = """How many of the player's mods with a manifest, on at this start, did not load or start, or could not add its \
+content; null until every mod of the start has had its start. Taken once, then the same for the \
+session: a mod switched or added later changes nothing. \
 Not counted: one that waits for the player (permissions, its code's warning, a build), and Longshot's own."""
 returns = { type = "int?", doc = "The number; null while mods are still starting." }
 ts = "startupFailed(): number | null"

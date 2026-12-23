@@ -1837,7 +1837,7 @@ constexpr uint64_t kBc3tOutBlocks = (1ull << 18) + (1ull << 15);
 VkDescriptorSetLayout bc3t_set = VK_NULL_HANDLE;
 VkPipelineLayout bc3t_layout = VK_NULL_HANDLE;
 VkPipeline bc3t_dec = VK_NULL_HANDLE, bc3t_dec_spec[14] = {}, bc3t_enc = VK_NULL_HANDLE;
-// (longshot, RX_VK_ASTC_BC_FUSED, on unless 0) The texel route in one pass, a footprint (astc_decoder.comp built with ASTC_TO_BC):
+// (longshot, RX_VK_ASTC_BC_FUSED, off when unset; on for a value env_value_off does not read as off, such as 1 or on, with the ASTC specialization on) The texel route in one pass, a footprint (astc_decoder.comp built with ASTC_TO_BC):
 // each workgroup decodes its tile into shared memory and encodes the tile's blocks, so no texel buffer (16 MB, of VRAM or of the
 // shared memory of an iGPU), none of its 8 bytes of traffic a texel and no barrier between decode and encode. Its side in blocks:
 // 8, or 4 where a tile of 8 x 8 blocks would pass 16 KB (from 10x8) or the device's shared memory
@@ -5880,7 +5880,7 @@ bool ahead_on() {
     return on;
 }
 texture_ahead::Queue<nvn_tex> ahead_queue;
-std::unordered_set<uint64_t> ahead_drawn;   // (the signatures of the textures a draw has sampled: this run's and the file's)
+texture_ahead::DrawnList ahead_drawn;   // (the signatures of the textures a draw has sampled: this run's and the file's)
 bool ahead_loaded = false, ahead_dirty = false;
 std::atomic<int64_t> ahead_allow_ns{0}, ahead_spent_ns{0};   // (this frame's allowance and what the replay has spent of it)
 uint64_t ahead_budget_bytes = 0;                  // (the cache's budget as texture_frame last had it; 0: not known yet, no room)
@@ -5932,8 +5932,9 @@ void ahead_learn(const Texture& tex) {
     if (!s) return;
     if (csig && ahead_drawn_sig.size() < 32768) ahead_drawn_sig.insert(csig);
     ahead_load();
-    if (texture_ahead::remember(&ahead_drawn, s))
-        ahead_dirty = true, ahead_n.learnt++;
+    ahead_dirty = true;   // (known, it is the one used last now: the file keeps the order)
+    if (ahead_drawn.add(s))
+        ahead_n.learnt++;
     else
         ahead_n.late++;   // (known, and its first draw came before it was prepared)
 }
@@ -6100,7 +6101,8 @@ void texture_ahead_run() {
         upload_defer_ok = prev_defer_ok;
     }
     // Priority 3: Bulk loading-screen ahead queue (existing RX_VK_TEX_AHEAD behavior).
-    if (!ahead_on() || ahead_spent_ns >= ahead_allow_ns) return;
+    // (longshot: not while Linux is short of memory, linux_pressure_shortfall: these are guesses, made in the room it lacks)
+    if (!ahead_on() || ahead_spent_ns >= ahead_allow_ns || linux_pressure_shortfall()) return;
     const auto t0 = std::chrono::steady_clock::now();
     const auto spent = [&] {
         return ahead_spent_ns +
@@ -6119,8 +6121,9 @@ void texture_ahead_run() {
             }
             if (!ahead_queue.take(now, &t)) break;
             const uint64_t csig = ahead_content_sig(t.d, t.L, t.gpu);
-            known = ahead_drawn.count(texture_ahead::place(csig, t.gpu)) != 0 ||
-                    (csig != 0 && ahead_drawn_sig.count(csig) != 0);
+            known = ahead_drawn.use(texture_ahead::place(csig, t.gpu));
+            if (known) ahead_dirty = true;
+            else known = csig != 0 && ahead_drawn_sig.count(csig) != 0;
             if (!known) ahead_n.not_drawn_before++;
         }
         if (!known) continue;
@@ -6239,8 +6242,21 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
         static const bool take = env_on("RX_VK_CPU_OVER_GPU");
         if ((!take && !tex->only_cleared) || tex->checked_epoch == epoch) return tex;
         tex->checked_epoch = epoch;
+        if (tex->retry_frame > frame_no) return tex;   // (an upload of what the CPU wrote that failed: tried again from then)
         static thread_local Ranges cpu, inner;
-        if (!texture_dirty(*tex, std::max(tex->upload_gen, tex->gpu_gen), cpu)) return tex;
+        if (!texture_dirty(*tex, std::max(tex->upload_gen, tex->gpu_gen), cpu) && tex->retry_dirty.empty()) return tex;
+        if (!tex->retry_dirty.empty()) {
+            // (longshot) and what an upload that failed had to take: a virtual texture's pages mapped anew are reported once,
+            // by the scan that notes the new mapping, and were missed by the retry
+            cpu.insert(cpu.end(), tex->retry_dirty.begin(), tex->retry_dirty.end());
+            tex->retry_dirty.clear();
+            std::sort(cpu.begin(), cpu.end());
+            size_t k = 0;
+            for (const auto& r : cpu)
+                if (k && r.first <= cpu[k - 1].second) cpu[k - 1].second = std::max(cpu[k - 1].second, r.second);
+                else cpu[k++] = r;
+            cpu.resize(k);
+        }
         const uint64_t first = (0x1000 - (tex->gpu & 0xFFF)) & 0xFFF;
         const uint64_t last = ((tex->gpu + tex->guest_size) & ~0xFFFull) - tex->gpu;
         inner.clear();
@@ -6250,7 +6266,17 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
             if (a < b) inner.push_back({a, b}), bytes += b - a;
         }
         const uint64_t gen = memory_generation();
-        if (!inner.empty() && upload(*tex, &inner)) {
+        const bool taken = !inner.empty() && upload(*tex, &inner);
+        if (!inner.empty() && !taken && !upload_never(*tex)) {
+            // (longshot) and one that failed (no staging memory: the VRAM or RAM full) leaves upload_gen where it was, so the
+            // pages are found again 30 frames on, as an upload below does. Moved on, the letters they held were lost until the
+            // game wrote those pages again. (One no upload takes moves on, as below: nothing to try again)
+            tex->retry_frame = frame_no + 30;
+            tex->retry_dirty = inner;
+            return tex;
+        }
+        if (taken) {
+            tex->retry_frame = 0;   // (a retry that went through: none pending)
             static int logged;
             if (logged++ < 20)
                 logf("vk: texture %#llx %ux%u x%u NVN %#x: %llu KB the CPU wrote after the GPU taken", (unsigned long long)tex->gpu,
@@ -6307,7 +6333,10 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
         static thread_local Ranges cpu;
         if (texture_dirty(*tex, since, cpu)) join_ranges(dirty, cpu);
     }
-    if (tex->uploaded && !gpu_dirty && !tex->image_empty && !texture_dirty(*tex, since, dirty)) return tex;
+    // (longshot) a pending retry (a CPU write or a remapped page the failed upload over the GPU's texels had to take) counts as
+    // dirty here too: the game may have finalized the texture since, and a remap is reported once. The upload below is the
+    // whole image then (gpu_written), which takes it; the cutoff `since` stays for the CPU's ordinary writes
+    if (tex->uploaded && !gpu_dirty && !tex->image_empty && !texture_dirty(*tex, since, dirty) && tex->retry_dirty.empty()) return tex;
     const uint64_t gen = memory_generation();
     // (storage render targets took last, which the CPU has not written since: nothing to upload, the memory holds
     // nothing the GPU's images did not replace. The game's transient heaps move with the dynamic resolution, and a
@@ -6492,9 +6521,11 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
         tex->gpu_written = false;
         tex->released = false;
         tex->retry_frame = 0;
+        tex->retry_dirty.clear();   // (taken: the image is whole from memory)
     } else if (upload_never(*tex)) {
         tex->uploaded = true;   // (nothing to try again)
         tex->upload_gen = gen;
+        tex->retry_dirty.clear();
     } else {
         // (longshot) a BC3 image holds nothing until its encode has run. Marked uploaded, its blocks as the memory had them
         // were drawn as coloured noise, and never made again unless the game wrote its memory: the path, the trees and Saria
@@ -7486,10 +7517,11 @@ void texture_written(Texture* tex, const char* why) {
     if (tex->pack) pack_detach(*tex, why ? why : "the GPU wrote it");   // (longshot: the GPU's texels are its content now)
     tex->gpu_written = true;
     tex->gpu_gen = memory_generation();
+    // (what a failed upload over the GPU's texels had to take is older than this write: not taken, nor waited for)
+    if (!tex->retry_dirty.empty()) tex->retry_dirty.clear(), tex->retry_frame = 0;
     tex->released = false;
     tex->uploaded = true;
 }
-
 
 bool texture_touch_quick(Texture* tex, bool for_sampling) {
     return texture_touch_quick_inline(tex, for_sampling);
@@ -8015,18 +8047,19 @@ VkBufferView texel_buffer_view(const nvn_tex* t, const nvn_view* v, bool storage
     uint64_t size = 0;
     if (!texel_buffer_extent(t, v, &f, &bpb, &size)) return VK_NULL_HANDLE;
     {   // (a format the device has no texel buffers of, e.g. some 3-component ones: no view rather than an invalid one; a
-        // dummy view where the device has no null descriptor)
-        if (!(format_props(f).bufferFeatures & (storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))) {
+        // dummy view where the device has no null descriptor. The format checked is the view's: a carrier or an alias can be
+        // viewed where the texture's own format (f) cannot, as RGB32F's R32_UINT carrier; without codecs the two are one)
+        if (!(format_props(plan.view).bufferFeatures & (storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))) {
             static std::atomic<int> logged{0};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                logf("vk: texel buffer of format %d (%s) not supported by the device: unbound", (int)f, storage ? "storage" : "uniform");
-            return dev.null_descriptor ? VK_NULL_HANDLE : dummy_texel_view(f);
+                logf("vk: texel buffer of format %d (%s) not supported by the device: unbound", (int)plan.view, storage ? "storage" : "uniform");
+            return dev.null_descriptor ? VK_NULL_HANDLE : dummy_texel_view(plan.view);
         }
     }
     // (a formatted store into it: textures over that memory are uploaded again once the GPU is done)
     if (storage) texture_gpu_wrote(t->gpu, size);
     // Resolve and stamp even a cache hit: the address can be remapped, and cached-only bindings are not idle.
-    BufferRef b = gpu_buffer(t->gpu, size);
+    BufferRef b = gpu_buffer(t->gpu, size, storage);
     if (!b || b.offset % std::max<uint64_t>(dev.props.limits.minTexelBufferOffsetAlignment, 1)) return VK_NULL_HANDLE;
     // (TexelDesc) the plan's view: the format's own, an alias, a typed access's declared format or a carrier (R8, R16, R32 UINT,
     // k elements a texel). Its range in whole texels, at most maxTexelBufferElements of its elements (a longer one is pieces in a
@@ -8091,7 +8124,7 @@ bool texel_piece_views(const nvn_tex* t, const nvn_view* v, bool storage, const 
     if (storage) texture_gpu_wrote(t->gpu, size);
     // (the bytes: one memory, or one piece a segment)
     SpanRef span;
-    if (const BufferRef b = gpu_buffer(t->gpu, size)) {
+    if (const BufferRef b = gpu_buffer(t->gpu, size, storage)) {
         span.push({b.buffer, b.offset, size, 0, guest});
     } else {
         span = gpu_span(t->gpu, size);

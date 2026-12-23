@@ -29,6 +29,16 @@
 //!   ([`sarc::merge`]): each member from the copy that changed it from the game's, the lowest in the list where several
 //!   did (said in the log as a conflict). Made first, so the member files and patches go into the archive made.
 //!   A copy that cannot be read, or an archive that would be too large, leaves the lowest mod's whole copy served.
+//! - **Packs a mod ships whole**: each member a mod's copy of a pack changes from the game's goes into the game's other
+//!   packs that carry the same member, as a member file does and for its reason (the game keeps the copy it reads
+//!   first), before the member files and the patches, the last layer's change first ([`Step::shared`]). Only replaced,
+//!   and only where the game's own copy is the one the mod changed. A mod's changes go into a pack together or not at
+//!   all: into none that has its own copy of one of them, that a mod took one out of, that lacks a member one newly
+//!   names (a load of an actor whose behaviour tree names one that is not there never ends), or that a lower mod's
+//!   change of one stays out of. One mod's packs that change a member to different bytes are each served as they are.
+//!   A pack an IPS patch is applied to takes none, and what the patch changes stays in it. A mod with a pack that
+//!   cannot be read gives none, and one whose copy of a pack is not served (the copies cannot be made one) has no part
+//!   in that pack.
 //! - **New packs** of the content stage (`packs/<name>.txt`, `crate::pack`): the pack of the actor a new actor copies,
 //!   as the layers serve it once every member and patch is in, made the new actor's pack and served at
 //!   `Pack/Actor/<name>.pack.zs`.
@@ -36,13 +46,15 @@
 //! **The cache.** Each file made is written in `modcache/files/` under a name of the content it is made of (an asset
 //! patch's: the patch's bytes, which name the original's and the result's SHA-256; a patched file's: the file it was made of and the patches' texts; an archive's: its members put; a new pack's: its bytes),
 //! so a start with the same files finds it made and writes nothing. Which of the game's packs carry which members is
-//! read once, when a member file or a member's patch first needs it, and kept in `modcache/members.txt` (by the packs'
-//! paths and sizes, and the game's build). With no part in any mod nothing is read and nothing is written.
+//! read once, when a member file, a member's patch or a whole pack's change first needs it, and kept in
+//! `modcache/members.txt` (by the packs' paths and sizes, and the game's build). With no part and no pack in any mod
+//! this step reads and writes nothing.
 //!
 //! An archive made of several copies has a record beside it (`<file>.txt`: the made file's size and hash, what each
 //! copy gave and the conflicts). The copies are still named by their sizes and times of writing, not by their bytes. A
 //! start whose copies have the same sizes and times reads none of them when the made file's size, then its hash, match
-//! the record, and still says the conflicts. A made file that was damaged or replaced is made again.
+//! the record, and still says the conflicts (a pack's copies are read all the same, for what each changes in other
+//! packs). A made file that was damaged or replaced is made again.
 //!
 //! A new pack's model and animations are checked against it before it is served (a model of the mod's, or a game
 //! model of `content.modelOf`'s: [`crate::assets::model_check`], [`crate::assets::skeleton_check`],
@@ -58,8 +70,9 @@ use std::rc::Rc;
 
 use crate::byml::Document;
 use crate::fnv::{SEED, mix, mix_str};
+use crate::json::Json;
 use crate::layers::{self, Builder};
-use crate::patch::{OpFailure, Patch, PatchKind, PatchUse};
+use crate::patch::{OpFailure, OpKind, Patch, PatchKind, PatchOp, PatchUse};
 use crate::sarc::{self, Put, PutStatus};
 use crate::text::{self, Tags};
 
@@ -82,6 +95,9 @@ const LINES: usize = 32;
 const ARCHIVE_RECORD: &str = "longshot archive merge 2";
 /// Members several mods changed that the log names, an archive.
 const CLASH_LINES: usize = 16;
+/// Lines [`Step::shared_said`] says at most, and the names of members one lists.
+const SHARED_LINES: usize = 10;
+const SHARED_NAMES: usize = 8;
 /// Bytes of a clash's member name the log and the record keep.
 const CLASH_NAME: usize = 160;
 /// Packs the step keeps unpacked as the layers serve them: a member's pack is read to see who changes the member, to
@@ -167,7 +183,7 @@ pub struct HostFile {
     pub name: String,
     /// Its bytes.
     pub size: u64,
-    /// Its last write, in any unit that orders (0 not known).
+    /// Its last write in nanoseconds since the Unix epoch (0 if unknown).
     pub mtime: u64,
 }
 
@@ -489,6 +505,9 @@ pub struct Merged {
     /// copy's layer, and its changes of members that another copy's change won. What [`Count::archives_merged`] and
     /// [`Count::archive_lost`] add up, path by path.
     pub archives: BTreeMap<String, Vec<(usize, usize)>>,
+    /// The new actors left out (a mesh whose model is not made), by their game names: no row, placement or pack of
+    /// theirs is served, so a mod's name for one must not resolve either.
+    pub not_added: BTreeSet<String>,
 }
 
 pub use crate::plan::is_zs;
@@ -503,6 +522,8 @@ struct Read {
     file: usize,
     patch: Patch,
     text: Vec<u8>,
+    /// Whether it uses one of the mods' new actors ([`actor_used`]), as the file says.
+    uses_new: bool,
 }
 
 /// The step's state while it runs.
@@ -518,13 +539,66 @@ struct Step<'a, 'l, 'b> {
     carriers: Option<BTreeMap<String, Vec<String>>>,
     /// The members to put into each pack (by its key): its spelling and each member's new bytes, by name.
     puts: BTreeMap<String, (String, BTreeMap<String, PutOne>)>,
+    /// What [`Step::shared`] found, for [`Step::shared_said`].
+    shared: Vec<Shared>,
     /// The archives made of several mods' copies, by their keys.
     merged: BTreeSet<String>,
+    /// The files an IPS patch of a mod's is applied to, by their keys.
+    patched: BTreeSet<String>,
     /// [`Rom::game_build`]: what the game's files are keyed by besides their sizes, which an update can keep.
     build: String,
     /// The last packs [`Step::served_pack`] read, by their keys, at most
     /// [`UNPACKED_MAX`] bytes of them; a pack served anew leaves it.
     unpacked: RefCell<VecDeque<(String, Rc<Served>)>>,
+    /// The game's sound lists as patched and served, by the game version in their name ([`product`],
+    /// [`Step::record_lists`]): the sound links of that version apply a links op only where they hold its half
+    /// ([`SoundLists::holds`]; the lists are patched first), so a set never names sounds of archives it does not load.
+    /// Only the game's lists file counts ([`is_sound_lists`]): a copy elsewhere is not what the game loads, and a lists
+    /// member of a pack is put in later, by [`Step::write_packs`], which can still fail. (The other way is not held: a
+    /// lists op whose links half is not applied leaves the set loading archives it plays nothing of, memory alone.)
+    lists: BTreeMap<String, SoundLists>,
+    /// The new actors that draw a mesh, or copy one that does, and have no pack ([`Step::new_packs`]): not added, nor
+    /// the rows and placements the patches give them ([`Step::withhold`]).
+    unmade: BTreeSet<String>,
+}
+
+/// The game's sound lists of one version as the merge patched and served them, for its sound links' ops.
+struct SoundLists {
+    /// The lists before their patches: what each set loaded in the game's file.
+    base: Document,
+    /// The lists as served.
+    made: Document,
+    /// The links ops (set, the set it uses) of the lists' patches: a links op none of them has is not applied.
+    ops: BTreeSet<(String, String)>,
+}
+
+impl SoundLists {
+    /// Whether these lists hold a links op's half: `set`'s lists in `then` (the lists before their patches, with the
+    /// links ops the sound links applied before this one: the used set as the links stand now) all in `user`'s as
+    /// served, and the lists' patches have the op.
+    fn holds(&self, then: &Document, user: &str, set: &str) -> bool {
+        self.ops.contains(&(user.to_owned(), set.to_owned()))
+            && crate::patch::sound_list_needs(then, set)
+                .is_some_and(|n| crate::patch::sound_list_holds(&self.made, user, n))
+    }
+}
+
+/// Whether `target` is the game's sound lists (`Sound/ResourceListPack/BarslistPack.Product.<n>.byml.zs`, that name
+/// exactly, the one the game loads): the one file whose patches let a links op apply to the sound links
+/// ([`Step::lists`]).
+fn is_sound_lists(target: &str) -> bool {
+    let key = layers::key(target);
+    let Some(rest) = key.strip_prefix("sound/resourcelistpack/barslistpack.product.") else { return false };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && &rest[digits..] == ".byml.zs"
+}
+
+/// The game version a sound file is of: the digits after `Product.` in its name (`slink2.Product.111.bslnk.zs`,
+/// `BarslistPack.Product.111.byml.zs`), empty when it has none.
+fn product(target: &str) -> String {
+    let name = leaf(target).to_ascii_lowercase();
+    name.find("product.")
+        .map_or_else(String::new, |i| name[i + "product.".len()..].chars().take_while(char::is_ascii_digit).collect())
 }
 
 /// The bytes the layers serve for a path, decoded, and the layer of its top copy (`None`: the game's own).
@@ -624,9 +698,134 @@ fn record_path(made: &Path) -> PathBuf {
 
 /// One member to put into a pack.
 struct PutOne {
-    data: Vec<u8>,
+    /// (shared by the packs one change goes into: they all wait for [`Step::write_packs`])
+    data: Rc<[u8]>,
     /// A member the pack lacks is not added (a carrier other than the archive a member file names).
     only_replace: bool,
+    /// The layer of the member file, or of the whole pack, whose bytes these are (`None`: a patch's).
+    layer: Option<usize>,
+}
+
+/// The changes of one member of the game's in the packs mods ship ([`Step::changed`]). Only the lowest mod's bytes are
+/// kept, once: many large packs may change the same members.
+struct Changes {
+    /// Each change: the pack, the layer and the hash of the bytes.
+    all: Vec<(Rc<str>, usize, u64)>,
+    /// The lowest mod's layer, and its bytes.
+    layer: usize,
+    data: Rc<[u8]>,
+    /// Whether they are the same in each of its packs.
+    same: bool,
+    /// The members they may newly name: the files of the strings the game's copy does not have ([`new_files`]).
+    says: BTreeSet<String>,
+    /// Those of them in its packs.
+    names: BTreeSet<String>,
+}
+
+/// A change on its way into a pack ([`Step::shared`]).
+struct Goes<'a> {
+    /// The member's place in [`Step::shared`]'s list.
+    at: usize,
+    /// The hash of the game's copy the change is of.
+    game: u64,
+    layer: usize,
+    /// `None`: its mod's own packs differ in the member.
+    data: Option<&'a Rc<[u8]>>,
+    /// The pack has it as the layers serve it.
+    here: bool,
+}
+
+/// A member of the game's that whole packs change ([`Step::shared`]).
+struct Shared {
+    member: String,
+    /// Its changes, the lowest mod's first: the pack, the layer and the hash of the bytes.
+    changes: Vec<(Rc<str>, usize, u64)>,
+    /// The packs the first was put into, and whether each had other bytes.
+    into: Vec<(String, bool)>,
+    /// The packs it was not put into, and the members that kept it out.
+    out: Vec<String>,
+    why: BTreeSet<String>,
+}
+
+/// A pack's members by their names, `None` for one it holds several times. Empty when it cannot be read.
+fn by_name(pack: &[u8]) -> BTreeMap<&str, Option<&[u8]>> {
+    read_names(pack).unwrap_or_default()
+}
+
+/// [`by_name`], `None` when the pack cannot be read.
+fn read_names(pack: &[u8]) -> Option<BTreeMap<&str, Option<&[u8]>>> {
+    let mut out = BTreeMap::new();
+    for m in sarc::members(pack).ok()? {
+        if let Some(name) = m.name_str() {
+            out.entry(name).and_modify(|d| *d = None).or_insert(Some(m.data));
+        }
+    }
+    Some(out)
+}
+
+/// The member a pack of [`by_name`]'s holds once under `name`.
+fn one<'p>(pack: &BTreeMap<&str, Option<&'p [u8]>>, name: &str) -> Option<&'p [u8]> {
+    pack.get(name).copied().flatten()
+}
+
+/// A member's file without its folder and last extension: what a tree or a parameter file names it by
+/// (`Work/Player/A.gyml` is `Player/A.bgyml`; a tree's own `AI/` is left out).
+fn stem(member: &str) -> &str {
+    let file = member.rsplit('/').next().unwrap_or(member);
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem)
+}
+
+/// The strings of `data` that `was` does not have, as [`stem`]s, with and without the last extension.
+fn new_files(data: &[u8], was: &[u8]) -> BTreeSet<String> {
+    // (the ASCII runs too: the bytes before a name can read as a letter of it)
+    fn strings(data: &[u8]) -> BTreeSet<&str> {
+        data.split(u8::is_ascii_control)
+            .flat_map(<[u8]>::utf8_chunks)
+            .flat_map(|c| std::iter::once(c.valid()).chain(c.valid().split(|c: char| !c.is_ascii())))
+            .filter(|text| !text.is_empty())
+            .collect()
+    }
+    let mut out = BTreeSet::new();
+    for text in strings(data).difference(&strings(was)) {
+        let file = text.rsplit('/').next().unwrap_or(text);
+        out.extend([file.to_owned(), stem(file).to_owned()]);
+    }
+    out
+}
+
+/// Names a line of the log lists or counts.
+type Names<'a> = BTreeSet<&'a str>;
+
+/// The first of `names`, for a line of the log (each as [`clash_name`] keeps it).
+fn some(names: &Names) -> String {
+    let more = if names.len() > SHARED_NAMES { ", ..." } else { "" };
+    names.iter().take(SHARED_NAMES).map(|n| clash_name(n.as_bytes())).collect::<Vec<_>>().join(", ") + more
+}
+
+/// Members as [`sarc::put`] takes them.
+fn put_list(members: &BTreeMap<String, PutOne>) -> Vec<Put<'_>> {
+    members.iter().map(|(name, p)| Put { name: name.as_str(), data: &p.data, only_replace: p.only_replace }).collect()
+}
+
+/// Which of `names` (new actors' and items' game names) an op of a patch uses: the one a rows op's key is, the one a
+/// placements op's value holds anywhere (the placement's own `Gyaml`, added or changed; what a chest gives), the one a
+/// pause-menu slot added or changed shows (`ActorShort`). A name has its mod's word in it, so no other text is one.
+fn actor_used<'n>(kind: PatchKind, op: &PatchOp, names: &'n BTreeSet<String>) -> Option<&'n str> {
+    fn find<'n>(v: &Json, key: &str, only: Option<&str>, names: &'n BTreeSet<String>) -> Option<&'n str> {
+        match v {
+            Json::String(s) if only.is_none_or(|k| k == key) => names.get(s).map(String::as_str),
+            Json::Array(a) => a.iter().find_map(|v| find(v, key, only, names)),
+            Json::Object(o) => o.iter().find_map(|(k, v)| find(v, k, only, names)),
+            _ => None,
+        }
+    }
+    let key = op.parts.last().map_or("", String::as_str);
+    match kind {
+        PatchKind::Rows => names.get(op.key.as_deref()?).map(String::as_str),
+        PatchKind::Placements => find(op.value.as_ref()?, key, None, names),
+        PatchKind::Keys => find(op.value.as_ref()?, key, Some("ActorShort"), names),
+        _ => None,
+    }
 }
 
 impl Step<'_, '_, '_> {
@@ -787,16 +986,23 @@ impl Step<'_, '_, '_> {
         if let Some((_, puts)) = self.puts.get(&layers::key(pack))
             && let Some(p) = puts.get(member)
         {
-            return Some(p.data.clone());
+            return Some(p.data.to_vec());
         }
         let served = self.served_pack(pack)?;
         sarc::find(&served.0, member.as_bytes()).ok()?.first().map(|d| d.to_vec())
     }
 
-    fn put(&mut self, pack: &str, member: &str, data: Vec<u8>, only_replace: bool) {
+    fn put(&mut self, pack: &str, member: &str, data: Rc<[u8]>, only_replace: bool, layer: Option<usize>) {
         let e = self.puts.entry(layers::key(pack)).or_insert_with(|| (pack.to_owned(), BTreeMap::new()));
-        let only_replace = e.1.get(member).map_or(only_replace, |p| p.only_replace && only_replace);
-        e.1.insert(member.to_owned(), PutOne { data, only_replace });
+        let prev = e.1.get(member);
+        let only_replace = prev.map_or(only_replace, |p| p.only_replace && only_replace);
+        let layer = layer.or_else(|| prev.and_then(|p| p.layer));
+        e.1.insert(member.to_owned(), PutOne { data, only_replace, layer });
+    }
+
+    /// The member put in a pack this step already: its layer, and whether it is only replaced.
+    fn put_one(&mut self, pack: &str, member: &str) -> Option<&mut PutOne> {
+        self.puts.get_mut(&layers::key(pack))?.1.get_mut(member)
     }
 
     /// The top layer of a pack, when it is a mod's copy that changes `member` from the game's (a mod lower in the list
@@ -816,12 +1022,12 @@ impl Step<'_, '_, '_> {
         if !self.merged.contains(&key) {
             return Some(top);
         }
-        // (an archive made of several copies: the copy that changed the member decides, not the lowest one)
+        // (an archive made of several copies: the lowest that has the bytes served decides)
         let e = self.b.find(&key)?;
         e.copies()
             .iter()
             .rev()
-            .find(|c| self.rom.host(&c.host, is_zs(pack)).is_some_and(|d| of(&d) != game))
+            .find(|c| self.rom.host(&c.host, is_zs(pack)).is_some_and(|d| of(&d) == theirs))
             .map_or(Some(top), |c| Some(c.layer))
     }
 
@@ -895,6 +1101,7 @@ impl Step<'_, '_, '_> {
                 self.out.written += 1;
             }
             self.serve_made(&e.rel, &path);
+            self.patched.insert(key);
         }
     }
 
@@ -1180,31 +1387,306 @@ impl Step<'_, '_, '_> {
         }
     }
 
+    /// What the packs mods ship whole change, into the game's other packs that carry the same members (the module's
+    /// doc): of the changes of one member of the game's, the lowest mod's. Said once the member files are in
+    /// ([`Step::shared_said`]).
+    fn shared(&mut self) {
+        let packs: Vec<String> =
+            self.b.table().iter().filter(|(k, e)| whole_pack(k, e)).map(|(_, e)| e.rel().to_owned()).collect();
+        // (each member, by its name and the hash of the game's copy: its changes)
+        let mut by: BTreeMap<(String, u64), Changes> = BTreeMap::new();
+        // (the hash of the game's copy of each member a mod changes in a pack, by the pack's key and the member)
+        let mut was: BTreeMap<(String, String), u64> = BTreeMap::new();
+        // (the packs of each layer that cannot be read: what it changes is not known, so none of it goes anywhere)
+        let mut unread: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+        for pack in packs {
+            self.changed(&pack, &mut by, &mut was, &mut unread);
+        }
+        // (the members of the game's packs that the changes may newly name, by their files)
+        let says: BTreeSet<&str> = by.values().flat_map(|c| &c.says).map(String::as_str).collect();
+        let mut known: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if !says.is_empty() {
+            for member in self.carriers().keys().filter(|m| says.contains(stem(m))) {
+                known.entry(stem(member).to_owned()).or_default().push(member.clone());
+            }
+        }
+        // (by the pack to put them into, so each is read once)
+        let mut into: BTreeMap<String, Vec<Goes>> = BTreeMap::new();
+        // (what each names newly, by its place in `shared`)
+        let mut names: Vec<BTreeSet<&str>> = Vec::new();
+        for ((member, game), changes) in &mut by {
+            // (the lowest mod's first)
+            changes.all.sort_by_key(|c| std::cmp::Reverse(c.1));
+            let at = self.shared.len();
+            self.shared.push(Shared {
+                member: member.clone(),
+                changes: std::mem::take(&mut changes.all),
+                into: Vec::new(),
+                out: Vec::new(),
+                why: BTreeSet::new(),
+            });
+            let of_game = changes.says.iter().filter_map(|file| known.get(file)).flatten();
+            names.push(changes.names.iter().chain(of_game).map(String::as_str).collect());
+            let data = changes.same.then_some(&changes.data);
+            for pack in self.carriers().get(member).into_iter().flatten() {
+                let goes = Goes { at, game: *game, layer: changes.layer, data, here: false };
+                into.entry(pack.clone()).or_default().push(goes);
+            }
+        }
+        for (pack, members) in into {
+            let Some(served) = self.served_pack(&pack) else { continue };
+            let theirs = by_name(&served.0);
+            let key = layers::key(&pack);
+            let patched = self.patched.contains(&key);
+            // (the mods whose copies of it are not served, as the copies are not made one: they have no part in it)
+            let unserved: Vec<usize> = match self.b.find(&key) {
+                Some(e) if !self.merged.contains(&key) => e.copies().iter().rev().skip(1).map(|c| c.layer).collect(),
+                _ => Vec::new(),
+            };
+            // (the members that keep each layer's changes out, and the members to put here)
+            let mut why = unread.clone();
+            let mut here: Vec<Goes> = Vec::new();
+            for mut goes in members {
+                let Shared { member, changes, .. } = &self.shared[goes.at];
+                let now = one(&theirs, member).map(|data| mix(SEED, data));
+                goes.here = changes.iter().any(|c| c.1 == goes.layer && Some(c.2) == now);
+                // (a member no mod changes in this pack is as the game's own pack has it; `None`: a mod took it out)
+                let own = now.map(|now| *was.get(&(key.clone(), member.clone())).unwrap_or(&now));
+                let lacks = names[goes.at].iter().filter(|n| !goes.here && !theirs.contains_key(**n));
+                let mut reasons: BTreeSet<String> = lacks.map(|n| (*n).to_owned()).collect();
+                if goes.data.is_none() || own != Some(goes.game) || patched || unserved.contains(&goes.layer) {
+                    reasons.insert(member.clone());
+                }
+                if !reasons.is_empty() {
+                    why.entry(goes.layer).or_default().extend(reasons);
+                }
+                here.push(goes);
+            }
+            // (a member whose winner stays out is not here for the mods above it either, unless the pack has theirs)
+            loop {
+                let before: usize = why.values().map(BTreeSet::len).sum();
+                for goes in here.iter().filter(|g| !g.here && why.contains_key(&g.layer)).collect::<Vec<_>>() {
+                    let Shared { member, changes, .. } = &self.shared[goes.at];
+                    let now = one(&theirs, member).map(|data| mix(SEED, data));
+                    for (_, layer, _) in changes.iter().filter(|c| c.1 != goes.layer && Some(c.2) != now) {
+                        why.entry(*layer).or_default().insert(member.clone());
+                    }
+                }
+                if why.values().map(BTreeSet::len).sum::<usize>() == before {
+                    break;
+                }
+            }
+            for Goes { at, layer, data, here, .. } in here {
+                if let Some(why) = why.get(&layer) {
+                    if !here {
+                        self.shared[at].out.push(pack.clone());
+                        self.shared[at].why.extend(why.iter().cloned());
+                    }
+                } else if let Some(data) = data {
+                    // (the same bytes too, in a pack of a mod above: a part of a mod between them must lose there too)
+                    let own = |of: &(Rc<str>, usize, u64)| of.1 == layer && layers::key(&of.0) == key;
+                    if !(here && self.shared[at].changes.iter().any(own)) {
+                        let member = self.shared[at].member.clone();
+                        self.put(&pack, &member, Rc::clone(data), true, Some(layer));
+                        self.shared[at].into.push((pack.clone(), !here));
+                    }
+                }
+            }
+        }
+    }
+
+    /// What [`Step::shared`] found, said, once a mod lower in the list has put its member files over it: whose changes
+    /// lost, then what went into other packs.
+    fn shared_said(&mut self) {
+        let shared = std::mem::take(&mut self.shared);
+        let mut lines = Vec::new();
+        // (the members, by the pack whose change lost, its layer and the layer whose member files won them)
+        let mut lost: BTreeMap<(&str, usize, usize), Names> = BTreeMap::new();
+        // (the members and the packs they went into, by the pack they are of and its layer)
+        let mut put: BTreeMap<(&str, usize), (Names, Names)> = BTreeMap::new();
+        // (the same of those kept out, with the members that kept them out)
+        let mut kept_out: BTreeMap<(&str, usize), (Names, Names, Names)> = BTreeMap::new();
+        for s in &shared {
+            let Some((pack, layer, data)) = s.changes.first() else { continue };
+            let (pack, member) = (&**pack, s.member.as_str());
+            // (what is put in a pack now, a member file's or the first change's: its layer and the hash of its bytes)
+            let mut now = |pack: &str| self.put_one(pack, member).and_then(|p| Some((p.layer?, mix(SEED, &p.data))));
+            let of_changes: Vec<_> = s.changes.iter().map(|c| now(&c.0)).collect();
+            let into = s.into.iter().filter(|(to, other)| *other && now(to) == Some((*layer, *data)));
+            let into: Names = into.map(|p| p.0.as_str()).collect();
+            // (the packs left out that no member file is put in either)
+            let out: Names = s.out.iter().filter(|to| now(to).is_none()).map(String::as_str).collect();
+            if !out.is_empty() {
+                let (members, packs, why) = kept_out.entry((pack, *layer)).or_default();
+                members.insert(member);
+                packs.extend(out);
+                why.extend(s.why.iter().map(String::as_str));
+            }
+            // (of one mod's packs that differ, the first with other bytes)
+            let other = s.changes.iter().find(|c| c.1 == *layer && c.2 != *data);
+            if let (Some(other), None) = (other, of_changes[0]) {
+                lines.push(format!(
+                    "{} changes {member} one way in {pack} and another in {}: each pack has the one it was made with",
+                    (self.names)(*layer),
+                    other.0
+                ));
+            }
+            for (c, now) in s.changes.iter().zip(of_changes) {
+                // (nor is it lost to the mod's own member file)
+                let Some((by, bytes)) = now.filter(|&(by, bytes)| by != c.1 && bytes != c.2) else { continue };
+                if other.is_none() && (by, bytes) == (*layer, *data) {
+                    let (a, b) = ((self.names)(c.1), (self.names)(by));
+                    lines.push(format!(
+                        "{member} is changed by both {a} (in {}) and {b} (in {pack}): {b}'s is used (lower \
+                         in the list)",
+                        c.0
+                    ));
+                } else {
+                    lost.entry((&c.0, c.1, by)).or_default().insert(member);
+                }
+            }
+            if !into.is_empty() {
+                let (members, packs) = put.entry((pack, *layer)).or_default();
+                members.insert(member);
+                packs.extend(into);
+            }
+        }
+        for ((pack, layer, low), members) in lost {
+            lines.push(format!(
+                "{pack}: {}'s changes inside it are not used: {} (lower in the list) puts its own in ({} files): {}",
+                (self.names)(layer),
+                (self.names)(low),
+                members.len(),
+                some(&members)
+            ));
+        }
+        for ((pack, layer), (members, packs, why)) in kept_out {
+            lines.push(format!(
+                "{pack}: {}'s changes inside it are not put into {} packs that lack, or cannot take, {}: {}",
+                (self.names)(layer),
+                packs.len(),
+                some(&why),
+                some(&members)
+            ));
+        }
+        for ((pack, layer), (members, packs)) in put {
+            // (the made packs are made of it, which their paths' copies do not name)
+            let hosts: Vec<PathBuf> = self
+                .b
+                .find(&layers::key(pack))
+                .map(|e| e.copies().iter().map(|c| c.host.clone()).collect())
+                .unwrap_or_default();
+            for host in hosts {
+                self.b.made_from(&host);
+            }
+            lines.push(format!(
+                "{pack}: {}'s changes inside it are put into the other packs that have the same files ({} files, {} \
+                 packs): {}",
+                (self.names)(layer),
+                members.len(),
+                packs.len(),
+                some(&members)
+            ));
+        }
+        // (a mod of many packs leaves the log's lines, LINES, to the others)
+        for line in lines.iter().take(SHARED_LINES) {
+            self.say(line);
+        }
+        if lines.len() > SHARED_LINES {
+            let more =
+                format!("and {} more lines of what whole packs change in other packs", lines.len() - SHARED_LINES);
+            self.say(&more);
+        }
+    }
+
+    /// The members of a pack that each mod's own copy of it changes from the game's and that another of the game's packs
+    /// carries too, whether or not the change is in the pack served: each change into `by`, by the member's name and the
+    /// hash of the game's bytes, and that hash into `was`, by the pack's key and the member. A member the game's pack
+    /// lacks, or that either holds several times, is none. A copy that cannot be read is put in `unread`, by its layer.
+    fn changed(
+        &mut self,
+        pack: &str,
+        by: &mut BTreeMap<(String, u64), Changes>,
+        was: &mut BTreeMap<(String, String), u64>,
+        unread: &mut BTreeMap<usize, BTreeSet<String>>,
+    ) {
+        let Some(game) = self.rom.game(pack) else { return };
+        let game = by_name(&game);
+        let key = layers::key(pack);
+        let copies = self.b.find(&key).map(|e| e.copies().to_vec()).unwrap_or_default();
+        let pack: Rc<str> = pack.into();
+        // (the lowest mod's first: of the others' only the hash is wanted)
+        for of in copies.iter().rev() {
+            let copy = self.rom.host(&of.host, is_zs(&pack));
+            let Some(copy) = copy.as_deref().and_then(read_names) else {
+                unread.entry(of.layer).or_default().insert(pack.to_string());
+                continue;
+            };
+            for (&name, &data) in &copy {
+                let (Some(data), Some(theirs)) = (data, one(&game, name)) else { continue };
+                if data == theirs || self.carriers().get(name).is_none_or(|c| c.len() < 2) {
+                    continue;
+                }
+                let hash = mix(SEED, theirs);
+                was.insert((key.clone(), name.to_owned()), hash);
+                let c = by.entry((name.to_owned(), hash)).or_insert_with(|| Changes {
+                    all: Vec::new(),
+                    layer: of.layer,
+                    data: data.into(),
+                    same: true,
+                    says: new_files(data, theirs),
+                    names: BTreeSet::new(),
+                });
+                c.all.push((Rc::clone(&pack), of.layer, mix(SEED, data)));
+                if of.layer < c.layer {
+                    continue;
+                }
+                if of.layer > c.layer {
+                    (c.layer, c.data, c.same) = (of.layer, data.into(), true);
+                    c.says = new_files(data, theirs);
+                    c.names.clear();
+                } else if *c.data != *data {
+                    // (it goes nowhere: what these bytes name is not asked)
+                    c.same = false;
+                }
+                if !c.says.is_empty() {
+                    c.names.extend(copy.keys().filter(|m| c.says.contains(stem(m))).map(|m| (*m).to_owned()));
+                }
+            }
+        }
+    }
+
     /// The member files: each member's last layer's file into the archive it names (added there when it lacks it) and
-    /// into every game pack that carries it.
+    /// into every game pack that carries it. Two mods' files of one member through different archives: the lower
+    /// one's goes into each pack both reach, whichever archive each names (the archive the upper one names still has
+    /// the member added, with the lower one's bytes).
     fn members(&mut self, parts: &Parts) {
         let mut by: BTreeMap<(String, String), Vec<&MemberFile>> = BTreeMap::new();
         for m in &parts.members {
             self.count(m.layer).members += 1;
             by.entry((layers::key(&m.archive), m.member.clone())).or_default().push(m);
         }
-        for ((_, member), mut files) in by {
-            files.sort_by_key(|m| m.layer);
+        let mut groups: Vec<_> = by
+            .into_iter()
+            .map(|(k, mut files)| {
+                files.sort_by_key(|m| m.layer);
+                (k, files)
+            })
+            .collect();
+        // (the lowest in the list first; a pack a lower layer put the member in is not given a higher one's)
+        groups.sort_by_key(|(_, files)| std::cmp::Reverse(files.last().map_or(0, |m| m.layer)));
+        for ((_, member), files) in groups {
             let Some(&last) = files.last() else { continue };
-            for lost in &files[..files.len() - 1] {
-                self.count(lost.layer).members_unused += 1;
-                let line = format!(
-                    "{}'s {}/{member} is not used: {} (lower in the list) puts its own in",
-                    (self.names)(lost.layer),
-                    lost.archive,
-                    (self.names)(last.layer)
-                );
-                self.say(&line);
-            }
+            let lost = &files[..files.len() - 1];
             let Some(data) = self.rom.host(&last.host, false) else {
                 self.count(last.layer).members_unused += 1;
+                if !lost.is_empty() {
+                    let own = format!("{} (lower in the list) puts its own in", (self.names)(last.layer));
+                    self.say_lost(lost, &member, &own);
+                }
                 continue;
             };
+            let data: Rc<[u8]> = data.into();
             let mut packs: Vec<(String, bool)> = Vec::new();
             if self.is_file(&last.archive) {
                 packs.push((last.archive.clone(), false));
@@ -1213,17 +1695,45 @@ impl Step<'_, '_, '_> {
             let carriers = self.carriers().get(&member).cloned().unwrap_or_default();
             packs.extend(carriers.into_iter().filter(|p| layers::key(p) != named).map(|p| (p, true)));
             let mut used = false;
+            // (the layers lower in the list that won a pack it would go into, and those packs)
+            let mut won: BTreeMap<usize, Vec<String>> = BTreeMap::new();
             for (pack, only_replace) in packs {
-                // (a mod lower in the list whose whole copy of the pack changes the member wins)
-                if self.pack_changes(&pack, &member).is_some_and(|top| top > last.layer) {
+                // (a mod lower in the list whose whole copy of the pack changes the member wins; so does one whose
+                // member file, through another archive, put the member in this pack: its bytes stay, and the archive
+                // this one names still has the member added when it lacks it. The higher of the two is the one whose
+                // bytes the pack writer ends up writing)
+                let whole = self.pack_changes(&pack, &member).filter(|&top| top > last.layer);
+                let queued = self.put_one(&pack, &member).and_then(|p| {
+                    let top = p.layer.filter(|&top| top > last.layer)?;
+                    p.only_replace &= only_replace;
+                    Some(top)
+                });
+                if let Some(top) = whole.max(queued) {
+                    won.entry(top).or_default().push(pack);
                     continue;
                 }
-                self.put(&pack, &member, data.clone(), only_replace);
+                self.put(&pack, &member, data.clone(), only_replace, Some(last.layer));
                 used = true;
             }
+            let who = if used || won.is_empty() {
+                // (built only when a file of the group lost)
+                if lost.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} (lower in the list) puts its own in", (self.names)(last.layer))
+                }
+            } else {
+                self.winners(&won)
+            };
+            // (the group's other files lost to its last one, or to the layers that beat it in every pack)
+            self.say_lost(lost, &member, &who);
             let c = self.count(last.layer);
             if used {
                 c.members_used += 1;
+            } else if !won.is_empty() {
+                c.members_unused += 1;
+                let line = format!("{}'s {}/{member} is not used: {who}", (self.names)(last.layer), last.archive);
+                self.say(&line);
             } else {
                 c.members_unused += 1;
                 let line = format!(
@@ -1236,8 +1746,30 @@ impl Step<'_, '_, '_> {
         }
     }
 
-    /// The patches of one target applied to `base` (a BYML document, a text archive or an event flow): the bytes
-    /// made, `None` when nothing applied. Says the conflicts and the ops that failed, and counts each file.
+    /// Member files that lost (`who`: to whom): counted unused, each said.
+    fn say_lost(&mut self, lost: &[&MemberFile], member: &str, who: &str) {
+        for m in lost {
+            self.count(m.layer).members_unused += 1;
+            let line = format!("{}'s {}/{member} is not used: {who}", (self.names)(m.layer), m.archive);
+            self.say(&line);
+        }
+    }
+
+    /// The mods lower in the list that won a member's packs, each with the packs it won.
+    fn winners(&self, won: &BTreeMap<usize, Vec<String>>) -> String {
+        if won.len() == 1
+            && let Some((layer, packs)) = won.iter().next()
+        {
+            return format!("{} (lower in the list) puts its own in {}", (self.names)(*layer), packs.join(", "));
+        }
+        let each: Vec<String> =
+            won.iter().map(|(layer, packs)| format!("{} in {}", (self.names)(*layer), packs.join(", "))).collect();
+        format!("mods lower in the list put their own in: {}", each.join("; "))
+    }
+
+    /// The patches of one target applied to `base` (a BYML document, a text archive, an event flow or the sound
+    /// links): the bytes made, `None` when nothing applied. Says the conflicts and the ops that failed, and counts each
+    /// file.
     fn apply(&mut self, target: &str, base: &[u8], reads: &[&Read], parts: &Parts) -> Option<Vec<u8>> {
         let uses: Vec<PatchUse<'_>> = reads
             .iter()
@@ -1246,10 +1778,18 @@ impl Step<'_, '_, '_> {
                 layer: i32::try_from(parts.patches[r.file].layer).unwrap_or(i32::MAX),
             })
             .collect();
-        // (the target's own header picks the applier: an event flow takes the flow patches, any other file the rest; a
-        // patch of the other kind fails alone, and the others still apply)
+        // (the target's own header picks the applier: an event flow takes the flow patches, the sound links the links
+        // patches, any other file the rest, the links patches too (the sound lists' half); a patch of another kind
+        // fails alone, and the others still apply)
         let flow = crate::evfl::is_flow(base);
-        let fits = |u: &PatchUse<'_>| (u.patch.kind == PatchKind::Flow) == flow;
+        let links = crate::xlink::is_sound_links(target, base);
+        // (a text archive is the file its texts patches name: a links patch has no half there)
+        let text_archive = !flow && !links && uses.iter().any(|u| u.patch.kind == PatchKind::Texts);
+        let fits = |u: &PatchUse<'_>| match u.patch.kind {
+            PatchKind::Flow => flow,
+            PatchKind::Links => !flow && !text_archive,
+            _ => !flow && !links,
+        };
         let index: Vec<usize> = (0..uses.len()).filter(|&i| fits(&uses[i])).collect();
         let fit: Vec<PatchUse<'_>> = index.iter().map(|&i| uses[i]).collect();
         let mut wrong: Vec<OpFailure> = Vec::new();
@@ -1259,6 +1799,13 @@ impl Step<'_, '_, '_> {
                     "{target} is an event flow: only flow patches apply to it ({} patches do not)",
                     u.patch.kind.key()
                 )
+            } else if links {
+                format!(
+                    "{target} is the sound links: only links patches apply to it ({} patches do not)",
+                    u.patch.kind.key()
+                )
+            } else if u.patch.kind == PatchKind::Links {
+                format!("{target} is a text archive: a links patch does not apply to it")
             } else {
                 format!("{target} is no event flow: a flow patch does not apply to it")
             };
@@ -1279,6 +1826,21 @@ impl Step<'_, '_, '_> {
             let mod_id = |layer: i32| usize::try_from(layer).map(names).unwrap_or_default();
             let out = crate::evfl::apply(base, &fit, &mod_id);
             (out.flow, out.failures)
+        } else if links {
+            // (each op judged by the lists as the links stand when it applies: the lists before their patches, with
+            // the links ops applied so far, in the links' own order)
+            let lists = self.lists.get(&product(target));
+            let then = RefCell::new(lists.map(|l| l.base.clone()));
+            let listed = |user: &str, set: &str| {
+                lists.zip(then.borrow().as_ref()).is_some_and(|(l, then)| l.holds(then, user, set))
+            };
+            let applied = |user: &str, set: &str| {
+                if let Some(then) = then.borrow_mut().as_mut() {
+                    crate::patch::apply_sound_list_op(then, user, set);
+                }
+            };
+            let out = crate::xlink::apply(base, &fit, &listed, &applied);
+            (out.links, out.failures)
         } else if texts {
             let out = text::apply(base, &fit, Tags::game());
             (out.archive, out.failures)
@@ -1401,9 +1963,8 @@ impl Step<'_, '_, '_> {
         kept
     }
 
-    /// The typed patches: each target's, onto the file the layers serve, or onto the member in every pack that
-    /// carries it.
-    fn patches(&mut self, parts: &Parts) {
+    /// The typed patches read, in the order they are applied; `new`, the mods' new actors.
+    fn read_patches(&mut self, parts: &Parts, new: &BTreeSet<String>) -> Vec<Read> {
         let mut reads: Vec<Read> = Vec::new();
         for (i, f) in parts.patches.iter().enumerate() {
             self.count(f.layer).patch_files += 1;
@@ -1413,7 +1974,10 @@ impl Step<'_, '_, '_> {
             }
             .filter(|t| t.len() < PATCH_MAX);
             match text.as_deref().map(Patch::parse) {
-                Some(Ok(patch)) => reads.push(Read { file: i, patch, text: text.unwrap_or_default() }),
+                Some(Ok(patch)) => {
+                    let uses_new = patch.ops.iter().any(|op| actor_used(patch.kind, op, new).is_some());
+                    reads.push(Read { file: i, patch, text: text.unwrap_or_default(), uses_new });
+                }
                 Some(Err(e)) => {
                     self.count(f.layer).patch_bad += 1;
                     let line = format!("{}'s {} is not a patch file: {e}", (self.names)(f.layer), f.name);
@@ -1431,19 +1995,39 @@ impl Step<'_, '_, '_> {
             let (pa, pb) = (&parts.patches[a.file], &parts.patches[b.file]);
             (layers::key(&a.patch.target), pa.layer, &pa.name).cmp(&(layers::key(&b.patch.target), pb.layer, &pb.name))
         });
+        reads
+    }
+
+    /// The typed patches of `reads` applied: each target's together, onto the file the layers serve, or onto the member
+    /// in every pack that carries it. With `using_new`, the targets a patch uses a new actor in ([`Read::uses_new`]);
+    /// without, the others.
+    fn patches(&mut self, reads: &[Read], parts: &Parts, using_new: bool) {
+        let mut groups: Vec<(usize, usize)> = Vec::new();
         let mut at = 0;
         while at < reads.len() {
             let key = layers::key(&reads[at].patch.target);
             let end =
                 reads[at..].iter().position(|r| layers::key(&r.patch.target) != key).map_or(reads.len(), |n| at + n);
+            groups.push((at, end));
+            at = end;
+        }
+        // (the links patches' sound lists before the sound links: an op applies to the links where the lists hold its
+        // half, Step::lists)
+        groups.sort_by_cached_key(|&(at, end)| {
+            let links = reads[at..end].iter().any(|r| r.patch.kind == PatchKind::Links);
+            !(links && !layers::key(&reads[at].patch.target).starts_with("slink2/"))
+        });
+        for (at, end) in groups {
             let group: Vec<&Read> = reads[at..end].iter().collect();
+            if group.iter().any(|r| r.uses_new) != using_new {
+                continue;
+            }
             let target = group[0].patch.target.clone();
             if self.is_file(&target) {
                 self.patch_file(&target, &group, parts);
             } else {
                 self.patch_member(&target, &group, parts);
             }
-            at = end;
         }
     }
 
@@ -1475,7 +2059,27 @@ impl Step<'_, '_, '_> {
         // (the made bytes too: a newer writer of the same patches, a check it now refuses, makes another file, never
         // the one an older version left in the cache)
         key = mix(key, &made);
-        self.serve(target, key, &made);
+        if self.serve(target, key, &made) {
+            self.record_lists(target, &base, &made, &kept);
+        }
+    }
+
+    /// The game's sound lists `made` (from `base`), served at `target`, kept for the sound links of their version
+    /// ([`Step::lists`]) with the links ops of `reads`. Whether an op's half is held is read from what was made, after
+    /// every patch of the file (a later one can take the names away again).
+    fn record_lists(&mut self, target: &str, base: &[u8], made: &[u8], reads: &[&Read]) {
+        if !is_sound_lists(target) {
+            return;
+        }
+        let ops: BTreeSet<(String, String)> = (reads.iter().filter(|r| r.patch.kind == PatchKind::Links))
+            .flat_map(|r| &r.patch.ops)
+            .filter_map(|op| Some((op.key.clone()?, op.value.as_ref()?.as_str()?.to_owned())))
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
+        let (Ok(base), Ok(made)) = (Document::read(base), Document::read(made)) else { return };
+        self.lists.insert(product(target), SoundLists { base, made, ops });
     }
 
     fn patch_member(&mut self, member: &str, group: &[&Read], parts: &Parts) {
@@ -1501,7 +2105,9 @@ impl Step<'_, '_, '_> {
         let file_layer = parts.members.iter().filter(|m| m.member == member).map(|m| m.layer).max();
         let (mut said, mut taken) = (false, BTreeSet::new());
         for pack in packs {
-            let top = self.pack_changes(&pack, member).into_iter().chain(file_layer).max();
+            // (and the member of another pack a mod serves whole, put into this one)
+            let put = self.put_one(&pack, member).and_then(|p| p.layer);
+            let top = self.pack_changes(&pack, member).into_iter().chain(file_layer).chain(put).max();
             let kept = self.keep_above(member, group, top, parts, &mut taken);
             if kept.is_empty() {
                 continue;
@@ -1515,9 +2121,10 @@ impl Step<'_, '_, '_> {
                 self.apply(member, &base, &kept, parts)
             };
             if let Some(made) = made {
-                self.put(&pack, member, made, true);
+                self.put(&pack, member, made.into(), true, None);
             }
         }
+        // (a member's lists are not kept for the links: Step::lists)
     }
 
     /// Every pack with members to put into it written again and served in its place.
@@ -1551,18 +2158,64 @@ impl Step<'_, '_, '_> {
                 }
             }
             let Some(archive) = out.archive else { continue };
-            let mut key = mix_str(mix(SEED, b"longshot pack put 1"), &pack);
+            // (2: whether a member is only replaced is in the key, since it decides whether one the base lacks is added)
+            let mut key = mix_str(mix(SEED, b"longshot pack put 2"), &pack);
             key = mix(key, &mix(SEED, base).to_le_bytes());
             for q in &list {
                 key = mix(mix_str(key, q.name), &mix(SEED, q.data).to_le_bytes());
+                key = mix(key, &[u8::from(q.only_replace)]);
             }
             self.serve(&pack, key, &archive);
         }
     }
 
-    /// The content stages' new packs, each made of the pack the layers serve for the actor it copies, its model and
-    /// animations checked against it, and its skin made after it. A pack that copies another new pack, or takes
-    /// components from one, is made after it ([`copy_order`]): the specs come in their files' order, by name.
+    /// Takes out of the patches the ops that use a new actor [`Step::new_packs`] did not add: its rows, the placements
+    /// of it and those that give it, its pause-menu slots. A placement whose actor a patch changes to it keeps the actor
+    /// it had, and what the patch sets in it after that, made for the new actor, goes too, up to the patch's next change
+    /// of that placement's actor (a later declaration's), which applies as it is.
+    fn withhold(&self, reads: &mut [Read]) {
+        if self.unmade.is_empty() {
+            return;
+        }
+        for r in reads {
+            let kind = r.patch.kind;
+            let mut out = Vec::new();
+            // (the placements whose last change of actor was taken out)
+            let mut left: BTreeSet<u64> = BTreeSet::new();
+            r.patch.ops.retain(|op| {
+                let set = kind == PatchKind::Placements && op.op == OpKind::Set;
+                let swap = set && op.parts.len() == 2 && op.parts[1] == "Gyaml";
+                if let Some(name) = actor_used(kind, op, &self.unmade) {
+                    out.push(name.to_owned());
+                    if swap {
+                        left.insert(op.hash);
+                    }
+                    return false;
+                }
+                if swap {
+                    left.remove(&op.hash);
+                }
+                !(set && left.contains(&op.hash))
+            });
+            // (the made file's key: what was taken out, as the same text makes another file)
+            for name in out {
+                r.text.extend_from_slice(format!("\nwithheld {name}").as_bytes());
+            }
+        }
+    }
+
+    /// A pack as the layers serve it once the members waiting for it ([`Step::write_packs`]) are put in.
+    fn pack_now(&self, rel: &str) -> Option<Vec<u8>> {
+        let (base, _) = self.served(rel)?;
+        let Some((_, members)) = self.puts.get(&layers::key(rel)) else { return Some(base) };
+        Some(sarc::put(&base, &put_list(members), PART_MAX).ok().and_then(|o| o.archive).unwrap_or(base))
+    }
+
+    /// The content stages' new packs, each made of the pack the layers serve for the actor it copies (with the patches
+    /// and members that go into it), its model and animations checked against it, and its skin made before it is served.
+    /// Before the patches that add the new actors' rows and placements: an actor that draws a mesh, or copies one that
+    /// does, and whose pack or model is not made (its shape not in the model, an image that does not decode) gets none
+    /// of them ([`Step::withhold`]), so no map places an actor the game has no pack or model of.
     fn new_packs(&mut self, parts: &Parts) {
         let wants: Vec<Option<(String, Vec<String>)>> = parts
             .packs
@@ -1587,102 +2240,125 @@ impl Step<'_, '_, '_> {
                 self.say(&line);
                 continue;
             };
-            let base_rel = format!("Pack/Actor/{from}.pack.zs");
-            let Some((base, _)) = self.served(&base_rel) else {
-                self.count(np.layer).packs_failed += 1;
-                let line = format!("{}: {name} copies {from}, which the game has no pack of", (self.names)(np.layer));
-                self.say(&line);
+            let mesh = crate::pack::skin(&spec).is_ok_and(|sk| sk.mesh.is_some());
+            if self.new_pack(np, &spec, &name, &from, mesh) {
+                self.count(np.layer).packs += 1;
                 continue;
-            };
-            let made = {
-                let step = &*self;
-                let mut read = |rel: &str| -> Option<Vec<u8>> {
-                    if let Some(file) = rel.strip_prefix("romfs:") {
-                        return rel_ok(file).then(|| step.served(file)).flatten().map(|(data, _)| data);
-                    }
-                    if let Some(actor) = rel.strip_prefix("pack:") {
-                        return step.served(&format!("Pack/Actor/{actor}.pack.zs")).map(|(d, _)| d);
-                    }
-                    if rel == "schema:ainb" {
-                        return step.rom.host(&step.cache_dir.join(crate::ainb::add::SCHEMA_FILE), false);
-                    }
-                    if rel.starts_with("schema:") || !rel_ok(rel) {
-                        return None;
-                    }
-                    step.rom.host(&np.dir.join(rel), false)
-                };
-                crate::pack::make(&base, &spec, &mut read)
-            };
-            let pack = match made {
-                Ok(pack) => pack,
-                Err(e) => {
-                    self.count(np.layer).packs_failed += 1;
-                    let line = format!("{}: the pack of {name} cannot be made: {e}", (self.names)(np.layer));
-                    self.say(&line);
-                    continue;
-                }
-            };
-            let rel = format!("Pack/Actor/{name}.pack.zs");
-            // (the pack's key: its bytes, and the model and animations it is checked against, by what serves them)
-            let mut key = mix(mix_str(mix(SEED, b"longshot content pack 1"), &rel), &pack);
-            let model = model_of(&spec);
-            if let Some((model_rel, game)) = &model {
-                key = mix(key, &self.identity(model_rel).to_le_bytes());
-                // (a game model's pack checked as only the game's own bytes skip the texture check: one made before,
-                // when a mod's file at that path skipped it too, is not taken)
-                if *game {
-                    key = mix_str(key, "game model 2");
-                }
             }
-            for a in spec_lines_of(&spec, "anim ") {
-                key = mix(key, &self.identity(&a).to_le_bytes());
-            }
-            let path = self.made_path(&rel, key);
-            let record = record_path(&path);
-            let existed = self.rom.exists(&path);
-            let note = if existed {
-                // (checked when it was made: its note said again)
-                self.rom.host(&record, false).and_then(|t| check_note(&t)).unwrap_or_default()
-            } else {
-                match self.pack_checks(&spec, &name, &from, &base, &pack, model.as_ref()) {
-                    Ok(note) => note,
-                    Err(why) => {
-                        self.count(np.layer).packs_failed += 1;
-                        let line = format!(
-                            "{}: content: {name} (a copy of {from}) is not added: {why}",
-                            (self.names)(np.layer)
-                        );
-                        self.say(&line);
-                        continue;
-                    }
-                }
-            };
-            if !note.is_empty() {
-                let line = format!("{}: content: {name}: {note}", (self.names)(np.layer));
-                self.say(&line);
-            }
-            // (a game model's texture that is no Tex/ file: looked for at every start, made pack or not, as the
-            // layers that serve textures may change while the pack's key does not)
-            if let Some((model_rel, true)) = &model
-                && let Some(t) = self.game_model_missing_texture(model_rel)
-            {
-                host_sys::log::warn(&format!(
-                    "mods: {}: content: {name}: its game model {model_rel}'s materials name the texture {t}, which is \
-                     no Tex/ file of the game's: the actor is added, as the game finds some of its own models' \
-                     textures otherwise; if it is drawn without that texture, the model is not one to give it",
+            self.count(np.layer).packs_failed += 1;
+            if mesh || self.unmade.contains(&from) {
+                let line = format!(
+                    "{}: content: {name}'s rows, placements and slots are left out with it",
                     (self.names)(np.layer)
-                ));
+                );
+                self.say(&line);
+                self.unmade.insert(name);
             }
-            if !self.serve(&rel, key, &pack) {
-                self.count(np.layer).packs_failed += 1;
-                continue;
-            }
-            if existed || self.rom.write(&record, format!("{CHECK_RECORD}\nnote {note}\n").as_bytes(), false) {
-                self.out.used.insert(record);
-            }
-            self.count(np.layer).packs += 1;
-            self.skin(np, &spec, &name, &from, &base);
         }
+    }
+
+    /// One new pack, `name` of a copy of `from`, made and served: whether it is. What is wrong is said.
+    fn new_pack(&mut self, np: &NewPack, spec: &[u8], name: &str, from: &str, mesh: bool) -> bool {
+        let base_rel = format!("Pack/Actor/{from}.pack.zs");
+        let Some(base) = self.pack_now(&base_rel) else {
+            let line = format!("{}: {name} copies {from}, which the game has no pack of", (self.names)(np.layer));
+            self.say(&line);
+            return false;
+        };
+        let made = {
+            let step = &*self;
+            let mut read = |rel: &str| -> Option<Vec<u8>> {
+                if let Some(file) = rel.strip_prefix("romfs:") {
+                    return rel_ok(file).then(|| step.served(file)).flatten().map(|(data, _)| data);
+                }
+                if let Some(actor) = rel.strip_prefix("pack:") {
+                    return step.pack_now(&format!("Pack/Actor/{actor}.pack.zs"));
+                }
+                if rel == "schema:ainb" {
+                    return step.rom.host(&step.cache_dir.join(crate::ainb::add::SCHEMA_FILE), false);
+                }
+                // (a prop's physics patch, its boxes fitted to its staged mesh: crate::plan::prop)
+                if let Some((material, mesh)) = rel.strip_prefix("box:").and_then(|r| r.split_once(':')) {
+                    let mesh = rel_ok(mesh).then(|| step.rom.host(&np.dir.join(mesh), false)).flatten()?;
+                    return crate::plan::prop::box_patch(material, &mesh);
+                }
+                if rel.starts_with("schema:") || !rel_ok(rel) {
+                    return None;
+                }
+                step.rom.host(&np.dir.join(rel), false)
+            };
+            crate::pack::make(&base, spec, &mut read)
+        };
+        let pack = match made {
+            Ok(pack) => pack,
+            Err(e) => {
+                let line = format!("{}: the pack of {name} cannot be made: {e}", (self.names)(np.layer));
+                self.say(&line);
+                return false;
+            }
+        };
+        let rel = format!("Pack/Actor/{name}.pack.zs");
+        // (the pack's key: its bytes, and the model and animations it is checked against, by what serves them)
+        let mut key = mix(mix_str(mix(SEED, b"longshot content pack 1"), &rel), &pack);
+        let model = model_of(spec);
+        if let Some((model_rel, game)) = &model {
+            key = mix(key, &self.identity(model_rel).to_le_bytes());
+            // (a game model's pack checked as only the game's own bytes skip the texture check: one made before,
+            // when a mod's file at that path skipped it too, is not taken)
+            if *game {
+                key = mix_str(key, "game model 2");
+            }
+        }
+        for a in spec_lines_of(spec, "anim ") {
+            key = mix(key, &self.identity(&a).to_le_bytes());
+        }
+        let path = self.made_path(&rel, key);
+        let record = record_path(&path);
+        let existed = self.rom.exists(&path);
+        let note = if existed {
+            // (checked when it was made: its note said again)
+            self.rom.host(&record, false).and_then(|t| check_note(&t)).unwrap_or_default()
+        } else {
+            match self.pack_checks(spec, name, from, &base, &pack, model.as_ref()) {
+                Ok(note) => note,
+                Err(why) => {
+                    let line =
+                        format!("{}: content: {name} (a copy of {from}) is not added: {why}", (self.names)(np.layer));
+                    self.say(&line);
+                    return false;
+                }
+            }
+        };
+        if !note.is_empty() {
+            let line = format!("{}: content: {name}: {note}", (self.names)(np.layer));
+            self.say(&line);
+        }
+        // (a game model's texture that is no Tex/ file: looked for at every start, made pack or not, as the
+        // layers that serve textures may change while the pack's key does not)
+        if let Some((model_rel, true)) = &model
+            && let Some(t) = self.game_model_missing_texture(model_rel)
+        {
+            host_sys::log::warn(&format!(
+                "mods: {}: content: {name}: its game model {model_rel}'s materials name the texture {t}, which is \
+                 no Tex/ file of the game's: the actor is added, as the game finds some of its own models' \
+                 textures otherwise; if it is drawn without that texture, the model is not one to give it",
+                (self.names)(np.layer)
+            ));
+        }
+        // (the skin before the pack: a mesh actor's pack names the model its skin makes)
+        if !self.skin(np, spec, name, from, &base) && mesh {
+            let line =
+                format!("{}: content: {name} is not added: its mesh's model is not made", (self.names)(np.layer));
+            self.say(&line);
+            return false;
+        }
+        if !self.serve(&rel, key, &pack) {
+            return false;
+        }
+        if existed || self.rom.write(&record, format!("{CHECK_RECORD}\nnote {note}\n").as_bytes(), false) {
+            self.out.used.insert(record);
+        }
+        true
     }
 
     /// What serves a RomFS path, as a number: a made file by its path (named by its content), a layer's file by its
@@ -1705,17 +2381,19 @@ impl Step<'_, '_, '_> {
         self.rom.game_size(rel).map_or(0, |n| mix_str(mix(mix_str(h, "game"), &n.to_le_bytes()), &self.build))
     }
 
-    /// The checks of a new pack's model of the mod's (or a game model of `content.modelOf`'s) and its animations
-    /// The first texture a game model's materials name that is no `Tex/` file the layers or the game serve (cut to one
-    /// log line's worth, control characters made `?`): `None` when it has none, when it is not a file, or when a mod
-    /// serves the model in the game's place (that one is checked as a mod's model is).
+    /// The first texture a game model's materials name that is no `Tex/` file the layers or the game serve, nor one the
+    /// engine makes ([`crate::assets::ENGINE_TEXTURES`]) (cut to one log line's worth, control characters made `?`):
+    /// `None` when it has none, when it is not a file, or when a mod serves the model in the game's place (that one is
+    /// checked as a mod's model is).
     fn game_model_missing_texture(&self, rel: &str) -> Option<String> {
         if !self.is_file(rel) {
             return None;
         }
         let (model, None) = self.served(rel)? else { return None };
-        crate::assets::bfres::first_texture_without(&model, |t| self.is_file(&format!("Tex/{t}.bntx.zs")))
-            .map(|t| clash_name(t.as_bytes()))
+        crate::assets::bfres::first_texture_without(&model, |t| {
+            crate::assets::ENGINE_TEXTURES.contains(&t) || self.is_file(&format!("Tex/{t}.bntx.zs"))
+        })
+        .map(|t| clash_name(t.as_bytes()))
     }
 
     /// The checks of a new pack's model of the mod's (or a game model of `content.modelOf`'s) and its animations
@@ -1846,16 +2524,18 @@ impl Step<'_, '_, '_> {
 
     /// A new actor's skin, once its pack is served (the C's `content_skin`): the copied actor's model made again
     /// with the skin's textures and served under the skin's project, with each texture its image made a BNTX
-    /// (`crate::assets::skin`). Said when it cannot be made: the actor then shows the copied model's textures.
-    fn skin(&mut self, np: &NewPack, spec: &[u8], name: &str, from: &str, base: &[u8]) {
+    /// (`crate::assets::skin`). Said when it cannot be made: the actor then shows the copied model's textures. False
+    /// when it is not made; it is made before the pack is served, so an actor with a mesh whose model cannot be made is
+    /// not added (its pack would name a model that is not there).
+    fn skin(&mut self, np: &NewPack, spec: &[u8], name: &str, from: &str, base: &[u8]) -> bool {
         let who = (self.names)(np.layer);
         let sk = match crate::pack::skin(spec) {
-            Ok(sk) if sk.textures.is_empty() => return,
+            Ok(sk) if sk.textures.is_empty() && sk.mesh.is_none() => return true,
             Ok(sk) => sk,
             Err(_) => {
                 let line = format!("{who}: content: {name}'s skin is not a pack spec's");
                 self.say(&line);
-                return;
+                return false;
             }
         };
         let Some(model_rel) = self.model_rel_of(base, from) else {
@@ -1863,18 +2543,30 @@ impl Step<'_, '_, '_> {
                 "{who}: content: {name}'s skin: {from} has no model to skin (no ModelProjectName and FmdbName)"
             );
             self.say(&line);
-            return;
+            return false;
         };
         let fmdb =
             leaf(&model_rel).split_once('.').map_or("", |(_, f)| f.strip_suffix(".bfres.zs").unwrap_or(f)).to_owned();
         if !self.is_file(&model_rel) {
             let line = format!("{who}: content: {name}'s skin: the model {model_rel} is not a file of the game's");
             self.say(&line);
-            return;
+            return false;
         }
-        // (the key: the spec, the model as served, each image's bytes and each game texture as served)
-        let mut key = mix(mix_str(mix(SEED, b"longshot content skin 1"), &fmdb), spec);
+        // (the key: the spec, the model as served, each image's bytes and each game texture as served; the seed's number
+        // goes up when the same inputs make a different model: 3, a rigid multi-LOD shape's mesh keeps its near LODs; 4,
+        // a skin on the game's own model keeps its textures' channels again)
+        let mut key = mix(mix_str(mix(SEED, b"longshot content skin 4"), &fmdb), spec);
         key = mix(key, &self.identity(&model_rel).to_le_bytes());
+        let mesh = if let Some((shape, file)) = &sk.mesh {
+            let Some(bytes) = self.rom.host(&np.dir.join(file), false) else {
+                self.say(&format!("{who}: content: {name}'s mesh {file} cannot be read"));
+                return false;
+            };
+            key = mix(key, &bytes);
+            Some((shape.as_str(), bytes))
+        } else {
+            None
+        };
         for t in &sk.textures {
             let image = if rel_ok(&t.file) { self.rom.host(&np.dir.join(&t.file), false) } else { None };
             key = image.map_or(mix(key, &[0]), |d| mix(mix(key, &[1]), &d));
@@ -1887,13 +2579,13 @@ impl Step<'_, '_, '_> {
                 let path = self.made_path(r, key);
                 self.serve_made(r, &path);
             }
-            return;
+            return true;
         }
         let t0 = host_sys::time::now_ns();
         let Some((model, _)) = self.served(&model_rel) else {
             let line = format!("{who}: content: {name}'s skin is not made: {model_rel} cannot be decompressed");
             self.say(&line);
-            return;
+            return false;
         };
         let made = {
             let step = &*self;
@@ -1906,14 +2598,21 @@ impl Step<'_, '_, '_> {
                 }
                 step.rom.host(&np.dir.join(rel), false)
             };
-            crate::assets::skin(&model, &sk.project, &fmdb, &sk.textures, read)
+            crate::assets::skin_mesh(
+                &model,
+                &sk.project,
+                &fmdb,
+                &sk.textures,
+                mesh.as_ref().map(|(s, b)| (*s, b.as_slice())),
+                read,
+            )
         };
         let made = match made {
             Ok(m) => m,
             Err(e) => {
                 let line = format!("{who}: content: {name}'s skin is not made: {e}");
                 self.say(&line);
-                return;
+                return false;
             }
         };
         // (all written, then all served: a skin half made is not served)
@@ -1924,7 +2623,7 @@ impl Step<'_, '_, '_> {
             if !self.rom.exists(&path) {
                 if !self.rom.write(&path, &m.data, true) {
                     host_sys::log::warn(&format!("mods: cannot write {}: {name}'s skin is not served", path.display()));
-                    return;
+                    return false;
                 }
                 self.out.written += 1;
             }
@@ -1940,12 +2639,18 @@ impl Step<'_, '_, '_> {
             (host_sys::time::now_ns() - t0) / 1_000_000
         );
         self.say(&line);
+        true
     }
 }
 
 /// Whether several layers ship a whole copy of a file that may be an archive (its path ends in `.zs`), none made yet.
 fn several_copies(e: &layers::Entry) -> bool {
     !e.is_dir() && e.made().is_none() && e.copies().len() > 1 && is_zs(e.rel())
+}
+
+/// Whether a path (`key`) is a pack a layer serves, one of those [`walk_packs`] finds.
+fn whole_pack(key: &str, e: &layers::Entry) -> bool {
+    !e.is_dir() && e.top().is_some() && key.starts_with("pack/") && key.ends_with(".pack.zs")
 }
 
 /// The patches applied with nothing said (a pack after the first that carries a member).
@@ -1970,10 +2675,8 @@ pub fn apply_patches(base: &[u8], uses: &[PatchUse<'_>]) -> Option<Vec<u8>> {
     doc.write().ok()
 }
 
-/// A path inside a stage's folder that stays inside it: parts between `/`, none empty, `.` or `..`, no `\` or `:`.
-fn rel_ok(rel: &str) -> bool {
-    !rel.is_empty() && !rel.contains(['\\', ':']) && rel.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
-}
+// (a path inside a stage's folder: the pack builder's, which builds without the runtime too)
+pub(crate) use crate::pack::rel_ok;
 
 /// The first line of the record beside a new pack: what its checks said when it was made.
 const CHECK_RECORD: &str = "longshot content pack check 1";
@@ -2035,6 +2738,32 @@ fn walk_packs(rom: &dyn Rom, rel: &str, depth: usize, out: &mut Vec<(String, u64
 /// `modcache/files/` at most, beyond what this start uses: about 1 GiB.
 pub const FILES_MAX: u64 = 1 << 30;
 
+/// The compressed writer in host/zs.c shares this directory with other running games.
+/// Only collect its temporary files after a day without writes.
+fn stale_zs_temp(file: &HostFile, now: std::time::SystemTime) -> bool {
+    use std::time::{Duration, UNIX_EPOCH};
+    let Some((pid, slot)) =
+        file.name.strip_prefix(".zs-").and_then(|s| s.strip_suffix(".new")).and_then(|s| s.split_once('-'))
+    else {
+        return false;
+    };
+    file.mtime != 0
+        && [pid, slot].iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        && now
+            .duration_since(UNIX_EPOCH + Duration::from_nanos(file.mtime))
+            .is_ok_and(|age| age >= Duration::from_secs(24 * 60 * 60))
+}
+
+/// Remove only stale compressed writes directly in this directory.
+pub fn sweep_temps(rom: &dyn Rom, dir: &Path) {
+    let now = std::time::SystemTime::now();
+    for file in rom.host_files(dir) {
+        if stale_zs_temp(&file, now) {
+            rom.remove(&dir.join(file.name));
+        }
+    }
+}
+
 /// The sweep of `modcache/files/` (the C's `modcache_trim`), at the end of a start: half-written files (`.new`) and
 /// records whose file is gone are removed; then, while the folder holds more than `cap` bytes, the files this start
 /// does not use (`used`, [`Merged::used`]), oldest first, each with its record. A file this start serves is never
@@ -2042,12 +2771,16 @@ pub const FILES_MAX: u64 = 1 << 30;
 pub fn sweep(rom: &dyn Rom, cache_dir: &Path, used: &BTreeSet<PathBuf>, cap: u64) -> usize {
     let dir = cache_dir.join(FILES_DIR);
     let files = rom.host_files(&dir);
+    let now = std::time::SystemTime::now();
     let names: BTreeSet<&str> = files.iter().map(|f| f.name.as_str()).collect();
     let mut total: u64 = 0;
     let mut stale: Vec<&HostFile> = Vec::new();
     for f in &files {
         let path = dir.join(&f.name);
         if f.name.starts_with('.') {
+            if stale_zs_temp(f, now) {
+                rom.remove(&path);
+            }
             continue;
         }
         if f.name.ends_with(".new") {
@@ -2201,7 +2934,8 @@ pub fn ainb_schema(rom: &dyn Rom, cache_dir: &Path) -> bool {
 }
 
 /// The merged-file step over the table being built (see the module's doc): every file made served in its place.
-/// `cache_dir` is `modcache/`; `names` names a layer (its mod) for the log. Nothing is read when `parts` is empty.
+/// `cache_dir` is `modcache/`; `names` names a layer (its mod) for the log. Nothing is read when
+/// `parts` is empty, no layer has a pack and no two have one archive.
 pub fn merge(
     b: &mut Builder<'_>,
     parts: &Parts,
@@ -2209,7 +2943,7 @@ pub fn merge(
     cache_dir: &Path,
     names: &dyn Fn(usize) -> String,
 ) -> Merged {
-    if parts.is_empty() && !b.table().iter().any(|(_, e)| several_copies(e)) {
+    if parts.is_empty() && !b.table().iter().any(|(k, e)| several_copies(e) || whole_pack(k, e)) {
         return Merged::default();
     }
     let t0 = host_sys::time::now_ns();
@@ -2223,9 +2957,13 @@ pub fn merge(
         lines: 0,
         carriers: None,
         puts: BTreeMap::new(),
+        shared: Vec::new(),
         merged: BTreeSet::new(),
+        patched: BTreeSet::new(),
         build: rom.game_build(),
         unpacked: RefCell::new(VecDeque::new()),
+        lists: BTreeMap::new(),
+        unmade: BTreeSet::new(),
     };
     // (kept with the table: removed while the layers are held, what was made of them goes too, Builder::drop_gone)
     let made_with = (parts.assets.iter().map(|a| &a.host))
@@ -2239,11 +2977,20 @@ pub fn merge(
     step.assets(parts);
     step.ext(parts);
     step.archives();
+    step.shared();
     step.members(parts);
-    step.patches(parts);
-    step.write_packs();
+    step.shared_said();
+    // (what uses a new actor last, once it is known which have a pack)
+    let new: BTreeSet<String> =
+        parts.packs.iter().filter_map(|p| Some(crate::pack::names(&rom.host(&p.spec, false)?)?.0)).collect();
+    let mut reads = step.read_patches(parts, &new);
+    step.patches(&reads, parts, false);
     step.new_packs(parts);
-    let out = step.out;
+    step.withhold(&mut reads);
+    step.patches(&reads, parts, true);
+    step.write_packs();
+    let mut out = step.out;
+    out.not_added = step.unmade;
     host_sys::log::info(&format!(
         "mods: merged files: {} served from modcache ({} written now), {} ms",
         out.served,
@@ -2255,6 +3002,8 @@ pub fn merge(
 
 #[cfg(test)]
 mod tests {
+    mod jabu;
+
     use std::cell::{Cell, RefCell};
 
     use super::*;
@@ -2275,6 +3024,8 @@ mod tests {
         game_reads: Cell<usize>,
         /// The next [`Rom::write`] fails and leaves the file as it was.
         fail_write: Cell<bool>,
+        /// Another process publishes these bytes and wins the rename.
+        lost_race: Cell<bool>,
         /// [`Rom::host`] and [`Rom::host_hash`] of this path are counted in `reads`.
         trap: RefCell<Option<PathBuf>>,
         reads: Cell<usize>,
@@ -2410,7 +3161,7 @@ mod tests {
             self.stamp(path);
             let data = if zs && self.framed.get() { raw_frame(data) } else { data.to_vec() };
             self.host.borrow_mut().insert(path.to_owned(), data);
-            true
+            !self.lost_race.get()
         }
         fn host_files(&self, dir: &Path) -> Vec<HostFile> {
             let times = self.times.borrow();
@@ -2465,18 +3216,7 @@ mod tests {
         ask: &[&str],
         names: &dyn Fn(usize) -> String,
     ) -> Vec<Option<Vec<u8>>> {
-        let layers = Layers::new();
-        let mut b = layers.builder();
-        for (rel, layer, host) in copies {
-            b.add(&layers::key(rel), Path::new(host), rel, 1, 1, false, *layer);
-        }
-        merge(&mut b, parts, rom, Path::new("/g/modcache"), names);
-        ask.iter()
-            .map(|rel| {
-                let e = b.find(&layers::key(rel))?;
-                e.made().map(|m| rom.host(m, false).unwrap())
-            })
-            .collect()
+        run_out(rom, parts, copies, ask, names).1
     }
 
     const OCTOROK: &str = "Param/Octorok.bgyml";
@@ -2674,6 +3414,914 @@ mod tests {
         }
     }
 
+    /// Two mods put one member in through two archives that both carry it: the mod lower in the list wins it in every
+    /// pack, whatever the archives' names (either one first by name), and the other's file is said not used.
+    #[test]
+    fn a_member_file_of_the_mod_lower_in_the_list_wins_whichever_archive_it_names() {
+        let member = "Component/Drop/Shared.bgyml";
+        let upper = byml(&[("Drop", Node::Int(5))]);
+        let lower = byml(&[("Drop", Node::Int(9))]);
+        let file = |layer: usize, archive: &str| MemberFile {
+            layer,
+            archive: archive.into(),
+            member: member.into(),
+            host: format!("/mods/{layer}/romfs/{archive}/{member}").into(),
+        };
+        // (the archive the mod above names, the one the mod below names)
+        for (above, below) in
+            [("Pack/Actor/B.pack.zs", "Pack/Actor/A.pack.zs"), ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs")]
+        {
+            let mut rom = MemRom::default();
+            let old = byml(&[("Drop", Node::Int(1))]);
+            rom.game.insert("Pack/Actor/A.pack.zs".into(), sarc::build(&[(member, &old)]).unwrap());
+            rom.game.insert("Pack/Actor/B.pack.zs".into(), sarc::build(&[(member, &old)]).unwrap());
+            rom.put(file(0, above).host.to_str().unwrap(), &upper);
+            rom.put(file(1, below).host.to_str().unwrap(), &lower);
+            let parts = Parts { members: vec![file(0, above), file(1, below)], ..Parts::default() };
+            let layers = Layers::new();
+            let mut b = layers.builder();
+            let out = merge(&mut b, &parts, &rom, Path::new("/g/modcache"), &name);
+            for rel in ["Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs"] {
+                let made = rom.host(b.find(&layers::key(rel)).unwrap().made().unwrap(), false).unwrap();
+                assert_eq!(
+                    sarc::find(&made, member.as_bytes()).unwrap()[0],
+                    &lower[..],
+                    "{above}: {rel}: the lower mod's"
+                );
+            }
+            let counts = |l: usize| (out.counts[&l].members_used, out.counts[&l].members_unused);
+            assert_eq!(counts(0), (0, 1), "{above}: the upper mod's is not used");
+            assert_eq!(counts(1), (1, 0), "{above}");
+        }
+    }
+
+    /// A member file of `layer` naming `archive`, of `member`, at its place under `/mods/<layer>/romfs/`.
+    fn member_file(layer: usize, archive: &str, member: &str) -> MemberFile {
+        MemberFile {
+            layer,
+            archive: archive.into(),
+            member: member.into(),
+            host: format!("/mods/{layer}/romfs/{archive}/{member}").into(),
+        }
+    }
+
+    /// The merge of `parts` over the whole copies `copies`, each layer's mod named by `names`: its counts, and the
+    /// archives served at `ask`.
+    fn run_out(
+        rom: &MemRom,
+        parts: &Parts,
+        copies: &[(&str, usize, &str)],
+        ask: &[&str],
+        names: &dyn Fn(usize) -> String,
+    ) -> (Merged, Vec<Option<Vec<u8>>>) {
+        let layers = Layers::new();
+        let mut b = layers.builder();
+        for (rel, layer, host) in copies {
+            b.add(&layers::key(rel), Path::new(host), rel, 1, 1, false, *layer);
+        }
+        let out = merge(&mut b, parts, rom, Path::new("/g/modcache"), names);
+        let served =
+            ask.iter().map(|rel| b.find(&layers::key(rel))?.made().map(|m| rom.host(m, false).unwrap())).collect();
+        (out, served)
+    }
+
+    /// The member files of two mods through two archives, under a mod above both whose whole copy of one of them leaves
+    /// the member out: the upper mod's file is not used, but the archive it names still gets the member added (as on
+    /// `main`), with the lower mod's bytes.
+    #[test]
+    fn a_member_file_that_loses_still_has_the_member_added_to_the_archive_it_names() {
+        let (a, b) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs");
+        let mut rom = MemRom::default();
+        rom.game.insert(a.into(), sarc::build(&[("x", b"X0"), ("y", b"Y0")]).unwrap());
+        rom.game.insert(b.into(), sarc::build(&[("x", b"X0")]).unwrap());
+        rom.put("/mods/0/A.pack.zs", &sarc::build(&[("y", b"Y0")]).unwrap());
+        rom.put("/mods/1/romfs/Pack/Actor/A.pack.zs/x", b"X1");
+        rom.put("/mods/2/romfs/Pack/Actor/B.pack.zs/x", b"X2");
+        let parts = Parts { members: vec![member_file(1, a, "x"), member_file(2, b, "x")], ..Parts::default() };
+        let (out, served) = run_out(&rom, &parts, &[(a, 0, "/mods/0/A.pack.zs")], &[a, b], &name);
+        for (rel, pack) in [a, b].iter().zip(&served) {
+            let pack = pack.as_ref().unwrap_or_else(|| panic!("{rel} made"));
+            assert_eq!(sarc::find(pack, b"x").unwrap(), [&b"X2"[..]], "{rel}: the lower mod's member");
+        }
+        assert_eq!((out.counts[&1].members_used, out.counts[&1].members_unused), (0, 1));
+    }
+
+    /// The same files made one start with a member added to a pack, the next with it only replaced (its mod names another
+    /// archive): the next start does not serve the first one's archive from the cache.
+    #[test]
+    fn a_pack_whose_member_is_no_longer_added_is_not_taken_from_the_cache() {
+        let (a, b) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs");
+        let mut rom = MemRom::default();
+        rom.game.insert(a.into(), sarc::build(&[("x", b"X0"), ("y", b"Y0")]).unwrap());
+        rom.game.insert(b.into(), sarc::build(&[("x", b"X0")]).unwrap());
+        // (a whole copy of A without x, and a mod below it that changes y: A is made at both starts)
+        rom.put("/mods/0/A.pack.zs", &sarc::build(&[("y", b"Y0")]).unwrap());
+        rom.put("/mods/3/romfs/Pack/Actor/A.pack.zs/y", b"Y3");
+        rom.put("/mods/1/romfs/Pack/Actor/A.pack.zs/x", b"X1");
+        rom.put("/mods/1/romfs/Pack/Actor/B.pack.zs/x", b"X1");
+        let copies = [(a, 0, "/mods/0/A.pack.zs")];
+        let first = Parts { members: vec![member_file(1, a, "x"), member_file(3, a, "y")], ..Parts::default() };
+        let (_, served) = run_out(&rom, &first, &copies, &[a], &name);
+        assert_eq!(sarc::find(served[0].as_ref().unwrap(), b"x").unwrap(), [&b"X1"[..]], "named: added");
+        let next = Parts { members: vec![member_file(1, b, "x"), member_file(3, a, "y")], ..Parts::default() };
+        let (_, served) = run_out(&rom, &next, &copies, &[a], &name);
+        let pack = served[0].as_ref().unwrap();
+        assert!(sarc::find(pack, b"x").unwrap().is_empty(), "only replaced in a copy without it: not added");
+        assert_eq!(sarc::find(pack, b"y").unwrap(), [&b"Y3"[..]]);
+    }
+
+    /// A member file whose pack is also served whole by a mod lower in the list, while a mod lower still puts the member
+    /// in through another archive: the mod whose bytes are written is credited, not the whole copy's.
+    #[test]
+    fn a_member_file_credits_the_mod_whose_bytes_are_written() {
+        let (a, b) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs");
+        host_sys::fake::reset();
+        let mut rom = MemRom::default();
+        rom.game.insert(a.into(), sarc::build(&[("x", b"X0")]).unwrap());
+        rom.game.insert(b.into(), sarc::build(&[("x", b"X0")]).unwrap());
+        // (mod1 ships a whole copy of A with x changed; mod2's file for B wins both packs)
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", b"X1")]).unwrap());
+        rom.put("/mods/0/romfs/Pack/Actor/A.pack.zs/x", b"X0");
+        rom.put("/mods/2/romfs/Pack/Actor/B.pack.zs/x", b"X2");
+        let parts = Parts { members: vec![member_file(0, a, "x"), member_file(2, b, "x")], ..Parts::default() };
+        let (_, served) = run_out(&rom, &parts, &[(a, 1, "/mods/1/A.pack.zs")], &[a, b], &name);
+        for pack in &served {
+            assert_eq!(sarc::find(pack.as_ref().unwrap(), b"x").unwrap(), [&b"X2"[..]]);
+        }
+        let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+        let want = format!("mods: mod0's {a}/x is not used: mod2 (lower in the list) puts its own in {a}, {b}");
+        assert!(lines.contains(&want), "{lines:#?}");
+    }
+
+    /// A member file that loses its packs to two mods lower in the list (one's whole copy, one's member file) is said
+    /// lost to both, each with the pack it won, and so is a file of its group it beat; one that loses every pack to one
+    /// mod is said lost to it, with those packs.
+    #[test]
+    fn a_member_file_that_loses_to_two_mods_names_both() {
+        let (a, b) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs");
+        host_sys::fake::reset();
+        let mut rom = MemRom::default();
+        rom.game.insert(a.into(), sarc::build(&[("x", b"X0")]).unwrap());
+        // (not A's x: mod3's whole copy of A changes A's alone)
+        rom.game.insert(b.into(), sarc::build(&[("x", b"X0 of B")]).unwrap());
+        rom.put("/mods/3/A.pack.zs", &sarc::build(&[("x", b"X3")]).unwrap());
+        rom.put("/mods/1/romfs/Pack/Actor/A.pack.zs/x", b"X1");
+        rom.put("/mods/2/romfs/Pack/Actor/B.pack.zs/x", b"X2");
+        rom.put("/mods/0/romfs/Pack/Actor/A.pack.zs/x", b"X0");
+        let members = vec![member_file(0, a, "x"), member_file(1, a, "x"), member_file(2, b, "x")];
+        let parts = Parts { members, ..Parts::default() };
+        run_out(&rom, &parts, &[(a, 3, "/mods/3/A.pack.zs")], &[a, b], &name);
+        let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+        for m in ["mod0", "mod1"] {
+            let want = format!(
+                "mods: {m}'s {a}/x is not used: mods lower in the list put their own in: mod2 in {b}; mod3 in {a}"
+            );
+            assert!(lines.contains(&want), "{m}: {lines:#?}");
+        }
+        // (no whole copy: mod2's file wins both packs)
+        host_sys::fake::reset();
+        let parts = Parts { members: vec![member_file(1, a, "x"), member_file(2, b, "x")], ..Parts::default() };
+        run_out(&rom, &parts, &[], &[a, b], &name);
+        let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+        let want = format!("mods: mod1's {a}/x is not used: mod2 (lower in the list) puts its own in {a}, {b}");
+        assert!(lines.contains(&want), "{lines:#?}");
+    }
+
+    /// The packs `rels` (`Pack/Actor/A.pack.zs`), each with the members `x` (the same in all) and its own (`own A`).
+    fn sharing(rels: &[&str]) -> MemRom {
+        let mut rom = MemRom::default();
+        for rel in rels {
+            let own = format!("own {}", rel.trim_start_matches("Pack/Actor/").trim_end_matches(".pack.zs"));
+            rom.game.insert((*rel).into(), sarc::build(&[(own.as_str(), rel.as_bytes()), ("x", b"X0")]).unwrap());
+        }
+        rom
+    }
+
+    /// The game loads a member by its path once, from whichever pack it reads first: a mod's whole pack that changes a
+    /// member other packs of the game's carry changes it in them too, or the mod works by which pack loads first.
+    #[test]
+    fn a_member_a_whole_pack_changes_goes_into_every_pack_that_carries_it() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        host_sys::fake::reset();
+        let mut rom = sharing(&[a, b, c]);
+        rom.game.insert("Pack/Actor/D.pack.zs".into(), sarc::build(&[("own D", b"D")]).unwrap());
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("own A", b"A1"), ("x", b"X1, longer")]).unwrap());
+        let copies = [(a, 1, "/mods/1/A.pack.zs")];
+        let ask = [a, b, c, "Pack/Actor/D.pack.zs"];
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &ask, &name);
+        assert_eq!(served[0], None, "the mod's own pack is served as it is");
+        for ((rel, own), pack) in [(b, "own B"), (c, "own C")].iter().zip(&served[1..3]) {
+            let pack = pack.as_ref().unwrap_or_else(|| panic!("{rel} is made with the mod's member"));
+            assert_eq!(sarc::find(pack, b"x").unwrap(), [&b"X1, longer"[..]], "{rel}");
+            assert_eq!(
+                sarc::find(pack, own.as_bytes()).unwrap(),
+                [rel.as_bytes()],
+                "{rel}: its own member is the game's"
+            );
+        }
+        assert_eq!(served[3], None, "a pack that does not carry it is the game's");
+        let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+        let want = format!(
+            "mods: {a}: mod1's changes inside it are put into the other packs that have the same files (1 files, 2 packs): x"
+        );
+        assert!(lines.contains(&want), "{lines:#?}");
+        // (the next start finds them made)
+        let writes = rom.writes.get();
+        let (_, again) = run_out(&rom, &Parts::default(), &copies, &ask, &name);
+        assert_eq!((&again, rom.writes.get()), (&served, writes), "nothing made again");
+        // (the pack made by the mod's asset patch the same)
+        let patch = asset(&rom, 1, a, &rom.game[a], &rom.host(Path::new("/mods/1/A.pack.zs"), false).unwrap());
+        let parts = Parts { assets: vec![patch], ..Parts::default() };
+        let (_, patched) = run_out(&rom, &parts, &[], &ask, &name);
+        assert_eq!(patched[1..], served[1..]);
+    }
+
+    /// Two mods whose whole copies of two packs change one member: the lower one's is in every pack, whichever pack each
+    /// ships. A member only the upper one changes is its own in every pack, the archive made of two mods' copies too.
+    #[test]
+    fn a_member_two_mods_whole_packs_change_is_the_lower_ones_in_every_pack() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        for (above, below, third) in [(a, b, c), (b, a, c), (a, c, b), (a, a, c)] {
+            let mut rom = MemRom::default();
+            for rel in [a, b, c] {
+                rom.game.insert(rel.into(), sarc::build(&[("x", b"X0"), ("y", b"Y0")]).unwrap());
+            }
+            rom.put("/mods/1/up.pack.zs", &sarc::build(&[("x", b"X1"), ("y", b"Y1")]).unwrap());
+            rom.put("/mods/2/low.pack.zs", &sarc::build(&[("x", b"X2"), ("y", b"Y0")]).unwrap());
+            let copies = [(above, 1, "/mods/1/up.pack.zs"), (below, 2, "/mods/2/low.pack.zs")];
+            let layers = Layers::new();
+            let mut t = layers.builder();
+            for (rel, layer, host) in copies {
+                t.add(&layers::key(rel), Path::new(host), rel, 1, 1, false, layer);
+            }
+            merge(&mut t, &Parts::default(), &rom, Path::new("/g/modcache"), &name);
+            for rel in [above, below, third] {
+                let served = t.find(&layers::key(rel)).unwrap().served().expect("a mod's file");
+                let pack = rom.host(served, false).unwrap();
+                assert_eq!(sarc::find(&pack, b"x").unwrap(), [&b"X2"[..]], "{above}, {below}: {rel}: the lower mod's");
+                assert_eq!(sarc::find(&pack, b"y").unwrap(), [&b"Y1"[..]], "{above}, {below}: {rel}: the only change");
+            }
+        }
+    }
+
+    /// A member that is not the same in the game's own packs, or that one mod's packs change to different bytes, is each
+    /// pack's own: it is put in no pack it was not made for.
+    #[test]
+    fn a_member_the_packs_mean_to_differ_in_is_left_as_each_pack_has_it() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        host_sys::fake::reset();
+        let mut rom = sharing(&[a, b]);
+        rom.game.insert(c.into(), sarc::build(&[("x", b"another X")]).unwrap());
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("own A", b"A"), ("x", b"X1")]).unwrap());
+        rom.put("/mods/1/B.pack.zs", &sarc::build(&[("own B", b"B"), ("x", b"X1b")]).unwrap());
+        let copies = [(a, 1, "/mods/1/A.pack.zs"), (b, 1, "/mods/1/B.pack.zs")];
+        let (_, served) = run_out(&rom, &Parts::default(), &copies[..1], &[b, c], &name);
+        assert_eq!(sarc::find(served[0].as_ref().unwrap(), b"x").unwrap(), [&b"X1"[..]]);
+        assert_eq!(served[1], None, "the game's C has another x");
+        // (nor is it one of two changes of one member when a mod below changes C's)
+        host_sys::fake::reset();
+        rom.put("/mods/2/C.pack.zs", &sarc::build(&[("x", b"X2")]).unwrap());
+        let two = [copies[0], (c, 2, "/mods/2/C.pack.zs")];
+        let (_, served) = run_out(&rom, &Parts::default(), &two, &[a, b, c], &name);
+        assert_eq!([&served[0], &served[2]], [&None, &None], "each as its mod has it");
+        assert_eq!(sarc::find(served[1].as_ref().unwrap(), b"x").unwrap(), [&b"X1"[..]]);
+        let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+        assert!(!lines.iter().any(|l| l.contains("changed by both")), "{lines:#?}");
+        // (not even when that mod gives C the bytes the game's other packs have)
+        rom.put("/mods/2/C.pack.zs", &sarc::build(&[("x", b"X0")]).unwrap());
+        let (_, served) = run_out(&rom, &Parts::default(), &two, &[c], &name);
+        assert_eq!(served, [None], "as mod2 has it");
+        host_sys::fake::reset();
+        rom.game.insert(c.into(), sarc::build(&[("x", b"X0")]).unwrap());
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &[a, b, c], &name);
+        assert_eq!(served, [None, None, None], "the mod's packs as it has them");
+        let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+        let want =
+            format!("mods: mod1 changes x one way in {a} and another in {b}: each pack has the one it was made with");
+        assert!(lines.contains(&want), "{lines:#?}");
+        // (and no mod's above it takes its place)
+        rom.put("/mods/0/C.pack.zs", &sarc::build(&[("x", b"X9")]).unwrap());
+        let d = "Pack/Actor/D.pack.zs";
+        rom.game.insert(d.into(), sarc::build(&[("x", b"X0")]).unwrap());
+        let three = [copies[0], copies[1], (c, 0, "/mods/0/C.pack.zs")];
+        let (_, served) = run_out(&rom, &Parts::default(), &three, &[a, b, c, d], &name);
+        assert_eq!(served, [None, None, None, None], "each as its mod, or the game, has it");
+    }
+
+    /// A whole pack's change of a member against another mod's member file or typed patch of it, named through another
+    /// pack: the lower of the two in the list wins in every pack.
+    #[test]
+    fn a_whole_packs_member_and_another_mods_part_agree_in_every_pack() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        let member = "Param/X.bgyml";
+        let life = |n: i32| byml(&[("Life", Node::Int(n)), ("Speed", Node::Int(1))]);
+        // (the whole pack's layer and the part's; the Life every pack must have)
+        for (whole, part) in [(1, 2), (2, 1)] {
+            for typed in [false, true] {
+                let mut rom = MemRom::default();
+                for rel in [a, b, c] {
+                    rom.game.insert(rel.into(), sarc::build(&[(member, &life(4))]).unwrap());
+                }
+                rom.put("/mods/A.pack.zs", &sarc::build(&[(member, &life(9))]).unwrap());
+                let mut parts = Parts::default();
+                if typed {
+                    let text =
+                        format!(r#"{{"target": "{member}", "ops": [{{"op": "set", "path": "Life", "value": 20}}]}}"#);
+                    patch(&rom, &mut parts, part, "patches/x.json", &text);
+                } else {
+                    let file = member_file(part, b, member);
+                    rom.put(file.host.to_str().unwrap(), &life(20));
+                    parts.members.push(file);
+                }
+                let layers = Layers::new();
+                let mut t = layers.builder();
+                t.add(&layers::key(a), Path::new("/mods/A.pack.zs"), a, 1, 1, false, whole);
+                merge(&mut t, &parts, &rom, Path::new("/g/modcache"), &name);
+                let want = Node::Int(if part > whole { 20 } else { 9 });
+                for rel in [a, b, c] {
+                    let served = t.find(&layers::key(rel)).and_then(layers::Entry::served);
+                    let pack = served.map_or_else(|| rom.game(rel).unwrap(), |p| rom.host(p, false).unwrap());
+                    let got = field(sarc::find(&pack, member.as_bytes()).unwrap()[0], "Life");
+                    assert_eq!(got, want, "whole {whole}, part {part}, typed {typed}: {rel}");
+                }
+            }
+        }
+    }
+
+    /// While the layers are held, the mod's whole pack is removed: the other packs made with its members are the game's
+    /// own again, as the pack itself is.
+    #[test]
+    fn the_packs_a_whole_packs_member_went_into_go_with_it() {
+        let (a, b) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs");
+        let rom = sharing(&[a, b]);
+        rom.put("/mods/1/A.pack.zs", &rom.game[a]);
+        rom.put("/mods/2/A.pack.zs", &sarc::build(&[("own A", b"A"), ("x", b"X1")]).unwrap());
+        // (alone, then below a mod whose copy of the pack changes nothing)
+        for mods in [&[2][..], &[1, 2]] {
+            let layers = Layers::new();
+            let mut t = layers.builder();
+            for &layer in mods {
+                t.add(&layers::key(a), &PathBuf::from(format!("/mods/{layer}/A.pack.zs")), a, 1, 1, false, layer);
+            }
+            merge(&mut t, &Parts::default(), &rom, Path::new("/g/modcache"), &name);
+            assert!(t.find(&layers::key(b)).is_some_and(|e| e.made().is_some()), "{mods:?}: B is made");
+            t.publish();
+            layers.enable_rebuilds();
+            let mut t = layers.rebuild().unwrap();
+            t.drop_gone(|p| p == Path::new("/mods/2/A.pack.zs"));
+            assert!(t.find(&layers::key(b)).is_none_or(|e| e.served().is_none()), "{mods:?}: B is the game's again");
+        }
+    }
+
+    /// Two mods ship one pack whole, so it is made one of both copies: each change in it is of the mod that made it. A
+    /// mod between the two, whose member file changes what only the upper one changed, wins it in every pack.
+    #[test]
+    fn a_change_in_an_archive_made_of_two_copies_is_of_the_mod_that_made_it() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        let mut rom = MemRom::default();
+        for rel in [a, b, c] {
+            rom.game.insert(rel.into(), sarc::build(&[("x", b"X0"), ("y", b"Y0")]).unwrap());
+        }
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", b"X0"), ("y", b"Y1")]).unwrap());
+        rom.put("/mods/3/A.pack.zs", &sarc::build(&[("x", b"X3"), ("y", b"Y0")]).unwrap());
+        rom.put("/mods/2/romfs/Pack/Actor/B.pack.zs/y", b"Y2");
+        let copies = [(a, 1, "/mods/1/A.pack.zs"), (a, 3, "/mods/3/A.pack.zs")];
+        let parts = Parts { members: vec![member_file(2, b, "y")], ..Parts::default() };
+        let (_, served) = run_out(&rom, &parts, &copies, &[a, b, c], &name);
+        for (rel, pack) in [a, b, c].iter().zip(&served) {
+            let pack = pack.as_ref().unwrap_or_else(|| panic!("{rel} is made"));
+            assert_eq!(sarc::find(pack, b"x").unwrap(), [&b"X3"[..]], "{rel}: mod3's");
+            assert_eq!(sarc::find(pack, b"y").unwrap(), [&b"Y2"[..]], "{rel}: mod2's, below mod1");
+        }
+    }
+
+    /// What a mod's pack changes goes into a pack together or not at all: not into one that lacks a member one of the
+    /// changes newly names, the mod's or the game's, by its path or its name (the game would wait for it for good), and
+    /// not into one with its own copy of a changed member. One the game's own copy names too is no reason.
+    #[test]
+    fn a_whole_packs_changes_go_into_a_pack_together_or_not_at_all() {
+        let [a, b, c, d, e] = ["A", "B", "C", "D", "E"].map(|p| format!("Pack/Actor/{p}.pack.zs"));
+        let x0 = b"\0AI/Old.module.ainb\0".as_slice();
+        let both = [("x", x0), ("y", b"Y0".as_slice())];
+        let of_a = [("AI/Old.module.ainb", b"".as_slice()), ("Param/Only.bgyml", b"")];
+        let epee = [("AI/Épée.module.ainb", b"".as_slice())];
+        let mut rom = MemRom::default();
+        for (pack, members) in [
+            (&a, [&both[..], &of_a].concat()),
+            (&b, both.to_vec()),
+            (&c, [&both[..], &of_a[1..]].concat()),
+            // (its own y)
+            (&d, vec![both[0], ("y", b"another Y")]),
+            (&e, vec![("Param/Far.bgyml", b"".as_slice())]),
+        ] {
+            rom.game.insert(pack.clone(), sarc::build(&members).unwrap());
+        }
+        let ask = [b.as_str(), &c, &d];
+        // (what the mod's x names more than the game's, whether B and C get x and y, and what kept them out)
+        for (more, want, why) in [
+            ("nothing of these", [true, true], "1 packs that lack, or cannot take, y"),
+            ("New.module.ainb", [false, false], "3 packs that lack, or cannot take, AI/New.module.ainb, y"),
+            ("New.module", [false, false], "3 packs that lack, or cannot take, AI/New.module.ainb, y"),
+            ("?Work/Param/Only.gyml", [false, true], "2 packs that lack, or cannot take, Param/Only.bgyml, y"),
+            ("Work/New.module", [false, false], "3 packs that lack, or cannot take, AI/New.module.ainb, y"),
+            ("AI/Épée.module.ainb", [false, false], "3 packs that lack, or cannot take, AI/Épée.module.ainb, y"),
+            // (a byte that is no letter before the name)
+            ("\u{7f}\u{e9}New.module", [false, false], "3 packs that lack, or cannot take, AI/New.module.ainb, y"),
+            // (not even the mod's pack has it)
+            ("Param/Far.gyml", [false, false], "3 packs that lack, or cannot take, Param/Far.bgyml, y"),
+        ] {
+            host_sys::fake::reset();
+            let x1 = [x0, more.as_bytes(), b"\0\x01"].concat();
+            let of_mod =
+                [&[("x", x1.as_slice()), ("y", b"Y1"), ("AI/New.module.ainb", b"")], &epee[..], &of_a].concat();
+            rom.put("/mods/1/A.pack.zs", &sarc::build(&of_mod).unwrap());
+            let copies = [(a.as_str(), 1, "/mods/1/A.pack.zs")];
+            let (_, served) = run_out(&rom, &Parts::default(), &copies, &ask, &name);
+            for (pack, want) in served.iter().zip([want[0], want[1], false]) {
+                assert_eq!(pack.is_some(), want, "{more}");
+                if let Some(pack) = pack {
+                    assert_eq!(sarc::find(pack, b"x").unwrap(), [&x1[..]], "{more}");
+                    assert_eq!(sarc::find(pack, b"y").unwrap(), [&b"Y1"[..]], "{more}");
+                }
+            }
+            let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+            let start = format!("mods: {a}: mod1's changes inside it are not put into {why}: x");
+            assert!(lines.iter().any(|l| l.starts_with(&start)), "{start}: {lines:#?}");
+        }
+        // (a change that lost to a mod lower in the list is said before them, though its pack is the last)
+        host_sys::fake::reset();
+        let f = "Pack/Actor/F.pack.zs";
+        rom.game.insert(f.into(), sarc::build(&[("z", b"Z0")]).unwrap());
+        rom.game.insert("Pack/Actor/G.pack.zs".into(), sarc::build(&[("z", b"Z0")]).unwrap());
+        rom.put("/mods/1/F.pack.zs", &sarc::build(&[("z", b"Z1")]).unwrap());
+        rom.put("/mods/2/romfs/Pack/Actor/F.pack.zs/z", b"Z2");
+        let copies = [(a.as_str(), 1, "/mods/1/A.pack.zs"), (f, 1, "/mods/1/F.pack.zs")];
+        rom.put("/mods/2/romfs/Pack/Actor/B.pack.zs/x", b"X2");
+        let parts = Parts { members: vec![member_file(2, f, "z"), member_file(2, &b, "x")], ..Parts::default() };
+        run_out(&rom, &parts, &copies, &[], &name);
+        let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+        // (x is mod2's in each of them)
+        assert!(lines.iter().any(|l| l.ends_with("cannot take, Param/Far.bgyml, y: y")), "{lines:#?}");
+        let at =
+            |what: &str| lines.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("{what}: {lines:#?}"));
+        assert!(at("are not used: mod2") < at("are not put into 3 packs"), "{lines:#?}");
+        // (nor one alone when the mod's packs have the other in two ways, or the name in one of them)
+        let x1 = [x0, b"New.module\0"].concat();
+        let new = ("AI/New.module.ainb", b"".as_slice());
+        for (of_a, of_c) in [
+            (vec![("x", b"X1".as_slice()), ("y", b"Y1")], vec![("x", b"X1".as_slice()), ("y", b"Y2")]),
+            (vec![("x", x1.as_slice()), ("y", b"Y1")], vec![("x", x1.as_slice()), ("y", b"Y1"), new]),
+        ] {
+            rom.put("/mods/1/A.pack.zs", &sarc::build(&of_a).unwrap());
+            rom.put("/mods/1/C.pack.zs", &sarc::build(&of_c).unwrap());
+            let copies = [(a.as_str(), 1, "/mods/1/A.pack.zs"), (c.as_str(), 1, "/mods/1/C.pack.zs")];
+            assert_eq!(run_out(&rom, &Parts::default(), &copies, &ask, &name).1, [None, None, None]);
+        }
+        // (nor the rest of a mod's whose x lost to one of a lower mod's that stays out; its own pack is as it has it)
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", b"X1"), ("y", b"Y1")]).unwrap());
+        rom.put("/mods/1/C.pack.zs", &sarc::build(&[("x", b"X1"), ("y", b"Y0"), ("Param/Only.bgyml", b"")]).unwrap());
+        rom.put("/mods/2/E.pack.zs", &sarc::build(&[("x", &x1), new]).unwrap());
+        rom.game.insert(e.clone(), sarc::build(&[("x", x0)]).unwrap());
+        let copies = [
+            (a.as_str(), 1, "/mods/1/A.pack.zs"),
+            (c.as_str(), 1, "/mods/1/C.pack.zs"),
+            (e.as_str(), 2, "/mods/2/E.pack.zs"),
+        ];
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &ask, &name);
+        assert_eq!([&served[0], &served[2]], [&None, &None]);
+        let of_c = served[1].as_ref().unwrap();
+        assert_eq!([sarc::find(of_c, b"x").unwrap(), sarc::find(of_c, b"y").unwrap()], [[&b"X1"[..]], [&b"Y1"[..]]]);
+        // (and so on: mod3's x keeps mod2's out, whose y keeps mod1's z out)
+        let mut rom = MemRom::default();
+        for pack in [&a, &b, &c, &d] {
+            rom.game.insert(pack.clone(), sarc::build(&[("x", x0), ("y", b"Y0"), ("z", b"Z0")]).unwrap());
+        }
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", x0), ("y", b"Y1"), ("z", b"Z1")]).unwrap());
+        rom.put("/mods/2/C.pack.zs", &sarc::build(&[("x", b"X2"), ("y", b"Y2"), ("z", b"Z0")]).unwrap());
+        rom.put("/mods/3/D.pack.zs", &sarc::build(&[("x", &x1), ("y", b"Y0"), ("z", b"Z0"), new]).unwrap());
+        let copies = [
+            (a.as_str(), 1, "/mods/1/A.pack.zs"),
+            (c.as_str(), 2, "/mods/2/C.pack.zs"),
+            (d.as_str(), 3, "/mods/3/D.pack.zs"),
+        ];
+        assert_eq!(run_out(&rom, &Parts::default(), &copies, &[&b], &name).1, [None]);
+    }
+
+    /// What a mod's packs, read before a lower mod's, do to a member (change it in two ways, name a new one) keeps none
+    /// of the lower mod's change of it out.
+    #[test]
+    fn a_lower_mods_change_goes_everywhere_whatever_an_upper_mod_does_to_the_member() {
+        let [a, b, c, d] = ["A", "B", "C", "D"].map(|p| format!("Pack/Actor/{p}.pack.zs"));
+        let mut rom = MemRom::default();
+        for pack in [&a, &b, &c, &d] {
+            rom.game.insert(pack.clone(), sarc::build(&[("x", b"X0")]).unwrap());
+        }
+        let new = ("AI/New.module.ainb", b"".as_slice());
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", b"X1\0New.module\0"), new]).unwrap());
+        rom.put("/mods/1/B.pack.zs", &sarc::build(&[("x", b"another X1")]).unwrap());
+        rom.put("/mods/2/C.pack.zs", &sarc::build(&[("x", b"X2")]).unwrap());
+        let copies = [
+            (a.as_str(), 1, "/mods/1/A.pack.zs"),
+            (b.as_str(), 1, "/mods/1/B.pack.zs"),
+            (c.as_str(), 2, "/mods/2/C.pack.zs"),
+        ];
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &[&a, &b, &d], &name);
+        for pack in served {
+            assert_eq!(sarc::find(&pack.unwrap(), b"x").unwrap(), [b"X2"]);
+        }
+    }
+
+    /// A mod whose copy of a pack leaves out a member the game's has gets none of another mod's changes when that member
+    /// is one of them.
+    #[test]
+    fn a_whole_packs_changes_stay_out_of_a_pack_a_mod_took_one_of_them_out_of() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        let mut rom = MemRom::default();
+        for rel in [a, b, c] {
+            rom.game.insert(rel.into(), sarc::build(&[("x", b"X0"), ("y", b"Y0")]).unwrap());
+        }
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", b"X1"), ("y", b"Y1")]).unwrap());
+        rom.put("/mods/C.pack.zs", &sarc::build(&[("x", b"X0")]).unwrap());
+        // (whichever of the two is lower in the list)
+        for other in [0, 2] {
+            host_sys::fake::reset();
+            let copies = [(a, 1, "/mods/1/A.pack.zs"), (c, other, "/mods/C.pack.zs")];
+            let (_, served) = run_out(&rom, &Parts::default(), &copies, &[a, b, c], &name);
+            assert_eq!([&served[0], &served[2]], [&None, &None], "{other}: each as its mod has it");
+            let of_b = served[1].as_ref().unwrap();
+            assert_eq!([sarc::find(of_b, b"x").unwrap(), sarc::find(of_b, b"y").unwrap()], [[&b"X1"[..]], [b"Y1"]]);
+            let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+            let want = format!(
+                "mods: {a}: mod1's changes inside it are not put into 1 packs that lack, or cannot take, y: x, y"
+            );
+            assert!(lines.contains(&want), "{other}: {lines:#?}");
+        }
+    }
+
+    /// Of an archive made of several mods' copies, a member is of the mod whose bytes it has, not of one lower in the
+    /// list whose copy leaves it out: another mod's patch or member file of it wins, or loses, the same in every pack.
+    #[test]
+    fn a_member_one_of_several_copies_leaves_out_is_of_the_mod_whose_bytes_are_served() {
+        let (a, b) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs");
+        let member = "Param/X.bgyml";
+        let life = |n: i32| byml(&[("Life", Node::Int(n)), ("Speed", Node::Int(1))]);
+        for (part, want) in [(2, 20), (0, 9)] {
+            for typed in [false, true] {
+                let mut rom = MemRom::default();
+                for rel in [a, b] {
+                    rom.game.insert(rel.into(), sarc::build(&[(member, &life(4)), ("y", b"Y0")]).unwrap());
+                }
+                rom.put("/mods/1/A.pack.zs", &sarc::build(&[(member, &life(9)), ("y", b"Y0")]).unwrap());
+                rom.put("/mods/3/A.pack.zs", &sarc::build(&[("y", b"Y0")]).unwrap());
+                rom.put("/mods/4/A.pack.zs", &sarc::build(&[(member, &life(4)), ("y", b"Y4")]).unwrap());
+                let copies = [(a, 1, "/mods/1/A.pack.zs"), (a, 3, "/mods/3/A.pack.zs"), (a, 4, "/mods/4/A.pack.zs")];
+                let mut parts = Parts::default();
+                if typed {
+                    let text =
+                        format!(r#"{{"target": "{member}", "ops": [{{"op": "set", "path": "Life", "value": 20}}]}}"#);
+                    patch(&rom, &mut parts, part, "patches/x.json", &text);
+                } else {
+                    let file = member_file(part, b, member);
+                    rom.put(file.host.to_str().unwrap(), &life(20));
+                    parts.members.push(file);
+                }
+                let (_, served) = run_out(&rom, &parts, &copies, &[a, b], &name);
+                for (rel, pack) in [a, b].iter().zip(&served) {
+                    let got = field(sarc::find(pack.as_ref().unwrap(), member.as_bytes()).unwrap()[0], "Life");
+                    assert_eq!(got, Node::Int(want), "part {part}, typed {typed}: {rel}");
+                }
+            }
+        }
+    }
+
+    /// A mod's change that lost inside a pack several mods ship is still one of that mod's: when the lower mod's stays
+    /// out of a pack, so does the rest of the upper one's. One a lower mod only left out of its own copy goes with them.
+    #[test]
+    fn a_change_that_lost_in_its_own_pack_counts_for_the_other_packs() {
+        let (a, b) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs");
+        let (x0, x2) = (b"\0Old.module\0".as_slice(), b"\0New.module\0".as_slice());
+        let mut rom = MemRom::default();
+        for rel in [a, b] {
+            rom.game.insert(rel.into(), sarc::build(&[("x", x0), ("y", b"Y0")]).unwrap());
+        }
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", b"X1"), ("y", b"Y1")]).unwrap());
+        let copies = [(a, 1, "/mods/1/A.pack.zs"), (a, 2, "/mods/2/A.pack.zs")];
+        let new = ("AI/New.module.ainb", b"".as_slice());
+        rom.put("/mods/2/A.pack.zs", &sarc::build(&[("x", x2), ("y", b"Y0"), new]).unwrap());
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &[a, b], &name);
+        let of_a = served[0].as_ref().unwrap();
+        assert_eq!([sarc::find(of_a, b"x").unwrap(), sarc::find(of_a, b"y").unwrap()], [[x2], [b"Y1"]]);
+        assert_eq!(served[1], None, "not mod1's y without its x");
+        rom.put("/mods/2/A.pack.zs", &sarc::build(&[("y", b"Y0")]).unwrap());
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &[b], &name);
+        let of_b = served[0].as_ref().unwrap();
+        assert_eq!([sarc::find(of_b, b"x").unwrap(), sarc::find(of_b, b"y").unwrap()], [[b"X1"], [b"Y1"]]);
+    }
+
+    /// A mod with a pack that cannot be read gives none of its changes: what that pack changes is not known. A mod whose
+    /// copy is not served, since the copies cannot be made one, puts nothing of its in the pack.
+    #[test]
+    fn a_copy_that_cannot_be_read_or_made_one_leaves_the_packs_as_they_are() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        let mut rom = MemRom::default();
+        for (rel, own) in [(a, "own A"), (b, "own B"), (c, "own C")] {
+            rom.game.insert(rel.into(), sarc::build(&[(own, b"0"), ("x", b"X0"), ("z", b"Z0")]).unwrap());
+        }
+        rom.put("/mods/1/C.pack.zs", &sarc::build(&[("own C", b"0"), ("x", b"X0"), ("z", b"Z1")]).unwrap());
+        let copies = [(a, 1, "/mods/1/A.pack.zs"), (c, 1, "/mods/1/C.pack.zs")];
+        for not_a_pack in [false, true] {
+            host_sys::fake::reset();
+            if not_a_pack {
+                rom.put("/mods/1/A.pack.zs", b"not a pack");
+            }
+            assert_eq!(run_out(&rom, &Parts::default(), &copies, &[a, b, c], &name).1, [None, None, None]);
+            let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+            let of_c = format!("mods: {c}: mod1's changes inside it are not put into ");
+            assert!(lines.iter().any(|l| l.starts_with(&of_c) && l.contains(a)), "{lines:#?}");
+        }
+        // (mod1's copy of A read, but with another hash key than the game's)
+        let mut of_a = sarc::build(&[("own A", b"A1"), ("x", b"X1"), ("z", b"Z0")]).unwrap();
+        of_a[0x1C] ^= 1;
+        rom.put("/mods/1/A.pack.zs", &of_a);
+        rom.put("/mods/2/A.pack.zs", &sarc::build(&[("own A", b"A2"), ("x", b"X0"), ("z", b"Z0")]).unwrap());
+        let copies = [(a, 1, "/mods/1/A.pack.zs"), (a, 2, "/mods/2/A.pack.zs")];
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &[a, b], &name);
+        assert_eq!(served[0], None, "mod2's as it has it");
+        assert_eq!(sarc::find(served[1].as_ref().unwrap(), b"x").unwrap(), [b"X1"]);
+    }
+
+    /// A mod's changes go into a pack made of its copy and a lower mod's, as into any other. So do they where they lost a
+    /// member to a lower mod whose own pack it is, though that mod's other changes stay out of it.
+    #[test]
+    fn a_mods_changes_go_into_a_pack_it_shares_with_a_lower_mod() {
+        let [a, c, d] = ["A", "C", "D"].map(|p| format!("Pack/Actor/{p}.pack.zs"));
+        let mut rom = MemRom::default();
+        let game = [("w", b"\0".as_slice()), ("x", b"X0"), ("y", b"Y0"), ("z", b"Z0")];
+        for rel in [&a, &c, &d] {
+            rom.game.insert(rel.clone(), sarc::build(&game).unwrap());
+        }
+        let with = |changes: &[(&str, &'static [u8])]| {
+            let of = |m: &str| changes.iter().find(|c| c.0 == m).map(|c| c.1);
+            sarc::build(&game.map(|(m, was)| (m, of(m).unwrap_or(was)))).unwrap()
+        };
+        rom.put("/mods/1/A.pack.zs", &with(&[("y", b"Y1")]));
+        rom.put("/mods/1/C.pack.zs", &with(&[("z", b"Z1")]));
+        rom.put("/mods/2/A.pack.zs", &with(&[("x", b"X2")]));
+        let copies = [(a.as_str(), 1, "/mods/1/A.pack.zs"), (&c, 1, "/mods/1/C.pack.zs"), (&a, 2, "/mods/2/A.pack.zs")];
+        let has = |pack: &Option<Vec<u8>>| {
+            ["x", "y", "z"].map(|m| sarc::find(pack.as_ref().unwrap(), m.as_bytes()).unwrap()[0].to_vec())
+        };
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &[&a], &name);
+        assert_eq!(has(&served[0]), [b"X2", b"Y1", b"Z1"]);
+        // (mod2's D changes w to name a file A lacks: w stays out of A, whose x is mod2's all the same)
+        rom.put("/mods/1/C.pack.zs", &with(&[("x", b"X1"), ("z", b"Z1")]));
+        let far = [("w", b"\0Far\0".as_slice()), game[1], game[2], game[3], ("Param/Far.bgyml", b"")];
+        rom.put("/mods/2/D.pack.zs", &sarc::build(&far).unwrap());
+        let copies = [(c.as_str(), 1, "/mods/1/C.pack.zs"), (&a, 2, "/mods/2/A.pack.zs"), (&d, 2, "/mods/2/D.pack.zs")];
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &[&a], &name);
+        assert_eq!(has(&served[0]), [b"X2", b"Y0", b"Z1"]);
+        assert_eq!(sarc::find(served[0].as_ref().unwrap(), b"w").unwrap(), [b"\0"]);
+    }
+
+    /// A file a mod's own pack has already, which names one the pack lacks, keeps none of the mod's other changes out.
+    #[test]
+    fn what_a_mods_own_pack_lacks_keeps_no_other_change_out_of_it() {
+        let [a, c, e] = ["A", "C", "E"].map(|p| format!("Pack/Actor/{p}.pack.zs"));
+        let mut rom = MemRom::default();
+        for rel in [&a, &c] {
+            rom.game.insert(rel.clone(), sarc::build(&[("x", b"\0"), ("z", b"Z0")]).unwrap());
+        }
+        rom.game.insert(e, sarc::build(&[("Param/Far.bgyml", b"")]).unwrap());
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", b"\0Far\0"), ("z", b"Z0")]).unwrap());
+        rom.put("/mods/1/C.pack.zs", &sarc::build(&[("x", b"\0Far\0"), ("z", b"Z1")]).unwrap());
+        let copies = [(a.as_str(), 1, "/mods/1/A.pack.zs"), (c.as_str(), 1, "/mods/1/C.pack.zs")];
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &[&a, &c], &name);
+        assert_eq!(sarc::find(served[0].as_ref().unwrap(), b"z").unwrap(), [b"Z1"]);
+        assert_eq!(served[1], None);
+    }
+
+    /// One mod's packs that change a member in two ways are each served as the mod has them: a change of another member
+    /// that one of them has goes into no other of them.
+    #[test]
+    fn a_mods_packs_that_differ_in_one_member_get_none_of_each_others_changes() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        host_sys::fake::reset();
+        let mut rom = MemRom::default();
+        for rel in [a, b, c] {
+            rom.game.insert(rel.into(), sarc::build(&[("x", b"X0"), ("y", b"Y0")]).unwrap());
+        }
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", b"X1"), ("y", b"Y1")]).unwrap());
+        rom.put("/mods/1/C.pack.zs", &sarc::build(&[("x", b"X0"), ("y", b"Y2")]).unwrap());
+        let copies = [(a, 1, "/mods/1/A.pack.zs"), (c, 1, "/mods/1/C.pack.zs")];
+        assert_eq!(run_out(&rom, &Parts::default(), &copies, &[a, b, c], &name).1, [None, None, None]);
+        let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+        let want =
+            format!("mods: {a}: mod1's changes inside it are not put into 2 packs that lack, or cannot take, y: x, y");
+        assert!(lines.contains(&want), "{lines:#?}");
+        // (a mod above whose change of y is not in them: nor the rest of its, and in A alone where mod1's x is)
+        rom.game.insert("Pack/Actor/D.pack.zs".into(), sarc::build(&[("y", b"Y0"), ("z", b"Z0")]).unwrap());
+        rom.put("/mods/0/D.pack.zs", &sarc::build(&[("y", b"Y9"), ("z", b"Z9")]).unwrap());
+        rom.game.insert(b.into(), sarc::build(&[("y", b"Y0"), ("z", b"Z0")]).unwrap());
+        let more = [copies[0], copies[1], ("Pack/Actor/D.pack.zs", 0, "/mods/0/D.pack.zs")];
+        assert_eq!(run_out(&rom, &Parts::default(), &more, &[a, b, c], &name).1, [None, None, None]);
+    }
+
+    /// A pack an IPS patch is applied to, a mod's or the game's, keeps what it has: no other mod's change goes over the
+    /// patch's, and the patch's goes into no other pack. What the mod's own copy of the pack changes does.
+    #[test]
+    fn a_pack_an_ips_patch_is_applied_to_takes_no_change() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        for (whole, ips) in [(true, 3), (true, 0), (false, 3)] {
+            host_sys::fake::reset();
+            let mut rom = MemRom::default();
+            for rel in [a, b, c] {
+                rom.game.insert(rel.into(), sarc::build(&[("x", b"X0"), ("y", b"Y0"), ("z", b"Z0")]).unwrap());
+            }
+            let y: &[u8] = if whole { b"Y1" } else { b"Y0" };
+            let of_a = sarc::build(&[("x", b"X0"), ("y", y), ("z", b"Z0")]).unwrap();
+            let at = of_a.windows(2).position(|w| w == b"X0").unwrap();
+            let bytes = [b"PATCH\0", &[(at >> 8) as u8, at as u8][..], b"\0\x02X3EOF"].concat();
+            rom.put("/mods/1/A.pack.zs", &of_a);
+            rom.put("/mods/2/B.pack.zs", &sarc::build(&[("x", b"X0"), ("y", b"Y0"), ("z", b"Z2")]).unwrap());
+            let copies = [(b, 2, "/mods/2/B.pack.zs"), (a, 1, "/mods/1/A.pack.zs")];
+            let parts = Parts { ext: vec![ext(&rom, ips, a, ExtKind::Ips, &bytes)], ..Parts::default() };
+            let (_, served) = run_out(&rom, &parts, &copies[..1 + usize::from(whole)], &[a, b, c], &name);
+            let has = |pack: &Option<Vec<u8>>| {
+                ["x", "y", "z"].map(|m| sarc::find(pack.as_ref().unwrap(), m.as_bytes()).unwrap()[0].to_vec())
+            };
+            assert_eq!(has(&served[0]), [b"X3", y, b"Z0"], "whole {whole}, ips {ips}: as patched");
+            assert_eq!(has(&served[2]), [b"X0", y, b"Z2"], "whole {whole}, ips {ips}: mod1's and mod2's");
+            assert_eq!(served[1].as_ref().map(|_| has(&served[1])[1].clone()), whole.then(|| y.to_vec()));
+            let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+            let takes =
+                format!("mods: {b}: mod2's changes inside it are not put into 1 packs that lack, or cannot take, z: z");
+            assert!(lines.contains(&takes), "{lines:#?}");
+        }
+    }
+
+    /// A mod's own pack that has the member as the game has it gets the change of its other pack too, and each pack is
+    /// read from the game once though it both gives and takes.
+    #[test]
+    fn a_mods_own_pack_with_the_games_copy_gets_its_other_packs_change() {
+        let (a, b) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs");
+        let mut rom = MemRom::default();
+        for pack in [a, b] {
+            rom.game.insert(pack.into(), sarc::build(&[("x", b"X0"), ("y", b"Y0")]).unwrap());
+        }
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("x", b"X1"), ("y", b"Y0")]).unwrap());
+        rom.put("/mods/1/B.pack.zs", &sarc::build(&[("x", b"X0"), ("y", b"Y1")]).unwrap());
+        let copies = [(a, 1, "/mods/1/A.pack.zs"), (b, 1, "/mods/1/B.pack.zs")];
+        run_out(&rom, &Parts::default(), &copies, &[], &name);
+        rom.game_reads.set(0);
+        let (_, served) = run_out(&rom, &Parts::default(), &copies, &[a, b], &name);
+        assert_eq!(rom.game_reads.get(), 2);
+        for pack in &served {
+            let pack = pack.as_ref().unwrap();
+            assert_eq!(sarc::find(pack, b"x").unwrap(), [&b"X1"[..]]);
+            assert_eq!(sarc::find(pack, b"y").unwrap(), [&b"Y1"[..]]);
+        }
+    }
+
+    /// Two mods' packs with the same change of a member, and a mod between them with another: the lowest one's is in
+    /// every pack, the upper one's own too.
+    #[test]
+    fn a_change_two_mods_share_beats_a_mod_between_them_in_every_pack() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        let rom = sharing(&[a, b, c]);
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("own A", b"A"), ("x", b"X1")]).unwrap());
+        rom.put("/mods/3/B.pack.zs", &sarc::build(&[("own B", b"B"), ("x", b"X1")]).unwrap());
+        rom.put("/mods/2/romfs/Pack/Actor/C.pack.zs/x", b"X2");
+        let copies = [(a, 1, "/mods/1/A.pack.zs"), (b, 3, "/mods/3/B.pack.zs")];
+        let parts = Parts { members: vec![member_file(2, c, "x")], ..Parts::default() };
+        host_sys::fake::reset();
+        let (_, served) = run_out(&rom, &parts, &copies, &[a, b, c], &name);
+        let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+        assert!(!lines.iter().any(|l| l.contains("changed by both")), "one change, no conflict: {lines:#?}");
+        let want = format!(
+            "mods: {b}: mod3's changes inside it are put into the other packs that have the same files (1 files, 1 packs): x"
+        );
+        assert!(lines.contains(&want), "C alone, A has the same: {lines:#?}");
+        assert_eq!(served[..2], [None, None], "each as its mod has it, which is the same");
+        assert_eq!(sarc::find(served[2].as_ref().unwrap(), b"x").unwrap(), [&b"X1"[..]]);
+    }
+
+    /// A mod whose change of a member lost to a mod lower in the list is named in the log: to another whole pack, to a
+    /// member file, or to the member file alone when both lost to it.
+    #[test]
+    fn a_whole_packs_change_that_loses_is_said() {
+        let (a, b, c) = ("Pack/Actor/A.pack.zs", "Pack/Actor/B.pack.zs", "Pack/Actor/C.pack.zs");
+        let lines = || host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect::<Vec<String>>();
+        let mut rom = sharing(&[a, b, c]);
+        rom.put("/mods/1/A.pack.zs", &sarc::build(&[("own A", b"A"), ("x", b"X1")]).unwrap());
+        rom.put("/mods/2/B.pack.zs", &sarc::build(&[("own B", b"B"), ("x", b"X2")]).unwrap());
+        rom.put("/mods/2/romfs/Pack/Actor/B.pack.zs/x", b"X2");
+        let copies = [(a, 1, "/mods/1/A.pack.zs"), (b, 2, "/mods/2/B.pack.zs")];
+        host_sys::fake::reset();
+        run_out(&rom, &Parts::default(), &copies, &[], &name);
+        let want =
+            format!("mods: x is changed by both mod1 (in {a}) and mod2 (in {b}): mod2's is used (lower in the list)");
+        assert!(lines().contains(&want), "{:#?}", lines());
+        host_sys::fake::reset();
+        let parts = Parts { members: vec![member_file(2, b, "x")], ..Parts::default() };
+        run_out(&rom, &parts, &copies[..1], &[], &name);
+        let lost = |m: &str, pack: &str, low: &str| {
+            format!(
+                "mods: {pack}: {m}'s changes inside it are not used: {low} (lower in the list) puts its own in (1 files): x"
+            )
+        };
+        assert!(lines().contains(&lost("mod1", a, "mod2")), "{:#?}", lines());
+        assert!(!lines().iter().any(|l| l.contains("are put into")), "{:#?}", lines());
+        // (mod1's own packs are all that have it)
+        host_sys::fake::reset();
+        let all = sharing(&[a, b]);
+        for pack in ["A", "B"] {
+            all.put(
+                &format!("/mods/1/{pack}.pack.zs"),
+                &sarc::build(&[(format!("own {pack}").as_str(), pack.as_bytes()), ("x", b"X1")]).unwrap(),
+            );
+        }
+        all.put("/mods/2/romfs/Pack/Actor/B.pack.zs/x", b"X2");
+        run_out(&all, &parts, &[copies[0], (b, 1, "/mods/1/B.pack.zs")], &[], &name);
+        assert!([a, b].iter().all(|pack| lines().contains(&lost("mod1", pack, "mod2"))), "{:#?}", lines());
+        // (mod3's member file below both packs)
+        host_sys::fake::reset();
+        rom.put("/mods/3/romfs/Pack/Actor/C.pack.zs/x", b"X3");
+        let parts = Parts { members: vec![member_file(3, c, "x")], ..Parts::default() };
+        run_out(&rom, &parts, &copies, &[], &name);
+        assert!(lines().contains(&lost("mod1", a, "mod3")), "{:#?}", lines());
+        assert!(lines().contains(&lost("mod2", b, "mod3")), "{:#?}", lines());
+        assert!(!lines().iter().any(|l| l.contains("changed by both")), "mod2's is used nowhere: {:#?}", lines());
+        // (mod3's packs differ, and mod2's member file takes mod1's pack alone)
+        host_sys::fake::reset();
+        rom.put("/mods/1/C.pack.zs", &sarc::build(&[("own C", b"C"), ("x", b"X9")]).unwrap());
+        rom.put("/mods/2/romfs/Pack/Actor/C.pack.zs/x", b"X2, a file");
+        let parts = Parts { members: vec![member_file(2, c, "x")], ..Parts::default() };
+        let differ = [(a, 3, "/mods/1/A.pack.zs"), (b, 3, "/mods/2/B.pack.zs"), (c, 1, "/mods/1/C.pack.zs")];
+        run_out(&rom, &parts, &differ, &[], &name);
+        assert!(lines().contains(&lost("mod1", c, "mod2")), "{:#?}", lines());
+        assert!(lines().iter().any(|l| l.contains("mod3 changes x one way")), "{:#?}", lines());
+        // (a mod's own member file is what it means in all of them)
+        host_sys::fake::reset();
+        let own = [(a, 2, "/mods/1/A.pack.zs"), (b, 2, "/mods/2/B.pack.zs")];
+        run_out(&rom, &parts, &own[..1], &[], &name);
+        run_out(&rom, &parts, &own, &[], &name);
+        let said = ["are put into", "are not used", "one way", "changed by both"];
+        assert!(!lines().iter().any(|l| said.iter().any(|s| l.contains(s))), "{:#?}", lines());
+        // (mod3's whole pack, of another x of the game's, settles nothing between them)
+        host_sys::fake::reset();
+        let (d, e) = ("Pack/Actor/D.pack.zs", "Pack/Actor/E.pack.zs");
+        for pack in [d, e] {
+            rom.game.insert(pack.into(), sarc::build(&[("x", b"another X")]).unwrap());
+        }
+        rom.put("/mods/3/D.pack.zs", &sarc::build(&[("x", b"X3")]).unwrap());
+        run_out(&rom, &Parts::default(), &[copies[0], copies[1], (d, 3, "/mods/3/D.pack.zs")], &[], &name);
+        assert!(lines().contains(&want), "{:#?}", lines());
+    }
+
+    /// A mod of many packs: a change no other pack has costs one read of the game's pack a start and puts nothing, and
+    /// what is said of the others leaves the log's lines to the other mods.
+    #[test]
+    fn a_mod_of_many_whole_packs_is_read_once_and_leaves_the_log_to_the_others() {
+        let rels: Vec<String> = (0..40).map(|i| format!("Pack/Actor/P{i:02}.pack.zs")).collect();
+        let hosts: Vec<String> = (0..40).map(|i| format!("/mods/1/P{i:02}.pack.zs")).collect();
+        let copies: Vec<(&str, usize, &str)> =
+            rels.iter().zip(&hosts).map(|(rel, host)| (rel.as_str(), 1, host.as_str())).collect();
+        // (each pack's own member changed, then a member each has with one more pack)
+        for shared in [false, true] {
+            let mut rom = MemRom::default();
+            for (i, (rel, host)) in rels.iter().zip(&hosts).enumerate() {
+                let own = format!("own{i}");
+                rom.game.insert(rel.clone(), sarc::build(&[(&own, b"0")]).unwrap());
+                rom.put(host, &sarc::build(&[(&own, b"1")]).unwrap());
+                if shared {
+                    rom.game.insert(format!("Pack/Actor/Q{i:02}.pack.zs"), sarc::build(&[(&own, b"0")]).unwrap());
+                }
+            }
+            rom.put("/mods/2/romfs/Pack/Actor/None.pack.zs/none", b"-");
+            let parts = Parts { members: vec![member_file(2, "Pack/Actor/None.pack.zs", "none")], ..Parts::default() };
+            run_out(&rom, &parts, &copies, &[], &name);
+            rom.game_reads.set(0);
+            host_sys::fake::reset();
+            let (out, served) = run_out(&rom, &parts, &copies, &["Pack/Actor/Q00.pack.zs"], &name);
+            assert_eq!(served[0].is_some(), shared);
+            assert_eq!(out.served, if shared { 40 } else { 0 });
+            assert_eq!(rom.game_reads.get(), if shared { 80 } else { 40 }, "one read of each pack");
+            let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+            assert!(lines.iter().any(|l| l.contains("/none goes nowhere")), "{lines:#?}");
+            let more = "mods: and 30 more lines of what whole packs change in other packs".to_owned();
+            assert_eq!(lines.contains(&more), shared, "{lines:#?}");
+            // (a change that lost is said before them, though its pack is the last)
+            host_sys::fake::reset();
+            rom.put("/mods/2/romfs/Pack/Actor/P39.pack.zs/own39", b"2");
+            let parts = Parts { members: vec![member_file(2, &rels[39], "own39")], ..Parts::default() };
+            run_out(&rom, &parts, &copies, &[], &name);
+            let lines: Vec<String> = host_sys::fake::log_lines().into_iter().map(|(_, t)| t).collect();
+            let at = |what: &str| lines.iter().position(|l| l.contains(what));
+            assert_eq!(at("P39.pack.zs: mod1's changes inside it are not used").is_some(), shared, "{lines:#?}");
+            assert!(at("are not used") <= at("are put into"), "{lines:#?}");
+        }
+    }
+
     #[test]
     fn a_translation_patch_changes_the_served_text_archive() {
         let mals = "Mals/USen.Product.1.sarc.zs";
@@ -2737,6 +4385,351 @@ mod tests {
         assert_eq!(text(b"Boots_Name"), "Boots of Iron");
         assert_eq!(text(b"Boots_Caption"), "Lower wins.");
         assert!(file.get(b"Typo_Name").is_none(), "a label the file has not is not added");
+    }
+
+    #[test]
+    fn two_mods_links_patches_give_a_set_their_sounds_in_turn_and_a_byml_file_takes_none() {
+        use crate::xlink::tests::{C, U, link, made_up, shadow};
+        let target = "SLink2/slink2.Product.1.bslnk.zs";
+        let lists = "Sound/ResourceListPack/BarslistPack.Product.1.byml.zs";
+        let third = U { name: "Third", calls: vec![C("Swim", None, -1)], ..U::default() };
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow(), third]));
+        rom.game.insert("Param/A.bgyml".into(), byml(&[("Life", Node::Int(3))]));
+        let strings = |names: &[&str]| Node::Array(names.iter().map(|n| Node::string(n)).collect());
+        let set = |bars: &[&str], choices: &[&str]| {
+            let mut d = Dict::new();
+            d.insert("Bars", strings(bars));
+            if !choices.is_empty() {
+                d.insert("ChoiceAsset", strings(choices));
+            }
+            Node::Dict(d)
+        };
+        let mut table = Dict::new();
+        table.insert("Hero", set(&["Player.bars", "Hero.bars"], &["Hero_Step.casset.byml"]));
+        table.insert("Shadow", set(&["Enemy.bars", "Shadow.bars"], &["Shadow_Flip.casset.byml"]));
+        table.insert("Third", set(&["Enemy.bars", "Third.bars"], &[]));
+        rom.game.insert(lists.into(), byml(&[("BarslistTable", Node::Dict(table))]));
+        let mut parts = Parts::default();
+        // (with the first: a set with no line of its own, and a used set with none)
+        let more = r#", {"op": "fallback", "user": "Lonely", "use": "Shadow"}, {"op": "fallback", "user": "Hero", "use": "Nameless"}"#;
+        for (layer, set, more) in [(1, "Shadow", more), (2, "Third", "")] {
+            let text = format!(
+                r#"{{"target": "{lists}", "links": [{{"op": "fallback", "user": "Hero", "use": "{set}"}}{more}]}}"#
+            );
+            patch(&rom, &mut parts, layer, &format!("patches/{set}_lists.json"), &text);
+        }
+        patch(
+            &rom,
+            &mut parts,
+            1,
+            "patches/shadow.json",
+            r#"{"target": "SLink2/slink2.Product.1.bslnk.zs", "links": [
+                {"op": "fallback", "user": "Hero", "use": "Shadow", "own": "none", "keep": ["Climb"],
+                 "skip": ["Laugh"]}]}"#,
+        );
+        patch(
+            &rom,
+            &mut parts,
+            2,
+            "patches/third.json",
+            r#"{"target": "SLink2/slink2.Product.1.bslnk.zs", "links": [
+                {"op": "fallback", "user": "Hero", "use": "Third"}]}"#,
+        );
+        patch(
+            &rom,
+            &mut parts,
+            2,
+            "patches/wrong.json",
+            r#"{"target": "Param/A.bgyml", "links": [{"op": "fallback", "user": "Hero", "use": "Third"}]}"#,
+        );
+        let served = run(&rom, &parts, &[], &[target, "Param/A.bgyml", lists]);
+        let links = served[0].as_ref().expect("the sound links are made");
+        // (the first op's options reach the merge: its links as `fallback` makes them with those, not the default)
+        let opts = crate::patch::OwnSounds {
+            own: crate::patch::Own::None,
+            keep: vec!["Climb".into()],
+            skip: vec!["Laugh".into()],
+            ..crate::patch::OwnSounds::default()
+        };
+        let first = crate::xlink::fallback(&rom.game[target], "Hero", "Shadow", &opts).unwrap();
+        let plain = crate::xlink::fallback(&rom.game[target], "Hero", "Shadow", &crate::patch::OwnSounds::default());
+        assert_ne!(Some(&first), plain.as_ref().ok(), "the options make other links than the default");
+        let want = crate::xlink::fallback(&first, "Hero", "Third", &crate::patch::OwnSounds::default()).unwrap();
+        assert_eq!(links, &want, "the second mod's fallback on what the first made");
+        assert!(served[1].is_none(), "a links patch applies to no parameter file");
+        let table = field(served[2].as_ref().expect("the sound lists are made"), "BarslistTable");
+        let hero = table.get("Hero").cloned();
+        assert_eq!(
+            hero,
+            Some(set(
+                &["Player.bars", "Hero.bars", "Enemy.bars", "Shadow.bars", "Third.bars"],
+                &["Hero_Step.casset.byml", "Shadow_Flip.casset.byml"]
+            )),
+            "the set loads both sets' archives, each once, its own first"
+        );
+        assert_eq!(
+            table.get("Lonely").cloned(),
+            Some(set(&["Enemy.bars", "Shadow.bars"], &["Shadow_Flip.casset.byml"])),
+            "a set with no line of its own loads the archives of the set it uses"
+        );
+        assert!(table.get("Nameless").is_none(), "a used set with no line is not made one");
+    }
+
+    #[test]
+    fn a_links_op_applies_to_the_sound_links_only_where_it_applied_to_the_sound_lists() {
+        use crate::xlink::tests::{link, made_up, shadow};
+        let target = "SLink2/slink2.Product.1.bslnk.zs";
+        let lists = "Sound/ResourceListPack/BarslistPack.Product.1.byml.zs";
+        let table = |names: &[&str]| {
+            let mut t = Dict::new();
+            for n in names {
+                let mut d = Dict::new();
+                d.insert("Bars", Node::Array(vec![Node::string(&format!("{n}.bars"))]));
+                t.insert(*n, Node::Dict(d));
+            }
+            byml(&[("BarslistTable", Node::Dict(t))])
+        };
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow()]));
+        rom.game.insert(lists.into(), table(&["Hero", "Shadow"]));
+        let mut parts = Parts::default();
+        let op = r#"[{"op": "fallback", "user": "Hero", "use": "Shadow"}]"#;
+        patch(&rom, &mut parts, 1, "patches/lists.json", &format!(r#"{{"target": "{lists}", "links": {op}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {op}}}"#));
+        // (both halves apply)
+        let served = run(&rom, &parts, &[], &[target, lists]);
+        assert!(served[0].is_some() && served[1].is_some(), "both halves");
+        // (a mod lower in the list serves the sound lists whole: the lists' half is not used, nor the links')
+        rom.put("/mods/2/romfs/lists.byml", &table(&["Hero", "Shadow"]));
+        let served = run(&rom, &parts, &[(lists, 2, "/mods/2/romfs/lists.byml")], &[target, lists]);
+        assert_eq!((served[0].is_some(), served[1].is_some()), (false, false), "neither half");
+        // (a links patch of the sound links alone: refused, no half in the lists)
+        let mut alone = Parts::default();
+        patch(&rom, &mut alone, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {op}}}"#));
+        assert_eq!(run(&rom, &alone, &[], &[target])[0], None, "no lists half: the links' not applied");
+        // (an op that fails in the sound lists (Hero's line is no set of lists) while another applies: the links take
+        // the other alone)
+        let third = || crate::xlink::tests::U { name: "Third", ..shadow() };
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow(), third()]));
+        let mut t = Dict::new();
+        t.insert("Hero", Node::string("Hero.bars"));
+        for n in ["Shadow", "Third"] {
+            let mut d = Dict::new();
+            d.insert("Bars", Node::Array(vec![Node::string(&format!("{n}.bars"))]));
+            t.insert(n, Node::Dict(d));
+        }
+        rom.game.insert(lists.into(), byml(&[("BarslistTable", Node::Dict(t))]));
+        let ops = r#"[{"op": "fallback", "user": "Hero", "use": "Shadow"},
+                      {"op": "fallback", "user": "Shadow", "use": "Third"}]"#;
+        let mut parts = Parts::default();
+        patch(&rom, &mut parts, 1, "patches/lists.json", &format!(r#"{{"target": "{lists}", "links": {ops}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {ops}}}"#));
+        let served = run(&rom, &parts, &[], &[target]);
+        let want =
+            crate::xlink::fallback(&rom.game[target], "Shadow", "Third", &crate::patch::OwnSounds::default()).unwrap();
+        assert_eq!(served[0].as_deref(), Some(&want[..]), "Shadow's op alone");
+    }
+
+    #[test]
+    fn a_links_op_waits_for_the_sound_lists_to_be_served_as_a_file_of_their_own() {
+        use crate::xlink::tests::{link, made_up, shadow};
+        let target = "SLink2/slink2.Product.1.bslnk.zs";
+        let mut d = Dict::new();
+        for n in ["Hero", "Shadow"] {
+            let mut l = Dict::new();
+            l.insert("Bars", Node::Array(vec![Node::string(&format!("{n}.bars"))]));
+            d.insert(n, Node::Dict(l));
+        }
+        let table = byml(&[("BarslistTable", Node::Dict(d))]);
+        let op = r#"[{"op": "fallback", "user": "Hero", "use": "Shadow"}]"#;
+        // (the made sound lists cannot be written to the cache: the game's are served, and the links op not applied)
+        let lists = "Sound/ResourceListPack/BarslistPack.Product.1.byml.zs";
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow()]));
+        rom.game.insert(lists.into(), table.clone());
+        let mut parts = Parts::default();
+        patch(&rom, &mut parts, 1, "patches/lists.json", &format!(r#"{{"target": "{lists}", "links": {op}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {op}}}"#));
+        rom.fail_write.set(true);
+        let layers = Layers::new();
+        let mut b = layers.builder();
+        let out = merge(&mut b, &parts, &rom, Path::new("/g/modcache"), &name);
+        assert!([target, lists].iter().all(|t| b.find(&layers::key(t)).is_none_or(|e| e.made().is_none())));
+        assert_eq!(out.counts[&1].patch_failed, 1, "the links op refused, not only its file unwritten");
+        // (the sound lists a member of a pack: put in by the packs' writing, after the links, so the links op waits)
+        let member = "Sound/Lists.byml";
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow()]));
+        rom.game.insert("Pack/Sound.pack.zs".into(), sarc::build(&[(member, &table)]).unwrap());
+        let mut parts = Parts::default();
+        patch(&rom, &mut parts, 1, "patches/lists.json", &format!(r#"{{"target": "{member}", "links": {op}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {op}}}"#));
+        let served = run(&rom, &parts, &[], &[target, "Pack/Sound.pack.zs"]);
+        assert_eq!(served[0], None, "a member's lists: the links op not applied");
+        let pack = served[1].as_deref().expect("the lists member put in");
+        let members = sarc::Archive::read(pack).unwrap().members();
+        let put = members.iter().find(|m| m.name == member.as_bytes()).unwrap();
+        let doc = Document::read(put.data).unwrap();
+        let needs = crate::patch::sound_list_needs(&doc, "Shadow").unwrap();
+        assert!(crate::patch::sound_list_holds(&doc, "Hero", needs), "the member patched");
+        // (a mod lower in the list takes Hero's list away again in the same lists file: the links op not applied)
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow()]));
+        rom.game.insert(lists.into(), table.clone());
+        let mut parts = Parts::default();
+        patch(&rom, &mut parts, 1, "patches/lists.json", &format!(r#"{{"target": "{lists}", "links": {op}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {op}}}"#));
+        let off = r#"[{"op": "remove", "path": "BarslistTable/Hero/Bars"}]"#;
+        patch(&rom, &mut parts, 2, "patches/off.json", &format!(r#"{{"target": "{lists}", "ops": {off}}}"#));
+        let served = run(&rom, &parts, &[], &[target, lists]);
+        assert!(served[1].is_some(), "the lists patched");
+        assert_eq!(served[0], None, "the names taken away again: the links op not applied");
+        // (the sound lists of another game version: they count for that version's sound links alone)
+        let other = "Sound/ResourceListPack/BarslistPack.Product.2.byml.zs";
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow()]));
+        rom.game.insert(other.into(), table);
+        let mut parts = Parts::default();
+        patch(&rom, &mut parts, 1, "patches/lists.json", &format!(r#"{{"target": "{other}", "links": {op}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {op}}}"#));
+        let served = run(&rom, &parts, &[], &[target, other]);
+        assert_eq!((served[0].is_some(), served[1].is_some()), (false, true), "Product.2's lists, Product.1's links");
+    }
+
+    #[test]
+    fn only_the_games_sound_lists_let_a_links_op_apply_each_op_by_what_it_needed_then() {
+        use crate::xlink::tests::{U, link, made_up, shadow};
+        let target = "SLink2/slink2.Product.1.bslnk.zs";
+        let lists = "Sound/ResourceListPack/BarslistPack.Product.1.byml.zs";
+        let table = |names: &[&str]| {
+            let mut t = Dict::new();
+            for n in names {
+                let mut d = Dict::new();
+                d.insert("Bars", Node::Array(vec![Node::string(&format!("{n}.bars"))]));
+                t.insert(*n, Node::Dict(d));
+            }
+            byml(&[("BarslistTable", Node::Dict(t))])
+        };
+        let third = || U { name: "Third", ..shadow() };
+        // (a copy of the lists, of the same version, at another path: patched, but no leave for the links)
+        let copy = "Mods/BarslistPack.Product.1.byml.zs";
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow()]));
+        rom.game.insert(lists.into(), table(&["Hero", "Shadow"]));
+        rom.game.insert(copy.into(), table(&["Hero", "Shadow"]));
+        let op = r#"[{"op": "fallback", "user": "Hero", "use": "Shadow"}]"#;
+        let mut parts = Parts::default();
+        patch(&rom, &mut parts, 1, "patches/copy.json", &format!(r#"{{"target": "{copy}", "links": {op}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {op}}}"#));
+        let served = run(&rom, &parts, &[], &[target, copy, lists]);
+        assert_eq!(served.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, false], "the copy alone");
+        // (Hero takes Shadow's sounds, then a mod lower in the list gives Shadow Third's: Hero needs Shadow's as they
+        // were, and both ops apply, in turn)
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow(), third()]));
+        rom.game.insert(lists.into(), table(&["Hero", "Shadow", "Third"]));
+        let mut parts = Parts::default();
+        for (layer, (user, set)) in [(1, ("Hero", "Shadow")), (2, ("Shadow", "Third"))] {
+            let op = format!(r#"[{{"op": "fallback", "user": "{user}", "use": "{set}"}}]"#);
+            for (name, t) in [("lists", lists), ("links", target)] {
+                patch(
+                    &rom,
+                    &mut parts,
+                    layer,
+                    &format!("patches/{name}.json"),
+                    &format!(r#"{{"target": "{t}", "links": {op}}}"#),
+                );
+            }
+        }
+        let served = run(&rom, &parts, &[], &[target]);
+        let hero =
+            crate::xlink::fallback(&rom.game[target], "Hero", "Shadow", &crate::patch::OwnSounds::default()).unwrap();
+        let want = crate::xlink::fallback(&hero, "Shadow", "Third", &crate::patch::OwnSounds::default()).unwrap();
+        assert_eq!(served[0].as_deref(), Some(&want[..]), "Hero's op, then Shadow's");
+        // (the same two ops, in the links in the other order: Shadow takes Third's sounds first, so Hero's op would
+        // play Third's, whose archives the lists (Hero's op first) never gave Hero: Hero's op not applied)
+        let mut parts = Parts::default();
+        let ops = |a: (&str, &str), b: (&str, &str)| {
+            format!(
+                r#"[{{"op": "fallback", "user": "{}", "use": "{}"}}, {{"op": "fallback", "user": "{}", "use": "{}"}}]"#,
+                a.0, a.1, b.0, b.1
+            )
+        };
+        let (hero_op, shadow_op) = (("Hero", "Shadow"), ("Shadow", "Third"));
+        let lists_ops = ops(hero_op, shadow_op);
+        let links_ops = ops(shadow_op, hero_op);
+        patch(&rom, &mut parts, 1, "patches/lists.json", &format!(r#"{{"target": "{lists}", "links": {lists_ops}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {links_ops}}}"#));
+        let served = run(&rom, &parts, &[], &[target]);
+        let want =
+            crate::xlink::fallback(&rom.game[target], "Shadow", "Third", &crate::patch::OwnSounds::default()).unwrap();
+        assert_eq!(served[0].as_deref(), Some(&want[..]), "Shadow's op alone");
+        // (a links op refused leaves the lists Hero's op is judged by as they were: Shadow's op has no lists half, so
+        // Hero needs Shadow's own names alone, which the lists gave it: Hero's op applied)
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow(), third()]));
+        rom.game.insert(lists.into(), table(&["Hero", "Shadow", "Third"]));
+        let mut parts = Parts::default();
+        let lists_ops = r#"[{"op": "fallback", "user": "Hero", "use": "Shadow"}]"#;
+        let links_ops = ops(shadow_op, hero_op);
+        patch(&rom, &mut parts, 1, "patches/lists.json", &format!(r#"{{"target": "{lists}", "links": {lists_ops}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {links_ops}}}"#));
+        let served = run(&rom, &parts, &[], &[target]);
+        let want =
+            crate::xlink::fallback(&rom.game[target], "Hero", "Shadow", &crate::patch::OwnSounds::default()).unwrap();
+        assert_eq!(served[0].as_deref(), Some(&want[..]), "Shadow's op refused, Hero's applied");
+        // (a links op the lists' patches have not, though the lists hold all it needs (Nameless has no line): not
+        // applied)
+        let nameless = || U { name: "Nameless", ..shadow() };
+        let mut rom = MemRom::default();
+        rom.game.insert(target.into(), made_up(&[link(), shadow(), nameless()]));
+        rom.game.insert(lists.into(), table(&["Hero", "Shadow"]));
+        let mut parts = Parts::default();
+        let lists_ops = r#"[{"op": "fallback", "user": "Hero", "use": "Shadow"}]"#;
+        let links_ops = ops(hero_op, ("Shadow", "Nameless"));
+        patch(&rom, &mut parts, 1, "patches/lists.json", &format!(r#"{{"target": "{lists}", "links": {lists_ops}}}"#));
+        patch(&rom, &mut parts, 1, "patches/links.json", &format!(r#"{{"target": "{target}", "links": {links_ops}}}"#));
+        let served = run(&rom, &parts, &[], &[target]);
+        let want =
+            crate::xlink::fallback(&rom.game[target], "Hero", "Shadow", &crate::patch::OwnSounds::default()).unwrap();
+        assert_eq!(served[0].as_deref(), Some(&want[..]), "Hero's op alone");
+        // (a name like the game's lists', but not theirs: no leave for the links either)
+        assert!(!is_sound_lists("Sound/ResourceListPack/BarslistPack.Product.1.extra.byml.zs"));
+        assert!(!is_sound_lists("Sound/ResourceListPack/BarslistPack.Product.3.byml"));
+        assert!(is_sound_lists("sound\\resourcelistpack\\BarslistPack.Product.111.byml.zs"));
+    }
+
+    #[test]
+    fn the_sound_lists_hold_an_op_when_every_name_of_the_used_sets_lists_is_in_the_sets() {
+        let line = |bars: Vec<Node>| {
+            let mut d = Dict::new();
+            d.insert("Bars", Node::Array(bars));
+            Node::Dict(d)
+        };
+        let lists = |hero: Option<Node>, shadow: Option<Node>| {
+            let mut t = Dict::new();
+            for (n, l) in [("Hero", hero), ("Shadow", shadow)] {
+                if let Some(l) = l {
+                    t.insert(n, l);
+                }
+            }
+            Document::read(&byml(&[("BarslistTable", Node::Dict(t))])).unwrap()
+        };
+        let holds = |d: &Document| {
+            crate::patch::sound_list_needs(d, "Shadow").is_some_and(|n| crate::patch::sound_list_holds(d, "Hero", n))
+        };
+        let s = |n: &str| Node::string(n);
+        // (every name in: holds; one missing, or no line of its own: not)
+        assert!(holds(&lists(Some(line(vec![s("H.bars"), s("S.bars")])), Some(line(vec![s("S.bars")])))));
+        assert!(!holds(&lists(Some(line(vec![s("H.bars")])), Some(line(vec![s("S.bars")])))));
+        assert!(!holds(&lists(None, Some(line(vec![s("S.bars")])))));
+        // (a used set with no line has nothing to load; a name that is no string is not one, as the lists' patch has it)
+        assert!(holds(&lists(Some(line(vec![s("H.bars")])), None)));
+        assert!(holds(&lists(Some(line(vec![s("H.bars")])), Some(line(vec![Node::Int(3)])))));
+        // (no BarslistTable: not)
+        assert!(!holds(&Document::read(&byml(&[("Other", Node::Int(1))])).unwrap()));
     }
 
     #[test]
@@ -3595,6 +5588,267 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_actor_whose_model_is_not_made_is_not_placed() {
+        let mut rom = actor_game();
+        let map = "Banc/m.bcett.byml";
+        rom.game.insert(map.into(), byml(&[("Actors", Node::Array(vec![]))]));
+        // (its mesh file is missing: the model is not made)
+        let spec = "longshot content pack 1\nname Obj_N\nfrom Obj_A\nskin-model M_W\nmesh Body meshes/n.lsmesh\n";
+        rom.put("/g/stage/packs/n.txt", spec.as_bytes());
+        let mut parts = Parts {
+            packs: vec![NewPack { layer: 1, spec: "/g/stage/packs/n.txt".into(), dir: "/g/stage".into() }],
+            ..Parts::default()
+        };
+        let place = |hash: u32, actor: &str| {
+            format!(
+                r#"{{"op": "add", "hash": "0x{hash:x}", "value": {{"Gyaml": "{actor}", "Translate": [0, 0, 0], "SRTHash": 1}}}}"#
+            )
+        };
+        let text = format!(r#"{{"target": "{map}", "placements": [{}, {}]}}"#, place(1, "Obj_N"), place(2, "Obj_A"));
+        patch(&rom, &mut parts, 1, "patches/place-0.json", &text);
+        let served = run(&rom, &parts, &[], &[map, "Pack/Actor/Obj_N.pack.zs"]);
+        let (out, _) = stage_pack(&rom, spec, &[]);
+        assert_eq!(
+            out.not_added,
+            BTreeSet::from(["Obj_N".to_owned()]),
+            "said to the loader: its name resolves to none"
+        );
+        let placed = field(served[0].as_ref().expect("the map is patched"), "Actors");
+        let names: Vec<_> = placed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.get("Gyaml").and_then(Node::text).unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["Obj_A"], "the actor without its model is not placed; the others are");
+        assert_eq!(served[1], None, "nor is its pack made");
+    }
+
+    /// A made-up game model a mesh can go into: one root bone, one material and one shape named `shape`, its vertices'
+    /// position only, its buffers and relocation table laid out as the game's are (tests/py/test_bfres_static_mesh.py's
+    /// fixture, cut down).
+    fn mesh_template(shape: &str) -> Vec<u8> {
+        const END: usize = 0x3010;
+        let mut b = vec![0u8; END];
+        let mut ptrs: [Vec<usize>; 6] = Default::default();
+        fn w16(b: &mut [u8], at: usize, v: u16) {
+            b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        fn w32(b: &mut [u8], at: usize, v: u32) {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b[..8].copy_from_slice(b"FRES    ");
+        w32(&mut b, 8, 0xa0400);
+        w16(&mut b, 12, 0xfeff);
+        w16(&mut b, 14, 12);
+        for (at, magic) in
+            [(0x100, b"FMDL"), (0x180, b"FSKL"), (0x280, b"FMAT"), (0x400, b"FSHP"), (0x500, b"FVTX"), (0x800, b"_STR")]
+        {
+            b[at..at + 4].copy_from_slice(magic);
+        }
+        // (the strings: each its length, its bytes and a NUL, at even places)
+        let mut at = 0x818;
+        for (name, refs) in [
+            ("Template", &[0x20, 0x108][..]),
+            ("Root", &[0x200]),
+            (shape, &[0x408]),
+            ("Mat", &[0x288]),
+            ("_p0", &[0x580]),
+        ] {
+            w16(&mut b, at, name.len() as u16);
+            b[at + 2..at + 2 + name.len()].copy_from_slice(name.as_bytes());
+            for r in refs {
+                w32(&mut b, *r, at as u32);
+                ptrs[0].push(*r);
+            }
+            at = (at + 2 + name.len() + 2) & !1;
+        }
+        for (from, to, section) in [
+            (0x28, 0x100, 0),
+            (0xb0, 0x780, 0),
+            (0xd0, 0x814, 0),
+            (0x118, 0x180, 0),
+            (0x120, 0x500, 0),
+            (0x128, 0x400, 0),
+            (0x138, 0x280, 0),
+            (0x190, 0x200, 0),
+            (0x410, 0x500, 0),
+            (0x418, 0x660, 0),
+            (0x438, 0x720, 0),
+            (0x440, 0x760, 0),
+            (0x660, 0x700, 0),
+            (0x678, 0x790, 0),
+            (0x508, 0x580, 0),
+            (0x530, 0x620, 0),
+            (0x538, 0x630, 0),
+            (0x788, 0x1000, 1),
+            (0xa8, 0x3000, 4),
+            (0x668, 0x3000, 4),
+            (0x518, 0x3000, 4),
+        ] {
+            w32(&mut b, from, to);
+            ptrs[section].push(from);
+        }
+        // (the model's one vertex buffer, shape and material; its skeleton's one bone, a root that is the identity)
+        for at in [0x168, 0x16a, 0x16c] {
+            w16(&mut b, at, 1);
+        }
+        w16(&mut b, 0x1b8, 1);
+        w16(&mut b, 0x222, 0xffff);
+        for at in [0x230, 0x234, 0x238, 0x248] {
+            w32(&mut b, at, 1f32.to_bits());
+        }
+        // (the shape, rigid, with one LOD of one triangle; its vertices of one attribute, three floats)
+        b[0x45b] = 1;
+        for (at, v) in [(0x684, 3), (0x688, 1), (0x68c, 3), (0x704, 3), (0x790, 6)] {
+            w32(&mut b, at, v);
+        }
+        w16(&mut b, 0x694, 1);
+        w32(&mut b, 0x548, 0x1000);
+        (b[0x54c], b[0x54d]) = (1, 1);
+        w32(&mut b, 0x550, 3);
+        w16(&mut b, 0x588, 0x1805);
+        w32(&mut b, 0x620, 36);
+        w32(&mut b, 0x630, 12);
+        w32(&mut b, 0x784, 0x2000);
+        w32(&mut b, 0xd8, (at - 0x800) as u32);
+        w16(&mut b, 0xdc, 1);
+        w32(&mut b, 0x808, (END - 0x800) as u32);
+        w32(&mut b, 0x810, 5);
+        w32(&mut b, 0x18, END as u32);
+        // (the relocation table: six sections, then each one's pointers)
+        b.extend_from_slice(b"_RLT");
+        for v in [END as u32, 6, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut first = 0;
+        let spans = [(0, at), (0x1000, 0x1000), (0x2000, 0x1000), (0x3000, 0), (0x3000, 0x10), (END, 0)];
+        for ((start, size), locs) in spans.into_iter().zip(&ptrs) {
+            b.extend_from_slice(&0u64.to_le_bytes());
+            for v in [start, size, first, locs.len()] {
+                b.extend_from_slice(&(v as u32).to_le_bytes());
+            }
+            first += locs.len();
+        }
+        for loc in ptrs.iter().flatten() {
+            b.extend_from_slice(&(*loc as u32).to_le_bytes());
+            b.extend_from_slice(&[1, 0, 1, 0]);
+        }
+        let size = b.len() as u32;
+        w32(&mut b, 0x1c, size);
+        b
+    }
+
+    #[test]
+    fn a_mesh_actor_is_judged_by_the_copied_pack_as_the_mods_leave_it() {
+        let mut rom = actor_game();
+        let map = "Banc/m.bcett.byml";
+        // (the game's own placements: one a mod changes to the new actor, a chest that gives it)
+        let own = |name: &str, hash: u64| {
+            let mut d = Dict::new();
+            d.insert("Gyaml", Node::string(name));
+            d.insert("Hash", Node::UInt64(hash));
+            let mut dynamic = Dict::new();
+            dynamic.insert("Gives", Node::string("Rupee"));
+            dynamic.insert("Early", Node::Int(0));
+            dynamic.insert("Late", Node::Int(0));
+            d.insert("Dynamic", Node::Dict(dynamic));
+            Node::Dict(d)
+        };
+        rom.game.insert(
+            map.into(),
+            byml(&[("Actors", Node::Array(vec![own("Obj_Old", 8), own("Obj_Chest", 9), own("Obj_Twice", 10)]))]),
+        );
+        let pouch = "UI/Pouch.byml";
+        rom.game.insert(pouch.into(), byml(&[("ItemArray", Node::Array(vec![]))]));
+        rom.game.insert("Model/Game.Body.bfres.zs".into(), mesh_template("Body"));
+        rom.game.insert("Model/Game.Other.bfres.zs".into(), mesh_template("Cube"));
+        let mut mesh = b"LSMESH1\0".to_vec();
+        mesh.extend([3u32, 3].iter().flat_map(|n| n.to_le_bytes()));
+        for [x, y] in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]] {
+            let vertex = [x, y, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, x, y];
+            mesh.extend(vertex.iter().flat_map(|f| f.to_le_bytes()));
+        }
+        mesh.extend([0u32, 1, 2].iter().flat_map(|i| i.to_le_bytes()));
+        rom.put("/g/stage/meshes/n.lsmesh", &mesh);
+        let head = "longshot content pack 1\n";
+        let spec = format!("{head}name Obj_N\nfrom Obj_A\nskin-model M_W\nmesh Body meshes/n.lsmesh\n");
+        rom.put("/g/stage/packs/n.txt", spec.as_bytes());
+        // (and an actor that copies that one)
+        rom.put("/g/stage/packs/o.txt", format!("{head}name Obj_O\nfrom Obj_N\n").as_bytes());
+        let pack = |f: &str| NewPack { layer: 1, spec: format!("/g/stage/packs/{f}").into(), dir: "/g/stage".into() };
+        let mut parts = Parts { packs: vec![pack("n.txt"), pack("o.txt")], ..Parts::default() };
+        let place = |hash: u32, actor: &str| {
+            format!(
+                r#"{{"op": "add", "hash": "0x{hash:x}", "value": {{"Gyaml": "{actor}", "Translate": [0, 0, 0], "SRTHash": 1}}}}"#
+            )
+        };
+        let adds = [place(1, "Obj_N"), place(2, "Obj_O"), place(3, "Obj_A")].join(", ");
+        patch(
+            &rom,
+            &mut parts,
+            1,
+            "patches/place-0.json",
+            &format!(r#"{{"target": "{map}", "placements": [{adds}]}}"#),
+        );
+        let changes = r#"{"op": "set", "hash": "0x8", "path": "Gyaml", "value": "Obj_N"},
+            {"op": "set", "hash": "0x8", "path": "Dynamic/Gives", "value": "Table"},
+            {"op": "set", "hash": "0x9", "path": "Dynamic/Gives", "value": "Obj_O"},
+            {"op": "set", "hash": "0xa", "path": "Dynamic/Early", "value": 1},
+            {"op": "set", "hash": "0xa", "path": "Gyaml", "value": "Obj_N"},
+            {"op": "set", "hash": "0xa", "path": "Dynamic/Late", "value": 1},
+            {"op": "set", "hash": "0xa", "path": "Gyaml", "value": "Obj_A"},
+            {"op": "set", "hash": "0xa", "path": "Dynamic/Gives", "value": "Bow"}"#;
+        let changes = format!(r#"{{"target": "{map}", "placements": [{changes}]}}"#);
+        patch(&rom, &mut parts, 1, "patches/change-0.json", &changes);
+        let slots = r#"{"op": "add", "path": "ItemArray/-", "value": {"Actor": [{"ActorShort": "Obj_N"}]}},
+            {"op": "add", "path": "ItemArray/-", "value": {"Actor": [{"ActorShort": "Obj_A"}]}}"#;
+        patch(&rom, &mut parts, 1, "patches/pouch.json", &format!(r#"{{"target": "{pouch}", "ops": [{slots}]}}"#));
+        let ask = [map, "Pack/Actor/Obj_N.pack.zs", "Pack/Actor/Obj_O.pack.zs", pouch];
+        // (each placement: its actor, and what it gives)
+        let placed = |served: &[Option<Vec<u8>>]| -> Vec<String> {
+            let actors = field(served[0].as_ref().expect("the map is patched"), "Actors");
+            let of = |a: &Node| {
+                let gives = a.get("Dynamic").and_then(|d| d.get("Gives")).and_then(Node::text).unwrap_or_default();
+                format!("{} {gives}", a.get("Gyaml").and_then(Node::text).unwrap()).trim_end().to_owned()
+            };
+            actors.as_array().unwrap().iter().map(of).collect()
+        };
+        let slots = |served: &[Option<Vec<u8>>]| {
+            field(served[3].as_ref().expect("the slots are patched"), "ItemArray").as_array().unwrap().len()
+        };
+        let served = run(&rom, &parts, &[], &ask);
+        assert_eq!(
+            placed(&served),
+            ["Obj_N Table", "Obj_Chest Obj_O", "Obj_A Bow", "Obj_N", "Obj_O", "Obj_A"],
+            "its model is made"
+        );
+        assert_eq!(slots(&served), 2);
+        // (the placement changed to it, then to another: which of the first changes' parameters are set)
+        let twice = |served: &[Option<Vec<u8>>]| {
+            let actors = field(served[0].as_ref().unwrap(), "Actors");
+            let dynamic = actors.as_array().unwrap()[2].get("Dynamic").unwrap().clone();
+            ["Early", "Late"].map(|k| dynamic.get(k) == Some(&Node::Int(1)))
+        };
+        assert_eq!(twice(&served), [true, true]);
+        assert!(served[1].is_some() && served[2].is_some());
+        // (another mod gives the copied actor a model without the shape)
+        let member = "Component/ModelInfo/Obj_A.game__component__ModelInfo.bgyml";
+        let ops = r#"[{"op": "set", "path": "FmdbName", "value": "Other"}]"#;
+        patch(&rom, &mut parts, 2, "patches/model.json", &format!(r#"{{"target": "{member}", "ops": {ops}}}"#));
+        let served = run(&rom, &parts, &[], &ask);
+        let left = ["Obj_Old Rupee", "Obj_Chest Rupee", "Obj_A Bow", "Obj_A"];
+        assert_eq!(placed(&served), left, "none of it or of the actor that copies it, and the game's own as they were");
+        assert_eq!(slots(&served), 1, "nor a slot of it");
+        assert_eq!(
+            twice(&served),
+            [true, false],
+            "only what was set for it goes: the change before and the one after stay"
+        );
+        assert_eq!((&served[1], &served[2]), (&None, &None), "nor their packs");
+    }
+
+    #[test]
     fn a_mods_model_is_checked_against_its_actor() {
         let mut rom = actor_game();
         let spec = "longshot content pack 1\nname Obj_N\nfrom Obj_A\nmodel Mine Body\n";
@@ -3626,6 +5880,29 @@ mod tests {
         rom.put(mine.2, &crate::assets::bfres::make::bfres("Body", "Mine.Body", &["Tex_X"], &["Root"], 0));
         let (out, _) = stage_pack(&rom, spec, &[mine]);
         assert_eq!(out.counts[&1].packs_failed, 1, "its skeleton lacks Head");
+    }
+
+    #[test]
+    fn a_game_model_naming_an_engine_texture_is_not_warned_of() {
+        // (content.modelOf of a baked Land_ model: the engine makes its light map's default, with no Tex/ file)
+        host_sys::fake::reset();
+        let mut rom = actor_game();
+        let spec = "longshot content pack 1\nname Obj_N\nfrom Obj_A\ngame-model Other Body\n";
+        let warned = || host_sys::fake::log_lines().iter().filter(|(_, l)| l.contains("no Tex/ file")).count();
+        let baked = crate::assets::bfres::make::bfres("Body", "Other.Body", &["CmnTex_BakeLightDefault"], &["Root"], 0);
+        rom.game.insert("Model/Other.Body.bfres.zs".into(), baked);
+        assert_eq!((stage_pack(&rom, spec, &[]).0.counts[&1].packs, warned()), (1, 0));
+        // (another texture beside it that is no file is still named)
+        let both = crate::assets::bfres::make::bfres(
+            "Body",
+            "Other.Body",
+            &["CmnTex_BakeLightDefault", "Tex_Nobody"],
+            &["Root"],
+            0,
+        );
+        rom.game.insert("Model/Other.Body.bfres.zs".into(), both);
+        assert_eq!((stage_pack(&rom, spec, &[]).0.counts[&1].packs, warned()), (1, 1));
+        assert!(host_sys::fake::log_lines().iter().any(|(_, l)| l.contains("the texture Tex_Nobody, which")));
     }
 
     #[test]
@@ -3721,6 +5998,44 @@ mod tests {
         assert!(ainb_schema(&rom, Path::new("/g/modcache")));
         assert_eq!(rom.writes.get(), 3, "another build of the game: made again");
         assert!(!ainb_schema(&MemRom::default(), Path::new("/g/modcache")), "a RomFS with no trees makes none");
+    }
+
+    #[test]
+    fn interrupted_table_and_guide_writes_are_swept_in_their_own_directories() {
+        let rom = MemRom::default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        for dir in [Path::new("/g/modcache"), Path::new("/g/cache/prompts")] {
+            let old = dir.join(".zs-12-0.new");
+            let fresh = dir.join(".zs-12-1.new");
+            rom.put(old.to_str().unwrap(), b"partial");
+            rom.put(fresh.to_str().unwrap(), b"writing");
+            rom.times.borrow_mut().insert(fresh.clone(), now.as_nanos() as u64);
+            sweep_temps(&rom, dir);
+            assert!(!rom.exists(&old), "stale write in {}", dir.display());
+            assert!(rom.exists(&fresh));
+        }
+    }
+
+    #[test]
+    fn sweep_only_removes_old_compressed_writer_temps() {
+        let rom = MemRom::default();
+        let dir = Path::new("/g/modcache/files");
+        for name in [".zs-12-0.new", ".zs-12-1.new", ".zs-12-2.new", ".zs-12-3.new", ".zs-other.new", ".hidden"] {
+            rom.put(dir.join(name).to_str().unwrap(), b"partial");
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        for (slot, time) in [(1, now.as_nanos() as u64), (2, u64::MAX), (3, 0)] {
+            rom.times.borrow_mut().insert(dir.join(format!(".zs-12-{slot}.new")), time);
+        }
+        let cache = dir.parent().unwrap();
+        rom.put("/g/modcache/files/mod.pack.zs.new", b"another writer");
+        sweep_temps(&rom, dir);
+        assert!(rom.exists(&dir.join("mod.pack.zs.new")));
+        assert!(!rom.exists(&dir.join(".zs-12-0.new")));
+        rom.put("/g/modcache/files/.zs-12-0.new", b"partial");
+        sweep(&rom, cache, &BTreeSet::new(), 0);
+        assert!(!rom.exists(&dir.join(".zs-12-0.new")));
+        assert_eq!(rom.host.borrow().len(), 5, "keep fresh, future, undated and unrelated files");
     }
 
     #[test]

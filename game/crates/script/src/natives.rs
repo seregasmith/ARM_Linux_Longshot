@@ -132,6 +132,8 @@ pub static NATIVES: &[NativeSpec] = &[
         undo: None,
         rejects: false,
     },
+    ui(NativeGroup::Behaviour, "resetFlag", 1, reset_flag),
+    ui(NativeGroup::Behaviour, "keepFlag", 1, keep_flag),
     // (longshot/ui's channel: api::services::ui, UI)
     ui(NativeGroup::Ui, "commit", 2, ui_commit),
     ui(NativeGroup::Ui, "onEvents", 1, ui_on_events),
@@ -178,6 +180,8 @@ pub static NATIVES: &[NativeSpec] = &[
     tg("restart", 1, false, restart),
     tg("setEnabled", 2, false, set_enabled),
     tg("reload", 1, false, reload),
+    tg("inspectSaveFlags", 1, false, inspect_save_flags),
+    tg("setSaveFlag", 3, false, set_save_flag),
 ];
 
 /// Components a flush renders at most under the fake host (`mod test`), 0 in the game: there a flush renders for 2 ms of
@@ -302,6 +306,16 @@ fn set_enabled(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<V
     s.inspect_set_enabled(cx, args)
 }
 
+/// `inspectSaveFlags(id)`: a mod's save flags and their values, for the inspector.
+fn inspect_save_flags(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
+    s.inspect_save_flags(cx, args)
+}
+
+/// `setSaveFlag(id, name, value)`: a running mod's save flag set from the inspector.
+fn set_save_flag(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
+    s.inspect_set_save_flag(cx, args)
+}
+
 /// `reload(id)`: a folder script mod reloaded from its files.
 fn reload(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
     s.inspect_reload(cx, args)
@@ -311,6 +325,17 @@ fn reload(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value>
 fn attached(s: &Services, cx: &mut CallCx<'_>, _args: &[Value]) -> ApiResult<Value> {
     let pairs = s.content_scripts(cx.mod_id);
     Ok(Value::List(pairs.into_iter().map(|(t, c)| Value::List(vec![Value::String(t), Value::String(c)])).collect()))
+}
+
+/// `resetFlag(flag)`: a tree's call's flag set back to 0 once the game can write it (`Services::flag_reset`).
+fn reset_flag(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
+    s.flag_reset(cx, text_arg(args, 0, "the flag")?).map(|()| Value::Null)
+}
+
+/// `keepFlag(flag)`: that taken back, waiting or not made yet.
+fn keep_flag(s: &Services, cx: &mut CallCx<'_>, args: &[Value]) -> ApiResult<Value> {
+    s.flag_keep(cx, text_arg(args, 0, "the flag")?);
+    Ok(Value::Null)
 }
 
 // ---- the services' members

@@ -5,13 +5,20 @@
 #include "self_run.h"
 #include "a64.h"
 #include "../../../game/game.h"
+extern "C" {
+#include "../../romfs.h"
+#include "../../romfs_index.h"
+}
+#include <cerrno>
 #include <csignal>
 #include <fcntl.h>
 #include <functional>
+#include <linux/magic.h>
 #include <map>
 #include <regex>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <thread>
 #include <tuple>
@@ -84,12 +91,19 @@ void test_release_save_lock(void);
 void test_pause_next_save_lock(void);
 void test_wait_for_save_pause(void);
 void test_resume_save(void);
-extern int test_pause_publish, test_hold_clock;
+extern int test_pause_publish, test_hold_clock, test_disk_on;
+extern char test_disk[];
+extern HosRomfsIndex *hos_romfs_index;
+extern int test_fail_pread, test_pread_first;
+extern pthread_t test_box_thread;
+extern volatile int test_boxes;
+extern char test_box[];
 extern int64_t test_next_clock;
 int64_t hos_now_ns();
 int test_save_lock_free(void);
 int hos_fs_save_progress(uint64_t* begun, int32_t* begun_slot, uint64_t* done, int32_t* done_slot, int64_t* done_ns);
 int hos_fs_save_root(char* out, size_t cap);
+int hos_fs_game_save_root(char* out, size_t cap);
 void hos_fs_save_end(void);
 int hos_save_dir_choose(void);
 const char* hos_save_dir_refused(void);
@@ -209,9 +223,36 @@ static std::pair<uint64_t, uint64_t> saves(bool writing = false, int32_t* begun_
   if (done_ns) *done_ns = at;
   return {b, d};
 }
-static fs::path base() {
-  static TempDir t;
+// (the cases' folders are in memory where there is a RAM file system with room, and the game's flushes are left out
+// (save_commit_stubs.c): on a slow or busy disk the flushes, and the files made and renamed, take longer than this check has
+// (#4420). The cases can't tell: their crashes are killed processes, and what one wrote is there, flushed or not. The
+// flushes' own case makes them, on the disk)
+static fs::path on_disk() {
+  static const TempDir t;
   return t.path;
+}
+static bool ram_has_room() {
+  struct statfs s;
+  return !statfs("/dev/shm", &s) && s.f_type == TMPFS_MAGIC && s.f_bavail * s.f_bsize > 16 << 20;
+}
+static fs::path base() {
+  struct Ram {
+    fs::path path;
+    Ram() {
+      char name[] = "/dev/shm/longshot-save-commit-XXXXXX";
+      if (ram_has_room() && mkdtemp(name)) path = name;
+      std::fprintf(stderr, "the cases' folders: %s\n", path.empty() ? "on the disk" : path.c_str());
+    }
+    ~Ram() {
+      std::error_code e;
+      if (!path.empty()) fs::remove_all(path, e);
+    }
+  };
+  static const Ram ram;
+  if (ram.path.empty()) return on_disk();
+  if (ram_has_room()) return ram.path;   // (asked for each case: another program may fill it)
+  std::fprintf(stderr, "/dev/shm has too little room left: this case's folder is on the disk\n");
+  return on_disk();
 }
 static Fs fresh(const std::string& name) { return Fs(base() / name); }
 static std::map<fs::path, int64_t> stamps(const fs::path& d, bool files_only = false) {
@@ -303,6 +344,116 @@ TEST_CASE("counted RomFS reads distinguish a failed block from end of file") {
   f.close(h);
   f.unmount();
   hos_romfs_dir = nullptr;
+}
+
+// (the game's file as a player has it: a .nup and its index, builder/crates/game-files/src/romfs.rs, with a file stored as it
+// is and one as a zstd frame. Told in the log alone: no memory for a read is not the drive's fault.
+// The "alone:" cases are run by the one after them, each in a process of its own: what is logged and told is counted a run)
+TEST_CASE("alone: a refused read of the nup" * doctest::skip()) {
+  Fs f = fresh("romfs-nup");
+  auto le = [](std::string& to, uint64_t v, int n) { for (; n--; v >>= 8) to += (char)(v & 255); };
+  const std::string nup = std::string("NUP\x01", 4) + std::string(252, 'n'), names = "packed.binraw.bin";
+  const std::string path = (f.root / "game.nup").string();
+  wr(f.root / "game.nup", nup);
+  std::string idx = "LSRI";
+  le(idx, 1, 4), le(idx, 2, 4), le(idx, 0, 4), le(idx, nup.size(), 8);
+  idx += nup.substr(0x18, 32);
+  le(idx, path.size(), 4), le(idx, names.size(), 4);
+  idx += path;
+  idx.resize((idx.size() + 7) / 8 * 8);
+  le(idx, 200, 8), le(idx, 3, 8), le(idx, 12, 8), le(idx, 0, 4), le(idx, 10, 2), le(idx, 1, 2);   // packed.bin
+  le(idx, 160, 8), le(idx, 3, 8), le(idx, 3, 8), le(idx, 10, 4), le(idx, 7, 2), le(idx, 0, 2);    // raw.bin
+  wr(f.root / "longshot_romfs.idx", idx + names);
+  char why[512] = "";
+  hos_romfs_dir = "/no/such/folder";
+  hos_romfs_index = hos_romfs_index_open((f.root / "longshot_romfs.idx").c_str(), why, sizeof why);
+  CAPTURE(why);
+  REQUIRE(hos_romfs_index);
+  REQUIRE(f.call(H_rom, {f.put(64, "rom", 4)}) == 0);
+  REQUIRE(f.call(H_open, {1024, f.put(256, "rom:/raw.bin", 13), 1}) == 0);
+  uint64_t h;
+  memcpy(&h, test_guest + 1024, 8);
+  CHECK(f.call(H_counted, {2048, h, 1, 8192, 2, 0}) == 0);
+  test_fail_pread = ENOMEM;
+  CHECK(f.call(H_counted, {2048, h, 1, 8192, 2, 0}) == ERROR);
+  CHECK(f.said("(2 bytes at 161)") == 1);
+  CHECK(f.call(H_open, {1024, f.put(256, "rom:/packed.bin", 16), 1}) != 0);
+  CHECK(f.said("(12 bytes at 200)") == 1);
+  char head[2];
+  uint64_t size;
+  hos_romfs_head("packed.bin", head, sizeof head, &size);
+  CHECK(f.said("bytes at 200)") == 3);   // (its first bytes, then the whole file tried)
+  test_fail_pread = 0;
+  f.close(h);
+  f.unmount();
+  hos_romfs_index_close(hos_romfs_index);
+  hos_romfs_index = nullptr;
+  hos_romfs_dir = nullptr;
+}
+
+// (issue 4227: a drive that cannot read the .nup left the game on a white screen, and the log had no reason)
+TEST_CASE("alone: a game file the drive cannot read" * doctest::skip()) {
+  Fs f = fresh("romfs-drive");
+  const std::string dir = f.root.string();
+  hos_romfs_dir = dir.c_str();
+  wr(f.root / "data.bin", "abc");
+  REQUIRE(f.call(H_rom, {f.put(64, "rom", 4)}) == 0);
+  REQUIRE(f.call(H_open, {1024, f.put(256, "rom:/data.bin", 14), 1}) == 0);
+  uint64_t h;
+  memcpy(&h, test_guest + 1024, 8);
+  auto refused = [&](int error) {
+    test_fail_pread = error;
+    const auto r = f.call(H_counted, {2048, h, 1, 8192, 2, 0});
+    test_fail_pread = 0;
+    return r;
+  };
+  auto boxes = [](int want) {   // (the notice is on a thread of its own: a wait for it, and for one too many)
+    auto shown = [] { return __atomic_load_n(&test_boxes, __ATOMIC_ACQUIRE); };   // (with the text and the thread it was shown on)
+    for (int i = 0; i < 200 && shown() < want; i++) usleep(10000);
+    usleep(50000);
+    return shown();
+  };
+  CHECK(f.call(H_counted, {2048, h, 1, 8192, 2, 0}) == 0);
+  for (int i = 0; i < 20; i++) CHECK(refused(ENOMEM) == ERROR);   // (not the drive's fault: the log alone, and not each time)
+  CHECK(f.said("there was no memory for it (error 12)") == 8);
+  CHECK(f.said("RomFS read failed for rom:/data.bin at 1, 2 bytes") == 8);
+  CHECK(boxes(0) == 0);
+  fflush(stdout);
+  const pid_t headless = fork();
+  if (!headless) {   // (a headless run has nobody to tell)
+    setenv("HOS_HEADLESS", "1", 1);
+    refused(EIO);
+    _exit(boxes(1));
+  }
+  int st = 0;
+  REQUIRE(waitpid(headless, &st, 0) == headless);
+  CHECK(st == 0);
+  hos_romfs_dir = "/no/such/folder";   // (a drive unplugged in play: the folder is gone too, and the player is still told)
+  CHECK(refused(EIO) == ERROR);
+  hos_romfs_dir = dir.c_str();
+  CHECK(f.said("the drive reported an I/O error (error 5)"));
+  REQUIRE(boxes(1) == 1);
+  CHECK_FALSE(pthread_equal(test_box_thread, pthread_self()));   // (the game's thread goes on while it is up)
+  CHECK(std::string(test_box).find("the drive reported an I/O error") != std::string::npos);
+  CHECK(std::string(test_box).find("another drive") != std::string::npos);
+  test_pread_first = 1;   // (one byte read, the next refused: the place is the refused one's)
+  CHECK(refused(EIO) == ERROR);
+  CHECK(f.said("(1 bytes at 2)"));
+  test_logs[0] = 0;
+  for (int i = 0; i < 1000; i++) refused(EIO);   // (a game that asks for the file again and again)
+  CHECK(boxes(1) == 1);
+  CHECK(strlen(test_logs) < 8192);
+  f.close(h);
+  f.unmount();
+  hos_romfs_dir = nullptr;
+}
+
+TEST_CASE("a game file that cannot be read: the log says where and why, and the player is told once") {
+  for (const char* name : {"alone: a refused read of the nup", "alone: a game file the drive cannot read"}) {
+    const SelfRun r = run_self(name);
+    CHECK_MESSAGE(r.status == 0, r.out);
+    CHECK_MESSAGE(r.out.find(" 1 passed | 0 failed |") != std::string::npos, r.out);   // (one was there to run)
+  }
 }
 
 // (the workers are forks of this process)
@@ -429,11 +580,58 @@ TEST_CASE("(b) three files committed together, nothing staged left, a no-op Comm
   CHECK(rd(f.c / "slot_00/progress.sav") == "progress");
   CHECK(rd(f.c / "slot_00/caption.sav") == "caption");
   f.clean();
+  for (auto& e : fs::recursive_directory_iterator(f.c))   // (an hour old: a rewrite shows, however soon it comes)
+    fs::last_write_time(e, fs::last_write_time(e) - std::chrono::hours(1));
   const auto before = stamps(f.c);
   CHECK(f.commit() == 0);
   CHECK(stamps(f.c) == before);
   for (const char* s : {"fs: save: published 3 files in ", "create file", "write save:", "resize save:", "close save:", "fs: Commit:"})
     CHECK_MESSAGE(f.said(s) > 0, s);
+  f.unmount();
+}
+
+// (what a save needs to outlive a power cut, which no other case can see: each step is on the disk before one relies on it)
+TEST_CASE("a Commit flushes the staged files and their folders, publishes the journal, then the files, then ends the journal") {
+  Fs f(fs::canonical(on_disk()) / "flush-order");   // (the flushes name the files as the system does)
+  wr(f.c / "option.sav", "old");
+  f.mount();
+  auto steps = [&](const std::function<uint64_t()>& work) {
+    test_disk[0] = 0, test_disk_on = 1;
+    CHECK(work() == 0);
+    test_disk_on = 0;
+    std::string s = test_disk;
+    std::replace(s.begin(), s.end(), '\\', '/');
+    for (const auto& [path, name] : {std::pair{f.j, "JOURNAL"}, {f.c, "SAVE"}, {f.w, "WORK"}, {f.root, "USER"},
+                                     {f.root.parent_path(), "ABOVE"}})
+      for (size_t at; (at = s.find(path.string())) != std::string::npos;) s.replace(at, path.string().size(), name);
+    return s;
+  };
+  f.replace("slot_00/progress.sav", "progress");
+  const uint64_t h = f.open("option.sav");
+  CHECK(f.call(H_resize, {h, 7}) == 0);
+  CHECK(f.write(h, "options") == 0);
+  CHECK(steps([&] { return f.call(H_flush, {h}); }) == "flush WORK/option.sav 7\n");
+  f.close(h);
+  CHECK(steps([&] { return f.commit(); }) ==
+        "flush SAVE/0.longshot-new 7\n"   // (whole, and their names, before the journal that promises them)
+        "flush SAVE/2.longshot-new 8\n"
+        "sync SAVE\n"
+        "sync USER/save\n"
+        "sync USER\n"
+        "sync ABOVE\n"
+        "flush JOURNAL.tmp 48\n"
+        "move JOURNAL.tmp JOURNAL\n"
+        "sync USER/save-work\n"   // (the journal's own name, before a committed file changes)
+        "move SAVE/0.longshot-new SAVE/option.sav\n"
+        "move SAVE/2.longshot-new SAVE/slot_00/progress.sav\n"
+        "sync SAVE/slot_00\n"   // (each changed folder, the save's own last, before the journal goes)
+        "sync SAVE\n"
+        "delete JOURNAL\n"
+        "sync USER/save-work\n");
+  CHECK(steps([&] { return f.commit(); }) == "");   // (nothing new: no step at all)
+  CHECK(rd(f.c / "option.sav") == "options");
+  CHECK(rd(f.c / "slot_00/progress.sav") == "progress");
+  f.clean();
   f.unmount();
 }
 
@@ -717,7 +915,7 @@ TEST_CASE("an older save can publish after a newer save on another account") {
   CHECK(second_publication.at_ns == done_ns);
   CHECK(done_slot == 72);
   a.call(H_unmount, {other});
-  CHECK(hos_fs_save_mount() == second_mount);
+  CHECK(hos_fs_save_mount() == first_mount);
   a.unmount();
 }
 
@@ -1787,6 +1985,13 @@ static int run_case(const char* name) {
   dup2(1, 2);   // (its failures in the output the case reads)
   signal(SIGXFSZ, SIG_IGN);
   int bad = 0;
+  if (!strncmp(name, "alone: ", 7)) {
+    doctest::Context ctx;
+    ctx.addFilter("test-case", name);
+    ctx.setOption("no-skip", true);
+    ctx.setOption("no-colors", true);
+    return ctx.run();
+  }
   const std::string n = name, user = getenv("TEST_USER") ? getenv("TEST_USER") : "", dir = getenv("TEST_DIR") ? getenv("TEST_DIR") : "";
   if (n == "close-paired" || n == "close-failed") {
     const bool fail = n == "close-failed";
@@ -1916,4 +2121,32 @@ TEST_CASE("shutdown sees the final successful publication and leaves a failed Co
     const SelfRun r = run_self(name);
     CHECK_MESSAGE(r.status == 0, r.out);
   }
+}
+
+TEST_CASE("a slot check pins the active writable mount and follows the surviving account") {
+  Fs f = fresh("inspect-mounted-save");
+  f.mount();
+  const auto first = hos_fs_save_mount();
+  const auto alias = f.put(4096, "second", 7);
+  test_guest[128] = 2;
+  const auto result = f.call(H_mount, {alias, 128});
+  test_guest[128] = 1;
+  REQUIRE(result == 0);
+  REQUIRE(hos_fs_save_mount() != first);
+  char root[2048], user[33];
+  REQUIRE(hos_fs_game_save_root(root, sizeof root) == 1);
+  CHECK(std::string(root).ends_with("00000000000000000000000000000002"));
+  CHECK(waits_for_save_lock([&] { f.call(H_unmount, {alias}); }, [] { hos_fs_save_end(); }));
+  CHECK(hos_fs_save_mount() == first);
+  CHECK((hos_fs_save_user(user, sizeof user) && std::string(user) == UID));
+  REQUIRE(hos_fs_game_save_root(root, sizeof root) == 1);
+  hos_fs_save_end();
+  std::string mounted = root;
+  std::replace(mounted.begin(), mounted.end(), '\\', '/');
+  CHECK(mounted == f.c.string());
+  f.unmount();
+  const int stale = hos_fs_game_save_root(root, sizeof root);
+  if (stale) hos_fs_save_end();
+  CHECK(stale == 0);
+  CHECK(test_save_lock_free());
 }

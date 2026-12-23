@@ -81,17 +81,22 @@ fn f32_of(v: Option<&J>, or: f32) -> f32 {
 
 /// A save slot's store file of the mod's, on the fake game's disk (`<user>/modstore/save/default/slot_NN/`).
 fn slot_path(g: &Game, slot: i64) -> std::path::PathBuf {
+    slot_path_of(&g.id, slot)
+}
+
+/// Mod `id`'s file of save slot `slot`.
+fn slot_path_of(id: &str, slot: i64) -> std::path::PathBuf {
     super::disk::TestDisk::user()
         .join("modstore")
         .join("save")
         .join("default")
         .join(format!("slot_{slot:02}"))
-        .join(api::storage::file_name(&g.id))
+        .join(api::storage::file_name(id))
 }
 
-fn slot_file(g: &Game, slot: i64) -> Option<J> {
+fn slot_file_of(g: &Game, id: &str, slot: i64) -> Option<J> {
     use api::disk::Disk;
-    let b = g.disk.read(&slot_path(g, slot), 64 << 20).ok()?;
+    let b = g.disk.read(&slot_path_of(id, slot), 64 << 20).ok()?;
     serde_json::from_slice(&b).ok()
 }
 
@@ -558,6 +563,18 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                 m.off = true;
             }
             Ok(json!({ "id": m.id }))
+        }
+        "systemSetting" => {
+            let name = str_of(&a["name"], "systemMod(name): the name")?;
+            let key = str_of(&a["id"], "setting(id): the id")?;
+            let m = g.systems.iter().find(|m| m.name == name).ok_or("systemMod: no such system mod")?;
+            let (Some(s), Some(main)) = (services, main) else { return Ok(J::Null) };
+            let text = s
+                .settings
+                .borrow()
+                .get(main, &s.storage.borrow(), &m.id, &m.manifest, key)
+                .map_err(|e| format!("setting(\"{key}\"): {}", e.message))?;
+            serde_json::from_str(&text).map_err(|e| e.to_string())
         }
         "systemSetSetting" => {
             let name = str_of(&a["name"], "systemMod(name): the name")?;
@@ -1081,6 +1098,10 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                 .ok_or("dropFor(location): \"map/id\" or the id, 16 hex digits")?;
             Ok(json!(g.world.drop_for(id, item)))
         }
+        "particleName" => {
+            // (an effect's name as the game's effect links read it; the name of the one that plays)
+            Ok(json!(g.world.particle_name(str_of(a, "particleName(name): the effect's name")?)))
+        }
         "refuseSpawn" => {
             World::refuse_spawn(str_of(a, "refuseSpawn(name): the actor file's name")?);
             Ok(J::Null)
@@ -1393,6 +1414,7 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
         "gfxRenderer" => g.post.set_renderer(a).map(|()| J::Null),
         "gfxReshadeSplit" => Ok(json!(g.post.reshade_split_now())),
         "gfxConstants" => Ok(g.programs.constants()),
+        "gfxCoat" => Ok(g.coat.now()),
         "gfxReport" => {
             let id = a["id"].as_u64().ok_or("gfx.report(effect): an effect of game.gfx.effects")?;
             g.post.set_report(id, &a["report"]);
@@ -1634,7 +1656,7 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                 if let Some(s) = services {
                     s.storage.borrow().wait_written(5_000_000_000);
                 }
-                return Ok(slot_file(g, slot).and_then(|f| f.get("data").cloned()).unwrap_or(J::Null));
+                return Ok(slot_file_of(g, &g.id, slot).and_then(|f| f.get("data").cloned()).unwrap_or(J::Null));
             }
             let (Some(s), Some(main)) = (services, main) else { return Ok(J::Null) };
             let st = s.storage.borrow();
@@ -1647,12 +1669,28 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
             }
             Ok(J::Object(out))
         }
+        "storedFlags" => {
+            // (the save flags as stored, the data's entry of the empty key: the playthrough's, or with a slot that slot's
+            // file's; the tested mod's, or another's by its id)
+            let id = a["mod"].as_str().map_or_else(|| g.id.clone(), str::to_owned);
+            if let Some(slot) = a["slot"].as_i64() {
+                if let Some(s) = services {
+                    s.storage.borrow().wait_written(5_000_000_000);
+                }
+                let flags = slot_file_of(g, &id, slot).and_then(|f| f.get("data").and_then(|d| d.get("").cloned()));
+                return Ok(flags.filter(J::is_object).unwrap_or_else(|| json!({})));
+            }
+            let (Some(s), Some(main)) = (services, main) else { return Ok(json!({})) };
+            let flags = s.storage.borrow().flags_stored(main, &id).unwrap_or_default();
+            Ok(J::Object(flags.into_iter().map(|(n, v)| (n, json!(v))).collect()))
+        }
         "claims" => {
             let Some(s) = services else { return Ok(json!({})) };
             let c = s.claims.borrow();
-            // (the claims the mod holds, and the others a test gave another mod or the game's own)
+            // (the claims the mod holds, and the others a test gave another mod or the game's own; a shared claim
+            // by its first holder, as claimant() names it)
             let mut names: Vec<String> = c.held_by(&g.id).into_iter().map(str::to_owned).collect();
-            names.extend(["camera", "input.pad", "items.rewards", "audio.groups"].map(str::to_owned));
+            names.extend(["camera", "input.pad", "items.rewards", "items.prices", "audio.groups"].map(str::to_owned));
             for m in &g.manifest.claims {
                 names.push(m.clone());
             }
@@ -1660,14 +1698,23 @@ fn call(g: &mut Game, services: Option<&Services>, main: Option<&MainThread>, op
                 names.iter().filter_map(|k| c.holder(k).map(|h| (k.clone(), J::String(h.to_owned())))).collect();
             Ok(J::Object(held))
         }
-        "claimHeldBy" => {
-            let claim = str_of(&a["claim"], "claimHeldBy(claim, mod): the claim")?;
+        "claimHeldBy" | "claimSharedBy" => {
+            let claim = str_of(&a["claim"], &format!("{op}(claim, mod): the claim"))?;
             let (Some(s), Some(main)) = (services, main) else { return Ok(J::Null) };
             let mut c = s.claims.borrow_mut();
             match a["mod"].as_str() {
-                Some(by) => c.take(main, by, claim).map_err(|e| format!("claimHeldBy: {}", e.message))?,
+                // (another mod beside the mod under test in a shared claim: items.rewards, items.prices)
+                Some(by) if op == "claimSharedBy" => {
+                    c.take_shared(main, by, claim).map_err(|e| format!("{op}: {}", e.message))?;
+                }
+                // (another mod holding it alone, as a randomizer that declares it)
+                Some(by) => c.take(main, by, claim).map_err(|e| format!("{op}: {}", e.message))?,
+                None if op == "claimSharedBy" => return Err("claimSharedBy(claim, mod): the mod".into()),
+                // (no one but the mod under test: every other holder gone, a shared claim's too)
                 None => {
-                    if let Some(h) = c.holder(claim).map(str::to_owned).filter(|h| *h != g.id) {
+                    let others: Vec<String> =
+                        c.holders(claim).into_iter().filter(|h| *h != g.id).map(str::to_owned).collect();
+                    for h in others {
                         c.gone(&h);
                     }
                 }

@@ -246,6 +246,24 @@ fn signed_pack_index_rejects_a_changed_list_and_unknown_format() {
 }
 
 #[test]
+fn a_standalone_nightly_is_judged_by_min_nightly() {
+    let (s, mut b) = setup("pack-nightly");
+    s.write("version/builds/default/longshot_version.txt", "version=nightly-1747-8283a504\n");
+    b.version_dir = Some(s.path().join("version"));
+    s.write(
+        "tool/mod.toml",
+        "id = \"me/tool\"\nname = \"Tool\"\nversion = \"1.0.0\"\nlicense = \"MIT\"\nminNightly = 1748\n",
+    );
+    run(&b, &["add", s.path().join("tool").to_str().unwrap()]);
+    assert_eq!(run(&b, &["version-info"])["version"], "nightly-1747-8283a504");
+    let row = &run(&b, &["fits"])["versions"][0];
+    assert_eq!(row["fits"], false, "{row}");
+    assert!(row["reason"].as_str().unwrap().contains("nightly-1748"), "{row}");
+    s.write("version/builds/default/longshot_version.txt", "version=nightly-1748-0e5fdd4a\n");
+    assert_eq!(run(&b, &["fits"])["versions"][0]["fits"], true);
+}
+
+#[test]
 fn version_record_omits_preview_only_services() {
     let (_, b) = setup("pack-features");
     let info = run(&b, &["version-info"]);
@@ -253,6 +271,35 @@ fn version_record_omits_preview_only_services() {
     assert!(info["system_mods"]["system/discord"].is_string());
     assert!(names.iter().any(|f| f == "gfx.world"));
     assert!(!names.iter().any(|f| f == "game.textShown" || f == "camera.override.collide"));
+}
+
+/// The record names what a player's game of the supported build has, its hook sites and named locations among it (no
+/// game runs in the builder), so a mod that requires the map's, the items' or the actors' features fits the release.
+#[test]
+fn version_record_has_what_the_supported_build_gives() {
+    let (s, b) = setup("pack-build-features");
+    let needs = ["map.layer", "map.override", "ui.surface.minimap", "items.checked", "items.granted", "actors.list"];
+    // (a fake game of this thread's without the lock-on cursor's sites is no part of the record's)
+    game_core::hud::lock_on::lack_for_tests(true);
+    let info = run(&b, &["version-info", "--version", "v5.0.0"]);
+    game_core::hud::lock_on::lack_for_tests(false);
+    let names = info["features"].as_array().unwrap();
+    for name in needs.iter().chain(&[
+        "ui.hud.lockOn",
+        "rules.damageTaken",
+        "game.flags.set",
+        "game.titleMenu",
+        "player.state.gait",
+    ]) {
+        assert!(names.iter().any(|f| f == name), "{name}");
+    }
+    assert_eq!(host_sys::info::build_id(), "", "the caller's stand-in host is left as it was");
+    assert_eq!(game_core::locations::Location::items_pouchAdd.addr(), 0, "and its named locations");
+    let requires = json!({"id":"me/map","name":"Map","version":"1.0.0","requires":needs}).to_string();
+    s.write("map/mod.toml", toml_of(&requires));
+    run(&b, &["add", s.path().join("map").to_str().unwrap()]);
+    let path = s.write("report.json", info.to_string());
+    assert_eq!(run(&b, &["fits", "--version-info", path.to_str().unwrap()])["versions"][0]["fits"], true);
 }
 
 #[test]

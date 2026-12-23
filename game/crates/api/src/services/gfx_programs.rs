@@ -68,7 +68,7 @@ pub fn program_key(s: &str) -> ApiResult<u64> {
     u64::from_str_radix(s, 16).map_err(|_| ApiError::argument("not a program key"))
 }
 
-fn object<'v>(
+pub(super) fn object<'v>(
     v: &'v serde_json::Value,
     what: &str,
     fields: &[&str],
@@ -86,7 +86,7 @@ fn object<'v>(
     Ok(o)
 }
 
-fn number(o: &serde_json::Map<String, serde_json::Value>, what: &str, key: &str) -> ApiResult<Option<f64>> {
+pub(super) fn number(o: &serde_json::Map<String, serde_json::Value>, what: &str, key: &str) -> ApiResult<Option<f64>> {
     match o.get(key) {
         None => Ok(None),
         Some(v) => v
@@ -430,6 +430,25 @@ impl Services {
         let program = program_key(program)?;
         let kind = constant_of(program, options)?;
         self.program_hook_add(main, id, kind, format!("a constant of program {program:016x} scaled"))
+    }
+
+    /// Apply a minimum to the word the renderer receives, even when the frame step changes between draws.
+    pub(crate) fn program_constant_minimum(
+        &self,
+        main: &MainThread,
+        id: &ModId,
+        program: u64,
+        buffer: u32,
+        word: u32,
+        minimum: f32,
+    ) -> ApiResult<Handle> {
+        self.sink_ok()?;
+        if program == 0 || !(3..=18).contains(&buffer) || word >= 16384 {
+            return Err(ApiError::argument("invalid program or uniform buffer word"));
+        }
+        let factor = factor_ok(f64::from(minimum))?;
+        let kind = ProgramHookKind::Constant { program, buffer, word, factor, power: 0 };
+        self.program_hook_add(main, id, kind, format!("minimum for program {program:016x} c{buffer} word {word}"))
     }
 
     /// `gfx.programs.blendHistory`: one a program.

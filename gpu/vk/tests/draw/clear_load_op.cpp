@@ -89,6 +89,14 @@ struct Pass {
     uint16_t sampled_targets = 0;
     uint16_t written = 0;
     uint64_t rt_serial = ~0ull;
+    bool vrs_attached = false;
+    uint64_t vrs_cache_frame = ~0ull;
+    uint64_t vrs_cache_epoch = 0;
+    bool vrs_cache_post_bloom = false;
+    bool vrs_cache_post_bloom_learned = false;
+    bool vrs_cache_gameplay_ok = false;
+    int vrs_cache_mode = 0;
+    bool vrs_cache_writes_scene = false;
     PendingClears pending;
 };
 
@@ -170,6 +178,8 @@ static std::vector<ClearAttRec> g_clear_atts;
 static int g_masked_draws = 0;
 static int g_barriers = 0;
 static int g_desc_disturbed = 0;
+static struct { bool vrs_attach = false; } dev;
+static bool vrs_begin_pass(VkCommandBuffer, const Targets&, VkRenderingFragmentShadingRateAttachmentInfoKHR&) { return false; }
 
 static void reset_log() {
     g_trans.clear();
@@ -210,7 +220,7 @@ struct MeshBatchSt { bool open = false; void draw(int, uint16_t, bool) {} void s
 struct MeshBp { std::vector<VkCommandBuffer> segs; MeshBatchSt st; };
 static MeshBp& mesh_bp() { static MeshBp b; return b; }
 static bool mesh_bp_open() { return kMacPaths && mesh_bp().st.open; }   // (vk_draw.cpp's: off Apple a constant false)
-static thread_local bool mesh_batch_owed = false;
+[[maybe_unused]] static thread_local bool mesh_batch_owed = false;
 static VkCommandBuffer mesh_batch_cmd(VkCommandBuffer cmd) { return cmd; }
 static VkCommandBuffer mesh_batch_emit() { return VK_NULL_HANDLE; }
 static void draw_binds_carry(VkCommandBuffer) {}

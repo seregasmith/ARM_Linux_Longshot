@@ -32,6 +32,7 @@ pub mod bridge;
 pub mod camera;
 pub mod controls;
 pub mod debug;
+pub mod edits;
 pub mod heart_gauge;
 pub mod heart_protection;
 pub mod hud;
@@ -48,6 +49,7 @@ pub mod ocarina;
 pub mod output;
 pub mod pad;
 pub mod pad_light;
+pub mod particles;
 pub mod pause;
 pub mod pause_buttons;
 pub mod player;
@@ -78,6 +80,7 @@ pub mod watch;
 pub mod engine;
 pub mod equipment;
 pub mod fixes;
+pub mod foveated;
 pub mod gear;
 
 /// A mutex's lock, taken whether or not a holder panicked (the game build aborts on a panic; tests go on).

@@ -41,7 +41,7 @@ struct DrawArgs {
     int max = 0, stride = 0;
 };
 struct NvnState { bool restart = false; };
-struct Program { uint64_t key = 0; bool draw_base = false; VkPipelineLayout layout = nullptr; VkShaderStageFlags push_stages = 0; };
+struct Program { uint64_t key = 0, variant = 0; bool draw_base = false; VkPipelineLayout layout = nullptr; VkShaderStageFlags push_stages = 0; };
 namespace Shader::Backend::SPIRV { constexpr uint32_t DRAW_BASE_PUSH_OFFSET = 60; }   // (emit_spirv.h)
 struct Targets {};
 
@@ -123,10 +123,10 @@ static uint64_t stream_alloc(uint64_t n, uint64_t align) {
 // gpu_buffer_bind copies only for import_in_background)
 static VkBuffer const kGame = reinterpret_cast<VkBuffer>(0x6a);
 static bool bind_from_stream, fail_count;
-static BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool) {
+static BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool, bool may_copy = true) {
     if (!gpu || (fail_count && gpu == 0x600)) return {};
     BufferRef r;
-    if (bind_from_stream && !memory_gpu_written(gpu, size)) {
+    if (bind_from_stream && may_copy && !memory_gpu_written(gpu, size)) {
         const uint64_t at = stream_alloc(size, 16);
         if (at == UINT64_MAX) return {};
         std::memcpy(cur->mapped + at, guest.data() + gpu, size);
@@ -136,7 +136,9 @@ static BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool) {
     r.buffer = kGame, r.offset = gpu, r.size = size;
     return r;
 }
-static BufferRef fast_vi_bind(uint64_t gpu, uint64_t size) { return gpu_buffer_bind(gpu, size, false); }
+static BufferRef fast_vi_bind(uint64_t gpu, uint64_t size, bool may_copy = true) {
+    return gpu_buffer_bind(gpu, size, false, may_copy);
+}
 static int logged;
 static void logf(const char*, ...) { logged++; }
 
@@ -172,7 +174,7 @@ static void scene_xfb_drop() {}
 static void rt_xfb_capture(VkCommandBuffer, const Program&, const NvnState&, const Targets&, VkPrimitiveTopology, const DrawArgs&, uint32_t) {}
 // (the motion capture after an indexed draw, #1449: a function of its own in vk_draw.cpp, not this check's)
 template <class Query>
-static void motion_capture_after(VkCommandBuffer, const Program&, const NvnState&, const Targets&, VkPrimitiveTopology, const DrawArgs&,
+static void motion_capture_after(VkCommandBuffer, const Program&, uint64_t, const NvnState&, const Targets&, VkPrimitiveTopology, const DrawArgs&,
                                  uint32_t, bool, Query&) {}
 static int st_draws, skipped_at;
 static struct { int draws; } ps;
@@ -213,6 +215,7 @@ static bool perf_timeline_on() { return false; }
 namespace perf_lines { inline bool lines() { return false; } }
 static void draw_tail(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d, VkPrimitiveTopology topo) {
     const Program p;
+    const Program& looked = p;
     const Targets at;
     struct { void* cmd = nullptr; } stats_query;
     Occ occ;
@@ -487,6 +490,13 @@ int main(int argc, char** argv) {
     CHECK(run(d, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false) && dc.counted && dc.max == 2 && stream_allocs == 1);
     CHECK(dc.cnt == kGame && dc.cnt_offset == 0x600 && dc.args == kStream && args_reach() == 12 && ib.buffer == kStream);
     gpu_writes = {}, bind_from_stream = false, d.count_addr = 0;
+    // (16-bit indices, not widened, the records and the indices bindable from a copy in the stream, as RX_VK_ASYNC_IMPORT=1
+    // binds a range not yet imported: the indices the records reach are the GPU's to find, so the index buffer is bound in
+    // the game's memory, never as a copy of the 4 bytes asked for: BeanBot's F8 on #3412)
+    bind_from_stream = true, d.itype = 1;
+    CHECK(run(d, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false) && dc.kind == kIndexedIndirect && dc.max == 2);
+    CHECK(ib.buffer == kGame && ib.offset == 0x100 && ib.type == VK_INDEX_TYPE_UINT16 && dc.args == kStream);
+    bind_from_stream = false, d.itype = 0;
     d.indirect = 0, d.max = 0, d.stride = 0;
 
     // (quads and draws without indices: as before)

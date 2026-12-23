@@ -241,6 +241,10 @@ declare module "longshot/testing" {
     readonly buttons: PadButtons;
     readonly left: Stick;
     readonly right: Stick;
+    /** The mods' transform (input.pad.transform) of what the sticks leave out, null with none: the native mouse
+     *  camera's factors and the motion sensor's axes reversed. The sticks above are already transformed. */
+    readonly transform: null | { readonly mouse: { readonly x: number; readonly y: number };
+      readonly motion: { readonly x: boolean; readonly y: boolean; readonly z: boolean } };
   }
 
   /** The controller (longshot/input): what the player holds, and what the game reads after the mod. */
@@ -258,7 +262,7 @@ declare module "longshot/testing" {
     tapKey(name: string): FakeGame;
     /** The mouse moves before the next frame (a pointer capture's `moved`). */
     movePointer(dx: number, dy: number): FakeGame;
-    /** What the game reads this frame: after the filters, the consumed buttons and the presses. */
+    /** What the game reads this frame: after the filters, the consumed buttons, the presses and the transforms. */
     readonly gameReads: PadRead;
     readonly presses: ReadonlyArray<{ readonly frame: number; readonly button: PadButton; readonly seconds: number }>;
     readonly rumbles: ReadonlyArray<{ readonly frame: number; readonly strength: number; readonly seconds: number }>;
@@ -461,7 +465,7 @@ declare module "longshot/testing" {
   /** A world shape as the mod set it (gfx.world). */
   export interface FakeWorldShape {
     readonly id: number;
-    readonly kind: "line" | "box" | "circle" | "billboard";
+    readonly kind: "line" | "box" | "circle" | "billboard" | "model";
     readonly a: Vec3;
     readonly b: Vec3 | null;
     readonly radius: number | null;
@@ -511,6 +515,8 @@ declare module "longshot/testing" {
     readonly reshadeSplit: number | null;
     /** The program hooks' scaled words (gfx.programs.scaleConstant) as the renderer was last given them, every mod's. */
     readonly constants: { owner: string; program: string; buffer: number; word: number; factor: number; reciprocal: boolean }[];
+    /** The coat (gfx.coat) as the renderer was last given it: how much lies now, faded, and its colour, linear. */
+    readonly coat: { readonly amount: number; readonly color: readonly [number, number, number] };
     /** What the effect's handle's info() answers now. */
     info(id: number): { at: string; enabled: boolean; state: FakeEffect["state"]; reason: string | null; gpuMs: number | null };
     readonly world: {
@@ -789,8 +795,9 @@ declare module "longshot/testing" {
     /** A window by its title, open or closed by the player; null none. */
     window(title: string): UiWindow | null;
     /** The player presses its close box. A window with titleBar false has none (an error): focus it and nav("back"),
-     *  or press the mod's own Close control. */
-    close(window: UiWindow | string): void;
+     *  or press the mod's own Close control. For a debug page, use
+     *  `const page = game.ui.debugPage(); if (page?.open) game.ui.close(page);`. */
+    close(window: UiWindow | string | { mod: number; root: UiTreeNode }): void;
     /** The player drags its title bar by dx, dy target px. A window with titleBar false has none (an error): the
      *  player cannot move it; its place is its x, y or dock. */
     move(window: UiWindow | string, dx: number, dy: number): void;
@@ -804,9 +811,13 @@ declare module "longshot/testing" {
     /** An image as the game has it (the only Image shown when none is given, or a src). */
     image(target?: UiTarget): { src: string; state: "ready" | "failed" | "loading"; width?: number; height?: number;
       bytes?: number; why?: string };
-    /** The debug page mounted: its root, title, and whether it is open (hosted). */
+    /** The debug page mounted: its root, title, and whether it is open (hosted). The one open, whichever mod's; with
+     *  none open, the first mounted, by mod. Null with none mounted. */
     debugPage(): { mod: number; root: UiTreeNode; title: string; open: boolean } | null;
-    /** The player opens a mod's debug page (this one's by default), as its key does. */
+    /** The player opens a mod's debug page (this one's by default), as its key does. closeDebug() closes it. So does
+     *  its close box (close() on what debugPage() gives), and nav("back") when the page passes Back on to its host, as
+     *  Esc in the game: with a dropdown open Back closes the dropdown, and an enabled control of the page with the
+     *  focus key "@back" or "@no" is pressed in its place. */
     openDebug(mod?: string): void;
     closeDebug(): void;
     /** The batches the mod's UI committed so far, and the last one's changes ([op, id], ["text", id, text]). */
@@ -858,7 +869,8 @@ declare module "longshot/testing" {
     readonly audio: FakeAudio;
     /** What longshot/time gameStarted() gives: Unix seconds (options.gameStarted; 1700000000 by default). */
     gameStarted: number;
-    /** Claims and their holders: another mod's (claimHeldBy, options.claims), and this mod's while it holds one. */
+    /** Claims and their holders: another mod's (claimHeldBy, claimSharedBy, options.claims), and this mod's while it
+     *  holds one; a shared claim by its first holder. */
     readonly claims: { readonly [claim: string]: string };
     /** The mod holds the game still (game.pause), or hides its HUD (hideGameHud). */
     readonly paused: boolean;
@@ -910,6 +922,10 @@ declare module "longshot/testing" {
     scaleFor(kind: "heals" | "falls" | "rupees", value: number, where?: { reason?: string | null }): number;
     /** What an empty bottle the game would fill with `content` is filled with now (rules.bottles), else `content`. */
     bottleFor(content: string): string;
+    /** The effect the game plays where its effect links play `name` now, by the particle rules of the last frame
+     *  (gfx.particles): the rule's effect, `""` (an empty name: nothing played) where one hides it, else `name`. In the real game,
+     *  play where the effect shows (a sword hitting an enemy, for `"RctHit_*"`). */
+    particleName(name: string): string;
     /** How many an event's give of `item` gives now (`count` the event's own, 1 by default): the best gift's
      *  `give.count` when it has one, else `count`. */
     giftCountFor(item: string, where?: { map?: string | null; giver?: string | null }, count?: number): number;
@@ -1107,8 +1123,13 @@ declare module "longshot/testing" {
     frameStats(stats: FakeStats | null): this;
     /** What the mod's last stats.frame asked for (detail null: it has not asked since the last read of this). */
     readonly frameStatsAsked: { readonly detail: StatsDetail | null; readonly render: boolean };
-    /** Another mod holds a claim (null: no one). */
+    /** Another mod holds a claim alone, as a mod that declares it does (null: no one but this mod, every other holder
+     *  of the claim gone). */
     claimHeldBy(claim: string, modId: string | null): this;
+    /** Another mod holds a shared claim (`items.rewards`, `items.prices`) beside the others, as a mod that adds a
+     *  reward or a price without declaring it does: the mod under test's rules are let in beside it. Its rules are not
+     *  made: a clash with a place of another mod's is not played here. */
+    claimSharedBy(claim: string, modId: string): this;
     /** (a system mod's longshot/mods inspect(), docs/modding/system-mods.md) The numbers inspect() gives for a mod, over
      *  what the fake game knows itself (its state, faults, log): it times nothing, so they are 0 until set. */
     modStats(id: string, stats: {
@@ -1219,7 +1240,7 @@ declare module "longshot/testing" {
     /** The most Link holds of the item (`null`, or left out: no most), as the game's bag holds its ammunition: the
      *  pouch's add past it is taken and adds what fits (none when he holds that many). */
     setMost(item: string, most?: number | null): this;
-    /** Before start(): what `version` says for the session. */
+    /** Before start(): what `version` says for the session. fresh() puts it back: give it again after one. */
     setVersion(partial: Partial<Omit<Version, "api">>): this;
     hasFeature(name: string): boolean;
     /** The game saves into a slot (default: the playthrough's own, else 0): storage.save's data is committed to it, and
@@ -1233,8 +1254,9 @@ declare module "longshot/testing" {
     deleteSlot(slot: number): this;
     /** The stored data as plain values; for "save" with a slot, that slot's committed data (null when none). */
     storedData(scope: StorageScope, slot?: number): { [key: string]: Value } | null;
-    /** The save flags (storage.save.flags) as stored: the playthrough's, or a slot's committed ones; {} when none was set. */
-    storedFlags(slot?: number): { [id: string]: number };
+    /** The save flags (storage.save.flags) as stored: the playthrough's, or a slot's committed ones; {} when none was set.
+     *  `mod`: another mod's (an added one, whose shared flags the tested mod sets through `save.flags.of`). */
+    storedFlags(slot?: number, mod?: string): { [id: string]: number };
     seedStorage(scope: StorageScope, data: { [key: string]: Value },
       options?: { dataVersion?: number; modVersion?: string; slot?: number }): this;
     storageSnapshot(): StorageSnapshot;
@@ -1253,7 +1275,7 @@ declare module "longshot/testing" {
      * One of Longshot's system mods in this game, from this checkout (game/mods/<name>), as the game runs the one its
      * build ships: "discord" or "system/discord". A mod naming one in its dependencies, or one of its settings in
      * "reads", gets it at start() anyway; this reaches its game (its log, its settings: `setSetting` there is what the
-     * mod's `settings.get("<mod>:<id>")` reads, and its settings.changed tells). `{ off: true }`: the player switched it off. Before the first frame.
+     * mod's `settings.get("<mod>:<id>")` reads, and its settings.changed tells; `setting` reads one). `{ off: true }`: the player switched it off. Before the first frame.
      */
     systemMod(name: string, options?: Omit<FakeGameOptions, "modDir">): FakeGame;
     /** (`Longshot.exe mod test`) A fake Discord app on the PC at `endpoint` (Discord's first on Linux by default), as the

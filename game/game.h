@@ -71,6 +71,9 @@ struct MkwUiOutput;
 // The files' slot.
 #define GAME_BUILDER_FILES_SLOT 1
 
+// The shelter map's cells a side.
+#define GAME_COAT_SIDE 128
+
 // A row's kind (`GameSettingRow.kind`): on or off.
 #define GAME_SETTING_TOGGLE 0
 
@@ -210,7 +213,7 @@ struct MkwUiOutput;
 // A curve put in place of the one the fragment programs it finds write.
 #define GAME_HOOK_CURVE 3
 
-// A word of a program's uniform buffer scaled as it is uploaded.
+// A word of a program's uniform buffer adjusted as it is uploaded.
 #define GAME_HOOK_CONSTANT 4
 
 // A program's first colour target blended with its own last result.
@@ -285,8 +288,9 @@ struct MkwUiOutput;
 // Both bools.
 #define GAME_CURVE_AND 18
 
-// The ints a `bind` holds: each Switch button's pad input, then its first key, then the movement keys' first keys.
-#define GAME_PROMPTS_BINDS 36
+// The ints a `bind` holds: each Switch button's pad input, then its first key, then the movement keys' first keys, then
+// the Ocarina note rows' pad inputs and first keys.
+#define GAME_PROMPTS_BINDS 46
 
 // The host opened `progress.sav` for writing.
 #define GAME_SAVE_WRITE_STARTED 1
@@ -339,6 +343,20 @@ typedef struct GameBinds {
     uint8_t sprint_toggle;
 } GameBinds;
 
+// `GameCoat` of `game.h`: a coat over what faces the sky.
+typedef struct GameCoat {
+    // Changes with the shelter map alone, 0 before there is one.
+    uint64_t shelter_generation;
+    // How much lies, 0 (none) to 1.
+    float amount;
+    // Its colour, linear.
+    float color[3];
+    // The place of the shelter map's first cell's corner, and the height its heights are from.
+    float shelter_corner[3];
+    // Metres a cell.
+    float shelter_cell;
+} GameCoat;
+
 // The native buttons and whether the pause body owns the left stick for this read.
 typedef struct GameMenuInput {
     uint64_t buttons;
@@ -369,6 +387,29 @@ typedef struct GameSettingRow {
     // (version 70) a slider's unit: null when a value has a text of its own (the default's).
     const char *unit;
 } GameSettingRow;
+
+// One normalized screen-space focal ellipse (`game.h`'s `GameFocalEllipse`).
+typedef struct GameFocalEllipse {
+    // Horizontal center in normalized screen UV space.
+    float u;
+    // Vertical center in normalized screen UV space.
+    float v;
+    // Horizontal semi-axis radius in screen-width fraction.
+    float rx;
+    // Vertical semi-axis radius in screen-height fraction.
+    float ry;
+} GameFocalEllipse;
+
+// Automatic screen-space focal payload for content-adaptive VRS (`game.h`'s `GameFocalState`,
+// `MkwVkHost.focal_state`).
+typedef struct GameFocalState {
+    // Active normalized screen-space focal ellipses (up to 4).
+    struct GameFocalEllipse ellipses[4];
+    // Number of valid entries in `ellipses`.
+    uint32_t ellipse_count;
+    // Non-zero on a hard camera cut (requests VRS history reset).
+    uint32_t cut_reset;
+} GameFocalState;
 
 // `GameOutInput` of `game.h`.
 typedef struct GameOutInput {
@@ -456,6 +497,7 @@ typedef struct GameProgramHook {
     uint32_t buffer;
     uint32_t word;
     float factor;
+    // For CONSTANT hooks, multiply (1), divide (-1), or set a minimum (0).
     int32_t power;
     float history_weight;
     uint32_t history_radius;
@@ -992,6 +1034,19 @@ int game_builder_hid_imu(uint32_t families,
 // ([`take_live`]); a later one before then takes its place. Any thread.
 void game_live_cheat(int action);
 
+// The coat to draw, copied into `coat`; and its shelter map into `shelter`, when it is not the one of `have` (a
+// `shelter_generation`, 0 for none): `GAME_COAT_SIDE` rows (along z) of as many cells (along x), four half floats each: the
+// height of what is over the cell, the water's, how sure of both (0 to 1), 0. 0 while no mod ever had a coat (nothing is
+// written), 1 with the coat, 2 with the coat and the map. Any thread.
+//
+// # Safety
+//
+// `coat` points at one writable `GameCoat`; `shelter` is null (no map is wanted) or points at 4 * `GAME_COAT_SIDE` *
+// `GAME_COAT_SIDE` writable half floats.
+int game_coat(struct GameCoat *coat,
+              uint64_t have,
+              uint16_t *shelter);
+
 // The destination `index`'s maps for the child and the adult (NULL when it has none): 1, or 0 past the last.
 //
 // # Safety
@@ -1349,9 +1404,10 @@ int game_pad_route_rumble(int route);
 // each may be null.
 const char *hos_perf_info(char *map, int cap, int64_t *movie, float *pose, int *has_pose);
 
-// Link's world position, for the renderer's simulated turf around him (#2772: `game.h`'s `game_turf_actor_position`,
-// `MkwVkHost.turf_actor_position`): 1 with x, y, z in `position` while he updates on a map, 0 before play and while he
-// has not been updated for a second. Whatever camera is active. The renderer's thread.
+// Link's world position, for the renderer's simulated turf (#2772: `game.h`'s `game_turf_actor_position`,
+// `MkwVkHost.turf_actor_position`): 1 with x, y, z of his last update in `position` (kept while he is not updated: a
+// paused game, a load in play), 0 before play, and from the title or the file select until his first update after it.
+// Whatever camera is active (#4375). The renderer's thread.
 //
 // # Safety
 //
@@ -1360,6 +1416,14 @@ int game_turf_actor_position(float *position);
 
 // Whether the opt-in performance sample tracks Link's pose; off clears it.
 void hos_perf_tracking(int enabled);
+
+// Projects active focal targets into normalized screen space (`game.h`'s `game_focal_state`,
+// `MkwVkHost.focal_state`). Returns 1 when `out` is filled, 0 when null.
+//
+// # Safety
+//
+// `out` writable for one `GameFocalState`, or null.
+int game_focal_state(struct GameFocalState *out);
 
 // The passes to draw this frame. Any thread; valid until the generation changes twice.
 const struct GamePassList *game_post_passes(void);
@@ -1609,6 +1673,13 @@ int hos_mods_replaces_any(const char *const *paths, size_t n);
 //
 // `rel` null or NUL-terminated; `visit` callable with `arg_ptr` for the call's length.
 int hos_mods_dir_extras(const char *rel, int all, GameDirVisit visit, void *arg_ptr);
+
+// A corrected pack for a read-only open, if the selected source still has the original behavior.
+//
+// # Safety
+//
+// `guest` and `source` are NUL-terminated and `out` is writable for `cap` bytes.
+int hos_fix_pack(const char *guest, const char *source, char *out, size_t cap);
 
 // OpenFile's host path for a game file: one of the damaged textures of an incomplete dump becomes its whole stand-in
 // (`game_core::fixes::damaged_files`): 1 with `path` rewritten, 0 left as it is. The calling thread's.

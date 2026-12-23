@@ -168,9 +168,9 @@ pub struct TabSnapshot {
     /// This start is a Safe start (`HOS_NO_MODS`, or the tab's Safe start asked for it): no mods but the `always` ones.
     pub safe_start: bool,
     /// How many of the player's mods, on at this start, did not load or start: `None` until every mod of the start has
-    /// had its start, then the same for the whole session. A switch is not a failure, made while mods are still
-    /// starting or later (one that failed and is switched off before the count is given is left out), and a mod added
-    /// since the start is not counted.
+    /// had its start, then the same for the whole session. One whose content could not be added counts.
+    /// A switch is not a failure, made while mods are still starting or later (one that failed and is switched off
+    /// before the count is given is left out), and a mod added since the start is not counted.
     pub startup_failed: Option<u32>,
 }
 
@@ -342,14 +342,15 @@ pub struct ControlRow {
     pub granted: Grants,
 }
 
-/// A page's rows with the mod's own words in the menu's language: each declared setting's label, help and choices
-/// looked up in its strings (`words`); the host's rows (an id starting `$`: Sound volume, Open debug page) as they are,
+/// A page's rows with the mod's own words in the menu's language: each declared setting's label, help, group and
+/// choices looked up in its strings (`words`); the host's rows (an id starting `$`: Sound volume, Open debug page) as they are,
 /// worded by the Mods tab in its own strings.
 fn worded(mut rows: Vec<SettingRow>, words: &crate::services::i18n::ManifestWords) -> Vec<SettingRow> {
     for r in rows.iter_mut().filter(|r| !r.spec.id.starts_with('$')) {
         let s = &mut r.spec;
         s.label = words.of(&s.label);
         s.help = s.help.as_deref().map(|h| words.of(h));
+        s.layout.group = s.layout.group.as_deref().map(|g| words.of(g));
         if let crate::manifest::SettingType::Choice { options } = &mut s.kind {
             for o in options.iter_mut() {
                 *o = words.of(o);
@@ -375,6 +376,8 @@ pub(super) fn row_of(l: &Loader, i: usize, services: Option<&Services>) -> TabRo
         };
         let status = match r.state {
             State::Pending => PageStatus::Starting,
+            // (its content was not added: the list says so, as the notice at the start sends the player there)
+            State::Running | State::Content if !r.content_note.is_empty() => PageStatus::NotLoaded,
             State::Running => PageStatus::Running,
             State::Waits => PageStatus::Waiting,
             State::Stopped => PageStatus::Stopped,

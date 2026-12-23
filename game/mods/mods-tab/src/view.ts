@@ -48,7 +48,7 @@ export function statusText(r: ModsHostMod): string {
   }
 }
 
-/** The notice's words, as play begins, for `n` of the player's mods that did not load or start. */
+/** The notice's words, as play begins, for `n` of the player's mods that did not load or start, or add their content. */
 export function failedLine(n: number): string {
   return n === 1 ? t("1 mod did not load. See why in the Mods tab.")
     : t("{n} mods did not load. See why in the Mods tab.", { n });
@@ -329,4 +329,27 @@ export function hostWords(s: ModsHostSetting): ModsHostSetting {
  *  game to find (modsHost.settings: the whole id first, as an id may hold colons, then without `:pad`); null for none. */
 export function settingOfFocus(focus: string | undefined): string | null {
   return focus?.startsWith("@setting:") ? focus.slice("@setting:".length) : null;
+}
+
+/** A page's settings by group: those of none first, then each group in the order of its first row, its rows as declared. */
+export function groupsOf(settings: readonly ModsHostSetting[]): { group: string | null; of: ModsHostSetting[] }[] {
+  const by = new Map<string | null, ModsHostSetting[]>();
+  if (settings.some((s) => s.group === null))
+    by.set(null, []);
+  for (const s of settings) {
+    const of = by.get(s.group);
+    if (of)
+      of.push(s);
+    else
+      by.set(s.group, [s]);
+  }
+  return [...by].map(([group, of]) => ({ group, of }));
+}
+
+/** A setting's label under its group's title, which it need not say again: "Lights helper: more sag" is "More sag". */
+export function labelIn(group: string | null, label: string): string {
+  if (group === null || !label.startsWith(group))
+    return label;
+  const rest = /^\s*[:：]\s*(.+)$/su.exec(label.slice(group.length))?.[1];
+  return rest ? rest.charAt(0).toUpperCase() + rest.slice(1) : label;
 }

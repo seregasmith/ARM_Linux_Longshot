@@ -22,7 +22,7 @@ use guest::GuestCtx;
 use host_sys::log;
 
 use crate::call::debug as calls;
-use crate::flags::GameData;
+use crate::flags::{FlagKind, GameData};
 use crate::layout::debug as layout;
 use crate::layout::travel::SEQ_IS_CHILDHOOD;
 use crate::locations::Location;
@@ -44,6 +44,8 @@ static HEART_PROTECTION: AtomicBool = AtomicBool::new(false);
 static BENCHMARK_HEARTS: AtomicBool = AtomicBool::new(false);
 /// Invincible (the Cheats mod's row): Link takes no hit at all (`crate::invincible`). Off by default.
 static INVINCIBLE: AtomicBool = AtomicBool::new(false);
+/// Freeze day passage (the Cheats mod's row): the clock takes no step (`frame.wholeTimeOfDay`). Off by default.
+static DAY_FROZEN: AtomicBool = AtomicBool::new(false);
 /// The Debug tab's action waiting for Link's next update (`HOS_OPT_CHEAT_ACTION`'s take), 0 none.
 static MENU_ACTION: AtomicI32 = AtomicI32::new(0);
 /// The live input file's `!cheat <action>` waiting (test runs: `game_live_cheat`), 0 none.
@@ -52,6 +54,8 @@ static LIVE_ACTION: AtomicI32 = AtomicI32::new(0);
 /// The Debug tab's actions waiting their turn after [`MENU_ACTION`] and [`LIVE_ACTION`], one at each of Link's updates
 /// ([`queue_action`]).
 static QUEUED: Mutex<VecDeque<i32>> = Mutex::new(VecDeque::new());
+/// How often the waiting actions were dropped ([`clear_queued_actions`], [`save_read`]): an hour that waits is of one count alone.
+static CLEARED: AtomicU32 = AtomicU32::new(0);
 /// The most actions waiting in [`QUEUED`].
 const QUEUED_MOST: usize = 512;
 
@@ -251,6 +255,18 @@ pub fn invincible() -> bool {
     INVINCIBLE.load(Ordering::Relaxed)
 }
 
+/// Sets Freeze day passage (default off): the time of day stays where it is, but for a time set (Time of day's, the
+/// game's own).
+pub fn set_day_frozen(on: bool) {
+    DAY_FROZEN.store(on, Ordering::Relaxed);
+}
+
+/// Whether Freeze day passage is on.
+#[must_use]
+pub fn day_frozen() -> bool {
+    DAY_FROZEN.load(Ordering::Relaxed)
+}
+
 /// Sets whether the Debug tools are on (the Cheats mod, as its rows say; off when it stops). Off: the actions waiting
 /// are dropped.
 pub fn set_tools_on(on: bool) {
@@ -338,8 +354,23 @@ pub fn queued_actions() -> usize {
     lock(&QUEUED).len()
 }
 
-/// The queued actions dropped (no save to edit).
+/// The queued actions dropped (no save to edit, or the Debug tools gone off), an hour that waits for its lock, and the
+/// Progress pages' edits waiting with them ([`crate::edits`]): what those already made left is still put right (a save or
+/// a map loading drops it).
 pub fn clear_queued_actions() {
+    drop_waiting_actions();
+    crate::edits::drop_waiting("no save to edit, or the Debug tools went off");
+}
+
+/// Another save is read (the player's load or a mod's, from the title or the pause menu: the host's file system says so,
+/// longshot-game's `game_save_note`): the queued actions and an hour that waits for its lock are dropped, as they were
+/// asked of the save before. The Progress pages drop their own edits at a load, and say why.
+pub fn save_read() {
+    drop_waiting_actions();
+}
+
+fn drop_waiting_actions() {
+    CLEARED.fetch_add(1, Ordering::Release);
     lock(&QUEUED).clear();
 }
 
@@ -461,11 +492,29 @@ struct Flight {
     yaw: f32,
 }
 
-/// What Link's update's tools keep: travel's, the flight's, and the last Movement speed and gait logged.
+/// An hour asked for while the story holds the clock: the locks are let go, and it is set once they read so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HourAsk {
+    hour: u32,
+    /// [`CLEARED`] when it was asked for: it is dropped with the other waiting actions. A slow frame or a map change keeps
+    /// it: the save is the same, and its flags are let go already.
+    cleared: u32,
+    /// The locks let go.
+    locks: [Option<ClockLock>; 2],
+    /// Link's updates since the locks were let go.
+    waited: u32,
+}
+
+/// The most of Link's updates an hour waits for the locks to let go (the game makes a queued flag at its next update).
+const HOUR_WAIT: u32 = 120;
+
+/// What Link's update's tools keep: travel's, the flight's, the hour waiting, and the last Movement speed and gait
+/// logged.
 #[derive(Debug)]
 struct Tools {
     travel: Traveller,
     flight: Flight,
+    hour: Option<HourAsk>,
     speed_logged: i32,
     gait_logged: Option<Gait>,
     gait_logged_ns: i64,
@@ -486,6 +535,7 @@ impl Tools {
                 mark: [0.0; 3],
                 yaw: 0.0,
             },
+            hour: None,
             speed_logged: 100,
             gait_logged: None,
             gait_logged_ns: 0,
@@ -593,6 +643,9 @@ impl Tools {
         if f.marked_actor != actor || now - f.last_player_tick > 2_000_000_000 {
             f.marked_controller = 0;
         }
+        if self.hour.is_some_and(|h| h.cleared != CLEARED.load(Ordering::Acquire)) {
+            self.hour = None;
+        }
         f.last_player_tick = now;
 
         let mut code = MENU_ACTION.swap(0, Ordering::Relaxed);
@@ -637,7 +690,9 @@ impl Tools {
         self.travel.refresh_map(g, now);
         let action = Action::from_code(code);
         match action {
-            Some(Action::Inventory { item, op }) => inventory_edit(g, item, op),
+            Some(Action::Inventory { item, op }) => {
+                inventory_edit(g, item, op);
+            }
             Some(Action::AgeSwitch) => {
                 // (the asker's: Link's age now, not its sample's; already the age wanted, nothing to flip)
                 let child = GameData::current().and_then(|m| m.bool(SEQ_IS_CHILDHOOD));
@@ -664,14 +719,60 @@ impl Tools {
                 }
             }
             Some(Action::PouchEdit(code)) => edit_pouch(g, code),
-            Some(Action::SetHour(h)) => set_time(g, h),
+            Some(Action::SetHour(h)) => self.ask_hour(g, h),
             Some(Action::Mark | Action::Return) | None => {}
+        }
+        if !matches!(action, Some(Action::SetHour(_))) {
+            self.hour_step(g);
+        }
+        // (the Progress pages' next edit: its flags and gifts together, on the inventory as it is now. Not at an update
+        // that took an action: the game takes a change at its next update, so the edit would start from the counts
+        // before the Inventory's change, and one bottle or bag would be taken or given twice)
+        if action.is_none() {
+            crate::edits::apply_next(g);
         }
         host_sys::movie::action_taken(taken); // (recording: the action at its frame)
         let marking = action == Some(Action::Mark);
         let returning_asked = action == Some(Action::Return);
         if flying || marking || returning_asked {
             self.fly(g, actor, components, flying, marking, returning_asked, now);
+        }
+    }
+
+    /// Sets the clock to `hour`:00: at once, or, while the story's locks hold it ([`clock_locks`]), once they are let go.
+    /// The locks' flags are the save's: they are left alone when the clock could not be set after.
+    fn ask_hour(&mut self, g: &mut GuestCtx<'_>, hour: u32) {
+        self.hour = None;
+        if world_with_clock().is_none() {
+            return set_time(g, hour); // (it says so)
+        }
+        let mgr = GameData::current();
+        let step = mgr.and_then(|m| m.number(FlagKind::Enum, layout::DEKU_TREE_STEP));
+        let locks = clock_locks(step, |flag| mgr.and_then(|m| m.bool(flag)));
+        let Some(mgr) = mgr.filter(|_| locks.iter().any(Option::is_some)) else { return set_time(g, hour) };
+        for lock in locks.iter().flatten() {
+            if let Err(e) = mgr.set_bool_queued(g, lock.flag, lock.free) {
+                log::info(&format!("cheats: the story holds the clock ({}), not let go: {e}", lock.name));
+                return;
+            }
+            log::info(&format!("cheats: the story held the clock: {} set to {}", lock.name, lock.free));
+        }
+        self.hour = Some(HourAsk { hour, cleared: CLEARED.load(Ordering::Acquire), locks, waited: 0 });
+    }
+
+    /// The hour waiting ([`Tools::ask_hour`]) set once each lock let go reads so (a flag not read is not let go): the
+    /// clock's update drops a time asked for while one holds, and the flags change at the game's next update, not at once.
+    fn hour_step(&mut self, g: &mut GuestCtx<'_>) {
+        let Some(ask) = self.hour.as_mut() else { return };
+        ask.waited += 1;
+        let (hour, late) = (ask.hour, ask.waited >= HOUR_WAIT);
+        let mgr = GameData::current();
+        if ask.locks.iter().flatten().all(|l| mgr.and_then(|m| m.bool(l.flag)) == Some(l.free)) {
+            self.hour = None;
+            set_time(g, hour);
+        } else if late {
+            self.hour = None;
+            log::info(&format!("cheats: the story still holds the clock: {hour:02}:00 not set"));
         }
     }
 
@@ -772,7 +873,7 @@ impl Tools {
 
         if !returning {
             let dt = (elapsed as f32 * 1e-9).min(0.05);
-            let desired = if host_sys::input::input_taken() || free_camera() {
+            let desired = if host_sys::input::pads_taken() || free_camera() {
                 [0.0; 3]
             } else {
                 steer(host_sys::input::flight_axes(), key_axis("PageUp", "PageDown"), camera_right())
@@ -1308,7 +1409,7 @@ impl FreeCamera {
         }
         self.last_tick = now;
         let dt = if elapsed > 0 && elapsed < 100_000_000 { elapsed as f64 * 1e-9 } else { 0.0 };
-        let control = !host_sys::input::input_taken();
+        let control = !host_sys::input::pads_taken();
         let (input, height) = if control { host_sys::input::free_camera_axes() } else { (0, 0) };
         let axis = |shift: u32| f64::from((input >> shift) as i16) / 32767.0;
         if control {
@@ -1353,7 +1454,9 @@ fn mod_view(view: u64) -> bool {
 /// The view matrix the frame is drawn with, once every writer has had its turn (the game's, the free camera's or a
 /// mod's), for the mods' world roots and projections (`game_record_matrix`). With nothing watched, one load.
 fn record_matrix(view: u64) {
-    if !crate::camera::active() {
+    let want_mod = crate::camera::active();
+    let want_focal = crate::camera::focal_wanted();
+    if !want_mod && !want_focal {
         return;
     }
     let mut m = [0f32; 12];
@@ -1361,7 +1464,12 @@ fn record_matrix(view: u64) {
         let Some(f) = mem::read::<f32>(view, layout::VIEW_MATRIX + 4 * i as u64) else { return };
         *v = f;
     }
-    crate::camera::matrix_hook(&m);
+    if want_mod {
+        crate::camera::matrix_hook(&m);
+    }
+    if want_focal {
+        crate::camera::focal_matrix_hook(&m);
+    }
 }
 
 /// camera.view (`hos_game_free_view`): each view the game builds, after its own camera update. Only camera zero's
@@ -1384,11 +1492,40 @@ pub fn free_view(view: u64) {
 
 // ---- the Cheats page's edits and the hour ----
 
+/// A flag of the story's that holds the clock, and the value that lets it go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClockLock {
+    flag: u32,
+    name: &'static str,
+    free: bool,
+}
+
+/// The game's two locks on its clock (f_8347c020), each `Some` while its flag (as `flag` reads it) is at the value that
+/// holds: at 6:00 until Link first comes to Hyrule Field, and at 20:00 on the first adult night. Neither holds while
+/// the quest `Meet_DekuTree` (its `step`) is at Ready: the clock runs then, and the save's flags are left alone. A flag
+/// not read holds nothing; a step not read is not Ready.
+fn clock_locks(step: Option<i64>, flag: impl Fn(u32) -> Option<bool>) -> [Option<ClockLock>; 2] {
+    if step == Some(i64::from(layout::STEP_READY)) {
+        return [None; 2];
+    }
+    [
+        ClockLock { flag: layout::ARRIVAL_FLAG, name: "HyruleField_ArriveEntrance", free: true },
+        ClockLock { flag: travel::FIRST_NIGHT_FLAG, name: "HrlField_HasEnteredFirstTime_Adult", free: false },
+    ]
+    .map(|l| (flag(l.flag) == Some(!l.free)).then_some(l))
+}
+
+/// The world, while it has a clock and this game build the call that sets it.
+fn world_with_clock() -> Option<u64> {
+    mem::read_ptr(Location::state_world.addr(), 0)
+        .and_then(|s| mem::read_ptr(s, 0))
+        .filter(|&w| layout::SET_TIME.exists() && layout::WORLD_CLOCK.read_ptr(w).is_some())
+}
+
 /// Sets the world clock to `hour`:00 (`game_set_time`): `ExecuteWmSetTime` passes seconds since midnight to the world
 /// manager.
 pub fn set_time(g: &mut GuestCtx<'_>, hour: u32) {
-    let world = mem::read_ptr(Location::state_world.addr(), 0).and_then(|s| mem::read_ptr(s, 0));
-    let Some(world) = world.filter(|&w| layout::SET_TIME.exists() && layout::WORLD_CLOCK.read_ptr(w).is_some()) else {
+    let Some(world) = world_with_clock() else {
         log::info("cheats: world clock unavailable");
         return;
     };
@@ -1416,57 +1553,59 @@ pub fn edit_pouch(g: &mut GuestCtx<'_>, code: i32) {
 /// quantity), an item unlocked (one) or relocked (all), or a quantity changed. An unlock of a thing Link holds, or a
 /// relock of one he holds not, does nothing. A mask returns whichever mask is in
 /// the shared slot first, and is added as `Item_Mask_X`, as the shop does, and removed under whichever spelling holds
-/// it.
-pub fn inventory_edit(g: &mut GuestCtx<'_>, item: usize, op: u32) {
-    let Some(&name) = travel::INVENTORY_ITEMS.get(item) else { return };
+/// it. Whether the game took it (one that asks for what is so already counts; a bottle in use is not taken).
+pub fn inventory_edit(g: &mut GuestCtx<'_>, item: usize, op: u32) -> bool {
+    let Some(&name) = travel::INVENTORY_ITEMS.get(item) else { return false };
     if name == travel::RUPEE_ITEM {
         if op >= 128 || op == 64 {
-            return;
+            return op == 64;
         }
         let Some(cap) = travel::rupee_cap() else {
             log::info("cheats: rupees: the wallet's size isn't set yet (PlayerStatus.MaxRupee), edit refused");
-            return;
+            return false;
         };
-        let Some(have) = travel::rupee_balance() else { return };
+        let Some(have) = travel::rupee_balance() else { return false };
         let delta = op as i32 - 64;
         let target = (have + delta).clamp(0, cap);
         if target == have {
-            return;
+            return true;
         }
         // Queue through the game's Int adder so both live rupees and the save copy update (#2717).
         if GameData::current()
             .is_none_or(|m| m.add_int_queued(g, crate::layout::player::FLAG_RUPEES, target - have).is_err())
         {
             log::info("cheats: rupees: Int adder unavailable");
-            return;
+            return false;
         }
         log::info(&format!("cheats: inventory {name} {delta:+} (had {have}, target {target})"));
-        return;
+        return true;
     }
     let have = travel::item_count(g, name);
     let n = |v: Option<i32>| v.unwrap_or(-1);
     if let Some(song) = travel::song_flag(name) {
         let Some(have) = have.filter(|_| matches!(op, INVENTORY_TOGGLE | INVENTORY_UNLOCK | INVENTORY_RELOCK)) else {
-            return;
+            return false;
         };
         if (op == INVENTORY_UNLOCK && have != 0) || (op == INVENTORY_RELOCK && have == 0) {
-            return;
+            return true;
         }
         let mgr = GameData::current();
+        // (a song forgotten here is no save loaded: the items' watch is told)
+        crate::items::note_edit(crate::items::Edited::Switch(song), have == 0);
         // the game's own setter alone, which queues the value in play and the save's copy for its next update: with the
         // value in play written here first, the game would drop the queued change and the save's copy with it
         if mgr.is_none_or(|m| m.set_bool_queued(g, song, have == 0).is_err()) {
             log::info(&format!("cheats: song {name}: learned flag unavailable"));
-            return;
+            return false;
         }
         log::info(&format!(
             "cheats: song {name} {} (had {have}, from the game's next update)",
             if have != 0 { "relocked" } else { "unlocked" },
         ));
-        return;
+        return true;
     }
     let alias = travel::mask_alias(name);
-    let Some(have) = have else { return };
+    let Some(have) = have else { return false };
     let mut delta = if op == INVENTORY_TOGGLE {
         if have > 0 { -have } else { 1 }
     } else if op == INVENTORY_UNLOCK {
@@ -1479,7 +1618,7 @@ pub fn inventory_edit(g: &mut GuestCtx<'_>, item: usize, op: u32) {
         0
     };
     if delta == 0 {
-        return;
+        return true;
     }
     if alias.is_some() && delta > 0 {
         // return whichever mask is in the slot first
@@ -1496,8 +1635,7 @@ pub fn inventory_edit(g: &mut GuestCtx<'_>, item: usize, op: u32) {
     }
     if name == travel::BOTTLE_ITEM && delta < 0 {
         // (the slots: the game's pouch can't take a bottle away)
-        let _ = travel::bottles_remove(g, -delta);
-        return;
+        return travel::bottles_remove(g, -delta) == Some(-delta);
     }
     let mut result = None;
     match &alias {
@@ -1518,6 +1656,7 @@ pub fn inventory_edit(g: &mut GuestCtx<'_>, item: usize, op: u32) {
         n(travel::item_count(g, name)),
         n(result)
     ));
+    crate::items::pouch_took(result)
 }
 
 // ---- the engine callbacks ----
@@ -1579,7 +1718,6 @@ pub(crate) fn on_player_speed_set_component(cx: &mut SiteCx<'_, '_>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flags::FlagKind;
     use host_sys::fake;
 
     const MEM: u64 = 0x8000_0000;
@@ -2066,6 +2204,206 @@ mod tests {
             assert_eq!(game.learned(), (learned, learned));
             assert!(fake::log_lines().iter().any(|(_, l)| l.ends_with("learned flag unavailable")));
         }
+    }
+
+    #[test]
+    fn the_storys_flags_hold_the_clock_at_one_value_each() {
+        assert_eq!(crate::flags::hash(b"HyruleField_ArriveEntrance"), layout::ARRIVAL_FLAG);
+        assert_eq!(crate::flags::hash(b"Step_Meet_DekuTree"), layout::DEKU_TREE_STEP);
+        assert_eq!(crate::flags::hash(b"Ready"), layout::STEP_READY);
+        let ready = Some(i64::from(layout::STEP_READY));
+        assert_eq!(clock_locks(ready, |_| Some(false)), [None, None], "at Ready the clock runs, whatever the flags");
+        assert_eq!(clock_locks(ready, |_| Some(true)), [None, None]);
+        let step = Some(i64::from(crate::flags::hash(b"Step01")));
+        assert!(clock_locks(None, |_| Some(false))[0].is_some(), "a step not read is not Ready");
+        let held = |arrived: Option<bool>, night: Option<bool>| {
+            clock_locks(step, |f| if f == layout::ARRIVAL_FLAG { arrived } else { night })
+                .map(|l| l.map(|l| (l.flag, l.free)))
+        };
+        let (arrival, first_night) =
+            (Some((layout::ARRIVAL_FLAG, true)), Some((crate::travel::FIRST_NIGHT_FLAG, false)));
+        assert_eq!(held(Some(false), Some(false)), [arrival, None], "before Hyrule Field");
+        assert_eq!(held(Some(true), Some(true)), [None, first_night], "the first adult night");
+        assert_eq!(held(Some(true), Some(false)), [None, None], "the clock runs");
+        assert_eq!(held(None, None), [None, None], "not read: nothing to let go");
+    }
+
+    const ARRIVAL: &[u8] = b"HyruleField_ArriveEntrance";
+    const NIGHT: &[u8] = b"HrlField_HasEnteredFirstTime_Adult";
+    /// One at a time: the tests that give the menu's action (it is the process's).
+    static ACTION_TESTS: Mutex<()> = Mutex::new(());
+    /// Link's actor in the clock's tests.
+    const LINK: u64 = 0x8002_0000;
+
+    /// A game whose clock can be set and whose story's flags are `arrived` and `night`: the flags set through the
+    /// game's setter and the seconds its clock was set to, in order.
+    #[allow(clippy::type_complexity, reason = "a test's two records")]
+    fn clock_game(
+        arrived: bool,
+        night: bool,
+    ) -> (std::rc::Rc<std::cell::RefCell<Vec<(u64, u64)>>>, std::rc::Rc<std::cell::RefCell<Vec<u64>>>) {
+        const FLAGS: u64 = 0x8000_0000;
+        const WORLD: u64 = 0x8001_0000;
+        const SETTER: u64 = 0x8004_0000;
+        fake::reset();
+        crate::locations::fake::reset();
+        crate::flags::fake_bools(FLAGS, &[(crate::flags::hash(ARRIVAL), arrived), (crate::flags::hash(NIGHT), night)]);
+        fake::map(WORLD, 0x2000);
+        fake::write_u64(WORLD, WORLD + 0x10);
+        fake::write_u64(WORLD + 0x10, WORLD + 0x100);
+        fake::write_u64(WORLD + 0x100 + layout::WORLD_CLOCK.offset(), WORLD + 0x1000);
+        crate::locations::fake::set(Location::state_world, WORLD);
+        let (flags, times) = (std::rc::Rc::default(), std::rc::Rc::default());
+        let set: std::rc::Rc<std::cell::RefCell<Vec<(u64, u64)>>> = std::rc::Rc::clone(&flags);
+        fake::add_function(SETTER, move |a| {
+            set.borrow_mut().push((a[2], a[1]));
+            host_sys::call::CallResult::default()
+        });
+        crate::locations::fake::set(Location::flags_setBool, SETTER);
+        let set: std::rc::Rc<std::cell::RefCell<Vec<u64>>> = std::rc::Rc::clone(&times);
+        fake::add_function(layout::SET_TIME.0, move |a| {
+            set.borrow_mut().push(a[1]);
+            host_sys::call::CallResult::default()
+        });
+        (flags, times)
+    }
+
+    /// The game's update of its data: each flag its setter was given holds its value.
+    fn flags_made(flags: &[(u64, u64)]) {
+        const FLAGS: u64 = 0x8000_0000;
+        let c = FlagKind::Bool.container();
+        for &(flag, value) in flags {
+            let i = u64::from(flag != u64::from(crate::flags::hash(ARRIVAL)));
+            fake::write(FLAGS + 0x2000 + i * c.stride + c.value, &[u8::from(value != 0)]);
+        }
+    }
+
+    /// The bug: Time of day's action, as the menu gives it, while the story holds the clock. The game drops a time asked
+    /// for while the lock's flag holds, so the action must ask only once the flag has changed.
+    #[test]
+    fn time_of_day_reaches_a_clock_the_story_holds() {
+        let _alone = lock(&ACTION_TESTS);
+        for (arrived, night) in [(false, false), (true, true)] {
+            let (flags, times) = clock_game(arrived, night);
+            fake::set_now(1);
+            let mut raw = guest::Ctx::zeroed();
+            let mut g = GuestCtx::new(&mut raw);
+            let mut tools = Tools::new();
+            give_action(Action::SetHour(18).code());
+            tools.update(&mut g, LINK, 0);
+            assert!(times.borrow().is_empty(), "asked for while the story holds the clock: the game drops it");
+            flags_made(&flags.borrow());
+            tools.update(&mut g, LINK, 0);
+            tools.update(&mut g, LINK, 0);
+            assert_eq!(*times.borrow(), [18 * 3600]);
+        }
+    }
+
+    /// A waiting hour of 18:00 whose lock is let go, after `between`: the times the clock was set to.
+    fn waited_through(link: u64, between: impl Fn()) -> Vec<u64> {
+        let (flags, times) = clock_game(false, false);
+        fake::set_now(1);
+        let mut raw = guest::Ctx::zeroed();
+        let mut g = GuestCtx::new(&mut raw);
+        let mut tools = Tools::new();
+        tools.ask_hour(&mut g, 18);
+        flags_made(&flags.borrow());
+        between();
+        tools.update(&mut g, link, 0);
+        tools.update(&mut g, link, 0);
+        times.take()
+    }
+
+    #[test]
+    fn a_waiting_hour_is_its_saves_alone() {
+        let _alone = lock(&ACTION_TESTS);
+        // (the same save: a frame of 300 ms or 3 s, or another map's Link, keeps it: its flag has changed already)
+        assert_eq!(waited_through(LINK, || fake::advance(300_000_000)), [18 * 3600]);
+        assert_eq!(waited_through(LINK, || fake::advance(3_000_000_000)), [18 * 3600]);
+        assert_eq!(waited_through(LINK + 0x1000, || ()), [18 * 3600]);
+        // (another save read, however fast it loads; back at the title, or the tools off)
+        assert!(waited_through(LINK, save_read).is_empty());
+        assert!(waited_through(LINK, clear_queued_actions).is_empty());
+    }
+
+    #[test]
+    fn a_flag_not_read_is_not_let_go() {
+        let (_, times) = clock_game(false, false);
+        let mut raw = guest::Ctx::zeroed();
+        let mut g = GuestCtx::new(&mut raw);
+        let mut tools = Tools::new();
+        tools.ask_hour(&mut g, 18);
+        crate::locations::fake::set(Location::flags_manager, 0);
+        tools.hour_step(&mut g);
+        assert!(tools.hour.is_some() && times.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_saves_flags_are_left_alone_with_no_clock_to_set() {
+        let (flags, times) = clock_game(false, false);
+        crate::locations::fake::set(Location::state_world, 0);
+        let mut raw = guest::Ctx::zeroed();
+        let mut tools = Tools::new();
+        tools.ask_hour(&mut GuestCtx::new(&mut raw), 18);
+        assert!(flags.borrow().is_empty() && times.borrow().is_empty() && tools.hour.is_none());
+    }
+
+    #[test]
+    fn an_hour_is_set_at_once_when_nothing_holds_the_clock() {
+        let (flags, times) = clock_game(true, false);
+        let mut raw = guest::Ctx::zeroed();
+        let mut tools = Tools::new();
+        tools.ask_hour(&mut GuestCtx::new(&mut raw), 18);
+        assert_eq!(*times.borrow(), [18 * 3600]);
+        assert!(flags.borrow().is_empty() && tools.hour.is_none(), "no flag of the story's is touched");
+    }
+
+    #[test]
+    fn an_hour_asked_for_while_the_story_holds_the_clock_waits_for_the_lock() {
+        for (arrived, night, set) in [
+            (false, false, (u64::from(layout::ARRIVAL_FLAG), 1)),
+            (true, true, (u64::from(crate::travel::FIRST_NIGHT_FLAG), 0)),
+        ] {
+            let (flags, times) = clock_game(arrived, night);
+            let mut raw = guest::Ctx::zeroed();
+            let mut g = GuestCtx::new(&mut raw);
+            let mut tools = Tools::new();
+            tools.ask_hour(&mut g, 18);
+            assert_eq!(*flags.borrow(), [set], "the lock's flag, through the game's setter");
+            tools.hour_step(&mut g);
+            assert!(times.borrow().is_empty(), "the game would drop it: the flag has not changed yet");
+            flags_made(&flags.borrow());
+            tools.hour_step(&mut g);
+            tools.hour_step(&mut g);
+            assert_eq!(*times.borrow(), [18 * 3600], "set once, when the clock is let go");
+        }
+    }
+
+    #[test]
+    fn the_last_hour_asked_for_is_the_one_set() {
+        let (flags, times) = clock_game(false, false);
+        let mut raw = guest::Ctx::zeroed();
+        let mut g = GuestCtx::new(&mut raw);
+        let mut tools = Tools::new();
+        tools.ask_hour(&mut g, 18);
+        flags_made(&flags.borrow());
+        // (the lock let go before the first was set: the second is set at once, and the first never over it)
+        tools.ask_hour(&mut g, 7);
+        tools.hour_step(&mut g);
+        assert_eq!(*times.borrow(), [7 * 3600]);
+    }
+
+    #[test]
+    fn an_hour_is_given_up_when_the_lock_never_lets_go() {
+        let (_, times) = clock_game(false, false);
+        let mut raw = guest::Ctx::zeroed();
+        let mut g = GuestCtx::new(&mut raw);
+        let mut tools = Tools::new();
+        tools.ask_hour(&mut g, 18);
+        for _ in 0..HOUR_WAIT {
+            tools.hour_step(&mut g);
+        }
+        assert!(tools.hour.is_none() && times.borrow().is_empty());
     }
 
     struct RupeeGame {

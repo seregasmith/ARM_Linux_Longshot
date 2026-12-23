@@ -62,22 +62,24 @@ file, and never again in that session:
   `ContextError`.
 - What it declares is kept by the mod's files and the values of its settings marked `restart`: change one of those
   (in the Mods tab, the launcher, or the mod's own `settings.set`) and the content module runs again at the next start,
-  with the new values. A setting without `restart` is read as it is at the start, and a later change of it is not seen
-  until the files or a restart setting change. A setting of scope `save` reads its default there (no save is loaded).
+  with the new values. It also runs again at the first start after Longshot (or the game) is updated, so what it asked
+  `has()` is asked anew. A setting without `restart` is read as it is at the start, and a later change of it is not seen
+  until the module runs again. A setting of scope `save` reads its default there (no save is loaded).
 - It needs the permission **`content.add`** (the player is asked: "Can add new items, characters and places to your
   game"), or, for a module that only gives [typed patches](#typed-patches), **`content.patch`** alone. Without the grant it
-  does not run, and nothing is added; each declaration needs its own (`patch` needs `content.patch`, the others
-  `content.add`).
+  does not run, and nothing is added; each declaration needs its own (`patch` and `particleLimit` need `content.patch`,
+  the others `content.add`).
 - A mod with `content.add` cannot be `multiplayer = "local"`: what it adds is part of the world everyone plays in. A
   module of typed patches alone may be, as a mod's `patches/` files may.
 - `"entry"` is optional with a content module: a mod that only adds things needs no script.
-- A throw in the content module (a declaration refused, your own bug) adds **nothing** of the mod's content; the log says
-  why. The rest of the mod still loads.
+- A throw in the content module (a declaration refused, your own bug) adds **nothing** of the mod's content. The rest of
+  the mod still loads. The player gets one notice as play begins, and the mod's line in the Mods tab says why and asks
+  them to tell you; the log says it too. An update of Longshot runs the module again, so test your mod on the new one.
 
 What it declares is **data**: the same declarations make the same files on every PC. Longshot keeps them by the content
-of your script files (and by the path, size and time of writing of the mod's other files, the data it may read), so an
-unchanged mod runs no content script at the next start and makes nothing again. A module that read the game's data
-is kept by what it read too: it runs again when a file it read would read otherwise
+of your script files (and by the path, size and time of writing of the mod's other files, the data it may read), so on
+the same Longshot an unchanged mod runs no content script at the next start and makes nothing again. A module that read
+the game's data is kept by what it read too: it runs again when a file it read would read otherwise
 ([kept with the plan](#in-the-content-module-ordered-reads)). A change of
 a script file runs the content module again: at the next start, or while the game runs for a folder mod
 ([hot reload](dev.md#files-content-and-patches)), its new files served from the next time the game reads them (a file it already holds is not read
@@ -222,7 +224,8 @@ changeActor({
 
 It takes `model` (yours, or a game model's: `modelOf`), `skin`, `components`, `add`, `remove`, `rows` (the actor's own
 rows in `ActorInfo`, `GameActorInfo` and `PouchActorInfo`: set where the row has the path), `animations`, `holds` and
-`range`, as `actor()` does; not `scripts` and not `id` (it is the game's actor, under its own name). Its pack is your copy of the game's actor's
+`range`, as `actor()` does, and `sounds`, another game actor's sounds ([below](#sounds-of-another-actor)); not `scripts`
+and not `id` (it is the game's actor, under its own name). Its pack is your copy of the game's actor's
 pack, changed in place: its own ActorParam with the references you change, its component files with your changes. One
 `changeActor` an actor a mod; your own actors are changed in their `actor()`. It is `changeActor`, not `change.actor`:
 `change` is the function that changes a placement.
@@ -244,6 +247,153 @@ changeActor({ actor: "Item_Melody_SariaSong", model: modelOf("Item_Ocarina_Fairy
 
 A new item copied from a song (an `item()` whose `from` is `Item_Melody_ZeldaLullaby`) is not that song: in a game run,
 a chest that gave one showed the copy's model, then its get event hung, and no song was learned.
+
+### Sounds of another actor
+
+```ts
+changeActor({ actor: "Player_Adult", sounds: "Enemy_MiddleBoss_DarkLink" });
+```
+
+`sounds` gives one of the game's actors another game actor's sounds, and keeps its own for whatever that one has no
+sound for. Each actor plays its sounds through a **sound set** of the game's sound links
+(`SLink2/slink2.Product.<n>.bslnk.zs`), named by its SLink component's `UserName`: for each thing that sets a sound off
+(an action of the actor, a value of one of its properties, a sound it always plays), its set names the sound. With
+`sounds`, the actor's own set is made again from the two: the other actor's sounds, then the actor's own for each
+moment the other has no sound for. Adult Link given Dark Link's set steps, rolls, jumps and swings with Dark Link's
+sounds, and keeps his own for climbing, swimming and his items, which Dark Link never uses. The actor's set also loads
+the other's archives and choice assets (the sound lists, `Sound/ResourceListPack/BarslistPack.Product.<n>.byml.zs`),
+so both sets' sounds are there when it plays them.
+
+This short form can play two sounds for one move: the game's code asks for some of an actor's sounds by name, and those
+stay. Adult Link given Dark Link's sounds this way has two voices in most of his sword and dodge moves (a slash, a roll, a
+jump), his own and Dark Link's. The options below say which of his own to leave out ([an example](#an-example-dark-links-moves-in-one-voice)).
+
+Changing its SLink's `UserName` instead (`components: { SLink: { UserName: "Enemy_MiddleBoss_DarkLink" } }`) puts the
+other set in place of its own: everything the other set has no sound for is silent. A change gives one of the two, not
+both.
+
+**Which of its own sounds it keeps.** The game fires one moment of an actor (a roll, a swing) under several names at
+once, and two sets often name the same moment differently: Link's roll sound is on one name, Dark Link's on another.
+`sounds` as an object says which of the actor's own sounds play beside the other's:
+
+```ts
+changeActor({
+  actor: "Player_Adult",
+  sounds: {
+    use: "Enemy_MiddleBoss_DarkLink",
+    own: "moves",                 // the default
+    voices: "theirs",             // only Dark Link's voice lines, but those kept or mapped
+    keep: ["Swim*"],              // own sounds played even where Dark Link's sound the moment
+    drop: ["EquipmentNoise"],     // own sounds never played
+    skip: ["Death_Omen"],         // Dark Link's sounds no trigger plays
+    map: { "Damage_S_*": "Vo_Damage_S" },  // own sounds played as one of Dark Link's
+  },
+});
+```
+
+| `own` | the actor's own sounds |
+|---|---|
+| `"moves"` (the default, and what the plain name gives) | only for the moments the other set has no sound for: an action the other set has under any name of its slots is the other's alone, and in an action of its own where one of its sounds is one the other set has too (the same name), only that one plays, as the other's. Two sounds of a moment can still play: one the game's code asks for by name (below), or one on an action of another name that the game sets off with it |
+| `"all"` | for every action, property and always-played sound the other set lacks by its exact name, even where the other set sounds the same moment under another name: both may play at once (a roll's own sound beside the other's) |
+| `"none"` | none, but those `keep` names: the other's sounds, and its own archives loaded for nothing else |
+
+**Sounds the game's code asks for by name** play beside the other's by `"moves"` and `"all"`, unless the other set has
+that name too (then the other's plays): they are on no action, so the merge cannot tell which moment they belong to.
+With the plain name, adult Link given Dark Link's sounds has two voices as he rolls, jumps, side steps, flips back,
+swings, jump attacks, spins and dies (his own line, asked for by name, and Dark Link's, on the action), and most of his
+spin attacks play two effects too (his `RotationCut_Charge*` and Dark Link's `ChargeAttack`). `voices: "theirs"` leaves out all of his
+voice lines, also where Dark Link has none; `drop` leaves out a sound by its name, in every move that asks for it. Where
+the other set sounds only some of those moves, `map` the name to the other's sound and `skip` that sound's own triggers:
+it then plays once each time the code asks.
+
+`keep` and `drop` are lists of the actor's own sound names (at most 256 each; `*` stands for any run of characters,
+matched with case): `sounds(actor)` of `longshot/actors` lists an actor's while the game runs. A kept sound plays
+wherever its trigger is, beside the other's for the same moment; one of a name the other set has too plays as the
+other's. Where the other set plays the same sound at that moment (under the same name, or as the sound a `map` of this
+mod or an earlier one copied), the actor's trigger is left out, so the sound is not doubled. The game's code asking for
+a sound by name still plays it beside a moment's. A dropped one never plays, nor a call of the game's code asking for it
+by name; `drop` wins over `keep`. In an action of the actor's own whose shared sound is dropped (or skipped, below), its
+own other sounds play, so the moment is not left silent. The archives loaded are the same whatever the choice.
+
+These options, and `voices` and `map` below, name a sound together with what it holds: a sound that is a group of
+others (a random pick of several, a sequence) plays whole, its members with it. To silence a member, name the group's
+sound; a member's own name changes nothing while its group plays. A moment that plays a member by itself plays it
+whatever its group's fate: to silence it everywhere, name both.
+
+`voices` says whose voice lines play. The game files each sound in a sound group, and its voice lines in a group of
+voices (Link's in `PlayerVoice`, other actors' in `ActorVoice`): a voice line here is a sound all of whose files are in
+such a group. By `"own"` (the default) the actor's own voice lines play as `own` says, like its other sounds, so where
+the game's code asks for one by name at a moment the other set voices too (Link's `SwordAttack_S_01` beside Dark Link's
+`Vo_SwordAttack_S`), both voices play, and `drop` is how to silence the actor's. By `"theirs"` none of the actor's own
+voice lines play, but those `keep` or `map` names: the other set's voice lines play where it has them, no moment of the
+sets plays two voices but for a line `keep` or `map` brings back (by `own: "moves"`; by `"all"` a moment of the actor's
+under another name may still play one of the other's voice lines beside the other's own), and the actor's own effects
+(steps, cloth, items) play as `own` says. A mod then lists only the voice lines it brings back: `keep` for the actor's
+own (Link's climbing grunts), `map` for one of the other set's in its place. A voice line kept or mapped that the game's
+code asks for by name plays when it asks, whatever voice a moment plays then: such a line is the actor's, and the merge
+cannot tell when the code will ask.
+
+`skip` is a list of the other set's sound names (at most 256; `*` any run of characters) that no trigger plays: not
+the other set's own actions, properties or always-played sounds, nor one of the actor's own that would play it. Two
+actors fire some moments of the same name for different things: Dark Link's set plays `Death_Omen` and `Death_WaterIn`
+when he lands at the end of his fight, and adult Link fires that landing after every knockdown, so his knockdowns sound
+like Dark Link's defeat. `skip: ["Death_Omen", "Death_WaterIn"]` leaves them out (a moment left with no sound at
+all is left out of the set). The sound itself stays in the set, so the game's code asking for it by name still plays
+it, and so does a `map` entry that names it: `skip` leaves out the other set's moments, not the actor's mapped sounds.
+
+`map` plays some of the actor's own sounds as sounds of the other set that go by another name. The game's code asks
+for many sounds by name rather than by a moment, and it asks for the actor's own names: when adult Link is hurt it asks
+for `Damage_S_01`, which Dark Link's set has not (his hurt voice is `Vo_Damage_S`), so Link's own voice plays. Each
+entry is one of the actor's own sound names (`*` any run of characters) and the name of one of the other set's sounds
+(one of its own, not a member of one of its groups) to play in its place; the first entry that takes a name is used, at
+most 256. The game's code asking for a `map` name by name plays the other's sound; a moment of the actor's that plays
+the name plays it as `own` says (by `"none"` only where `keep` names it too). A dropped name stays silent, and a name
+the other set has itself plays the other's already, so neither is mapped. A target the other set has not fails the
+actor's sounds change at the start, and the log names it.
+
+| | |
+|---|---|
+| `sounds` | the game's actor whose sounds it plays (its name, as for `actor`: the set is the one its SLink names; not a mod's own, as a copy has the sounds of the game's actor it copies, and not the actor itself), or `{ use, own?, voices?, keep?, drop?, skip?, map? }` with that name as `use` |
+| what it makes | two typed patches of the content stage, of the sound links and of the sound lists (`"links"`, [typed patches](files.md#sound-sets)), applied to the player's own copies of the two files at the start: nothing of the game ships with the mod |
+| what it takes whole | an action or a property both sets have plays the other's, with all of its sounds: the actor's own sounds of it play only where `keep` names them |
+| memory | the actor's set holds both sets' archives once it is loaded |
+| given alone | the actor's pack stays the game's: only its sounds change |
+| a shared set | the change is to the actor's sound set: another game actor whose SLink names the same set plays the new set too |
+| refused | an actor the game has not, or one with no sound set, or a game with no sound links; with its SLink's `UserName` changed, or the SLink replaced or removed; an `own` other than the three, a `voices` other than the two, a `keep`, `drop` or `skip` not a list of names, a `map` not an object of names (its targets without `*`): the mod's content fails at the start, and the log says why |
+| two mods | both apply, in the list's order, each on what the one before made: the sound of the mod lower in the list where both have one, then the other mod's, then the actor's own. The later mod's options (`own`, `voices`, `keep`, `drop`, `map`) apply to all the set holds by then, the earlier mod's sounds as much as the actor's own: a later `own: "none"` leaves out the earlier mod's sounds too. Its `skip` names only sounds of its own other set |
+
+**Preview**: in a game run, adult Link given Dark Link's sounds loaded both sets' archives (`Player_Adult.bars` and
+`Enemy_MiddleBoss_DarkLink.bars`) and Dark Link's choice assets, and his own swimming, water and voice sounds opened
+as he swam, rolled and was hit. In the same run with the SLink's `UserName` swapped instead, his own archive never
+loaded and not one of those opened. The short sounds the game keeps inside the archives are played from memory, so a
+run's file trace cannot show which of them played: listen to it in your game.
+
+#### An example: Dark Link's moves in one voice
+
+```ts
+changeActor({
+  actor: "Player_Adult",
+  sounds: {
+    use: "Enemy_MiddleBoss_DarkLink",
+    // Link's own voices that the game's code asks for by name in a move Dark Link's set voices too
+    drop: [
+      "RollAttack_*", "Jump_S_*", "SideStep_*", "BackFlip_*", "Death_0*",
+      "SwordAttack_*", "BigSwordAttack_*", "Hammer_0*",               // (one-handed, two-handed, the hammer)
+      "JumpAttack_0*", "BS_JumpAttack_*", "H_JumpAttack_*",
+      "WaveArms_*",                                                   // (an empty bottle's swing)
+    ],
+    // The spin attack: the game's code asks for Link's voice and sound in every spin, but Dark Link's action comes only
+    // in some. So Link's play as Dark Link's, and Dark Link's action plays nothing
+    map: { "RotaryCut_*": "Vo_ChargeAttack", "RotationCut_Charge*": "ChargeAttack" },
+    // (and Dark Link's defeat, which Link's landing after a knockdown would play)
+    skip: ["ChargeAttack", "Vo_ChargeAttack", "Death_Omen", "Death_WaterIn"],
+  },
+});
+```
+
+Link keeps his other voices: hurt, climbing, the shout as he leaves a ledge (`Jump_B_*`). To hear Dark Link when he is
+hurt too, `map` his three hurt voices: `"Damage_S_*": "Vo_Damage_S"`, `"Damage_M_*": "Vo_Damage_M"`, `"Damage_B_*":
+"Vo_Damage_B"`.
 
 ## Components
 
@@ -280,7 +430,7 @@ actor({
   file your actor's other changes and adds put in, or by a file your actor already has; one too long for the pack (255
   bytes with its folder and type) or not ASCII is passed over too. With none free the pack is refused
   ("would be made twice"), never merged. A path the file lacks but its parent file has is added to the copy.
-- **Relative values**: `{ $add: x }` or `{ $mul: x }` in place of a value changes the number the game's file has (an
+- **Relative values**: `{ $add: x }`, `{ $mul: x }` or `{ $atLeast: x }` in place of a value changes the number the game's file has (an
   integer stays one, rounded and clamped to its type's range; a float past its range is refused): your change follows
   the player's game and the other mods' changes of it.
 - **`add`**: components it gets, at most 32: `{ ref, file }`, a component file the pack has
@@ -407,6 +557,54 @@ actor is added ([Assets](assets.md#models)). `modelOf` names the game's own mode
 `content.model`'s). It is **Preview** with the rest of this page: a game run has drawn a changed game actor with
 another actor's model (adult Link with Dark Link's and two songs with ocarinas', `changeActor`) and a copied one (the pot
 above, with the Octorok's).
+
+## Props
+
+A **prop** is an object of the world made of your own mesh: a table, a crate, a statue. It names no game actor, and it
+does nothing: no prompt, no behaviour, nothing to pick up. It stands where you place it, drawn with your textures, and
+Link stands on it and walks around it.
+
+```ts
+import { place, prop } from "longshot/content";
+
+const table = prop({
+  id: "PicnicTable",
+  mesh: "models/table.lsmesh",                // Longshot.exe mod mesh table.glb (assets.md#static-meshes)
+  textures: {
+    basecolor: "textures/table_basecolor.png",
+    normal: "textures/table_normal.png",      // OpenGL (+Y); optional, as are roughness and metallic
+    roughness: "textures/table_roughness.png",
+  },
+  material: "Wood",                           // its collision's physics material; "Wood" when left out
+});
+place({ id: "TableSpot", map: "KakarikoVillage", age: "adult", actor: table, position: [-77.84, 96.76, 39.24] });
+```
+
+- **`mesh`**: a `.lsmesh` file, feet at its origin, in metres, one material ([Assets](assets.md#static-meshes)).
+- **`textures`**: PNG images (or `{ file, format }`, as a [skin's](assets.md#skins)): `basecolor`, and `normal`,
+  `roughness` and `metallic` when you have them. One left out is flat: no bumps, roughness 0.6, no metal.
+- **`collision`**: `"box"` (when left out), a solid box fitted to the mesh's bounds when the model is made, or `"none"`.
+  A box is the mesh's bounds, not its shape: under a table's top is solid too. Split an object that needs its gaps into
+  several props.
+- **`material`**: the box's physics material, what steps and hits sound like: `Wood` (when left out), `Wood_Thin`,
+  `Wood_Thick`, `Stone`, `Stone_Heavy`, `Metal`, `Metal_Light`, `Metal_Heavy`, `Glass`, `Cloth`, `Grass`, `Soil`,
+  `Sand`, `Ice` or `Bone`.
+- **`scripts`**: [scripted components](behaviour.md) every one of them runs, when you want it to do something.
+
+`prop` returns an actor's game name, as `actor` does: `place` it, spawn it with [`actors.spawn`](actors.md#spawning),
+find it with `actors.list`. Its id is shared with your items and actors.
+
+The model and the pack are made on the player's PC from their game, as a skin's are, and cached. Inside, a prop is
+made from one fixed recipe of the game's: the pack of a plain fixed object (the Lon Lon Ranch hurdle: simple-actor logic,
+spawned as a live actor near and far, the game's fixed-object physics), with your mesh drawn in place of its model in a
+plain opaque material and its boxes refitted. Nothing of the hurdle's behaviour comes with it, and a horse does not jump
+it. A placement's uniform `scale` scales the box with the model, so one prop can be placed at several sizes. A scale
+that differs by axis is not tested.
+
+Tested in the game: in Kakariko, Link came to rest on a table's and a crate's tops (0.75 m and 0.55 m, their meshes'
+heights) and fell through a third with `collision: "none"` to the ground. The same crate placed at `scale: [2, 2, 2]`
+was drawn twice the size and held him at 1.10 m. By hand, in Market, the box props stopped Link and he walked through the
+ones with none.
 
 ## Placements
 
@@ -785,13 +983,13 @@ Any [patch file](files.md#typed-patches-changing-keys-not-whole-files) a mod's `
 (`ops`), rows of a table (`rows`), placements of a map (`placements`), its rails (`rails`), texts of a message file
 (`texts`, with `file`; `create` for a file the archive lacks), new flags (`flags`). The content stage writes it as such a file of your mod, so
 it applies, conflicts and is logged exactly as the file would be. It needs the permission **`content.patch`** (low: "Can
-change the game's data in checked ways"); a content module that only calls `patch` needs no `content.add`. A patch the file's rules refuse (no `target`, an op that is not one, two kinds
+change the game's data in checked ways"); a content module that only calls `patch` or `particleLimit` needs no `content.add`. A patch the file's rules refuse (no `target`, an op that is not one, two kinds
 of ops) is refused here with the same reason, and your mod's content is not added; an op that does not apply to the
 player's file (a key or path it lacks, a text with an unknown tag) is left out and named in the log, as the file's is.
 It returns nothing.
 
 Its ops can say which rows, placements or rails they change and by how much, rather than list them: `where` in place
-of a key or hash, and `{ $add: n }` or `{ $mul: n }` as a `set`'s value ([deferred ops](files.md#deferred-ops-where-and-relative-values)).
+of a key or hash, and `{ $add: n }`, `{ $mul: n }` or `{ $atLeast: n }` as a `set`'s value ([deferred ops](files.md#deferred-ops-where-and-relative-values)).
 These are worked out at the start, on the player's file as the mods above yours in the list left it, so the patch
 follows the player's game and the other mods without reading their data first:
 
@@ -807,6 +1005,9 @@ Use it for patches made at the start, from your settings marked `restart` or you
 `text` setting holds up to the `maxLength` it declares: 256 bytes when it declares none, 4096 at most), as
 [`change`](#changing-the-games-placements) does ([settings in the content module](settings.md#in-the-content-module)):
 the content module cannot import `longshot/storage`, and reading data an earlier session stored is not in the API yet.
+
+**More particle effects at once**: `particleLimit(1024)` raises the game's limit on them, with no patch to write
+([the game's effect limit](gfx.md#the-games-effect-limit)).
 
 ## Sounds: the game's music replaced
 
@@ -840,7 +1041,8 @@ stream (docs/dev/reference/content.md#what-a-game-run-has-to-confirm).
 archive, `Sound/Resource/*.bars.zs`). The game plays the first part of such a sound (its *prefetch*, about 0.3 s) from
 the archive in memory and the rest from a stream of its own, so replacing one means rebuilding the archive, its
 metadata and its prefetch exactly; until that writer exists, a mod's own short sounds are played with
-[longshot/audio](audio.md).
+[longshot/audio](audio.md). An actor can play another game actor's short sounds, its own kept for the rest:
+`changeActor`'s [`sounds`](#sounds-of-another-actor).
 
 ## A game file at another path (alias)
 
@@ -1302,9 +1504,11 @@ Its `settings.get` reads your settings: one the test sets before the start is th
 start a save's setting and a run's (`store = "run"`) have their defaults, as no save is open yet. `game.fresh()` keeps
 what it made, as the game keeps it, unless a setting marked `restart` changed: then the next game's start runs it again
 with the new values (a setting it reads that is not marked restart does not run it again; nor does `turnOff()` and
-`turnOn()`, the same game). A module that threw, or a start without a permission it requires, keeps nothing: the next
-game's start runs it again. So a test can play the whole round, a restart setting changed (by the player, or by your entry's
-`settings.set`) and the content module declaring the change at the next start:
+`turnOn()`, the same game). It runs again too when the test's Longshot changed: `game.setVersion`, or the features taken
+away with `game.removeFeature` (`game.fresh()` puts both back). A module that threw, or a start without a permission it
+requires, keeps nothing: the next game's start runs it again. So a test can play the whole round, a restart
+setting changed (by the player, or by your entry's `settings.set`) and the content module declaring the change at the
+next start:
 
 ```js
 // src/content.js: item({ id: `Prize${settings.get("prize")}`, from: "Obj_Rupee_Blue" }), "prize" marked restart

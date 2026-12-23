@@ -361,8 +361,7 @@ static int marks_any(uint64_t p, uint64_t p1) {
 }
 static int64_t collect_sum(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
     static char busy;
-    while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) {
-    }
+    while (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) YieldProcessor();
     /* (under busy: the parts to walk and the groups taken, kept between walks) */
     static uint64_t (*part)[2];
     static uint64_t *taken;
@@ -448,7 +447,9 @@ static int64_t collect_sum(const uint64_t (*ranges)[2], int nranges, uint32_t **
         }
     }
     n = collect_in((const uint64_t (*)[2])part, (int)nparts, pages);
-    /* (a mark left in a window it took: the byte back, after the read that saw it) */
+    /* (a mark left in a window it took: the byte back, after the read that saw it. Read for every window, also one
+       collect_in walked whole, where a mark set since has its writer's byte after it anyway: that skip would lean on every
+       writer's order at the window's edges, which no check pins, to save a few vector loads a taken group) */
     for (size_t i = 0; i < ntaken; i++) {
         const uint64_t w0 = taken[i] << A64_DIRTY_SUM_SHIFT, w1 = w0 + g + 1 < A64_DIRTY_PAGES ? w0 + g + 1 : A64_DIRTY_PAGES;
         if (marks_any(w0, w1)) __atomic_store_n(&A64_DIRTY[A64_DIRTY_PAGES + taken[i]], 1, __ATOMIC_RELEASE);
@@ -789,6 +790,22 @@ static uintptr_t host_vulkan_loader_proc(void) {
 #endif
 
 const char *hos_game_language_chosen(void);   /* (host/nn_applet.c, host/game_host.h) */
+_Static_assert(sizeof(MkwVkFocalEllipse) == sizeof(GameFocalEllipse), "MkwVkFocalEllipse must match GameFocalEllipse");
+_Static_assert(sizeof(MkwVkFocalState) == sizeof(GameFocalState), "MkwVkFocalState must match GameFocalState");
+static int host_focal_state(MkwVkFocalState *out) {
+    if (!out) return 0;
+    GameFocalState g;
+    if (!game_focal_state(&g)) return 0;
+    for (int i = 0; i < 4; i++) {
+        out->ellipses[i].u = g.ellipses[i].u;
+        out->ellipses[i].v = g.ellipses[i].v;
+        out->ellipses[i].rx = g.ellipses[i].rx;
+        out->ellipses[i].ry = g.ellipses[i].ry;
+    }
+    out->ellipse_count = g.ellipse_count;
+    out->cut_reset = g.cut_reset;
+    return 1;
+}
 static const MkwVkHost vk_host = {
     .version = MKWVK_API_VERSION,
     .log = host_log,
@@ -864,6 +881,7 @@ static const MkwVkHost vk_host = {
     .text_area = host_text_area,
     .clipboard_put = host_clipboard_put,   /* (version 66, longshot: UI's input method and clipboard) */
     .game_program_hooks = game_program_hooks,
+    .game_coat = game_coat,   /* (longshot: a mod's coat over what faces the sky, game/game.h) */
     .game_programs_seen = game_programs_seen,   /* (version 72, longshot: the mods' program hooks, game/game.h) */
     .scene_rgba16f = host_scene_rgba16f,   /* (version 73, longshot: the scene buffer RGBA16F, host/nn_vi.c) */
     .game_settings_changed = game_settings_changed,   /* (version 77, #2434: the bug report's changed settings, game/game.h) */
@@ -886,6 +904,7 @@ static const MkwVkHost vk_host = {
     .ui_hits = hos_display_ui_hits,   /* (version 100, longshot: a click over a UI window is the UI's, the same files) */
     .nvn_program_bound = nvn_program_bound,   /* (version 103, longshot: a released program's code kept while a recording binds it) */
     .nvn_gpu_snapshot = nvn_gpu_snapshot,   /* (version 103, longshot: and read by a copy that holds the mapping, commits nothing) */
+    .focal_state = host_focal_state,
 #if defined(__APPLE__)
     /* (macOS: the Vulkan library and extensions SDL loaded, the import pins, and the Metal cache's check; vk_api.h) */
     .vulkan_library = hos_darwin_vulkan_library,
@@ -1163,6 +1182,10 @@ int rx_frame_stats(LsFrameStats *out, int detail) {
 }
 int rx_display_refresh_mhz(void) {
     return vk && vk->display_refresh_mhz ? vk->display_refresh_mhz() : 0;
+}
+/* The renderer's shader work under way, 0 none, and in *built its pipelines made so far (kept with no renderer). Any thread */
+int rx_pipeline_builds(int64_t *built) {
+    return vk && vk->pipeline_builds ? vk->pipeline_builds(built) : 0;
 }
 int rx_frame_samples(LsStatsColumn *out, int cap, int64_t since_ns) {
     return vk && vk->frame_samples ? vk->frame_samples(out, cap, since_ns) : 0;

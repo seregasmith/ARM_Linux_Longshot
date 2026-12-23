@@ -205,10 +205,10 @@ impl Lifted {
         self.texts.clone().map(|t| build_compile::IrSource(t as Arc<dyn build_compile::IrText>))
     }
 
-    /// The units whose texts were made noted in gen/'s `units.txt` (after the compile, whatever came of it).
-    pub fn note_texts(&self, r: &Reporter) {
+    /// Note the units in gen/ after any compile, in the lifts' store only after a successful one.
+    pub fn note_texts(&self, r: &Reporter, built: bool) {
         if let Some(t) = &self.texts {
-            t.note(r);
+            t.note(r, built);
         }
     }
 }
@@ -217,14 +217,13 @@ impl Lifted {
 pub struct LiftTexts(pub lift::whole::Texts);
 
 impl LiftTexts {
-    /// After the compile, whatever came of it (the build's and a compile alone's): what the lift's options did in the
-    /// texts made (the log's line), and those units noted in gen/'s `units.txt`.
-    pub fn note(&self, r: &Reporter) {
+    /// Report what the lift's options did in the texts made and record the units' content keys.
+    pub fn note(&self, r: &Reporter, built: bool) {
         if let Some(note) = self.0.fp_native_note() {
             r.log(note);
         }
-        if let Err(e) = self.0.finish() {
-            r.log(format!("lift: the units' list not updated ({e}): the next build makes those units' texts again"));
+        if let Err(e) = self.0.finish(built) {
+            r.log(format!("lift: could not record all the unit keys ({e}): a later build may make the texts again"));
         }
     }
 }
@@ -739,10 +738,10 @@ mod tests {
 
     #[test]
     fn a_build_checks_the_tree_s_module_abi_before_its_work_folder() {
-        // (build.rs build, read as code, its comments, strings' text and spaces out: the check a statement of the function
+        // (build.rs build_locked, build's work, read as code, its comments, strings' text and spaces out: the check a statement of the function
         // itself, right after check_places, before the work folder is made, locked or written)
         let src = include_str!("build.rs");
-        let f = fn_code(src, "pub fn build(");
+        let f = fn_code(src, "fn build_locked(");
         let open = f.find('{').unwrap();
         let check = statement_of(&f, open, "stages::check_tree_module_abi(&p.root)?;");
         let places = "folder::check_places(&p.out,&p.work.dir,&apart,&o.game)?;";

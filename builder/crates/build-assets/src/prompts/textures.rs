@@ -8,9 +8,10 @@
 //!     (HOS_PAD_*), u16 flags (TEX_*), u32 runs, then the runs: u32 offset in Common.bntx, u32 length, the bytes
 //! ```
 //!
-//! The ocarina's notes come twice: as the Switch 2 plays them ([`TEX_SWITCH_NOTE`]: each note's button's icon) and as
-//! the Controls tab's Ocarina controls row's N64 / GameCube plays them ([`TEX_N64_NOTE`]: the A button's icon for the
-//! low D, arrows for the right stick's four notes). `host/prompts.c` `texture_runs` takes the ones the row chooses.
+//! The ocarina's notes ([`TEX_SWITCH_NOTE`]) follow the inputs that play them: each note's Ocarina note row's input
+//! where it has one, else its Switch button's (`host/prompts.c` `texture_runs`), a way of the right stick among them
+//! (a disc with an arrow pointing that way, [`WAYS`]), and with N64 ocarina button prompts on the N64's A ([`N64_A`]),
+//! which host/prompts_binds.c shows the low D on.
 //!
 //! A layer's name: the texture's, then for a Switch button's picture on a pad input `.<pad input>` (the notes, the
 //! letters; the leader lines `.<Switch button>.<pad input>`: only the line, drawn over the lines that stay), `.png`.
@@ -18,7 +19,7 @@
 
 use super::faces::{self, DEFAULT, PADS, pad, sw};
 use super::guides::{self, BARS, GUIDES, HAND_GUIDES};
-use super::icons::{Icons, coverage};
+use super::icons::{Icons, Masks, coverage};
 use crate::raster::{Filter, Image};
 use crate::texture::{self, Run, Texture};
 use build_core::{Error, Result};
@@ -37,6 +38,9 @@ const NOTES: [(&str, &str); 6] = [
     ("OcarinaButtonL_00", "l"),
     ("OcarinaButtonR_00", "r"),
 ];
+/// The room the game's own notes take of their 93 x 93 ([`KNOWN`]): as wide as its L and R, as high as its discs. Every
+/// made note is as big as fits it: a disc the game's size, a wide button or key as wide as its L.
+const NOTE_ROOM: (usize, usize) = (75, 67);
 /// The white letters on black (BC4).
 const LETTERS: [(&str, &str); 4] =
     [("KeyTexFontA_00", "a"), ("KeyTexFontB_00", "b"), ("KeyTexFontX_00", "x"), ("KeyTexFontY_00", "y")];
@@ -85,22 +89,20 @@ pub fn unknown(textures: &HashMap<String, Texture>) -> Option<String> {
 
 /// A Switch button number that means "always".
 const ALWAYS: u8 = 0xFF;
-/// An entry's flags (`host/prompts.c` `texture_runs`): an ocarina note as the Switch 2 plays it, left out with the
-/// Ocarina controls row on N64 / GameCube.
+/// An entry's flags (`host/prompts.c` `texture_runs`): an ocarina note, chosen by the input that plays it (its Ocarina
+/// note row's, column by column, over its Switch button's), not by its Switch button's alone.
 pub const TEX_SWITCH_NOTE: u16 = 1;
-/// A note as that row's N64 / GameCube plays it (kingo's, #1303), only then: the low D (the L note) the icon of the
-/// input on the A button, and F, A, B and the high D (the R, A, Y and X notes) arrows down, right, left and up, the
-/// right stick's ways, as the N64 showed its C buttons.
-pub const TEX_N64_NOTE: u16 = 2;
-/// The notes the right stick plays with N64 / GameCube, and the way each arrow points.
-const N64_ARROWS: [(&str, Way); 4] = [
-    ("OcarinaButtonR_00", Way::Down),
-    ("OcarinaButtonA_00", Way::Right),
-    ("OcarinaButtonY_00", Way::Left),
-    ("OcarinaButtonX_00", Way::Up),
-];
+/// The right stick's ways an Ocarina note row can be bound to: the pad input (`HOS_PAD_RS_UP` to `HOS_PAD_RS_RIGHT`,
+/// past every button's), the way its note's arrow points and its layer's name. A note on one shows a disc with an
+/// arrow pointing that way, as the N64's C buttons were drawn (kingo's look, #1303).
+const WAYS: [(u8, Way, &str); 4] =
+    [(26, Way::Up, "rsUp"), (27, Way::Down, "rsDown"), (28, Way::Left, "rsLeft"), (29, Way::Right, "rsRight")];
 
-/// The way an N64 / GameCube note's arrow points.
+/// The N64's A as a note's picture (`HOS_PAD_N64_A`, past the right stick's ways): never a pad's input, the low D's with
+/// N64 ocarina button prompts on (host/prompts_binds.c). Its pad input and its layer's name.
+const N64_A: (u8, &str) = (30, "n64A");
+
+/// The way a note's arrow points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Way {
     Up,
@@ -172,8 +174,8 @@ fn layer(name: String, texture: &'static str, sw: u8, pad: u8, im: Image) -> Lay
     Layer { name, texture, sw, pad, im: Rc::new(im), bx: None, over: None, flags: 0 }
 }
 
-/// An N64 / GameCube note's arrow: a disc with an arrow cut out pointing `way`, as (the silhouette, the holes) masks of
-/// `size` x `size`, like [`Icons::masks`]' (drawn four times larger, then fitted)
+/// A note on a way of the right stick: a disc with an arrow cut out pointing `way`, as (the silhouette, the holes) masks
+/// of `size` x `size`, like [`Icons::masks`]' (drawn four times larger, then fitted)
 fn arrow_note(size: usize, way: Way) -> (Image, Image) {
     let big = size * 4;
     let (mut shape, mut holes) = (Image::grey(big, big), Image::grey(big, big));
@@ -199,9 +201,23 @@ fn arrow_note(size: usize, way: Way) -> (Image, Image) {
     (shape.resize(size, size, Filter::Lanczos), holes.resize(size, size, Filter::Lanczos))
 }
 
-/// An N64 / GameCube note's picture, `w` x `h`: white where `shape` is, dark in its `holes`, centred, on see-through
-/// white, as the game's notes (what the compression leaves round it shows no box)
-fn n64_note(w: usize, h: usize, shape: &Image, holes: &Image) -> Image {
+/// The N64's A as a note: a disc with the A cut out, as (the silhouette, the holes) masks of `size` x `size`, as
+/// [`arrow_note`]'s (glyphs.rs `N64_A`: the text's icon's outline, y down here)
+fn a_note(size: usize) -> (Image, Image) {
+    use super::glyphs::{N64_A, N64_A_COUNTER};
+    let big = size * 4;
+    let (mut shape, mut holes) = (Image::grey(big, big), Image::grey(big, big));
+    shape.fill_ellipse((0, 0, big as i64 - 1, big as i64 - 1), &[255]);
+    let (c, r) = (big as f64 / 2.0, big as f64 / 2.0);
+    let at = |ps: &[(f64, f64)]| ps.iter().map(|&(x, y)| (c + x * r, c - y * r)).collect::<Vec<_>>();
+    holes.fill_polygon(&at(&N64_A), 255);
+    holes.fill_polygon(&at(&N64_A_COUNTER), 0);
+    (shape.resize(size, size, Filter::Lanczos), holes.resize(size, size, Filter::Lanczos))
+}
+
+/// A way's note's picture, `w` x `h`: white where `shape` is, dark in its `holes`, centred, on see-through white, as the
+/// game's notes (what the compression leaves round it shows no box)
+fn disc_note(w: usize, h: usize, shape: &Image, holes: &Image) -> Image {
     let mut im = Image::new(w, h, 4, &[255, 255, 255, 0]);
     let (ox, oy) = (((w - shape.width) / 2) as i64, ((h - shape.height) / 2) as i64);
     im.paste_colour(&[255, 255, 255, 255], shape, ox, oy);
@@ -209,55 +225,86 @@ fn n64_note(w: usize, h: usize, shape: &Image, holes: &Image) -> Image {
     im
 }
 
-/// A face's layers, in `textures.bin`'s order, each a hand-made one when the face's folder has it. `log` hears of a
-/// game line not found.
-pub fn face_layers(face: &str, inp: &Inputs<'_>, log: &mut dyn FnMut(String)) -> Result<Vec<Layer>> {
-    let icons = Icons::new(face, inp.game_font, inp.kenney)?;
+/// Whether `face` draws its icon of input `p` for Switch button `s`: it has one, and it is not the Switch face's default
+/// control (there the game's own textures stay).
+fn drawn(face: &str, icons: &Icons, s: &str, p: usize) -> bool {
+    icons.has(p) && !(face == "switch" && DEFAULT[sw(s)] == PADS[p])
+}
+
+/// An input's icon as a note's masks, as big as fits [`NOTE_ROOM`].
+fn note_masks(icons: &Icons, p: usize) -> Masks {
+    let (w, h) = NOTE_ROOM;
+    let m = icons.masks(p, w);
+    match m.shape.bbox() {
+        Some((_, y0, _, y1)) if y1 - y0 > h => icons.masks(p, (w * h).div_ceil(y1 - y0)),
+        _ => m,
+    }
+}
+
+/// The ocarina's notes' layers of a face. With the Switch's, a note on another note's button (A on X's) is the game's own
+/// picture of that button; every other one is made.
+fn note_layers(face: &str, inp: &Inputs<'_>, icons: &Icons) -> Result<Vec<Layer>> {
     let mut layers = Vec::new();
     let keyboard = face == "keyboard";
     let note_inputs = if keyboard { 256 } else { PADS.len() };
-    // (the Switch face's default controls: the game's own textures)
-    let keep = |s: &str, p: usize| icons.has(p) && !(face == "switch" && DEFAULT[sw(s)] == PADS[p]);
     for (name, s) in NOTES {
         let t = inp.tex(name)?;
         let (w, h) = (t.width, t.height);
         #[allow(clippy::needless_range_loop, reason = "the keyboard's 256 keys run past PADS, read only for a pad")]
         for p in 0..note_inputs {
-            if !keep(s, p) {
+            if !drawn(face, icons, s, p) {
                 continue;
             }
-            let m = icons.masks(p, (w.min(h) as f64 * 0.9) as usize);
-            let mut im = Image::rgba(w, h);
-            let (ox, oy) = (((w - m.icon.width) / 2) as i64, ((h - m.icon.height) / 2) as i64);
-            im.paste_colour(&[255, 255, 255, 255], &m.shape, ox, oy);
-            im.paste_colour(&[0, 0, 0, 255], &m.holes, ox, oy);
+            let own = NOTES.iter().find(|n| face == "switch" && DEFAULT[sw(n.1)] == PADS[p]);
+            let im = match own {
+                Some((own, _)) => inp.decode(own)?,
+                None => {
+                    let m = note_masks(icons, p);
+                    let mut im = Image::rgba(w, h);
+                    let (ox, oy) = (((w - m.icon.width) / 2) as i64, ((h - m.icon.height) / 2) as i64);
+                    im.paste_colour(&[255, 255, 255, 255], &m.shape, ox, oy);
+                    im.paste_colour(&[0, 0, 0, 255], &m.holes, ox, oy);
+                    im
+                }
+            };
             let file = if keyboard { format!("{name}.{p}.png") } else { format!("{name}.{}.png", PADS[p]) };
             let mut l = layer(file, name, sw(s) as u8, p as u8, im);
             l.flags = TEX_SWITCH_NOTE;
             layers.push(l);
         }
     }
-    // (the notes as the Ocarina controls row's N64 / GameCube plays them: the low D whatever is on the A button, on
-    //  every face, the Switch's default controls too; the right stick's four as arrows, always)
-    let low_d = "OcarinaButtonL_00";
-    let t = inp.tex(low_d)?;
-    let (w, h) = (t.width, t.height);
-    for p in (0..note_inputs).filter(|&p| icons.has(p)) {
-        let m = icons.masks(p, (w.min(h) as f64 * 0.9) as usize);
-        let file = if keyboard { format!("{low_d}.n64.{p}.png") } else { format!("{low_d}.n64.{}.png", PADS[p]) };
-        let mut l = layer(file, low_d, sw("a") as u8, p as u8, n64_note(w, h, &m.shape, &m.holes));
-        l.flags = TEX_N64_NOTE;
-        layers.push(l);
-    }
-    for (name, way) in N64_ARROWS {
+    // (a note on a way of the right stick, as an Ocarina note row binds it: its disc pointing that way, on every pad face;
+    //  and the N64's A, as N64 ocarina button prompts show the low D; the keyboard face shows keys, the row's or its
+    //  button's)
+    // (each disc drawn once for its size and icon: the notes' textures mostly share one size)
+    let mut discs: HashMap<(usize, usize, u8), Image> = HashMap::new();
+    for (name, s) in NOTES.into_iter().filter(|&(_, s)| s != "b" && !keyboard) {
         let t = inp.tex(name)?;
         let (w, h) = (t.width, t.height);
-        let (shape, holes) = arrow_note((w.min(h) as f64 * 0.9) as usize, way);
-        let mut l = layer(format!("{name}.n64.png"), name, ALWAYS, 0, n64_note(w, h, &shape, &holes));
-        l.flags = TEX_N64_NOTE;
-        layers.push(l);
+        let icons = WAYS.iter().map(|&(pad, way, icon_name)| (pad, Some(way), icon_name));
+        for (pad, way, icon_name) in icons.chain([(N64_A.0, None, N64_A.1)]) {
+            let im = discs
+                .entry((w, h, pad))
+                .or_insert_with(|| {
+                    let size = NOTE_ROOM.1;
+                    let (shape, holes) = way.map_or_else(|| a_note(size), |way| arrow_note(size, way));
+                    disc_note(w, h, &shape, &holes)
+                })
+                .clone();
+            let mut l = layer(format!("{name}.{icon_name}.png"), name, sw(s) as u8, pad, im);
+            l.flags = TEX_SWITCH_NOTE;
+            layers.push(l);
+        }
     }
-    if keyboard {
+    Ok(layers)
+}
+
+/// A face's layers, in `textures.bin`'s order, each a hand-made one when the face's folder has it. `log` hears of a
+/// game line not found.
+pub fn face_layers(face: &str, inp: &Inputs<'_>, log: &mut dyn FnMut(String)) -> Result<Vec<Layer>> {
+    let icons = Icons::new(face, inp.game_font, inp.kenney)?;
+    let mut layers = note_layers(face, inp, &icons)?;
+    if face == "keyboard" {
         hand_layers(inp, &mut layers)?;
         return Ok(layers);
     }
@@ -265,7 +312,7 @@ pub fn face_layers(face: &str, inp: &Inputs<'_>, log: &mut dyn FnMut(String)) ->
         let t = inp.tex(name)?;
         let (w, h) = (t.width, t.height);
         for (p, pad_name) in PADS.iter().enumerate() {
-            if !keep(s, p) {
+            if !drawn(face, &icons, s, p) {
                 continue;
             }
             let m = icons.masks(p, (w.min(h) as f64 * 0.9) as usize);
@@ -556,12 +603,12 @@ mod tests {
         let font = font.write(&mapping, &BTreeSet::new()).unwrap();
         let textures = NOTES
             .iter()
-            .map(|&(name, _)| (name.to_string(), Texture { format: 0, width: 48, height: 32, gobs: 1, data: 0 }))
+            .map(|&(name, _)| (name.to_string(), Texture { format: 0, width: 93, height: 93, gobs: 1, data: 0 }))
             .collect();
         let inputs = Inputs { bntx: &[], textures: &textures, game_font: &font, kenney: None, hand: None };
         let layers = face_layers("keyboard", &inputs, &mut |_| {}).unwrap();
-        // (each note on each key as the Switch 2 plays it; the N64 / GameCube's low D on each key and its four arrows)
-        assert_eq!(layers.len(), NOTES.len() * keys.len() + keys.len() + N64_ARROWS.len());
+        // (each note on each key; no disc: the keyboard face shows keys)
+        assert_eq!(layers.len(), NOTES.len() * keys.len());
         for (name, button) in NOTES {
             let glyph = |key| {
                 let layer = layers
@@ -571,14 +618,98 @@ mod tests {
                     })
                     .expect("each bound key has a texture for each note");
                 assert!(layer.im.data.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+                let (w, h) = note_size(layer);
+                assert!(
+                    w.abs_diff(67) <= 2 && h.abs_diff(67) <= 2,
+                    "{name}: a square key {w} x {h}, not a disc's size"
+                );
                 &layer.im.data
             };
             assert_ne!(glyph(b'E'), glyph(b'Q'), "{name} must distinguish E from Q");
         }
     }
 
+    /// How wide and high a note's picture is.
+    fn note_size(l: &Layer) -> (usize, usize) {
+        let (x0, y0, x1, y1) = l.im.channel(3).threshold(127).bbox().expect("a picture");
+        (x1 - x0, y1 - y0)
+    }
+
+    /// Every note is drawn at the game's own notes' size (its discs 67 x 67, its L and R 75 x 60), so one that is the
+    /// game's and one that is made look the same size on the staff.
     #[test]
-    fn the_n64_notes_point_their_way_and_say_so_in_their_flags() {
+    fn a_made_note_is_the_size_of_the_games() {
+        let near = |a: usize, b: usize| a.abs_diff(b) <= 2; // (an icon's soft rim)
+        let textures: HashMap<String, Texture> = NOTES
+            .iter()
+            .map(|&(name, _)| (name.to_string(), Texture { format: 0x2d06, width: 93, height: 93, gobs: 1, data: 0 }))
+            .collect();
+        for (face, kenney) in [
+            ("xbox", &include_bytes!("../../../../../third_party/kenney_input/kenney_input_xbox_series.otf")[..]),
+            ("ps5", &include_bytes!("../../../../../third_party/kenney_input/kenney_input_playstation_series.otf")[..]),
+            ("steamdeck", &include_bytes!("../../../../../third_party/kenney_input/kenney_input_steam_deck.otf")[..]),
+        ] {
+            let inputs = Inputs { bntx: &[], textures: &textures, game_font: &[], kenney: Some(kenney), hand: None };
+            let layers = note_layers(face, &inputs, &Icons::new(face, &[], Some(kenney)).unwrap()).unwrap();
+            for l in &layers {
+                let (w, h) = note_size(l);
+                assert!(w <= 76 && h <= 68 && (near(w, 75) || near(h, 67)), "{face} {}: {w} x {h}", l.name);
+                let round = l.pad <= pad("north") as u8 || l.pad >= WAYS[0].0;
+                assert!(!round || (near(w, 67) && near(h, 67)), "{face} {}: {w} x {h}, a disc", l.name);
+            }
+            // (the Xbox's LB is as wide as the game's L; the others' are squarer, as high as a disc)
+            let lb = layers.iter().find(|l| l.pad == pad("lshoulder") as u8).map(note_size).unwrap();
+            assert!(near(lb.0, 75) || face != "xbox", "LB: {lb:?}");
+        }
+    }
+
+    /// With the Switch's prompts, a note moved to another of the game's notes' buttons shows the game's own picture of
+    /// that button; on any other input a made one.
+    #[test]
+    fn a_moved_switch_note_is_the_games_own_picture() {
+        use crate::font::FontEdit;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        // (the game's icons' code points, on another font's glyphs)
+        let kenney = include_bytes!("../../../../../third_party/kenney_input/kenney_input_xbox_series.otf");
+        let font = FontEdit::new(kenney).unwrap();
+        let glyph = font.glyph_by_name("xbox_button_a").unwrap();
+        let mapping: BTreeMap<u32, u16> = faces::SWITCH_ICON.iter().map(|&c| (c, glyph)).collect();
+        let font = font.write(&mapping, &BTreeSet::new()).unwrap();
+        // (an archive of the six notes, each a disc of its own grey)
+        let mut bntx = Vec::new();
+        let mut textures = HashMap::new();
+        let mut game = HashMap::new();
+        for (n, (name, s)) in NOTES.into_iter().enumerate() {
+            let t = Texture { format: 0x2d06, width: 93, height: 93, gobs: 1, data: bntx.len() };
+            let mut im = Image::rgba(93, 93);
+            let grey = 40 * (n as u8 + 1);
+            im.fill_ellipse((13, 13, 79, 79), &[grey, grey, grey, 255]);
+            let runs = texture::runs(&t, &im, None, None, &|texels, srgb| texture::encode_for(&t, texels, srgb));
+            let end = runs.iter().map(|(at, b)| at + b.len()).max().unwrap();
+            bntx.resize(end, 0);
+            for (at, b) in runs {
+                bntx[at..at + b.len()].copy_from_slice(&b);
+            }
+            game.insert(DEFAULT[sw(s)], texture::decode(&bntx, &t).unwrap());
+            textures.insert(name.to_string(), t);
+        }
+        let inputs = Inputs { bntx: &bntx, textures: &textures, game_font: &font, kenney: None, hand: None };
+        let layers = note_layers("switch", &inputs, &Icons::new("switch", &font, None).unwrap()).unwrap();
+        for (name, s) in NOTES {
+            for (p, input) in PADS.iter().enumerate() {
+                let made = layers.iter().find(|l| l.texture == name && l.pad == p as u8);
+                assert_eq!(made.is_none(), DEFAULT[sw(s)] == *input, "{name} on {input}: its own stays the game's");
+                let Some(made) = made else { continue };
+                let same = game.get(input).map(|g| g.data == made.im.data);
+                assert!(same != Some(false), "{name} on {input}: not the game's picture of that button");
+                assert!(note_size(made).0.abs_diff(67) <= 1, "{name} on {input}: {:?}", note_size(made));
+            }
+        }
+    }
+
+    #[test]
+    fn a_ways_note_points_its_way_and_is_chosen_by_its_input() {
         // (each arrow's hole reaches further toward its tip than away from it, inside its disc)
         for way in [Way::Up, Way::Down, Way::Left, Way::Right] {
             let (shape, holes) = arrow_note(80, way);
@@ -595,11 +726,26 @@ mod tests {
                 "{way:?}: the arrow is in its disc"
             );
         }
-        // (the flags are each entry's u16 after its Switch button and pad input)
-        let bin =
-            textures_bin(&[(ALWAYS, 0, TEX_N64_NOTE, Vec::new()), (sw("l") as u8, 9, TEX_SWITCH_NOTE, Vec::new())]);
-        assert_eq!(&bin[8..12], &[ALWAYS, 0, 2, 0]);
-        assert_eq!(&bin[16..20], &[sw("l") as u8, 9, 1, 0]);
+        // (the ways are vk_api.h's HOS_PAD_RS_UP to HOS_PAD_RS_RIGHT, up down left right: the binds crate's pad::RS_*)
+        assert_eq!(WAYS.map(|(p, w, _)| (p, w)), [(26, Way::Up), (27, Way::Down), (28, Way::Left), (29, Way::Right)]);
+        // (the flags are each entry's u16 after its Switch button and pad input: a way's note is a note's)
+        let bin = textures_bin(&[(sw("l") as u8, 26, TEX_SWITCH_NOTE, Vec::new()), (ALWAYS, 0, 0, Vec::new())]);
+        assert_eq!(&bin[8..12], &[sw("l") as u8, 26, 1, 0]);
+        assert_eq!(&bin[16..20], &[ALWAYS, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_n64_as_note_is_its_a_in_a_disc_on_its_own_input() {
+        // (the A's hole in its disc, centred across, its counter white inside it)
+        let (shape, holes) = a_note(80);
+        let (x0, y0, x1, y1) = holes.threshold(127).bbox().expect("an A");
+        assert!(holes.multiply(&shape.invert()).threshold(127).bbox().is_none(), "the A is in its disc");
+        assert!((x0 + x1).abs_diff(79) <= 2 && y1 - y0 > 30, "centred across, tall: {x0} {y0} {x1} {y1}");
+        assert_eq!(holes.at(40, 36), 0, "the counter, white");
+        assert!(holes.at(40, (y0 + 2).min(79)) > 127 && holes.at(40, 49) > 127, "its top and its bar, cut out");
+        // (host/prompts_parts.h's HOS_PAD_N64_A, past the right stick's ways: a picture, no pad's input)
+        assert_eq!(i32::from(N64_A.0), host_sys::bindings::N64_A);
+        assert!(WAYS.iter().all(|&(p, _, _)| p < N64_A.0));
     }
 
     #[test]

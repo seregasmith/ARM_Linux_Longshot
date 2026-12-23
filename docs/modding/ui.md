@@ -310,9 +310,9 @@ the keys and the controller in each theme: `BuiltinTheme` ([above](#the-built-in
 `Keybind`, its button's or chord's, and with `onMore` a … that opens the rest of it; the focus keys `focusKey`,
 `<focusKey>:pad` and `<focusKey>:more`; a keybind setting's `SettingRow` is one; a chord shows by its buttons' labels,
 `ls+rs` as `L3 + R3`, as `chordLabel(text)` gives them; `keyOff` or `padOff` a cell's value read-only, in the warning
-colour with `warn`), `TextInput` (typed in the engine, the IME's too; `onSubmit` on Enter), `Tabs` (`titles` and a panel each), `Field` (a label and a control in the menu's row: every
+colour with `warn`; `icon` in its label at `iconAt`, as a `Field`'s), `TextInput` (typed in the engine, the IME's too; `onSubmit` on Enter), `Tabs` (`titles` and a panel each), `Field` (a label and a control in the menu's row: every
 Field's control one width, 55% of the row and at least 280, its label the rest on one line; `compact`: the control as wide as it is, the label taking all the rest (a labelled `Checkbox` is such a row); with no label, the control
-across the row, from the labels' start to the controls' end; `behind`: what is drawn behind the row's label and control, [below](#a-fill-behind-a-row)), `Link` (a link to another page or a row's own action: a
+across the row, from the labels' start to the controls' end; `icon`: drawn in the label's line between its first `iconAt` characters and the rest, at its end when `iconAt` is left out, in place of the `iconSpan` characters there (an icon that draws them itself, in a box of its own width, so the icons of rows one under another line up); `behind`: what is drawn behind the row's label and control, [below](#a-fill-behind-a-row)), `Link` (a link to another page or a row's own action: a
 well across the row, its label, an optional muted `value` and a chevron; `inline` for a row
 the mod lays out itself), `Page` and `PageBody` (a page whole, and its rows scrolling in the room left; `page`: its name, its place kept by it), `Pages` (pages shown one at a time, each whole from its first frame), `SubPage` (a page a link opened: a small Back button before its title, then its rows), `Note` (a line of plain text: `tone` muted or danger, `small`) and `Fact` (a label and its value), both from where the rows' labels start, and
 `PickList` (one value of a few, each a row of its own under headings, the current one checked and focused:
@@ -725,12 +725,12 @@ Feature `ui.buttonPrompt.gameIcon` (a build without it refuses the prop):
 | `wheel(target, notches?)` | the player turns the mouse wheel over a node (the pointer moved there now), or where the pointer is (`null`); the UI gets it with the next frame, as in the game, and scrolls the Scroll or List under that place. `notches` down (1 when left out; up negative): a whole number is a mouse's notches, each a fling that glides about 100 virtual px over the frames after; a fraction (the fake game's alone: the game's renderer gives whole notches) the UI's touchpad path, 40 virtual px a unit at once, then a short glide |
 | `look(target)`, `color(text)` | how a node is drawn now (`{ color, background, fontSize, fontWeight, opacity, translate, scale, rotate, leaving }`, as its animation has it at this frame) and a colour as the theme draws it, to compare with |
 | `windows()`, `window(title)` | the windows open, back to front, each `{ mod, root, title, open, focused, x, y, width, height }` (target px), and one by its title (open or closed by the player) |
-| `close(window)`, `move(window, dx, dy)`, `resize(window, dx, dy)`, `clickOutside()` | the player presses a window's close box, drags its title bar or its grip, clicks where no window is (the input back to the game) |
+| `close(window)`, `move(window, dx, dy)`, `resize(window, dx, dy)`, `clickOutside()` | the player presses a window's close box (or the open debug page's: `const page = game.ui.debugPage(); if (page?.open) game.ui.close(page);`), drags its title bar or its grip, clicks where no window is (the input back to the game) |
 | `worlds()` | each World root and where the game placed it this frame (`visible`, `x`, `y`, `depth`, `alpha`, `point`), through the fake camera |
 | `maps()` | the map screens up (`pause`, `minimap`: `{ clip, round, alpha, cursor }`, target px, `round` always false (no map is round); null while down) and each map root: the map it shows on now (`on`: `"pause"`, `"minimap"`, null), its anchors shown (`{ node, x, y, box }`: `x` and `y` its spot's point, `box` `{ x, y, width, height }` where the anchor is drawn; one not listed is hidden) and its sides drawn (`{ node, box }`), all target px |
 | `canvas(target?)` | a Canvas's draw list as the game keeps it, a command an object (`{ op: "circle", x, y, r, fill, ... }`), its colours as `color()` gives them |
 | `image(target?)` | an image as the game has it: `{ src, state, width, height, bytes, why }` (`"ready"`, `"failed"` with the game's reason, `"loading"`) |
-| `host(mod, surface?, window?)`, `menu()`, `help()`, `openDebug(mod?)`, `closeDebug()`, `debugPage()`, `setDebugKey(key)`, `pressDebugKey()` | a page hosted as the Insert menu hosts one (a settings page, its top Tabs' titles on the banner; in a window of a size of its own), the Insert menu round it (`{ compact, density, card, help, banner, tabs, hints }`, pixels), the player opening and closing the debug page, and the debug page mounted (`{ root, title, open }`) |
+| `host(mod, surface?, window?)`, `menu()`, `help()`, `openDebug(mod?)`, `closeDebug()`, `debugPage()`, `setDebugKey(key)`, `pressDebugKey()` | a page hosted as the Insert menu hosts one (a settings page, its top Tabs' titles on the banner; in a window of a size of its own), the Insert menu round it (`{ compact, density, card, help, banner, tabs, hints }`, pixels), the player opening and closing the debug page (its close box closes it too, `close()` above; and `nav("back")` when the page passes Back on to its host, as Esc in the game: with a Choice's dropdown open Back closes the dropdown, and an enabled control of the page with the focus key `@back` or `@no` is pressed in its place), and the debug page mounted (`{ mod, root, title, open }`: the one open, else the first mounted; null with none) |
 | `commits`, `lastBatch` | the batches the mod's UI sent, and the last one's changes (`["text", id, text]`, `["draw", id]`, ...): an idle frame sends none |
 | `snapshot()` | the screen drawn by the reference renderer, as PNG bytes: compare against a file of the mod's |
 
@@ -1105,7 +1105,9 @@ The player closing a window always closes it: `isOpen` turns false and `onClose`
 
 A window stays in the game's picture unless its mod opts in with `popOut`: then, where the host can show a window in a
 system window of its own (a desktop), the title bar has a pop-out box left of the close box: the player moves the
-window out of the game's picture, and the same box (or its close box, Esc or B) puts it back. Give it to a window the
+window out of the game's picture, and the same box (or its close box, or Esc) puts it back. The player plays on beside it:
+a click in it gives it the keyboard, never the controller, which stays the game's whatever Controller in background says (but
+while a `Keybind` with `pad` listens in it). So what it shows has to follow the game by itself. Give it to a window the
 player may want beside the game (a tracker, a log, a tool); a window taking `popOut` away again while out comes back.
 Out, the player can resize its system window by its edges (or the desktop's own ways, such as Alt+drag) on Linux: the
 window is laid out at that size, whether or not it is `resizable`, and `onResize` tells the mod once the player lets go;
@@ -1124,8 +1126,9 @@ for a window the player puts on a second monitor or looks at now and then. A cha
 popup or a menu of the mod's own (a window draws no fill of its own: give it a `background` in its style, such as
 `$card`). The player cannot drag it, so place it with `x`, `y` or `dock`; Esc, B and its
 `closeOn` key close it while it has the focus, so mount it with `focus: true` when the player opens it, and give it a
-way to close a mouse can reach (a Close button). With `passInput` the game keeps the keys and the controller, so
-neither Back nor `closeOn` reaches it: such a window needs a Close control (or an action of the mod's) of its own.
+way to close a mouse can reach (a Close button). With `passInput` the game keeps the keys and the controller (popped
+out and clicked, the controller alone: the keys go nowhere), so neither Back nor `closeOn` reaches it: such a window
+needs a Close control (or an action of the mod's) of its own.
 
 ```tsx
 // (practice_menu: a keybind setting of the mod's; its key opens the menu and, pressed in it, closes it)
@@ -1217,9 +1220,10 @@ mount(<MapPanel notes={notes} />, { surface: "map", map: "pause" });   // "minim
 `mount(el, { surface: "map", map })` needs `ui.hud`, as a HUD root (8 map roots a mod). `map` is `"pause"` (the default),
 `"minimap"`, or `"both"`: on the pause map while it is up, else on the minimap. The root is any element, laid out over
 the whole screen; a root that is itself a `MapAnchor` or a `MapSide` is as large as what it holds, as one inside a `Box`
-is. It shows only while its map is up, faded with the map as it slides or fades in and out. A game build
-where the map screens are not placed has the features `ui.surface.map` (the pause map) and `ui.surface.minimap` false,
-and there a map root never shows (`has()` them first: [features](api-guide.md#features-has-and-notavailableerror)).
+is. It shows only while its map is up, faded with the map as it slides or fades in and out; a minimap the game hides
+where Link is (a grotto) takes its roots away at once, not faded. A game build where the map screens are not placed has
+the features `ui.surface.map` (the pause map) and `ui.surface.minimap` false, and there a map root never shows (`has()`
+them first: [features](api-guide.md#features-has-and-notavailableerror)).
 
 **`MapAnchor`**: its children, centred on a spot of the map.
 

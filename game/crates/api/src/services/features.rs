@@ -256,6 +256,7 @@ fn drawn_for(name: &str, drawn: Drawn) -> bool {
         "permissions.request" => drawn.prompts,
         "gfx.effect" | "gfx.outputEffect" => drawn.effects,
         "gfx.model" | "gfx.world.model" => drawn.world && drawn.models,
+        "gfx.coat" => drawn.coat,
         _ if name == "gfx.world" || name.starts_with("gfx.world.") => drawn.world,
         _ if name == "gfx.programs" || name.starts_with("gfx.programs.") => drawn.programs,
         _ => true,
@@ -316,6 +317,10 @@ fn sites_of(name: &str) -> &'static [&'static str] {
         "camera.override.lens" => &["camera.lens", "jitter.viewRows", "jitter.viewRowX", "jitter.viewRowY"],
         "camera.override.collide" => &["physics.stepped", "physics.steppedOther"],
         "game.songPlayed" => &["ocarina.melody"],
+        // (the effect links' name read, where the mods' rules give an effect another's name or none)
+        _ if member("gfx.particles") => game_core::particles::SITES,
+        // (every list of the effects playing, made as long as the slots the patch raises)
+        "content.particleLimit" => game_core::particles::LIMIT_SITES,
         // (the lock-on cursor's arrows: the attention system's own hide, game_core::hud::lock_on)
         "ui.hud.lockOn" => &[game_core::hud::lock_on::SITE, game_core::hud::lock_on::SCREEN_SITE],
         _ => &[],
@@ -354,6 +359,14 @@ fn named_with(name: &str, kind: FeatureKind, audio_groups: bool, drawn: Drawn, p
     // (the UI's map surfaces: the UI's own, but there only with the map screen's engine, before the UI's own prefix)
     if UI_MAP_SURFACES.contains(&name) {
         return game_core::map::available();
+    }
+    // (every site of the limit's, not any of them: the call asks the same)
+    if name == "content.particleLimit" {
+        return game_core::particles::limit_available();
+    }
+    // (the game's particle effects by name: both sites, before gfx's own prefix)
+    if is_member(name, "gfx.particles") {
+        return game_core::particles::available();
     }
     // (the lock-on cursor's hide: its two sites, before the UI's own prefix)
     if name == "ui.hud.lockOn" {
@@ -558,7 +571,7 @@ fn named_with(name: &str, kind: FeatureKind, audio_groups: bool, drawn: Drawn, p
 
 /// The host's own services, in every build: `Some(true)`; `None` for one the game decides.
 fn host_own(name: &str) -> Option<bool> {
-    const OWN: [&str; 26] = [
+    const OWN: [&str; 27] = [
         "log",
         "game",
         "game.frame",
@@ -582,11 +595,12 @@ fn host_own(name: &str) -> Option<bool> {
         "audio",
         "settingsHost",
         "modsHost",
+        "progressHost",
         "i18n",
         "stats",
         "benchmark",
     ];
-    const OWN_PREFIXES: [&str; 20] = [
+    const OWN_PREFIXES: [&str; 21] = [
         "log.",
         "settings.",
         "permissions.",
@@ -604,6 +618,7 @@ fn host_own(name: &str) -> Option<bool> {
         "audio.",
         "settingsHost.",
         "modsHost.",
+        "progressHost.",
         "i18n.",
         "stats.",
         "benchmark.",
@@ -678,6 +693,10 @@ mod tests {
         assert_eq!(host_own("log.info"), Some(true));
         assert_eq!(host_own("files.textSync"), Some(true));
         assert_eq!(host_own("content.flag.saved"), Some(false));
+        // (a field of a record a storage function lists: one of the schema's features, and here, so `has()` and a
+        //  manifest's `requires` find it)
+        let play_time = "storage.saves.slots.playTime";
+        assert!(present(false, Drawn::default()).iter().any(|n| n == play_time), "a slot's play time");
         assert_eq!(host_own("gfx.textures"), Some(true), "texture packs and recipes");
         assert_eq!(host_own("audio.duck"), None);
         assert_eq!(host_own("actors.list"), None);
@@ -743,6 +762,36 @@ mod tests {
         host_sys::fake::set_build("", "");
     }
 
+    /// `content.particleLimit` is here where the build places every site it needs: without one the patches alone would
+    /// raise a limit the game's other lists still hold.
+    #[test]
+    fn the_particle_limit_is_here_with_its_sites() {
+        let name = "content.particleLimit";
+        let kind = Feature::ALL.iter().find(|f| f.name() == name).expect("the schema's feature").kind();
+        host_sys::fake::reset();
+        host_sys::fake::set_build("t", "00112233445566778899aabbccddeeff00112233");
+        assert!(!named(name, kind, false, Drawn::default()), "no site placed");
+        assert!(named("content.patch", kind, false, Drawn::default()), "a patch needs none");
+        host_sys::fake::set_build("t", game_core::layout::queries::BUILD);
+        assert!(named(name, kind, false, Drawn::default()), "the build places it");
+        host_sys::fake::set_build("", "");
+    }
+
+    /// `gfx.particles` is here where the build places the effect links' two sites, gfx's own prefix notwithstanding.
+    #[test]
+    fn the_particle_rules_are_here_with_their_site() {
+        for name in ["gfx.particles", "gfx.particles.replace", "gfx.particles.hide"] {
+            assert_eq!(sites_of(name), ["particles.name", "particles.id"], "{name}");
+            let kind = Feature::ALL.iter().find(|f| f.name() == name).expect("the schema's feature").kind();
+            host_sys::fake::reset();
+            host_sys::fake::set_build("t", "00112233445566778899aabbccddeeff00112233");
+            assert!(!named(name, kind, false, Drawn::default()), "{name}: no site placed");
+            host_sys::fake::set_build("t", game_core::layout::queries::BUILD);
+            assert!(named(name, kind, false, Drawn::default()), "{name}: the build places it");
+        }
+        host_sys::fake::set_build("", "");
+    }
+
     /// `longshot/map` and `longshot/navi` are absent where the build places no map site (the stand-in's), and here
     /// whatever it places once a stand-in draws the map screens (`mod test`'s fake map).
     #[test]
@@ -776,6 +825,36 @@ mod tests {
         let name = "content.item.lateName";
         assert!(present(false, Drawn::default()).iter().any(|n| n == name), "missing content.item.lateName");
         assert!(is_stage_declaration(name));
+    }
+
+    #[test]
+    fn a_changed_actors_sounds_are_a_feature_a_mod_can_ask_for() {
+        // (a mod falls back to its SLink's UserName in a build without it)
+        let name = "content.changeActor.sounds";
+        assert!(present(false, Drawn::default()).iter().any(|n| n == name), "missing {name}");
+        assert!(is_stage_declaration(name));
+    }
+
+    #[test]
+    fn a_flow_patchs_actor_keys_are_a_manifest_requirement() {
+        let name = "content.patch.flowActor";
+        assert!(present(false, Drawn::default()).iter().any(|n| n == name), "a patches/ file's too, with no script");
+        assert!(is_stage_declaration(name));
+    }
+
+    /// A mod whose settings page needs a launcher's layout (`group`, `developer`, `experimental`) names it in `requires`:
+    /// every build that reads those fields has it, whatever the game placed.
+    #[test]
+    fn a_settings_layout_is_a_manifest_requirement() {
+        let name = "settings.get.layout";
+        assert!(present(false, Drawn::default()).iter().any(|n| n == name), "missing {name}");
+    }
+
+    /// A mod whose rows a preset setting greys (`presetValues`) names it in `requires`.
+    #[test]
+    fn preset_values_are_a_manifest_requirement() {
+        let name = "settings.get.presetValues";
+        assert!(present(false, Drawn::default()).iter().any(|n| n == name), "missing {name}");
     }
 
     #[test]

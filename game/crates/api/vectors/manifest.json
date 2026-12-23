@@ -1109,6 +1109,554 @@
    }
   },
   {
+   "name": "a setting's layout for a launcher: its group, developer and experimental",
+   "valid": true,
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "hearts",
+      "type": "toggle",
+      "label": "Hearts",
+      "group": "Display",
+      "experimental": true
+     },
+     {
+      "id": "debug_plan",
+      "type": "number",
+      "label": "Plan",
+      "group": "Display",
+      "developer": true
+     },
+     {
+      "id": "fast",
+      "type": "toggle",
+      "label": "Fast",
+      "developer": false,
+      "experimental": false
+     }
+    ]
+   }
+  },
+  {
+   "name": "a setting's heading and read-only, a group and a heading of 64 characters (192 bytes)",
+   "valid": true,
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "paste",
+      "type": "text",
+      "label": "Paste",
+      "group": "門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門",
+      "heading": "門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門"
+     },
+     {
+      "id": "before",
+      "type": "text",
+      "label": "Before",
+      "group": "Seed",
+      "heading": "Share",
+      "readOnly": true
+     }
+    ]
+   }
+  },
+  {
+   "name": "a setting's group of 65 characters",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "group": "門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門門"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a setting's heading of two lines",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "heading": "Two\nlines"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a setting's readOnly not true or false",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "readOnly": "yes"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a read-only setting with a place in the Insert menu",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "readOnly": true,
+      "place": {
+       "tab": "gameplay"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a setting's group empty",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "group": ""
+     }
+    ]
+   }
+  },
+  {
+   "name": "a setting's group of two lines",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "group": "World\nDoors"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a setting's developer not true or false",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "developer": "yes"
+     }
+    ]
+   }
+  },
+  {
+   "name": "a setting's experimental not true or false",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "experimental": 1
+     }
+    ]
+   }
+  },
+  {
+   "name": "a row's preset values, under options of a preset choice",
+   "valid": true,
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "preset",
+      "type": "choice",
+      "label": "Preset",
+      "options": [
+       "Custom",
+       "Beginner",
+       "Standard"
+      ]
+     },
+     {
+      "id": "hearts",
+      "type": "toggle",
+      "label": "Hearts",
+      "presetValues": {
+       "setting": "preset",
+       "values": {
+        "Beginner": true,
+        "Standard": false
+       }
+      }
+     },
+     {
+      "id": "size",
+      "type": "slider",
+      "label": "Size",
+      "min": 1,
+      "max": 4,
+      "presetValues": {
+       "setting": "preset",
+       "values": {
+        "Beginner": 2
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a row's preset values naming no setting of the mod",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "presetValues": {
+       "setting": "preset",
+       "values": {
+        "Beginner": true
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a row's preset values naming no option of the preset",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "preset",
+      "type": "choice",
+      "label": "Preset",
+      "options": [
+       "Custom",
+       "Beginner"
+      ]
+     },
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "presetValues": {
+       "setting": "preset",
+       "values": {
+        "Expert": true
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a row's preset value not one it takes",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "preset",
+      "type": "choice",
+      "label": "Preset",
+      "options": [
+       "Custom",
+       "Beginner"
+      ]
+     },
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "presetValues": {
+       "setting": "preset",
+       "values": {
+        "Beginner": 3
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a row's preset values with no values",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "preset",
+      "type": "choice",
+      "label": "Preset",
+      "options": [
+       "Custom",
+       "Beginner"
+      ]
+     },
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "presetValues": {
+       "setting": "preset",
+       "values": {}
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a row's preset values with a field of another kind",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "preset",
+      "type": "choice",
+      "label": "Preset",
+      "options": [
+       "Custom",
+       "Beginner"
+      ]
+     },
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "presetValues": {
+       "setting": "preset",
+       "value": true,
+       "values": {
+        "Beginner": true
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a read-only row's preset values",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "preset",
+      "type": "choice",
+      "label": "Preset",
+      "options": [
+       "Custom",
+       "Beginner"
+      ]
+     },
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "readOnly": true,
+      "presetValues": {
+       "setting": "preset",
+       "values": {
+        "Beginner": true
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a row's preset values under a preset kept elsewhere",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "preset",
+      "type": "choice",
+      "label": "Preset",
+      "options": [
+       "Custom",
+       "Beginner"
+      ],
+      "scope": "global"
+     },
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "scope": "save",
+      "presetValues": {
+       "setting": "preset",
+       "values": {
+        "Beginner": true
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a row's preset values under a preset in the other of the launcher profile's two files",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "preset",
+      "type": "choice",
+      "label": "Preset",
+      "options": [
+       "Custom",
+       "Beginner"
+      ],
+      "store": "options"
+     },
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "presetValues": {
+       "setting": "preset",
+       "values": {
+        "Beginner": true
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "a preset with preset values of its own",
+   "valid": false,
+   "field": "settings",
+   "manifest": {
+    "id": "mooki/heart-tracker",
+    "name": "Heart Tracker",
+    "version": "1.0.0",
+    "settings": [
+     {
+      "id": "preset",
+      "type": "choice",
+      "label": "Preset",
+      "options": [
+       "Custom",
+       "Beginner"
+      ]
+     },
+     {
+      "id": "b",
+      "type": "choice",
+      "label": "B",
+      "options": [
+       "Custom",
+       "Hard"
+      ],
+      "presetValues": {
+       "setting": "preset",
+       "values": {
+        "Beginner": 1
+       }
+      }
+     },
+     {
+      "id": "a",
+      "type": "toggle",
+      "label": "A",
+      "presetValues": {
+       "setting": "b",
+       "values": {
+        "Hard": true
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
    "name": "a choice's hints not one an option",
    "valid": false,
    "field": "settings",
@@ -9852,6 +10400,68 @@
       "min": -5,
       "max": 9,
       "default": 3
+     }
+    ]
+   }
+  },
+  {
+   "name": "save flags: one shared with the mods joined to it",
+   "valid": true,
+   "manifest": {
+    "id": "mooki/flags",
+    "name": "Flags",
+    "version": "1.0.0",
+    "api": "0.3",
+    "runtime": "js",
+    "entry": "main.js",
+    "permissions": [
+     "storage"
+    ],
+    "saveFlags": [
+     {
+      "id": "metSaria",
+      "kind": "switch"
+     },
+     {
+      "id": "kills",
+      "kind": "counter",
+      "shared": true
+     },
+     {
+      "id": "lives",
+      "kind": "counter",
+      "shared": false
+     }
+    ]
+   }
+  },
+  { "name": "save flags: saveFlagsMax raised to 512", "valid": true, "manifest": {
+    "id": "mooki/flags", "name": "Flags", "version": "1.0.0", "permissions": ["storage"], "saveFlags": [{ "id": "met", "kind": "switch" }], "saveFlagsMax": 512 } },
+  { "name": "save flags: saveFlagsMax past 1024", "valid": false, "field": "saveFlagsMax", "manifest": {
+    "id": "mooki/flags", "name": "Flags", "version": "1.0.0", "permissions": ["storage"], "saveFlags": [{ "id": "met", "kind": "switch" }], "saveFlagsMax": 1025 } },
+  { "name": "save flags: saveFlagsMax under 256", "valid": false, "field": "saveFlagsMax", "manifest": {
+    "id": "mooki/flags", "name": "Flags", "version": "1.0.0", "permissions": ["storage"], "saveFlags": [{ "id": "met", "kind": "switch" }], "saveFlagsMax": 100 } },
+  { "name": "save flags: saveFlagsMax not a whole number", "valid": false, "field": "saveFlagsMax", "manifest": {
+    "id": "mooki/flags", "name": "Flags", "version": "1.0.0", "permissions": ["storage"], "saveFlags": [{ "id": "met", "kind": "switch" }], "saveFlagsMax": 300.5 } },
+  {
+   "name": "save flags: shared that is not true or false",
+   "valid": false,
+   "field": "saveFlags",
+   "manifest": {
+    "id": "mooki/flags",
+    "name": "Flags",
+    "version": "1.0.0",
+    "api": "0.3",
+    "runtime": "js",
+    "entry": "main.js",
+    "permissions": [
+     "storage"
+    ],
+    "saveFlags": [
+     {
+      "id": "kills",
+      "kind": "counter",
+      "shared": "yes"
      }
     ]
    }

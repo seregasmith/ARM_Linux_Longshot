@@ -27,7 +27,7 @@ use std::sync::OnceLock;
 
 use api::bindings as b;
 use api::bindings::Permission;
-use api::manifest::{DepKind, ManifestPermission, ModManifest, permission};
+use api::manifest::{DepKind, DepOp, ManifestPermission, ModManifest, permission};
 
 use crate::files::Shipped;
 use crate::moddir::{self, ModDir};
@@ -309,12 +309,37 @@ pub(crate) fn lint(m: &ModDir, shipped: &[Shipped], report: &mut Report) {
              game, a GPL-compatible one)",
         );
     }
+    if let Some(n) = manifest.min_nightly
+        && !manifest.dependencies.iter().any(|d| d.is_longshot() && matches!(d.op, DepOp::Ge | DepOp::Gt | DepOp::Eq))
+    {
+        report.warning(
+            "manifest.minNightly",
+            Some(m.file_name()),
+            format!(
+                "\"minNightly\" = {n} says nothing of the releases: one made before nightly-{n} loads this mod too (add \
+                 \"longshot >= x.y.z\" to \"dependencies\", the first release after that nightly)"
+            ),
+        );
+    }
     if manifest.id.starts_with("local/") {
         report.add(
             Severity::Hint,
             "manifest.local",
             Some(m.file_name()),
             "the owner \"local\" is for mods never published: a release goes out under your own name",
+        );
+    }
+    if manifest.save_flags.len() > api::manifest::SAVE_FLAGS_MAX {
+        report.add(
+            Severity::Hint,
+            "manifest.saveFlags",
+            Some(m.file_name()),
+            format!(
+                "{} save flags (raised past {} by \"saveFlagsMax\"): all of them are one stored value, written whole \
+                 at each set; keep to the ones the mod needs",
+                manifest.save_flags.len(),
+                api::manifest::SAVE_FLAGS_MAX
+            ),
         );
     }
     sources_lint(m, manifest, shipped, report);
@@ -542,8 +567,12 @@ fn sources_lint(m: &ModDir, manifest: &ModManifest, shipped: &[Shipped], report:
                 "budget.loop",
                 rel,
                 scan.pos(at),
-                "a loop with no end condition: a callback has 5 ms of CPU time, then it is interrupted and counted as \
-                 a fault (3 in a minute stop the mod)",
+                format!(
+                    "a loop with no end condition: a callback has {} ms of CPU time, then it is interrupted and \
+                     counted as a fault ({} in a minute stop the mod)",
+                    script::limits::CALLBACK_NS / 1_000_000,
+                    script::limits::FAULTS
+                ),
             );
         }
         for (url, at) in scan.urls() {
@@ -572,9 +601,11 @@ fn sources_lint(m: &ModDir, manifest: &ModManifest, shipped: &[Shipped], report:
             "budget.frame",
             None,
             format!(
-                "the mod runs code on every frame ({frame_uses} frame or useFrame use{}): one mod's script has 2 ms a \
-                 frame before it is warned (8 ms, a fault); update, a timer (every) or useGame do less",
-                if frame_uses > 1 { "s" } else { "" }
+                "the mod runs code on every frame ({frame_uses} frame or useFrame use{}): one mod's script has {} ms \
+                 a frame before it is warned ({} ms, a fault); update, a timer (every) or useGame do less",
+                if frame_uses > 1 { "s" } else { "" },
+                script::limits::MOD_FRAME_WARN_NS / 1_000_000,
+                script::limits::MOD_FRAME_FAULT_NS / 1_000_000
             ),
         );
     }
@@ -928,6 +959,16 @@ createPausePage({ id: "journal", label: "Journal" });"#,
         assert!(has(&l, &["hint", "every frame"]), "{l:#?}");
         assert!(has(&l, &["hint main.js:3", "actors.list() with no filter"]), "{l:#?}");
         assert!(has(&l, &["hint main.js:3", "a loop with no end condition"]), "{l:#?}");
+        // the hints name the sandbox's real limits (script::limits), not numbers of their own
+        let ms = |ns: i64| ns / 1_000_000;
+        let callback = format!("a callback has {} ms of CPU time", ms(script::limits::CALLBACK_NS));
+        assert!(has(&l, &["hint main.js:3", &callback]), "{l:#?}");
+        let frame = format!(
+            "{} ms a frame before it is warned ({} ms, a fault)",
+            ms(script::limits::MOD_FRAME_WARN_NS),
+            ms(script::limits::MOD_FRAME_FAULT_NS)
+        );
+        assert!(has(&l, &["hint", "every frame", &frame]), "{l:#?}");
         let big = format!("// x\n{}", "x".repeat(2 * 1024 * 1024 + 10));
         let s = test_mod("lint-big", json!({}), &[("main.js", &big)]);
         assert!(has(&lint_of(s.path()), &["error", "at most 2 MB"]));
@@ -1024,6 +1065,39 @@ createPausePage({ id: "journal", label: "Journal" });"#,
         for n in [3, 7, 12] {
             assert!(!has(&l, &[format!("main.js:{n}:").as_str()]), "line {n}: {l:#?}");
         }
+    }
+
+    #[test]
+    fn a_min_nightly_needs_the_release_beside_it() {
+        let of = |extra: serde_json::Value| {
+            let m = test_mod("lint-nightly", extra, &[]);
+            lint_of(m.path())
+        };
+        let says = ["warning mod.toml", "\"minNightly\" = 1748", "longshot >= x.y.z"];
+        assert!(has(&of(json!({"minNightly": 1748})), &says));
+        assert!(has(&of(json!({"minNightly": 1748, "dependencies": ["longshot < 9.0.0"]})), &says));
+        assert!(!has(&of(json!({"minNightly": 1748, "dependencies": ["longshot >= 4.3.0"]})), &["minNightly"]));
+        assert!(!has(&of(json!({"dependencies": ["longshot >= 4.3.0"]})), &["minNightly"]));
+    }
+
+    #[test]
+    fn save_flags_raised_past_256_are_a_hint() {
+        let flags = |n: usize| -> Vec<serde_json::Value> {
+            (0..n).map(|i| json!({"id": format!("f{i}"), "kind": "switch"})).collect()
+        };
+        let s = test_mod(
+            "lint-flags",
+            json!({"permissions": ["storage"], "saveFlagsMax": 512, "saveFlags": flags(300)}),
+            &[("main.js", "import { save } from \"longshot/storage\";\nsave.flags.get(\"f0\");\n")],
+        );
+        let l = lint_of(s.path());
+        assert!(has(&l, &["hint", "300 save flags (raised past 256 by \"saveFlagsMax\")"]), "{l:#?}");
+        let s = test_mod(
+            "lint-flags-few",
+            json!({"permissions": ["storage"], "saveFlags": flags(3)}),
+            &[("main.js", "import { save } from \"longshot/storage\";\nsave.flags.get(\"f0\");\n")],
+        );
+        assert!(!lint_of(s.path()).iter().any(|x| x.contains("save flags (raised")));
     }
 
     #[test]

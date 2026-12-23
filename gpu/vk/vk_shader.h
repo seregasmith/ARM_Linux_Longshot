@@ -130,9 +130,14 @@ struct Program {
     // its fragment module has global illumination's term (vk_rt.h gi_patch_fragment): its layout has a set 1
     bool rt_gi = false;
     uint8_t rt_refl = 0;   // (the descriptor set of the traced reflection lookup, 0 none; not written to the program cache)
+    // (the descriptor set of a mod's coat, vk_coat.h, 0 none; and how far a variant with it has come in since it was first drawn
+    // with, coat_view.h kFades steps. Not written to the program cache; in the padding: sizeof(Program) unchanged)
+    uint8_t coat_set = 0, coat_fade = 0;
+    bool lit_made() const { return rt_gi || rt_refl || coat_set; }   // (a lit variant, vk_rt_lit.cpp)
     bool mesh_cap = false;   // (longshot, #1449: the mesh capture's patched copy, its set 1 vk_temporal.h's; not cached)
     bool wmma16_software = false;   // (kept network whose WMMA16 fit failed during translation: remembered on save, not serialized)
-    // (its lit variants once made, by rows wanted (vk_rt_lit.cpp): a draw finds one without the variants' lock and table)
+    std::atomic<uint8_t> lit_none{0};   // (the lit variants it cannot have, a bit for each set of them: not asked for again)
+    // (its lit variants once made, by rows wanted (vk_rt_lit.cpp; 0: the last one with a mod's coat): a draw finds one without the variants' lock and table)
     std::atomic<Program*> rt_lit[4]{};
     // (longshot) the GPU has no mesh shaders: the task and mesh stages are compute pipelines, and a generated vertex
     // stage reads the records they write. Its stages are (task,) mesh, vertex, fragment.
@@ -228,6 +233,9 @@ struct KeptProgram {
     std::vector<std::pair<VkShaderStageFlagBits, std::vector<uint32_t>>> stages;
 };
 void program_cache_each(const std::function<void(const KeptProgram&)>& fn);   // (fn: on several threads at once, in no order)
+/// (set, never cleared, by a record read on this thread whose module the driver did not make, short of memory: the preparation's
+/// warm clears it before each borrow, and leaves no marker after one that set it. Not by a program that faulted the driver)
+extern thread_local bool program_cache_module_missed;
 void program_cache_borrow(uint64_t key, const std::function<void(Program&)>& fn);   // (made for fn, then let go; still kept)
 void program_cache_borrow_all(uint64_t key, const std::function<void(std::vector<std::unique_ptr<Program>>&)>& fn);   // (every variant at once)
 /// (longshot) A compute program read from the cache at its key's first pick has no code yet (vk_progcache.cpp

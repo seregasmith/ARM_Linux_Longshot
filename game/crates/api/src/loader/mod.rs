@@ -48,6 +48,7 @@ mod themes;
 pub mod trust;
 mod view;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -61,6 +62,7 @@ use crate::mods::{Enabled, Mod, NativeMod};
 use crate::perms::{GrantExtras, Grants};
 use crate::script::{ScriptHost, ScriptMod};
 use crate::services::Services;
+use crate::services::mods_host::fit;
 use crate::system::{self, SystemTable};
 use crate::watch::{Due, Mode, Reason, Watch};
 pub use exefs::{
@@ -109,6 +111,8 @@ pub struct LoaderConfig {
     /// This Longshot's release, `None` when its version is not one (a nightly, a build of a checkout): newer than every
     /// release then ([`resolve::UNRELEASED`]), so a mod's `longshot >= x.y.z` loads on a nightly.
     pub longshot: Option<Version>,
+    /// This Longshot's nightly number ([`resolve::nightly_of`]), `None` when it is not a nightly.
+    pub nightly: Option<u32>,
     /// This Longshot's API version.
     pub api: (u32, u32),
     /// The game's build id, lower case.
@@ -325,6 +329,8 @@ pub struct Row {
     pub start_grants: Grants,
     /// Its content stage's outputs (`modcache/content/<key>/`), served as its own files.
     pub content_out: Option<PathBuf>,
+    /// What the Mods tab says of its content stage: its module failed, or its content could not be made (else empty).
+    pub content_note: String,
     /// Its ExeFS patch files against the build's list (a manifest mod with permission or an emulator-layout mod).
     pub exefs: Option<Exefs>,
     /// Its code modules (`exefs/subsdk*`) against the build's list (`exefs_modules.txt`): each file and its state.
@@ -363,6 +369,13 @@ pub struct Row {
     off_why: String,
     confine_wait: bool,
     restart_asked: bool,
+    /// Its Start again was kept off by the mods that share a claim its manifest declares
+    /// ([`Loader::kept_by_sharers`]): asked again when a claim is given back ([`Loader::frame`]). Apart from a
+    /// switch-on kept off the same way, which a switch's pass tries again: no pass starts a row whose switch needs a
+    /// restart of the game. A Start again is this session's, as one no sharer kept off is: asked again whatever the
+    /// switch of such a row says of the next start (switched off before it was asked); switching the mod off after it
+    /// takes it back ([`Loader::edit_one`]).
+    restart_deferred: bool,
     /// A built-in mod stopped by its faults starts again by itself at this time (host ns), rate-limited by
     /// [`SYSTEM_RESTART_COOLDOWN_NS`].
     auto_restart_at: Option<i64>,
@@ -408,6 +421,7 @@ impl Row {
             root: None,
             start_grants: Grants::default(),
             content_out: None,
+            content_note: String::new(),
             exefs: None,
             modules: Vec::new(),
             code_hash: None,
@@ -427,6 +441,7 @@ impl Row {
             off_why: String::new(),
             confine_wait: false,
             restart_asked: false,
+            restart_deferred: false,
             auto_restart_at: None,
             last_auto_restart_ns: None,
             gone: false,
@@ -567,6 +582,8 @@ pub struct Loader {
     reverted: Vec<String>,
     /// The archives the layers serve as one of several mods' copies: what the Mods tab's archive sentences count.
     archives: SharedArchives,
+    /// The mods' new actors the layers leave out (`content::merge::Merged::not_added`).
+    not_added: BTreeSet<String>,
     tab: TabHandle,
     tab_dirty: bool,
     edits_done: u64,
@@ -1267,6 +1284,7 @@ impl Loader {
             held: Vec::new(),
             reverted: Vec::new(),
             archives: SharedArchives::new(),
+            not_added: BTreeSet::new(),
             tab: TabHandle::default(),
             tab_dirty: true,
             edits_done: 0,
@@ -1789,6 +1807,13 @@ impl Loader {
             build_layers(self.cfg.disk.as_ref(), &self.cfg.cache_dir, &sources, None, &mut b, rom);
         self.files_from = self.files_sources();
         self.archives = archives;
+        self.not_added = merged.as_ref().map(|m| m.not_added.clone()).unwrap_or_default();
+        // Read-time pack fixes can leave interrupted writes even without file mods.
+        if layer == 0
+            && let Some(rom) = rom
+        {
+            content::merge::sweep_temps(rom, &self.cfg.cache_dir.join(content::merge::FILES_DIR));
+        }
         if layer == 0 && sizes.is_some() {
             // (the game reads its own size table: what a mod switched on later is checked against)
             self.start_sizes = Some(None);
@@ -2045,6 +2070,7 @@ impl Loader {
         for (id, c) in &self.content_kept {
             services.content_added(id, c.clone());
         }
+        services.content_not_added(self.not_added.clone());
         let mut pending: Vec<usize> = (0..self.rows.len())
             .filter(|&i| self.rows[i].state == State::Pending && self.rows[i].chosen.is_some())
             .collect();
@@ -2057,8 +2083,21 @@ impl Loader {
             (0..self.rows.len()).filter(|&i| self.start_failed(i)).map(|i| self.rows[i].id.clone()).collect();
         self.start_waiting =
             self.rows.iter().filter(|r| !r.system && r.state == State::Pending).map(|r| r.id.clone()).collect();
+        self.note_loaded_without_code(main, services);
         self.publish(services);
         self.watch_begin();
+    }
+
+    /// The services told which mods are loaded with no code ([`State::Content`]: [`Services::loaded_in_run`]), after
+    /// their manifests: the storage of each one that declares save flags is opened there, at its manifest's version.
+    fn note_loaded_without_code(&self, main: &MainThread, services: &mut Services) {
+        let ids = self
+            .rows
+            .iter()
+            .filter(|r| r.is_manifest() && r.state == State::Content)
+            .map(|r| ModId::new(r.id.as_str()))
+            .collect();
+        services.set_loaded_without_code(main, ids);
     }
 
     /// The player's mods: the profile's manual mods (its `mods/`), its source mods (the mod store's, as its list names
@@ -2958,6 +2997,7 @@ impl Loader {
             installed: &installed,
             list,
             longshot: self.cfg.longshot.unwrap_or(resolve::UNRELEASED),
+            nightly: self.cfg.nightly,
             api: self.cfg.api,
             game_build: self.cfg.game_build.as_deref(),
             features: if self.offline { None } else { Some(&features) },
@@ -3177,6 +3217,37 @@ impl Loader {
         }
     }
 
+    /// Why mod `id` (its manifest `m`) may not start now: a claim its manifest declares (`items.rewards`,
+    /// `items.prices`: a randomizer's) that other running mods share. A declarer holds its claim alone, so it waits
+    /// until they give it back (they stop, or remove their last rule), rather than run with its own rules refused and
+    /// the sharers' frozen. Never at the start: every mod declares its claims before any runs.
+    fn sharers_why(services: &Services, id: &str, m: &ModManifest) -> Option<String> {
+        let claims = services.claims.borrow();
+        m.claims.iter().find_map(|claim| {
+            let sharers = claims.sharers(claim, id);
+            match sharers.as_slice() {
+                [] => None,
+                [one] => Some(format!(
+                    "it claims {claim} alone, and {one}, which runs, shares it now: it starts once that mod gives it back (claim: {claim})"
+                )),
+                many => Some(format!(
+                    "it claims {claim} alone, and {}, which run, share it now: it starts once they give it back (claim: {claim})",
+                    many.join(", ")
+                )),
+            }
+        })
+    }
+
+    /// Row `i` kept off by [`Loader::sharers_why`]: not loaded, saying why (it starts at a switch's pass once the
+    /// claim is given back, [`Loader::frame`]).
+    fn kept_by_sharers(&mut self, services: &Services, i: usize) -> bool {
+        let Some(why) = Self::sharers_why(services, &self.rows[i].id, &self.manifest_of(i)) else { return false };
+        warn(&format!("mods: {}: not started: {why}", self.rows[i].id));
+        self.rows[i].reason = Some(OffReason::Claim);
+        self.rows[i].set(State::NotLoaded, why);
+        true
+    }
+
     fn manifest_of(&self, i: usize) -> Arc<ModManifest> {
         let c = self.rows[i].chosen.expect("a chosen row");
         Arc::clone(self.found[c].manifest.as_ref().expect("a chosen copy has its manifest"))
@@ -3187,6 +3258,9 @@ impl Loader {
     /// ask.
     fn prepare(&mut self, _main: &MainThread, services: &mut Services, i: usize) -> bool {
         let m = self.manifest_of(i);
+        if self.kept_by_sharers(services, i) {
+            return false;
+        }
         if !self.can_start(services, i) {
             let r = &self.rows[i];
             warn(&format!("mods: {} {}: not started: {}", r.id, m.version, r.why));
@@ -3342,6 +3416,21 @@ impl Loader {
         // (dev.reloading, order 18, and the reloads, before stopping, 19: stopped here, started next frame)
         game_sites::cost_step!("loader.watch", self.watch_frame(main, services, scripts));
         self.auto_restart_frame();
+        // (a claim given back: a mod turned on and kept off by the mods that shared it may start now, and a Start
+        // again they kept off is asked again)
+        if services.claims.get_mut().take_freed() {
+            for r in &mut self.rows {
+                // (as a Start again no sharer kept off: a live mod off has none, a mod whose switch waits for the
+                // next start is this session's whatever that switch says)
+                if r.restart_deferred && r.state == State::NotLoaded && (!r.live || r.switch_on) {
+                    r.restart_asked = true;
+                    self.switch_dirty = true;
+                }
+            }
+            if self.rows.iter().any(|r| r.live && r.switch_on && r.state == State::NotLoaded) {
+                self.switch_dirty = true;
+            }
+        }
         if std::mem::take(&mut self.switch_dirty) {
             self.switch_frame(main, services, scripts);
             self.tab_dirty = true;
@@ -3360,6 +3449,7 @@ impl Loader {
         // (a removed mod that has stopped: dropped, and a copy of it elsewhere in the folder found)
         if !self.switch_dirty && self.retire(services) {
             self.sync_mods(services);
+            self.note_loaded_without_code(main, services);
         }
         // (a switch, a start or a stop: whether the mods that give presets are others now)
         let granted = self.note_shader_grants(services);
@@ -3375,6 +3465,7 @@ impl Loader {
         }
         if self.tab_dirty {
             self.files_frame(services);
+            self.note_loaded_without_code(main, services);
         }
         // (a rebuild of the layers that ended off this thread: taken in)
         self.rebuild_poll(services);
@@ -3398,8 +3489,8 @@ impl Loader {
 
     /// Each mod of the start that has had its own start since the last look, noted when that failed. Only the start
     /// itself counts: one a switch took out before its turn is not a failure, and neither is one a switch stops after
-    /// it (it did start). Once none is left to start, those that failed and are still on are counted, and the count is
-    /// the session's.
+    /// it (it did start). Once none is left to start, those that failed and are still on are counted, with those
+    /// whose content the start could not add, and the count is the session's.
     fn note_starts(&mut self) {
         let mut waiting = std::mem::take(&mut self.start_waiting);
         let mut failed = std::mem::take(&mut self.start_failures);
@@ -3417,6 +3508,9 @@ impl Loader {
         if waiting.is_empty() {
             // (one the player has switched off since it failed is off, like any other)
             let on = failed.iter().filter(|id| self.row(id).is_some_and(|i| self.rows[i].enabled)).count();
+            // (and one that started, but whose content the start could not add)
+            let less = |r: &&Row| !r.system && r.enabled && !r.content_note.is_empty() && !failed.contains(&r.id);
+            let on = on + self.rows.iter().filter(less).count();
             self.startup_failed = Some(u32::try_from(on).unwrap_or(u32::MAX));
             self.tab_dirty = true;
         }
@@ -3612,12 +3706,23 @@ impl Loader {
 
     // ---- switched while the game runs ----
 
-    fn rows_restart(&mut self, i: usize) -> bool {
-        let r = &mut self.rows[i];
-        if r.chosen.is_none() || r.running || !matches!(r.state, State::Failed | State::Stopped) {
+    /// Row `i` started again: its start failed or its faults stopped it, or its last Start again was kept off by the
+    /// mods that share its claim (asked again as a claim is given back, [`Loader::frame`]).
+    fn rows_restart(&mut self, services: &mut Services, i: usize) -> bool {
+        let r = &self.rows[i];
+        let waits = r.restart_deferred && r.state == State::NotLoaded;
+        if r.chosen.is_none() || r.running || !(waits || matches!(r.state, State::Failed | State::Stopped)) {
             return false;
         }
-        r.set(State::Pending, "");
+        // (its stop undeclared its claims: declared again for its start, as at a turn-on; kept off while others share
+        // one of them, the Start again kept for when they give it back)
+        if self.kept_by_sharers(services, i) {
+            self.rows[i].restart_deferred = true;
+            return false;
+        }
+        services.claims.get_mut().declare(&self.rows[i].id, &self.manifest_of(i).claims);
+        self.rows[i].restart_deferred = false;
+        self.rows[i].set(State::Pending, "");
         self.want_start = true;
         true
     }
@@ -3876,7 +3981,7 @@ impl Loader {
         let Some(i) = self.row(id) else { return false };
         if !self.rows[i].running {
             // (no instance runs: its entry failed, or it stopped or faulted out; it starts again)
-            let again = self.rows_restart(i);
+            let again = self.rows_restart(services, i);
             if again {
                 log(&format!("script runtime: {id}: starting again ({why})"));
                 self.tab_dirty = true;
@@ -4094,6 +4199,7 @@ impl Loader {
                 self.rows[i].enabled = on;
                 if !on {
                     self.rows[i].auto_restart_at = None;
+                    self.rows[i].restart_deferred = false;
                 }
                 let live = self.rows[i].live;
                 log(&format!(
@@ -4348,19 +4454,20 @@ impl Loader {
                 }
             }
         }
-        let note = match r.state {
+        let mut note = match r.state {
             State::Broken | State::NotLoaded | State::Held => format!("Not loaded: {}.", r.why),
             State::Waits | State::Cannot => format!("Not started: {}.", r.why),
             State::Pending => "Starts at the first frame.".into(),
             State::Off if r.live && r.switch_on => self.on_soon(r).into(),
             State::Off => String::new(),
-            State::Content => self.files_note(r).into(),
+            State::Content if r.content_note.is_empty() => self.files_note(r).into(),
+            State::Content => "On.".into(),
             State::Running => {
                 let mut n = String::from("Running.");
                 if !r.why.is_empty() {
                     // (a reload whose new code did not compile)
                     n.push(' ');
-                    n.push_str(&r.why);
+                    n.push_str(&fit(&r.why, stage::WHY_BYTES));
                     n.push('.');
                 }
                 let notes = services.map(|s| [s.claims.borrow().note(&r.id), s.sites_note(&r.id).unwrap_or_default()]);
@@ -4372,9 +4479,15 @@ impl Loader {
                 }
                 n
             }
-            State::Failed => format!("Did not start: {}.", r.why),
+            State::Failed => format!("Did not start: {}.", fit(&r.why, stage::WHY_BYTES)),
             State::Stopped => format!("Stopped for this session: {}.", r.why),
         };
+        if matches!(r.state, State::Content | State::Running | State::Failed | State::Stopped)
+            && !r.content_note.is_empty()
+        {
+            note.push(' ');
+            note.push_str(&r.content_note);
+        }
         all.push_str(if removed {
             REMOVED
         } else if self.stale_files.contains(&r.id) {

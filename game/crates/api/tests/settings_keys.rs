@@ -29,6 +29,9 @@ const FROZEN: &[(&str, &str)] = &[
     ("benchmark_preset", "game:BENCHMARK"),      // (#2501: the Benchmark system mod's settings for Run benchmark)
     ("button_prompts", "&opts.prompts"),
     ("camera_speed", "&opts.camera_speed"),
+    ("fall_snow", "game:CHRISTMAS"), // (#4352: the 2026 Christmas event's row; it stays in FROZEN while the mod reads it)
+    ("lie_snow", "game:CHRISTMAS"), // (#4352: the 2026 Christmas event's row; it stays in FROZEN while the mod reads it)
+    ("lights_editor", "game:CHRISTMAS"), // (#4352: the 2026 Christmas event's row; it stays in FROZEN while the mod reads it)
     ("menu_confirm_button", "&opts.menu_confirm_button"),
     ("menu_back_button", "&opts.menu_back_button"),
     ("colour_vision", "&opts.colour_vision"),
@@ -38,6 +41,10 @@ const FROZEN: &[(&str, &str)] = &[
     ("controller_in_background", "&opts.pad_background"),
     ("controller_menu_button", "&opts.pad_menu"), // (RETIRED: the Open menu keybind's chord, menu_shortcut's, since 2026-12)
     ("cpu_and_gpu_lines", "&opts.fps_dev_show[11]"),
+    ("props_editor", "game:CHRISTMAS"), // (#4352: the 2026 Christmas event's row; it stays in FROZEN while the mod reads it)
+    ("christmas_event", "game:SEASONAL_EVENTS"), // (#4352: the Christmas event's switch, on the Seasonal events page)
+    ("mock_now", "game:SEASONAL_EVENTS"), // (#4352: the Developer page's date the seasonal events pretend it is)
+    ("christmas_live", "game:SEASONAL_EVENTS"), // (#4352: no row: whether Christmas is on, which its mods read)
     ("render_lines", "&opts.fps_dev_show[12]"),
     ("crt_filter", "&opts.crt_filter"),
     ("crt_lines", "&opts.crt_lines"),
@@ -81,11 +88,14 @@ const FROZEN: &[(&str, &str)] = &[
     ("dualsense_hd_haptics", "&opts.ds_hd_haptics"),
     ("dualsense_hd_triggers", "&opts.ds_hd_triggers"),
     ("dualsense_light_bar", "&opts.dualsense_light_bar"),
+    ("sag", "game:CHRISTMAS"), // (#4352: the 2026 Christmas event's row; it stays in FROZEN while the mod reads it)
+    ("spacing", "game:CHRISTMAS"), // (#4352: the 2026 Christmas event's row; it stays in FROZEN while the mod reads it)
     ("touchpad_map_pause", "&opts.touchpad_map_pause"),
     ("hookshot_deep_fire", "&opts.hookshot_deep_fire"),
     ("hookshot_cancel", "&opts.hookshot_cancel"),
     ("dualsense_crisp_notes", "&opts.dualsense_crisp_notes"),
     ("rumble_low_boost", "&opts.rumble_low_boost"),
+    ("weather", "game:CHRISTMAS"), // (#4352: the 2026 Christmas event's row; it stays in FROZEN while the mod reads it)
     ("xbox_rumble_direct", "&opts.xbox_rumble_direct"),
     ("xbox_rumble_detail", "&opts.xbox_rumble_detail"),
     ("xbox_rumble_accents", "&opts.xbox_rumble_accents"),
@@ -142,6 +152,7 @@ const FROZEN: &[(&str, &str)] = &[
     ("game_speed", "&opts.realtime"),
     ("view_distance_preset", "game:DETAIL"),
     ("bloom_resolution", "game:DETAIL"),
+    ("depth_of_field", "game:DETAIL"),
     ("fog_resolution_limit", "game:DETAIL"),
     ("lod_distance", "game:DETAIL"),
     ("foliage_distance", "game:DETAIL"),
@@ -187,7 +198,8 @@ const FROZEN: &[(&str, &str)] = &[
     ("invert_motion_y", "&opts.gyro_inv_y"),
     ("invert_mouse_horizontal", "&opts.mouse_invert_x"),
     ("invert_mouse_vertical", "&opts.mouse_invert"),
-    ("ocarina_controls", "&opts.ocarina_controls"), // (new with the Ocarina controls row, kingo's #1303: an area mod's)
+    ("ocarina_controls", "&opts.ocarina_controls"), // (the Ocarina controls row, kingo's #1303: RETIRED, read once as ocarina_n64_prompts)
+    ("ocarina_n64_prompts", "&opts.ocarina_n64_prompts"), // (new: N64 ocarina button prompts, the notes' icons only)
     ("layout_preset", "&opts.pad_layout"),
     ("menu_language", "&opts.menu_lang"),
     ("menu_esc", "&opts.menu_esc"), // (new with the Open menu keybind, 2026-12: the Menu shortcut's Esc, a row of its own)
@@ -276,10 +288,13 @@ const FROZEN: &[(&str, &str)] = &[
     ("ultrawide", "&opts.ultrawide"),
     ("ultrawide_menus", "&opts.wide_menus"),
     ("upscaling", "&opts.upscale"),
+    ("variable_rate_shading", "&env:RX_VK_VRS"),
     ("version_and_hardware_at_every_level", "&opts.fps_version_always"),
     ("vibration", "&opts.vibration"),
     ("volume", "&opts.volume"),
     ("vram_line", "&opts.fps_dev_show[0]"),
+    ("vrs_debug_overlay", "&env:RX_VK_VRS_DEBUG"),
+    ("vrs_focal_protection", "&vrs_focal_protection"),
     ("vsync", "&opts.vsync"),
     ("walk_mode", "&opts.walk_mode"),
     ("walk_speed", "&opts.walk_speed"),
@@ -526,17 +541,22 @@ const RETIRED: &[(&str, &str)] = &[
     // the Controller menu button, a choice, until the menu shortcuts became keybinds (its button is menu_shortcut's chord
     // now: longshot-game options_store::OldShortcuts reads the old line once)
     ("controller_menu_button", "&opts.pad_menu"),
+    // the Ocarina controls row (kingo's #1303), until the note rows took the right stick's ways (#4349): its N64 / GameCube
+    // is N64 ocarina button prompts on now, the notes' icons only (longshot-game settings_now load_binds reads the old
+    // line once)
+    ("ocarina_controls", "&opts.ocarina_controls"),
 ];
 // (the system mods' rows that save no line: the cheats mod's rows, which hold for the run only (game/mods/cheats
 // settings.rs PER_RUN), and the HUD's Reset button; the Debug tools' actions, the cheats mod's rows for the run:
 // game/mods/cheats debug_tab.rs; its inventory's rows, inv_*, are kept for the run and none is in FROZEN)
-const GAME_NOT_SAVED: [&str; 14] = [
+const GAME_NOT_SAVED: [&str; 15] = [
     "heart_protection",
     "invincible",
     "no-clip_flight",
     "double-tap_to_fly",
     "free_camera",
     "movement_speed",
+    "freeze_day_passage",
     "reset_hud_placement",
     "mark_position",
     "return_to_mark",

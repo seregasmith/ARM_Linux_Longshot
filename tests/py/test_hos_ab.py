@@ -45,6 +45,7 @@ WIRED = {
     "RX_VK_MESH_CONV": "gpu/vk/vk_draw.cpp",
     "RX_VK_FALLBACK_OVERLAP": "gpu/vk/vk_draw.cpp",
     "RX_VK_TEX_BTREE_GET_FAST": "gpu/vk/vk_texture.cpp",
+    "RX_VK_DISPATCH_WAIT": "gpu/vk/vk_texture.cpp",
     "RX_VK_PART_ADAPTIVE": "gpu/vk/vk_main.cpp",
     "RX_VK_PIPE_FAST": "gpu/vk/vk_draw.cpp",
     "RX_VK_RECORDER_FAST": "gpu/vk/vk_replay.cpp",
@@ -52,6 +53,10 @@ WIRED = {
     "RX_VK_WB_CPU_WORDS_FAST": "gpu/vk/vk_main.cpp",
     "RX_VK_UBO_SSBO_FAST": "gpu/vk/vk_draw.cpp",
     "RX_VK_SPAN_HEAT_PLAIN": "gpu/vk/vk_draw.cpp",
+    # (vk_main.cpp enables VK_KHR_fragment_shading_rate when HOS_AB names RX_VK_VRS; vrs_begin_recording() reads ab_value once per recording)
+    "RX_VK_VRS": "gpu/vk/vk_draw.cpp",
+    "RX_VK_VRS_PRESET": "gpu/vk/vk_draw.cpp",
+    "RX_VK_COAT": "gpu/vk/vk_coat.cpp",
 }
 
 def wiring_checks():

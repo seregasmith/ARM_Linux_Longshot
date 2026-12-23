@@ -467,6 +467,10 @@ struct State {
     bool turf_tried = false;
     Upload turf_counts[6];
     int turf_counts_at = 0;
+    // (RX_VK_VRS=adaptive) Latest frame's prep inputs (color, optional motion) for vrs_mask.comp.
+    TemporalVrsInputs vrs_in{};
+    uint32_t vrs_rw = 0, vrs_rh = 0;
+    uint64_t vrs_frame = 0;
     Upload turf_uploads[6];          // (the cameras' block, a ring as actor motion's)
     int turf_upload_at = 0;
     VkDescriptorSetLayout turf_keys_set = VK_NULL_HANDLE, turf_set = VK_NULL_HANDLE;
@@ -1066,8 +1070,8 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
             s.poses_read++;
         } else {
             // (this frame's pose, from where the game has it now: its bones, then its origin at the object's 0x40)
-            const BufferRef bones = gpu_buffer_bind(reads.gpu[0], reads.size[0], false);
-            const BufferRef origin = gpu_buffer_bind(reads.gpu[1], reads.size[1], false);
+            const BufferRef bones = gpu_buffer_bind(reads.gpu[0], reads.size[0], false, false);   // (by address: no copy)
+            const BufferRef origin = gpu_buffer_bind(reads.gpu[1], reads.size[1], false, false);
             if (!bones || !origin) {   // (longshot, SegXfer: one across a segment's cut is copied piece by piece, the other whole)
                 bool copied = false;
                 if (gpu_span_any()) {
@@ -1110,9 +1114,9 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
             continue;
         }
         // (the vertices and indices where the game has them: its buffers as this recording binds them)
-        const BufferRef vb = gpu_buffer_bind(reads.gpu[2], reads.size[2], false);
+        const BufferRef vb = gpu_buffer_bind(reads.gpu[2], reads.size[2], false, false);   // (by address: no copy)
         uint64_t va = device_address(vb);
-        const BufferRef ib = gpu_buffer_bind(reads.gpu[3], reads.size[3], false);
+        const BufferRef ib = gpu_buffer_bind(reads.gpu[3], reads.size[3], false, false);
         uint64_t ia = device_address(ib);
         // (longshot, SegXfer) either across a segment's cut: gathered into the recording's arena, and read there by address
         if ((!vb || !ib) && gpu_span_any() && k.k.count > 0 && k.k.itype >= 0 && k.k.itype <= 2) {
@@ -2107,6 +2111,7 @@ void drop_all() {
     for (Image* im : {&s.color, &s.depth, &s.motion, &s.output, &s.flow_under, &s.flow_over,
                       &s.alt_color, &s.alt_depth, &s.alt_motion, &s.alt_output}) drop_image(*im);
     s.tail_depth = {}, s.tail_depth_frame = 0;
+    s.vrs_in = {}, s.vrs_rw = 0, s.vrs_rh = 0, s.vrs_frame = 0;
     for (auto& pb : s.pose_buffers)   // (the actor motion's poses and cameras)
         if (pb.buffer) {
             const State::PoseBuffer gone = pb;
@@ -3145,6 +3150,8 @@ void fg_inputs(VkCommandBuffer cmd, bool known, Texture* in, VkImageView in_view
     const int meshed = meshcap_motion(cmd, cam, previous, rw, rh, dview, motion, fg_last);   // (longshot, #1449: the short blades)
     if (actors || captured || turfed || meshed) full_barrier(cmd);
     const bool taken = motion && fsr3_inputs::take_motion(cmd, s.motion.image, rw, rh);
+    s.vrs_in = {s.color.view, motion ? s.motion.view : VK_NULL_HANDLE, s.color.width, s.color.height, true, !motion};
+    s.vrs_rw = rw, s.vrs_rh = rh, s.vrs_frame = now;
     if (!s.fg_told && taken) {
         s.fg_told = true;
         logf("vk: frame generation: the chain's motion (the skinned draws' own in it: %d this frame) for AMD FSR 3.1, "
@@ -3504,6 +3511,9 @@ bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uin
         engine.failed = true;
         return false;   // (the network writes its output over whatever the evaluation did)
     }
+    const bool vrs_sqrt = packed_color || (!pre && !hdr);
+    s.vrs_in = {f.color.view, motion ? f.motion.view : VK_NULL_HANDLE, f.color.width, f.color.height, vrs_sqrt, f.reset};
+    s.vrs_rw = rw, s.vrs_rh = rh, s.vrs_frame = now;
     // (longshot) DLSS 5 over the upscaler's picture, before the HUD (vk_dlss.cpp dlss_nr_chain, its own barriers): its picture
     // shown instead
     f.nr_scale = dlss_nr_scale();
@@ -3736,6 +3746,14 @@ bool temporal_pre_bloom(VkCommandBuffer cmd, uint64_t key, const std::vector<con
     if (!draw_engine(cmd, s, mode, cam, key, true, scene, view, scene, view, 0)) return s.pre.ran = false, true;
     s.skins.clear();     // (actor_motion took them: the frame's own)
     full_barrier(cmd);   // (the draw then reads the scene as DLAA wrote it)
+    return true;
+}
+
+bool temporal_vrs_inputs(uint64_t frame, uint32_t rw, uint32_t rh, TemporalVrsInputs& out) {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    if (!s.vrs_frame || s.vrs_frame != frame || s.vrs_rw != rw || s.vrs_rh != rh || !s.vrs_in.color) return false;
+    out = s.vrs_in;
     return true;
 }
 

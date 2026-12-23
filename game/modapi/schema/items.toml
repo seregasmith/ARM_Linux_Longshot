@@ -1,6 +1,6 @@
 # The module "longshot/items": what Link finds and takes, and items a mod gives (spec 8.2, 9.1). Where each piece comes
 # from in the game, what it covers and what it does not: docs/dev/reference/items.md. What a placement gives is the data rule
-# rules.rewards (rules.rewards.toml, under the claim items.rewards); the inventory as a whole comes later.
+# rules.rewards (rules.rewards.toml, under the shared claim items.rewards); the inventory as a whole comes later.
 
 [namespace]
 name = "items"
@@ -15,8 +15,8 @@ permission = "items.grant"
 contexts = ["mod"]
 doc = """Gives Link an item, and answers with a Promise that settles when it has arrived. The grant waits in the mod's \
 queue, saved on the PC, and is given at the next frame where the game can take an item (in play, not in a cutscene, \
-not loading); when the game has taken it, `granted` fires with this mod's id and the key, and the Promise settles \
-`given` at the same frame. With a key, a grant is made once: a second grant with the same key does nothing and settles \
+not loading, with no save awaiting publication); when the game has taken it, `granted` fires with this mod's id and the key, then the result \
+`given` is queued. The script resumes on the next frame. With a key, a grant is made once: a second grant with the same key does nothing and settles \
 `known`, in this session and later ones, as a multiworld client needs. A name the game has no pouch content of \
 settles `dropped`: its `PouchActorInfo` read and no row of it (one that cannot be read keeps it waiting). Ammunition with no room in its bag keeps it waiting (the Promise too), tried again until there is room. So does a grant a gift (`rules.rewards`) gives ammunition in place of, with no room for that ammunition, even of a name with no pouch content: it is given once there is room, and dropped only while no gift gives an item in its place. A grant given since the game last saved is given \
 again when a save is loaded; its Promise has settled already. A grant waiting from an earlier session has no Promise, \
@@ -73,7 +73,11 @@ name = "equipmentEligible"
 since = "0.1"
 permission = "items.read"
 contexts = ["mod"]
-doc = "Checks whether the game's Equipment list allows this actor in the requested slot right now."
+doc = """Checks whether Link can assign this actor now. Swords, shields and tunics use the game's Equipment list. \
+Boots require Adult Link to carry the Iron or Hover Boots he wants to assign. At either age, the accessory slot \
+accepts the Lens of Truth (`Armor_GlassTruth`) in Link's pouch or a standard mask he carries or has unlocked. \
+Either the mask's acquisition flag or Happy Mask Shop progress can prove an unlock. After the final payment all \
+eight masks qualify. If neither source confirms an unlock and one is unavailable, a mask outside the pouch returns null."""
 params = [
   { name = "slot", type = "EquipmentSlot", doc = "The native equipment slot." },
   { name = "item", type = "string", doc = "The game's actor name." },
@@ -210,8 +214,9 @@ permission = "items.read"
 phase = "acquire"
 order = 43
 payload = "EquipmentChangedEvent"
-doc = """What Link wears changed: his sword, shield or tunic equipped, a mask put on or taken off (the accessory, on \
-D-pad Up), his boots put on or off (on D-pad Down). Once for each slot that changed, at the frame's serial point after \
+doc = """What Link wears changed: his sword, shield or tunic equipped, a mask or the Lens of Truth put on or taken off \
+(the accessory on D-pad Up), his boots put on or off (on D-pad Down). Once for each slot that changed, at the \
+frame's serial point after \
 the game shows the change in his `PlayerStatus` flags (a frame or so after it), whoever made it (the player, the \
 game, a mod's `setEquipment`). Read from the frame a mod first listens: what he wears then is not told, and a save \
 loaded from the title is not a change (read it with `game.flags.text` and `equipmentWorn`)."""

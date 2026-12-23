@@ -134,10 +134,12 @@
  "Can draw its own shapes and labels in the game's world": "게임 세계에 자체 도형과 라벨을 그릴 수 있습니다",
  "Can draw on your screen over the game": "게임 위로 화면에 그릴 수 있습니다",
  "Can give you items, and keeps a list of what it gave": "아이템을 줄 수 있으며, 준 것의 목록을 보관합니다",
+ "Can hide or change the game's own particle effects (sparks, dust, smoke)": "게임의 파티클 효과를 숨기거나 바꿀 수 있습니다 (불꽃, 먼지, 연기)",
  "Can keep its own data on this PC": "이 PC에 자체 데이터를 보관할 수 있습니다",
  "Can make characters, enemies and things appear in your game, and take away the ones it made": "게임에 캐릭터, 적, 사물을 나타나게 하고, 자신이 만든 것을 없앨 수 있습니다",
  "Can move the camera, pause the game and hide its HUD": "카메라를 움직이고, 게임을 일시정지하고, HUD를 숨길 수 있습니다",
  "Can add pages and buttons to the game's pause menu": "게임의 일시 정지 메뉴에 페이지와 버튼을 추가할 수 있음",
+ "Can cover the game's world with a coat of one colour (snow)": "게임 세계를 한 가지 색의 층으로 덮을 수 있음(눈)",
  "Can replace the title screen's Continue and choose which of your saves it loads": "타이틀 화면의 ‘이어하기’를 대체하고 어떤 저장 데이터를 불러올지 선택할 수 있음",
  "Can open its own windows": "자체 창을 열 수 있습니다",
  "Can play its own sounds": "자체 소리를 낼 수 있습니다",
@@ -182,5 +184,7 @@
  "{n} mods did not load. See why in the Mods tab.": "모드 {n}개를 불러오지 못했습니다. 이유는 모드 탭에 있습니다.",
  "Can draw its own markers on the map and the minimap, show or hide the game's own map icons, and move the map's cursor and floor": "지도와 미니맵에 자체 마커를 그리고, 게임의 지도 아이콘을 표시하거나 숨기며, 지도의 커서와 층을 움직일 수 있습니다",
  "Can make Navi say one of her lines": "나비가 대사 중 하나를 말하게 할 수 있습니다",
- "Can make the game's characters and objects play their own sounds": "게임의 캐릭터와 오브젝트가 자신의 소리를 내게 할 수 있습니다"
+ "Can make the game's characters and objects play their own sounds": "게임의 캐릭터와 오브젝트가 자신의 소리를 내게 할 수 있습니다",
+ "Can change your save's story progress, chests and collectibles": "세이브의 스토리 진행, 상자, 수집품을 바꿀 수 있습니다",
+ "{option} (changed)": "{option} (변경됨)"
 }

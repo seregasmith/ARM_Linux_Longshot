@@ -307,6 +307,31 @@ fn the_note_controls_start_unset_and_share_inputs() {
 }
 
 #[test]
+fn only_the_note_controls_take_the_right_sticks_ways() {
+    let mut t = Table::default();
+    let ways = pad::RS_UP..=pad::RS_RIGHT;
+    for (i, way) in (NOTE_L + 1..=28).zip(ways.clone()) {
+        t.set(Set::Pad, i, 0, way);
+        assert_eq!(t.pad(i, 0), way, "note {i}");
+    }
+    assert_eq!(t.rebind(Set::Pad, NOTE_L, 1, pad::RS_DOWN, 0), (true, 0), "a note and its way, shared");
+    assert_eq!(t.pad(NOTE_L, 1), pad::RS_DOWN);
+    let r = t.pad(R, 0);
+    t.set(Set::Pad, R, 0, pad::RS_UP);
+    assert_eq!(t.pad(R, 0), r, "a Switch button takes no way");
+    assert_eq!(t.rebind(Set::Pad, R, 0, pad::RS_UP, 0), (false, 0));
+    assert_eq!(t.rebind(Set::Pad, SPRINT, 1, pad::RS_UP, 0), (false, 0));
+    for code in [21, 25, 30] {
+        assert_eq!(t.rebind(Set::Pad, NOTE_L, 0, code, 0), (false, 0), "{code}: no input a note takes");
+    }
+    let back = restarted(&t);
+    assert_eq!((25..=28).map(|i| back.pad(i, 0)).collect::<Vec<_>>(), ways.clone().collect::<Vec<_>>());
+    assert_eq!(back.pad(NOTE_L, 1), pad::RS_DOWN);
+    assert_eq!(file(&format!("pad_r={}", pad::RS_UP)).pad(R, 0), -1, "a file's way on a Switch button: none");
+    assert!(ways.clone().all(|w| pad_takes(NOTE_L, w) && !pad_takes(R, w) && !pad_takes(SPRINT, w)));
+}
+
+#[test]
 fn the_faces_are_where_the_games_a_b_x_y_are() {
     let mut t = Table::default();
     assert_eq!(t.faces(), chord::NINTENDO_FACES);

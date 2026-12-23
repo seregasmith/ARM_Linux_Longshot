@@ -1,9 +1,11 @@
 # System mods
 
-A **system mod** is a script mod that ships with Longshot. It is in the repository under
-[`game/mods/<name>/`](../../game/mods), and every build installs it into the game folder. A new Longshot release
-brings its new version. Its id is `system/<name>`. It is written against the same API as every other mod and tested
-the same way, in the fake game.
+A **system mod** is a mod that ships with Longshot. It is in the repository under
+[`game/mods/<name>/`](../../game/mods), and a normal build embeds a script system mod's files and precompiled JavaScript
+in the binary, not in a folder on disk. The game loads that JavaScript instead of compiling TypeScript at startup.
+Changed sources read through the development override `HOS_SYSTEM_MODS_DIR` are compiled as they load. A new Longshot
+release brings the mod's new version. Its id is `system/<name>`. A script system mod is written against the same API
+as every other script mod and tested the same way, in the fake game.
 
 The first one is [`system/mod-inspector`](#the-mod-inspector), a debugger and profiler of the mods that run. The second is
 [`system/discord`](#the-discord-status), the player's Discord status. The Insert menu (`system/menu`) and its Mods tab
@@ -18,6 +20,36 @@ TypeScript unless it truly needs native code ([Built-in Rust mods](#built-in-rus
 
 The button on the game's pause menu that opens the Insert menu is `system/menu-button`, an `"always"` mod over
 [`game.pauseMenu`](pause-menu.md) and `settingsHost.open()`; the player may switch it off.
+
+Seasonal events are built-in mods that are on only for part of the year. `system/seasonal-events` keeps each event's
+dates (`src/events.ts`) and, for each event, a live flag with no row (`christmas_live`): on within the event's dates
+while the player has the event's switch on. The switch (**Christmas**, `christmas_event`) is on the **Seasonal events**
+page (`seasonal_events_page` in the menu's `layout.ts`), which the Gameplay tab links to all year and which has a
+heading for each event: the switch first, then the rows the event's own mods place there. Within the event's dates the
+same switch is also the Gameplay tab's first row (`christmas_event_now`, kept for the run, in step with the first), and
+the event's own mod has it on its page (`christmas_enabled`; each of the two mods reads the other's).
+The mod also shows each event's welcome once a run, while the event's mod (`mod`)
+runs: which events have had theirs is kept in a setting kept for the run, so map changes do not show it again. The Developer page's **Seasonal events:
+pretend the date is** (`mock_now`, `2026-12-25` or `2026-12-25 18:00`) moves the clock the dates are read by.
+
+An event's mods read their live flag (`reads = ["system/seasonal-events:christmas_live"]`, with `settings.read`) and
+stand down while it is off, as they do over a load. The player's own switch of each mod on the Mods tab is left alone:
+the seasonal events mod never calls `setEnabled`. A start-up content module reads the flag as the last run left it,
+since it runs before the seasonal mod's first frame (the Christmas mod's engine-snow patches apply at a restart in any
+case).
+
+The 2026 Christmas event, on 24 and 25 December, is one mod, `system/christmas`: snow lying on the ground, snow
+falling, coloured lights strung through the village and the Market, and the trees, wreaths, snowmen and sacks standing
+in the areas it covers. Both mods are `"always"` and not required, so they start in every game, a game with no mods of
+the player's included, and the player may switch each off in the Mods tab's **Built-in** group as well. Their own data
+(the light strings and the placed props) is in their storage. To add an event, add it to `EVENTS` with its settings in
+the seasonal mod's `mod.toml`, as Christmas's (its switch and its live flag are `FROZEN` keys), a heading on the page
+and a welcome (in the mod's `strings/`). To remove the Christmas event, take out `game/mods/christmas`, its entry,
+settings and heading, and its rows in both the menu layout test's expected order (`game/mods/menu/test/menu.test.ts`)
+and the player settings table (`docs/user/graphics-and-controls.md`). Keep the saved keys in `FROZEN` and add them to
+`RETIRED` too, so they cannot be reused, and remove the event's label and help lines from the menu mod's thirteen
+language files. The game does not delete the players' own files for them (the mods' `modstore/global/` storage, and
+any shipped `data/lights.json` copy another player was given).
 
 **Contents:** [What is different](#what-is-different) · [Trust](#trust-in-the-program-not-the-manifest) ·
 [System-only permissions](#system-only-permissions) · [System mods only for now](#system-mods-only-for-now) · [On, off and required](#on-off-and-required) ·
@@ -86,11 +118,12 @@ the player installs, or copies in, passing for one of Longshot's own.
 
 | Permission | The player would be told | What needs it |
 |---|---|---|
-| `mods.inspect` | Can see how your other mods run: their time, memory, faults and log | `inspect()`, `logs()` of `longshot/mods` |
-| `mods.control` | Can restart your other mods and switch them on and off | `restart()`, `setEnabled()`, `reload()` of `longshot/mods` |
+| `mods.inspect` | Can see how your other mods run: their time, memory, faults and log | `inspect()`, `logs()`, `inspectSaveFlags()` of `longshot/mods` |
+| `mods.control` | Can restart your other mods and switch them on and off | `restart()`, `setEnabled()`, `reload()`, `setSaveFlag()` of `longshot/mods` |
 | `ipc` | Can talk to other programs on this PC through the local sockets or pipes it names | [`longshot/ipc`](ipc.md)'s `connect()`, to the endpoints its manifest's `"ipc"` declares |
 | `settings.host` | Can change every setting of the Insert menu | every member of `longshot/settings-host` (the menu, `system/menu`) |
 | `mods.host` | Can switch your mods on and off, change their settings and permissions, and restart the game | every member of `longshot/mods-host` (the Mods tab, `system/mods-tab`; the menu, `system/menu`, whose search reads `tab()` and its events and makes no edit) |
+| `progress.host` | Can change your save's story progress, chests and collectibles | every member of `longshot/progress-host` (the Cheats' Progress and Collectibles pages, `system/debug-progress`) |
 
 They are in the [permission table](permissions.md), marked *system mods only*. A system mod is never asked about them:
 it holds what its manifest lists. The game checks each call: `api::services::net` for `ipc`, and the inspector's
@@ -169,10 +202,10 @@ game with none reads `profile.json` for the system mods' entries alone (2026-11-
 player who switched the Discord status off in a game with no mods had it on again at the next start). A game started
 without a profile (no `LONGSHOT_PROFILE`) has the system mods alone, as their defaults say, and writes nothing.
 
-Safe start (`HOS_NO_MODS=1`) is a game with no mods: it loads the `"always"` system mods, and no other and none of the
-player's (today that is `system/discord`, which kept the Discord status there as it was before it was a mod).
-The profile's `profile.json` is read for their switches only, so a status the player switched off stays off there, and it is never
-written. A safe start for one start comes from the builder: `LONGSHOT_SAFE_START=1` (`Longshot.exe play --safe-start`,
+Safe start (`HOS_NO_MODS=1`) skips the player's mods and loads only `"always"` system mods. These include
+`system/discord`, which kept the Discord status there as it was before it was a mod, and the seasonal events and their
+mod, `system/seasonal-events` and `system/christmas`. The profile's `profile.json` is read for their switches only, so a mod
+switched off stays off there. Safe start never writes that file. A safe start for one start comes from the builder: `LONGSHOT_SAFE_START=1` (`Longshot.exe play --safe-start`,
 the launcher's Safe start) starts no player mods that run, system mods still start, and the Mods tab's **Safe start**
 line says "Started without mods (safe start)"; otherwise the line says how to ask for one
 (`game/crates/longshot-game/src/safe_start.rs`).
@@ -214,7 +247,7 @@ setting each are these now: `system/cheats:debug_tools=1` (was `HOS_GAME_CHEATS=
 ## The longshot/mods API for system mods
 
 ```ts
-import { inspect, logs, restart, setEnabled, reload } from "longshot/mods";
+import { inspect, logs, restart, setEnabled, reload, inspectSaveFlags, setSaveFlag } from "longshot/mods";
 ```
 
 | Member | Permission | Gives |
@@ -224,6 +257,8 @@ import { inspect, logs, restart, setEnabled, reload } from "longshot/mods";
 | `restart(id)` | `mods.control` | Starts again a mod that was stopped by its faults, or whose entry failed (true), at the next frame |
 | `setEnabled(id, on)` | `mods.control` | The Mods tab's switch, kept in the profile's `profile.json`. It returns false for a required system mod switched off, and for a mod whose code waits for the player's acceptance. A mod that lacks a grant gets the prompt first, as from the tab |
 | `reload(id)` | `mods.control` | A reload of a folder mod, dev mode or not (true when there is one to make) |
+| `inspectSaveFlags(id)` | `mods.inspect` | That mod's [save flags](storage.md#save-flags) in its mod.toml's order, frozen: `{ name, kind, min, max, default, shared, value }`, the value in the current slot's data (null when it cannot be read: the mod not running, its data refused) |
+| `setSaveFlag(id, name, value)` | `mods.control` | A running mod's save flag set as its own `save.flags.set` would, refused the same way (`ArgumentError` out of its range, `UnknownNameError` an id it does not declare); `NotAvailableError` while it does not run |
 
 An id that is no mod's is `ArgumentError`. A call without the permission is `PermissionError`. The types are in
 the API's `longshot.d.ts` (`InspectedMod`, `ModsSnapshot`, `ModLogLine`, `SlowFrame`).
@@ -253,8 +288,8 @@ system mod's own permissions. The caller never holds `ipc`, `mods.inspect` or `m
 what its own manifest was granted. What a system mod exports is its API to other mods, so it guards what needs a
 permission of the caller's (`guard`), keys what it keeps by `caller()`, and limits each caller.
 
-- The resolver takes the build's system mods as installed (`api::system` found them in the game folder and trusts
-  them by the build's table): nothing is fetched. A range is against the system mod's own `version`.
+- The resolver takes the build's system mods as installed (`api::system` reads the embedded files and trusts them by
+  the build's table): nothing is fetched. A range is against the system mod's own `version`.
 - Switched off by the player, a system mod is a mod that is off: a required dependent does not load
   (`dependency-disabled`), an optional one runs and its calls are refused (`ModCallError`, `not-running`).
 - Its types are its `mod.d.ts` beside `mod.toml` (committed; written by `Longshot.exe mod types --lib`), and the `api`
@@ -287,7 +322,7 @@ the window opens. The inspector has three regular tabs and an additional one in 
 
 | Tab | Shows |
 |---|---|
-| **Mods** | every mod in a table: its name, its state (running, starting, waiting for permissions, stopped by faults, did not start, off, not loaded), its script's time this frame, over a second and the most, a bar of the frame's budget it used, its faults / frames over the 2 ms warning, its heap; a totals row (the mods' time against the 4 ms all of them may take). A column's header sorts by it, the most first (a name: A first), an arrow beside its title saying which way; again turns the order round; again is the load order. Beside the table, the mod chosen in it (moving the table's selection with the arrows or the D-pad shows each in turn): its state and why, **Restart** for a mod stopped by its faults, **Turn off** or **Turn on** (not the inspector's own, nor a required system mod off), **Reload** for a folder mod; its last fault; its numbers as tiles (this frame, over a second, the most, the budget used, heap, collector, faults, slow frames: over the warning); a graph of its last 120 frames, a bar each, amber past the 2 ms warning and red past the 50 ms a callback may, with the warning and the 50 ms callback/fault lines; a click on the graph marks the frame under it; for the keyboard and the controller, **Frames ago** (a slider), **Slowest** and **Newest** mark a frame and say its time; its subscriptions, UI nodes and ops, claims and switch; its native code's time (a native mod); its last slow frame (`lastSlow`: over the warning or a fault for time) as bars: each of the API's costliest calls by name, the API's other calls, the collector, its own JavaScript, with its CPU and wall-clock time and major page faults; its log, level-coloured, with **Show** (everything, info and up, warnings and errors, errors) |
+| **Mods** | every mod in a table: its name, its state (running, starting, waiting for permissions, stopped by faults, did not start, off, not loaded), its script's time this frame, over a second and the most, a bar of the frame's budget it used, its faults / frames over the 2 ms warning, its heap; a totals row (the mods' time against the 4 ms all of them may take). A column's header sorts by it, the most first (a name: A first), an arrow beside its title saying which way; again turns the order round; again is the load order. Beside the table, the mod chosen in it (moving the table's selection with the arrows or the D-pad shows each in turn): its state and why, **Restart** for a mod stopped by its faults, **Turn off** or **Turn on** (not the inspector's own, nor a required system mod off), **Reload** for a folder mod; its last fault; its numbers as tiles (this frame, over a second, the most, the budget used, heap, collector, faults, slow frames: over the warning); a graph of its last 120 frames, a bar each, amber past the 2 ms warning and red past the 50 ms a callback may, with the warning and the 50 ms callback/fault lines; a click on the graph marks the frame under it; for the keyboard and the controller, **Frames ago** (a slider), **Slowest** and **Newest** mark a frame and say its time; its subscriptions, UI nodes and ops, claims and switch; its native code's time (a native mod); its [save flags](storage.md#save-flags) and their values, each set from there (**Set** or **Clear** a switch, **-1** and **+1** a counter, within its range), the shared ones marked; its last slow frame (`lastSlow`: over the warning or a fault for time) as bars: each of the API's costliest calls by name, the API's other calls, the collector, its own JavaScript, with its CPU and wall-clock time and major page faults; its log, level-coloured, with **Show** (everything, info and up, warnings and errors, errors) |
 | **Log** | every mod's last lines together by frame (the newest 200; each mod keeps its last 50), with **Mod** and **Show** filters |
 | **Frame** | every mod's last 120 frames stacked across the screen, the six of the most time over a second by name and the rest together, with the 4 ms all-mods warning; a click or **Frames ago** marks a frame, and beside the graph the marked frame's total and each mod's time in it |
 | **Pause** (developer mode) | [Pause menu pages](pause-menu.md#checking-a-page-in-the-game) in order, including hidden registrations and each mod's footer actions. Selecting a row inspects it. **Jump** requests a turn in the open pause menu and closes the inspector when accepted. See [`inspectPause()` and `selectPausePage(key)`](mods-together.md#pause-menu-inspection). |
@@ -304,8 +339,8 @@ a command a frame and a mod at most (some 140 for a mod's, under 860 for the Fra
 they changed. Sizes are virtual px (1080 high, wider on an ultrawide screen), scaled to the picture, so it reads the same
 on a 4K screen. Its source is
 [`game/mods/mod-inspector/src/main.tsx`](../../game/mods/mod-inspector/src/main.tsx), TSX on
-[`longshot/ui`](ui.md) that the game compiles as it loads it, as any mod's (the game build installs `src/` itself, with no Node), and its tests are in
-`test/`, against the fake game.
+[`longshot/ui`](ui.md). The build embeds the source and precompiles it without Node. Its tests are in `test/`, against
+the fake game.
 
 ## The Discord status
 
@@ -324,7 +359,7 @@ the PC itself, over [`longshot/ipc`](ipc.md):
 
 | | Where | What |
 |---|---|---|
-| What the status says | `src/status.ts` | the place: `game.state().map`'s name as the player's game names it (`src/main.ts` reads it with `read.mapName`, the map's own name until then), the age, `player.state()`'s `life`, `maxLife`, `rupees`, `skulltulas` and `heartPieces`, `longshot.version.longshot`, the player's templates (its settings); Link "in a map" while he was seen in the last 90 s, the status's own rule on `player.state()` (`IN_MAP_MS`: the pause menu, a cutscene and a load keep him out a while); the game's own `state().mode` stays paused, not the title, for as long as a pause holds the game, and up to 2 s after it lets go, while Link starts again; the title's screen seen since Link's last update overrides both of those exceptions to the 90-second cutoff — a long hold, and the wait after it lets go — so back at the title from the game over screen it reads Title at once |
+| What the status says | `src/status.ts` | the place: `game.state().map`'s name as the player's game names it (`src/main.ts` reads it with `read.mapName`, the map's own name until then), the age, `player.state()`'s `life`, `maxLife`, `rupees`, `skulltulas` and `heartPieces`, `longshot.version.longshot`, the player's templates (its settings); Link "in a map" while he was seen in the last 90 s, the status's own rule on `player.state()` (`IN_MAP_MS`: the pause menu, a cutscene and a load keep him out a while); the game's own `state().mode` stays paused, not the title, for as long as a pause holds the game, and up to 2 s after it lets go, while Link starts again; the title's screen seen since Link's last update overrides both exceptions to the 90-second cutoff (a long hold and the wait after it lets go), so back at the title from the game over screen it reads Title at once |
 | Discord's protocol | `src/discord.ts`, `src/main.ts` | frames of `<op u32 LE><length u32 LE><JSON>`; the handshake `{"v":1,"client_id":<appId>}` answered by a frame (Ready) within 2 s; `SET_ACTIVITY` with a nonce and the game's process id (`ipc.pid`); a Ping answered by a Pong of its payload; a Close ends it. Discord's rules: a line cut to 128 bytes at a whole letter and left out under 2, a picture that is an art asset's key, never a link (else `longshot`), the JSON made by `JSON.stringify` |
 | Where Discord is | `src/main.ts`, mod.toml's `"ipc"` | `discord-ipc-0` to `9` (and Flatpak's `app/com.discordapp.Discord/`, Snap's `snap.discord/`) in the first of `$XDG_RUNTIME_DIR`, `$TMPDIR` and `/tmp` that is set, as the engine's C chose; `pipe:discord-ipc-0` to `9` on Windows. The broker opens them when the game is confined |
 | The rate | `src/main.ts` | a change sent at once, but never sooner than 15 s after the last send (then when those 15 s are up); the last again every 60 s (the keep-alive). A send that fails, or Discord closing, ends the connection |
@@ -356,8 +391,8 @@ the Mods tab switches the mod (`game/mods/discord/README.md`). `HOS_SYSTEM_MODS_
 
 ### What it costs
 
-It is `"always"`: every game runs the script runtime with this one mod, mods or none, and Safe start too (as the status
-ran there before). It is kept to almost nothing while Discord is not running:
+It is `"always"`: unless the player switched it off, it runs with or without player mods, including in Safe start (as
+the status ran there before). It is kept to almost nothing while Discord is not running:
 
 - one timer: every 15 s a sweep of Discord's endpoints, an attempt after another (up to 30 on Linux, 10 on Windows), each
   made by the engine of mods' network on a thread of its own that ends with it, beside the engine's own thread (each
@@ -507,10 +542,9 @@ The built-in mods are checked as the build takes them instead (`modtool`'s `chec
    `id = "system/<name>"` and its `system` object, its TypeScript in `src/`, a `tsconfig.json` that extends
    `game/mods/tsconfig.base.json` (the other mods' four lines; `game/mods/.gitignore` is every mod's), the API's types
    in `types/` (written by `Longshot.exe mod types`, not committed), and `test/`. There is no `package.json`: nothing
-   needs npm. `src/` is what ships and what the game runs (it compiles it as it loads it): `mod.toml`'s `entry` is
-   `src/main.ts`. Everything is shipped but the top-level `test/`, `types/`,
-   `node_modules/`, `package.json`, `package-lock.json`, `tsconfig.json`, `longshot-env.d.ts` and names starting with
-   `.`; so the embedded files are the sources the game runs.
+   needs npm. `mod.toml`'s `entry` is `src/main.ts`. The build embeds the source and the JavaScript it compiles.
+   Everything is shipped but the top-level `test/`, `types/`, `node_modules/`, `package.json`, `package-lock.json`,
+   `tsconfig.json`, `longshot-env.d.ts` and names starting with `.`.
 2. Test it with `Longshot.exe mod test` in its folder. The fake game trusts a mod as a system mod by its folder
    (`game/mods/<name>` of a checkout). It gives `inspect()` the numbers a test sets (`game.modStats(id, {...})`,
    a stand-in's log lines for `logs()`: `{ logs: [{ frame, level, text }] }`, and its `lastSlow`, what is left out
@@ -533,8 +567,8 @@ The built-in mods are checked as the build takes them instead (`modtool`'s `chec
   keeps them from being moved, and writes their switch only once changed (`put_systems`); it reads `profile.json` for their switches with no mod of the player's and in Safe start too (Safe start
   never writing). The Mods tab (the mods-tab system mod, `game/mods/mods-tab`) groups them under **Built-in**, by their `system/`
   id: only the loader gives one.
-- **The Discord status.** All of it is `game/mods/discord` (TypeScript: `src/` ships as it is, and the game compiles it); its
-  tests, in the fake game against a fake Discord (`game.ipc`), are `test/`. The engine's part is generic:
+- **The Discord status.** All of it is `game/mods/discord` (TypeScript, compiled by the build); its tests, in the fake
+  game against a fake Discord (`game.ipc`), are `test/`. The engine's part is generic:
   [`longshot/ipc`](ipc.md) (`api::services::net`, the engine `host/net_engine.c`), the `"always"` start
   (`api::system`, `api::loader`), a system mod as a library (`api::services::together`: the exports of the build's system mods are
   known while they are off) and `time.gameStarted()` (`api::services::time`). Its API to
