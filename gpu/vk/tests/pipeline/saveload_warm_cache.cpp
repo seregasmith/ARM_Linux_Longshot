@@ -9,6 +9,7 @@
 
 #include "gpu/vk/compat/longshot_env.h"
 #include "gpu/vk/pipe_fast.h"
+#include "gpu/vk/turnip_compute_warm.h"
 #include "gpu/vk/quick_pipe.h"
 #include "gpu/vk/setting_text.h"   // (setting_number, setting_choice: the settings as the old switches' text)
 using mkwvk::setting_choice;
@@ -299,6 +300,8 @@ static uint32_t ram_total_mb() { return 16384; }
 struct EmptyShaderDump { const char* dir = ""; };
 static EmptyShaderDump restored_shader_dump() { return {}; }
 #endif
+static int warm_fallback_calls = 0;
+static void prepare_turnip_fallbacks() { ++warm_fallback_calls; }
 #include "cut/warm_pipeline_cache_play.inc"
 
 // ---- Production blocks cut from gpu/vk/vk_programs.cpp ----
@@ -397,6 +400,7 @@ static void reset_play_state() {
     stub_start_note_refs_take = false;
     stub_notes_open_calls = 0;
     stub_state_open_calls = 0;
+    warm_fallback_calls = 0;
     stub_programs_index_calls = 0;
     stub_programs_index_notes = 0;
     stub_programs_index_computes = 0;
@@ -429,6 +433,7 @@ TEST_CASE("save-load warm cache: play-cache init, load-at-create index, marker g
     stub_note_refs = {NoteRef{101, 0x1111, 1, 16, {}, {}}, NoteRef{102, 0x2222, 2, 32, {}, {}}};
     stub_compute_plan = {{0x9999}, false};
     pipeline_cache_play();
+    CHECK(warm_fallback_calls == 1);
     CHECK(stub_pcache_init_calls == 1);
     CHECK(stub_play_cache_begin_calls == 1);
     CHECK(stub_pcache_ready_at_play_begin);
@@ -448,6 +453,7 @@ TEST_CASE("save-load warm cache: play-cache init, load-at-create index, marker g
         pipeline_cache_play();
     }
     CHECK((stub_pcache_init_calls == 1 && stub_pcache_ready_at_play_begin));
+    CHECK(warm_fallback_calls == 0);
     CHECK(stub_start_note_refs_calls == 0);
     CHECK((stub_notes_open_calls == 0 && stub_state_open_calls == 0));
     CHECK(stub_programs_index_calls == 0);
@@ -650,4 +656,19 @@ TEST_CASE("save-load warm cache: play-cache init, load-at-create index, marker g
     CHECK(stub_drawn.size() == drawn_before + 2);
     CHECK((std::count(stub_drawn.begin(), stub_drawn.end(), k4) == 1 && std::count(stub_drawn.begin(), stub_drawn.end(), k5) == 1));
 
+}
+
+TEST_CASE("Turnip compute preparation preserves order and rejects incomplete or duplicate hints") {
+    std::vector<uint64_t> seen;
+    auto load = [&](uint64_t key) { seen.push_back(key); };
+    turnip_compute::prepare_pair(nullptr, load);
+    for (auto bad : {"", "1,2", "0000000000000001", "0000000000000001,000000000000000Z",
+                     "0000000000000001,0000000000000001", "0000000000000001,0000000000000000",
+                     "0000000000000001:0000000000000002", "0000000000000001,0000000000000002,"})
+        turnip_compute::prepare_pair(bad, load);
+    CHECK(seen.empty());
+    turnip_compute::prepare_pair("80000000000000Af,0000000000000012", load);
+    REQUIRE(seen.size() == 2);
+    CHECK(seen[0] == 0x80000000000000afULL);
+    CHECK(seen[1] == 0x12);
 }

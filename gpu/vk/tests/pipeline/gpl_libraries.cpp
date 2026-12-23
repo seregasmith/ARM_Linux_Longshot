@@ -99,7 +99,7 @@ TEST_CASE("the wiring: the flag only with the feature, the cold jobs after the p
     CHECK(src_has(fn(draw, "bool gpl_ask_only() {"), "dev.vk13.pipelineCreationCacheControl"));
     const std::string build = fn(draw, "VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, "
                                        "VkPrimitiveTopology topo, int part, bool* cold,");
-    CHECK(src_has(build, "if (cold) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;"));
+    CHECK(src_has(build, "if (cold && !controlled) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;"));
     CHECK(src_has(build, "if (cold && r == VK_PIPELINE_COMPILE_REQUIRED) return *cold = true, VK_NULL_HANDLE;"));
     const size_t j = src_at(draw, "    auto build = [job] {\n        // (over a linked one");
     const std::string job = draw.substr(j, src_at(draw, "    auto failed = [job]() noexcept {", j) - j);
@@ -109,10 +109,10 @@ TEST_CASE("the wiring: the flag only with the feature, the cold jobs after the p
     CHECK(src_at(cold, "st_lib_build_us +=") < src_at(cold, "if (!made)"));
     // (the stage libraries kept in the pipeline cache: test_gpl_library_cache)
     for (const char* line : {"const bool lib_cached = (part == 1 || part == 2) && gpl_libs_cached();",
-                             "const VkPipelineCache cache = quick_build ? VK_NULL_HANDLE\n"
+                             "const VkPipelineCache cache = quick_build || controlled ? VK_NULL_HANDLE\n"
                              "                                  : lib_cached || (part < 0 && !driver_cache_only) ? pcache : driver_ask_cache;",
                              "VkResult r = graphics_with(cache, &ci, &pl);", "pcache_built_since_save += lib_cached && !cold;",
-                             "pcache_built_since_save += !driver_cache_only && !quick_build;"})
+                             "pcache_built_since_save += !driver_cache_only && !quick_build && !controlled;"})
         CHECK_MESSAGE(src_has(build, line), line);
     const std::string warm = fn(draw, "bool warm_libraries(");
     CHECK(src_at(warm, "pcache_init();") < src_at(warm, "thread_stack::thread"));

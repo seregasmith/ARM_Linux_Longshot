@@ -355,7 +355,7 @@ TEST_CASE("build_graphics and draw() take the quick path as they should") {
     CHECK(at < src_at(build, "fault_quarantine().begin("));
     CHECK(at < src_at(build, "graphics_with("));
     for (const char* n : {"fault_quarantine().begin(p.key, !cold && !quick_build)", "if (gate == driver_faults::Quarantine::kBusy) return gate_busy = true,",
-                          "const VkPipelineCache cache = quick_build ? VK_NULL_HANDLE", "pcache_built_since_save += !driver_cache_only && !quick_build;"})
+                          "const VkPipelineCache cache = quick_build || controlled ? VK_NULL_HANDLE", "pcache_built_since_save += !driver_cache_only && !quick_build && !controlled;"})
         CHECK_MESSAGE(src_has(build, n), n);
     const size_t slow = src_at(build, "if (slow_full_build && test_slow_ms() > 0) std::this_thread::sleep_for(");
     CHECK((src_at(build, "fault_quarantine().begin(") < slow && slow < src_at(build, "graphics_with(")));

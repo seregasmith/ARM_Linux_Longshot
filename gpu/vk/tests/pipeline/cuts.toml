@@ -73,7 +73,7 @@ replace = [["const bool lost = few ? prepared : cold_n * 2 > asked;", "const boo
 
 [cold_check_cache]
 source = "gpu/vk/vk_draw.cpp"
-between = ["const VkPipelineCache cache = quick_build ? VK_NULL_HANDLE", ";"]
+between = ["const VkPipelineCache cache = quick_build || controlled ? VK_NULL_HANDLE", ";"]
 
 # (test_note_refs_once: the notes' walk and the start's one walk of it; the check's stand-ins take the opens and seeks)
 [note_refs_types]

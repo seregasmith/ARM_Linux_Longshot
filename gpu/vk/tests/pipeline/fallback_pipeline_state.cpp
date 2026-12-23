@@ -97,6 +97,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(VkPhysicalDevice, VkPh
 
 struct Observed {
     unsigned calls = 0;
+    VkPipelineCreateFlags flags = 0;
+    VkPipelineCache cache = VK_NULL_HANDLE;
     bool vertex_input = false, input_assembly = false;
     uint32_t bindings = 0, attributes = 0;
     VkVertexInputBindingDescription binding{};
@@ -105,8 +107,10 @@ struct Observed {
     std::vector<VkShaderStageFlagBits> stages;
 } observed;
 std::vector<std::pair<VkPipeline, bool>> stride_modes;
-VkResult graphics_with(VkPipelineCache, const VkGraphicsPipelineCreateInfo* ci, VkPipeline* out) {
+VkResult graphics_with(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* ci, VkPipeline* out) {
     ++observed.calls;
+    observed.cache = cache;
+    observed.flags = ci->flags;
     observed.vertex_input = ci->pVertexInputState != nullptr;
     observed.input_assembly = ci->pInputAssemblyState != nullptr;
     if (const auto* vi = ci->pVertexInputState) {
@@ -124,6 +128,12 @@ VkResult graphics_with(VkPipelineCache, const VkGraphicsPipelineCreateInfo* ci, 
     stride_modes.emplace_back(*out, static_stride);
     return VK_SUCCESS;
 }
+struct LifetimeTest {
+    std::vector<uint64_t> early;
+    bool selected(uint64_t key) const { return key == 200 && !early.empty(); }
+};
+LifetimeTest& vertex_lifetime_test() { static LifetimeTest test; return test; }
+uint64_t pipeline_key(const Program&, const NvnState&, const Targets&, VkPrimitiveTopology) { return 101; }
 #include "cut/pstate_build.inc"
 
 // Replay actual cache decisions; buffer resolution and Vulkan calls are authored stand-ins.
@@ -192,6 +202,37 @@ void check(bool ok, const char* kind, int part, const char* what) {
 bool dynamic(VkDynamicState state) {
     return std::find(observed.dynamic.begin(), observed.dynamic.end(), state) != observed.dynamic.end();
 }
+TEST_CASE("vertex lifetime experiment compiles only the selected whole pipeline on an early probe") {
+    Program p;
+    p.key = 200;
+    p.stages = {{VK_SHADER_STAGE_VERTEX_BIT}, {VK_SHADER_STAGE_FRAGMENT_BIT}};
+    Targets targets{};
+    NvnState state{};
+    bool cold = false;
+    auto probe = [&] {
+        observed = {};
+        cold = false;
+        return build_graphics(p, state, targets, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, -1, &cold, VK_NULL_HANDLE);
+    };
+    pcache = reinterpret_cast<VkPipelineCache>(uintptr_t{1});
+    vertex_lifetime_test().early = {102};
+    CHECK(probe() == VK_NULL_HANDLE);
+    CHECK(cold);
+    CHECK(observed.calls == 0);
+    vertex_lifetime_test().early = {101};
+    CHECK(probe() != VK_NULL_HANDLE);
+    CHECK_FALSE(cold);
+    CHECK(observed.cache == VK_NULL_HANDLE);
+    CHECK((observed.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) == 0);
+    p.key = 201;
+    CHECK(probe() != VK_NULL_HANDLE);
+    CHECK(observed.cache == pcache);
+    CHECK((observed.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0);
+    pcache = VK_NULL_HANDLE;
+    vertex_lifetime_test().early.clear();
+    stride_modes.clear();
+}
+
 TEST_CASE("fallback, native mesh and ordinary pipelines' state; the vertex cache across them") {
     NvnState state{};
     state.nvattr = 1;

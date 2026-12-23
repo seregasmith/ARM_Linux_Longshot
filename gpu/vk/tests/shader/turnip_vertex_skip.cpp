@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "check.h"
 #include "gpu/vk/turnip_vertex_uniform.h"
+#include "gpu/vk/turnip_vertex_lifetime.h"
 #include "gpu/vk/turnip_short_pipeline.h"
 #include "gpu/vk/turnip_short_warm.h"
 #include <string>
@@ -206,6 +207,44 @@ TEST_CASE("Only a guarded physical read with a zero miss uses the page table tai
         wrong[src.size()-65+field] = 99;
         CHECK(turnip_page_read::patch(wrong) == 0);
     }
+}
+
+TEST_CASE("Delay vertex reads and their unpacking only as far as the first use") {
+    using turnip_vertex_lifetime::patch;
+    const Words prefix{SpvMagicNumber,0,0,200,0,
+        op(SpvOpEntryPoint,5),SpvExecutionModelVertex,9,0,0,op(SpvOpTypeInt,4),2,64,0,
+        op(SpvOpFunction,5),3,10,0,4,op(SpvOpFunctionParameter,3),2,11,op(SpvOpLabel,2),12,
+        op(SpvOpConvertUToPtr,4),15,16,11,op(SpvOpLoad,4),3,17,16,op(SpvOpReturnValue,2),17,op(SpvOpFunctionEnd,1),
+        op(SpvOpFunction,5),3,9,0,4,op(SpvOpLabel,2),13};
+    const Words first{op(SpvOpFunctionCall,5),3,40,10,20,op(SpvOpBitcast,4),2,50,40};
+    const Words address{op(SpvOpIAdd,5),2,42,24,26};
+    const Words second{op(SpvOpFunctionCall,5),3,43,10,42};
+    const Words consume{op(SpvOpIAdd,5),3,41,50,25};
+    const Words end{op(SpvOpIAdd,5),3,44,41,43,op(SpvOpReturn,1),op(SpvOpFunctionEnd,1)};
+    auto join = [&](std::initializer_list<Words> parts) {
+        Words src = prefix;
+        for (const auto& part : parts) src.insert(src.end(), part.begin(), part.end());
+        return src;
+    };
+    auto src = join({first,address,second,consume,end});
+    Words out;
+    REQUIRE(patch(src, out, 2) == 2);
+    CHECK(out == join({address,first,consume,second,end}));
+    CHECK_FALSE(patch(src, out)); // Different read count from the selected modules.
+    auto dependent = address;
+    dependent[3] = 50;
+    CHECK_FALSE(patch(join({first,dependent,consume,second,end}), out, 2));
+    for (Word code : {SpvOpStore, SpvOpMemoryBarrier, SpvOpAtomicIAdd, SpvOpLabel, SpvOpBranch, SpvOpFunctionCall}) {
+        Words boundary{op(code,4),3,90,25};
+        CHECK_FALSE(patch(join({first,boundary,address,consume,second,end}), out, 2));
+    }
+    src[6] = SpvExecutionModelFragment;
+    CHECK_FALSE(patch(src, out, 2));
+    src[6] = SpvExecutionModelVertex;
+    auto load = std::find(src.begin(), src.end(), op(SpvOpLoad,4));
+    REQUIRE(load != src.end());
+    *load = op(SpvOpStore,4);
+    CHECK_FALSE(patch(src, out, 2));
 }
 
 TEST_CASE("Reuse only constant uniform reads in the same vertex block") {

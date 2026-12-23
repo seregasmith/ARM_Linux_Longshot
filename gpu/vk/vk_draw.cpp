@@ -65,7 +65,9 @@
 #include "turnip_vertex_range.h"
 #include "turnip_vertex_skip.h"
 #include "turnip_short_warm.h"
+#include "turnip_compute_warm.h"
 #include "turnip_vertex_uniform.h"
+#include "turnip_vertex_lifetime.h"
 #include "turnip_page_read.h"
 #include "vertex_table_usage.h"
 #include "flat_map.h"
@@ -5526,6 +5528,34 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
 /// (vk_rt.h scene_xfb_module) Set while rt_xfb_pipeline builds: the vertex module the pipeline takes in its vertex stage's place
 thread_local VkShaderModule rt_xfb_vertex = VK_NULL_HANDLE;
 
+// Changing a module can turn an early cache hit into a late build with a
+// larger private buffer. Use the same explicit early set in both test arms.
+struct VertexLifetimeTest {
+    std::vector<uint64_t> programs, early;
+    bool delay = false;
+    bool selected(uint64_t key) const {
+        return !programs.empty() && dev.driver_id == VK_DRIVER_ID_MESA_TURNIP && dev.props.vendorID == 0x5143 &&
+               dev.props.deviceID == 0x44050000 && std::binary_search(programs.begin(), programs.end(), key);
+    }
+};
+static const VertexLifetimeTest& vertex_lifetime_test() {
+    static const auto test = []() -> VertexLifetimeTest {
+        const char* value = getenv("RX_VK_TURNIP_VERTEX_LIFETIME");
+        if (!value) return {};
+        const std::string text(value);
+        const auto sep = text.find(':');
+        if (sep == std::string::npos) return {};
+        const auto mode = text.substr(0, sep);
+        const auto next = text.find(':', sep + 1);
+        if ((mode != "control" && mode != "delay") || next == std::string::npos) return {};
+        auto programs = draw_compare_keys(text.substr(sep + 1, next - sep - 1).c_str());
+        auto early = draw_compare_keys(value + next + 1);
+        if (programs.size() != 3 || early.size() != 7 || !programs.front() || !early.front()) return {};
+        return {std::move(programs), std::move(early), mode == "delay"};
+    }();
+    return test;
+}
+
 VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, bool* cold,
                           VkShaderModule short_vertex) {
 #ifdef TRACY_ENABLE
@@ -5534,6 +5564,13 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     build_graphics_result = VK_ERROR_UNKNOWN;   // (a return before the driver's answer: refused here)
     if (at.n < 0 || at.n > 8) return VK_NULL_HANDLE;   // (longshot: at most 8 colour targets)
     if (program_modules_dropped(p)) return build_graphics_result = VK_ERROR_OUT_OF_HOST_MEMORY, VK_NULL_HANDLE;
+    const auto& lifetime = vertex_lifetime_test();
+    const bool controlled = part < 0 && !short_vertex && !rt_xfb_vertex && lifetime.selected(p.key);
+    if (controlled && cold && !std::binary_search(lifetime.early.begin(), lifetime.early.end(), pipeline_key(p, s, at, topo))) {
+        *cold = true;
+        build_graphics_result = VK_PIPELINE_COMPILE_REQUIRED;
+        return VK_NULL_HANDLE;
+    }
     const Shader::Info& vs = *vertex_info(p);
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<VkPipelineShaderStageCreateInfo> stages;
@@ -5742,7 +5779,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
         if (part >= 0 || (ci.flags & VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT)) return VK_NULL_HANDLE;
         ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     }
-    if (cold) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    if (cold && !controlled) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     // (the two shader libraries go into our cache, as whole pipelines do: asked for under the flag, the driver answers from a cache
     // it is handed and not from its own on disk, so a library the warm pass built and let go was cold again at its first draw
     // (measured: 21 of 21). gpl_libs_cached: RX_VK_GPL_NO_CACHE=1 keeps them out, as before. With our cache: through
@@ -5768,7 +5805,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     // build meets the gate busy as on AMD, where the gate is serial (RX_VK_DRIVER_FAULTS=2 makes it so on every driver)
     if (slow_full_build && test_slow_ms() > 0) std::this_thread::sleep_for(std::chrono::milliseconds(test_slow_ms()));
     // (longshot) a quick build into no cache: an unoptimized pipeline saved would be what a later run's full build is answered with
-    const VkPipelineCache cache = quick_build ? VK_NULL_HANDLE
+    const VkPipelineCache cache = quick_build || controlled ? VK_NULL_HANDLE
                                   : lib_cached || (part < 0 && !driver_cache_only) ? pcache : driver_ask_cache;
     VkResult r = graphics_with(cache, &ci, &pl);
     // The AMD Windows compiler can reject ordinary graphics pipelines with its optimizer on. (A fault caught in it is kDriverFault
@@ -5802,7 +5839,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
         if (logged++ < 10) logf("vk: graphics pipeline for %016llx not made (%d)", (unsigned long long)p.key, (int)r);
         pl = VK_NULL_HANDLE;
     }
-    pcache_built_since_save += !driver_cache_only && !quick_build;
+    pcache_built_since_save += !driver_cache_only && !quick_build && !controlled;
     if (!quick_build) {   // (longshot: quick builds are counted apart, in quick_pipeline's log line)
         st_pipelines++;
         census_pipeline(p, s, at, topo);   // (ModeCensus)
@@ -8587,13 +8624,14 @@ VkResult extern_guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShad
     }
     if (const uint64_t selected = std::exchange(uniform_module_program, 0)) {
         const std::vector<uint32_t> src(ci->pCode, ci->pCode + ci->codeSize / 4);
-        if (unsigned removed = turnip_vertex_uniform::patch(src, words)) {
+        const bool lifetime = vertex_lifetime_test().selected(selected);
+        if (unsigned removed = lifetime ? turnip_vertex_lifetime::patch(src, words) : turnip_vertex_uniform::patch(src, words)) {
             patched = *ci;
             patched.pCode = words.data();
             patched.codeSize = words.size() * sizeof(uint32_t);
             ci = &patched;
-            logf("vk: Turnip vertex uniform: %u loads reused for program %016llx",
-                 removed, (unsigned long long)selected);
+            if (lifetime) logf("vk: Turnip vertex lifetime: %u global reads delayed", removed);
+            else logf("vk: Turnip vertex uniform: %u loads reused for program %016llx", removed, (unsigned long long)selected);
         }
     }
     if (!journal_wanted()) return guarded_shader_module(ci, m);
@@ -8626,7 +8664,8 @@ bool prepare_journal_overdue() {
 /// it faulted on: not asked of it again in this run, nor in later runs on the same driver (driver_faults.h)
 bool driver_faulted_program(uint64_t key) {
     const bool faulted = key && driver_faults_on() && fault_quarantine().contains(key);
-    uniform_module_program = !faulted && vertex_uniform_selected(key) ? key : 0;
+    const auto& test = vertex_lifetime_test();
+    uniform_module_program = !faulted && (test.selected(key) ? test.delay : vertex_uniform_selected(key)) ? key : 0;
     if (journal_wanted()) journal_module_program = faulted ? 0 : key;   // (the journal's: whose module is made next)
     return faulted;
 }
@@ -23463,6 +23502,35 @@ int64_t draw_slotgen_saves() {   // (Descriptor reuse: of those, what the global
     return st_desc_slotgen_saves;
 }
 
+// At this point no draw or load worker owns the selected programs. Keep the
+// normal first-use path for missing records and cancelled builds.
+static void prepare_turnip_fallbacks() {
+    const char* hints = getenv("RX_VK_TURNIP_COMPUTE_WARM");
+    if (!hints || !dev.mesh_fallback || dev.driver_id != VK_DRIVER_ID_MESA_TURNIP ||
+        dev.props.vendorID != 0x5143 || dev.props.deviceID != 0x44050000) return;
+    turnip_compute::prepare_pair(hints, [](uint64_t key) {
+        std::vector<Program*> found;
+        program_cache_load_some({key}, [&](Program& p) {
+            if (p.fallback && !p.failed) found.push_back(&p);
+        }, false, false);
+        // program_cache_load_some holds shader_mu during the callback.
+        for (Program* p : found) {
+            ensure_layout(*p);
+            if (!p->layout) continue;
+            int idle = 0;
+            if (!p->compute_state.compare_exchange_strong(idle, 1)) continue;
+            compute_turn_cancelled = false;
+            service_skipped = false;
+            const auto start = std::chrono::steady_clock::now();
+            const bool made = fallback_compute_pipelines(*p);
+            p->compute_state.store(fallback_state_after(made), std::memory_order_release);
+            logf("vk: early mesh compute %s in %.2f ms", made ? "ready" : "unavailable",
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+    });
+}
+
+
 void pipeline_cache_play() {
     pcache_init();
     play_cache_begin();
@@ -23475,6 +23543,7 @@ void pipeline_cache_play() {
     // first use instead of discarding them before the index is ready.
     if (skipped_precompile && !env_on("LONGSHOT_PREPARE_ONLY") && !env_on("RX_VK_NO_PROGRAM_CACHE") &&
         programs_load_at_create() && !program_cache_kept_keys().empty()) {
+        prepare_turnip_fallbacks();
         std::vector<NoteRef> refs = start_note_refs(true);
         {
             std::lock_guard lk(note_mu);

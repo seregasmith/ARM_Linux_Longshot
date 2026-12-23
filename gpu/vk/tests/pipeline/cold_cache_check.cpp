@@ -67,7 +67,7 @@ static VkPrimitiveTopology pipeline_topology(Program&, VkPrimitiveTopology t) { 
 // the cold flag (FAIL_ON_PIPELINE_COMPILE_REQUIRED) the driver answers from its own disk cache, or from the cache it is
 // handed when that one holds the pipeline itself)
 static VkPipeline build_graphics(Program&, const NvnState&, Targets, VkPrimitiveTopology, int part, bool* cold) {
-    const bool quick_build = false, lib_cached = false;
+    const bool quick_build = false, controlled = false, lib_cached = false;
     #include "cut/cold_check_cache.inc"
     ;
     asked_with.push_back(cache);
