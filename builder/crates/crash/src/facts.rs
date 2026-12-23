@@ -622,8 +622,8 @@ pub fn cause(v: Verdict, r: &Record, f: &LogFacts, exit: Exit) -> Cause {
         return Cause::Files;
     }
     if f.vulkan && !f.map {
-        if let Some(reason) = f.shader_cache {
-            return reason;
+        if let Some(reason) = &f.shader_cache {
+            return reason.clone();
         }
         return match f.no_gpu {
             Some(NoGpu::NvidiaRt) => Cause::NvidiaRt,
