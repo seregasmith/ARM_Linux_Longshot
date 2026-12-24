@@ -42,7 +42,7 @@ id = "christmas_enabled"
 type = "toggle"
 label = "Enabled"
 help = "Longshot's Christmas event, on 24 and 25 December: snow, lights and decorations."
-default = true
+default = false
 store = "run"
 
 [[settings]]

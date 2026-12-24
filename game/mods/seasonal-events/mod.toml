@@ -33,7 +33,7 @@ id = "christmas_event"
 type = "toggle"
 label = "Christmas"
 help = "Longshot's Christmas event, on 24 and 25 December: snow, lights and decorations."
-default = true
+default = false
 place = { tab = "seasonal_events_page", section = "christmas", order = 0 }
 store = "options"
 
@@ -42,7 +42,7 @@ id = "christmas_event_now"
 type = "toggle"
 label = "Christmas"
 help = "Longshot's Christmas event, on 24 and 25 December: snow, lights and decorations."
-default = true
+default = false
 shownIf = "christmas_dates"
 # (the tab's untitled top: before the HUD heading, the tab's first line)
 place = { tab = "gameplay", order = -100 }
