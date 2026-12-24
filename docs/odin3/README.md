@@ -218,8 +218,8 @@ enable threaded rendering, synchronous pipeline creation and short vertex
 variants. They disable startup shader preparation. Capture spares, render
 targets and textures use budgets of 64, 32 and 1536 MiB. Explicit switches
 take priority. The saved profile controls resolution, GSR and foliage.
-On Odin 3 the launcher sets `RX_VK_OCC_MIN_SAMPLES=64`. The renderer
-uses the cutoff only in child Castle Market. Set it to 0 to disable it.
+Leave `RX_VK_OCC_MIN_SAMPLES` unset for accurate visibility counts.
+The [64-sample test](market-long-view.md) can hide parts of distant characters.
 The installed profile uses **Auto (Market 60%)** for tree and bush
 distance. This restores Auto in Kakariko and all other areas.
 Select the same menu choice for a new profile. Plain **60%** applies everywhere.

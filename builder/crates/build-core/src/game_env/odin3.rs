@@ -13,8 +13,6 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("RX_VK_TARGET_POOL_MB", "32"),
     ("RX_VK_VRAM_MB", "1536"),
     ("RX_VK_TURNIP_VERTEX_SHORT", "1"),
-    // OccSampleTest applies this only to new queries in child Castle Market.
-    ("RX_VK_OCC_MIN_SAMPLES", "64"),
     ("MALLOC_ARENA_MAX", "2"),
     ("MALLOC_MMAP_THRESHOLD_", "131072"),
     ("MALLOC_TRIM_THRESHOLD_", "131072"),
@@ -82,12 +80,13 @@ mod tests {
                 assert!(switches::stranger(name).is_none());
             }
         }
-        assert_eq!(env.get("RX_VK_OCC_MIN_SAMPLES"), Some("64"));
+        // A small positive query can be the only visible part of a distant actor.
+        assert_eq!(env.get("RX_VK_OCC_MIN_SAMPLES"), None);
         assert_eq!(env.get("LONGSHOT_SET"), None);
-        let mut custom = resolve_text(&get, Some(("RX_VK_ASYNC=0\nRX_VK_OCC_MIN_SAMPLES=0", false)), None);
+        let mut custom = resolve_text(&get, Some(("RX_VK_ASYNC=0\nRX_VK_OCC_MIN_SAMPLES=64", false)), None);
         defaults(&mut custom, &|k| (k == "RX_VK_VRAM_MB").then(OsString::new), path, b"ayn,odin3");
         assert_eq!(custom.get("RX_VK_ASYNC"), Some("0"));
-        assert_eq!(custom.get("RX_VK_OCC_MIN_SAMPLES"), Some("0"));
+        assert_eq!(custom.get("RX_VK_OCC_MIN_SAMPLES"), Some("64"));
         assert_eq!(custom.get("RX_VK_VRAM_MB"), None);
     }
 

@@ -3,18 +3,31 @@
 ## Empty launch file, 24 December
 
 The first empty-file launcher left the cutoff off. The test also forced
-ordinary Auto. The updated launcher and saved profile restore both reductions.
+ordinary Auto. The performance test below applied both reductions.
 
 | Child Market entrance | Draws/frame | GPU ms | FPS |
 |---|---:|---:|---:|
 | Auto, cutoff off | 2735 | 53.18 | 16.96 |
+| Auto (Market 60%), cutoff off | 2695 | 48.04 | 18.22 |
 | Auto (Market 60%), cutoff 64 | 2487 | 46.18 | 18.97 |
 
-GPU time fell 13.2%. Each private launch had five complete 120-frame
+GPU time fell 9.7% with foliage alone and 13.2% with both changes.
+Each private launch had five complete 120-frame
 intervals at 1050 MHz, 1536 × 864 and GSR 2. Camera yaw matched.
-Positions differed by 5 cm. The installed game separately measured
+The two controls were 5 and 7 cm from the cutoff test position. The installed game separately measured
 39.82 ms in Market and 43.14 ms in Kakariko. Two Village views with
 moving scenery could not rule out flicker.
+
+## Distant characters in Market
+
+The 64-sample test reports 1–63 visible depth samples as zero. The game
+can then omit visible parts until they cover more samples. At night the
+two entrance views differed by 2 cm with the same camera yaw. Neither
+run skipped depth draws with the hidden-character filter. Moving actors
+prevented a pixel match for individual characters.
+
+Keep actual counts and **Auto (Market 60%)**. The launcher can make
+this change without a game rebuild. Check the same NPC during approach.
 
 ## Kakariko Village artefacts
 
@@ -28,7 +41,7 @@ or confirm the cause of flicker.
 At the Village entrance, restoring Auto and actual counts cost 3.69 ms
 of GPU time (38.90 → 42.59 ms, 22.02 → 20.13 FPS) across two launches.
 
-The updated Odin 3 launcher sets `RX_VK_OCC_MIN_SAMPLES=64`.
+The optional `RX_VK_OCC_MIN_SAMPLES=64` test affects only child Market.
 Select **Auto (Market 60%)** for Tree and bush distance. For one run,
 use `system/detail:foliage_distance=6` in `LONGSHOT_SET` instead of the
 menu choice. Replace any existing override for this key.
