@@ -1,11 +1,34 @@
 # Castle Market long view on Odin 3
 
-The player saw **many visual artefacts in the Village**
-and a visible change in Market. The cause is unknown. First test
-`RX_VK_OCC_MIN_SAMPLES=0` with tree and bush distance still at 60%.
-If the artefacts remain, set that distance to Auto and repeat the same view.
+## Kakariko Village artefacts
 
-**Use Tree and bush distance at 75% with VRS off to limit memory use.**
+Both controls changed visible detail. At the entrance, 60% tree and bush
+distance alone changed 547 pixels in both repeats. The 64-sample cutoff
+alone changed 77. Farther into the Village the counts were 35 and 356.
+Use the [pixel test](geometry-visibility.md#early-rejection-with-shorter-tree-and-bush-distance)
+at 1280 × 720. These fixed views cannot identify individual objects
+or confirm the cause of flicker.
+
+At the Village entrance, restoring Auto and actual counts cost 3.69 ms
+of GPU time (38.90 → 42.59 ms, 22.02 → 20.13 FPS) across two launches.
+
+With the updated game and renderer, select **Auto (Market 60%)** for
+Tree and bush distance and set `RX_VK_OCC_MIN_SAMPLES=64`. For one run,
+use `system/detail:foliage_distance=6` in `LONGSHOT_SET` instead of the
+menu choice. Replace any existing override for this key.
+Only child Market gets both changes. Other maps use Auto and actual
+counts. A manual 60% still applies everywhere. To disable both tests
+on the old or new build, use distance 5 (Auto) and cutoff 0.
+
+On Odin 3 at 1536 × 864 and GSR 2, one Market run with VRS off gave
+48.35 ms on Auto, 44.08 ms with distance alone, 44.10 ms with rejection
+alone and 40.53 ms with both (−16.2%, 17.58 → 20.92 FPS). Peak RSS was
+5626 → 5628 MiB. Peak GPU allocation was 5263 → 5231 MiB.
+The test script applied the settings. Travel tests stopped when free
+memory was low. The automatic change still needs an in-game check.
+
+## Camera
+
 Keep Object detail distance on Auto. The [camera test](camera-distance.md#castle-market-on-430)
 found 750,000 more vertex calls per frame facing the street. Fragment
 calls fell. The counters cannot identify individual buildings.

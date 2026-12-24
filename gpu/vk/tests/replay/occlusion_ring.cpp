@@ -48,7 +48,16 @@ std::vector<Q> gpu(1 << 16);
 std::map<uint64_t, uint64_t> guest;
 uint64_t done_value = 0, rec_part_next = 0;
 uint64_t completed() { return done_value; }
+uint64_t texture_frame_no() { return 0; }
+const char* area = "";
+int area_reads = 0;
+const char* read_area(char* map, int cap, int64_t*, float*, int*) {
+    area_reads++;
+    std::snprintf(map, cap, "%s", area);
+    return "";
+}
 struct {
+    decltype(&read_area) perf_info = read_area;
     void gpu_read(uint64_t a, void* d, size_t n) { uint64_t v = guest[a]; std::memcpy(d, &v, n); }
     uint64_t gpu_guest(uint64_t a) { return a; }
 } host_obj, *host = &host_obj;
@@ -193,6 +202,39 @@ TEST_CASE("small sample experiment only changes precise depth-only counts below 
         CHECK(occ_test_count(1, 0, true, false) == 1);
         CHECK(occ_test_count(kOccVisible, n, true, false) == kOccVisible);
     }
+}
+
+TEST_CASE("the small sample test applies only to new queries in the child Market") {
+    OccSampleTest test;
+    area_reads = 0;
+    area = "KakarikoVillage_Child (child)";
+    test.update(0, 10);
+    CHECK(test.minimum(10, 64) == 0);
+    area = "Market_Child (child)";
+    test.update(1, 25);
+    test.update(1, 30);
+    CHECK(area_reads == 2);
+    CHECK(test.minimum(24, 64) == 0);   // a pending Village query
+    CHECK(test.minimum(25, 64) == 64);
+    test.update(2, 35);
+    CHECK(test.minimum(25, 32) == 32);
+    uint64_t frame = 2;
+    for (const char* other : {"KakarikoVillage_Child (child)", "Market_Adult (adult)", "Market_Child (age not known)",
+                              "Market_Child (child) extra", ""}) {
+        area = other;
+        test.update(++frame, 40);
+        CHECK(test.minimum(35, 64) == 0);
+        CHECK(test.minimum(41, 64) == 0);
+        area = "Market_Child (child)";
+        test.update(++frame, 50);
+        CHECK(test.minimum(41, 64) == 0);
+        CHECK(test.minimum(50, 64) == 64);
+    }
+    host->perf_info = nullptr;
+    test.update(++frame, 60);
+    CHECK(test.minimum(60, 64) == 0);
+    host->perf_info = read_area;
+    area = "";
 }
 
 TEST_CASE("occlusion counts: summed once done, visible when not known for sure, one numbering, read from the copies") {

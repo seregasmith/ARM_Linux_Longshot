@@ -523,6 +523,14 @@ source = "gpu/vk/vk_replay.cpp"
 parts = [{between = ["constexpr uint64_t kOccPool", "bool occ_can_list() {"]},
          {between = ["void occ_reset(uint64_t first, uint64_t n) {", "/// The next recording slot, begun"]}]
 
+[[occ_ring.mutant]]
+name = "the sample cutoff hides detail on every map"
+replace = [["return query >= first ? requested : 0;", "(void)query; return requested;"]]
+
+[[occ_ring.mutant]]
+name = "entering Market applies the cutoff to pending Village queries"
+replace = [["else if (first == UINT64_MAX) first = next;", "else if (first == UINT64_MAX) { (void)next; first = 0; }"]]
+
 [occ_guard]
 source = "gpu/vk/vk_draw.cpp"
 parts = [{between = ["enum OccNotBegun", "void StatsQuery::copy_args(VkCommandBuffer cmd"]}, {block = "void occ_draw_counts(uint64_t out[3]) {"}]

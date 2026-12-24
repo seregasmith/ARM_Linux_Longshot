@@ -3,7 +3,7 @@ use api::error::ApiError;
 use api::mods::{Mod, ModCx, ModError};
 use api::services::native::SiteHandler;
 use api::settings::{SettingValue, view_distance as view};
-use game_core::mem;
+use game_core::{mem, travel};
 use game_sites::{SiteCx, SiteId};
 use guest::GuestCtx;
 use std::sync::{
@@ -36,6 +36,23 @@ const SITES: [(&str, usize, &[usize]); 11] = [
 ];
 const FACTORS: [&[f32]; 3] =
     [&[0.75, 0.88, 1., 1.25, 1.5, 2.], &[0.6, 0.75, 1., 1.25, 1.5], &[1., 1., 1.5, 2., 2.5, 3., 3.5, 4.]];
+
+const FOLIAGE: usize = 1;
+const MARKET_AUTO: i64 = 6;
+
+fn in_market() -> bool {
+    travel::DESTINATIONS[travel::MARKET].is_current(true)
+}
+
+fn distance_factor(row: usize, choice: i64, tier: usize, market: bool) -> f32 {
+    let choice = match (row, choice, market) {
+        (FOLIAGE, MARKET_AUTO, true) => 0,
+        (FOLIAGE, MARKET_AUTO, false) => view::ROWS[FOLIAGE].1,
+        _ => choice,
+    };
+    let n = usize::try_from(view::resolve(row, choice, tier)).unwrap_or(usize::MAX);
+    FACTORS[row].get(n).copied().unwrap_or(1.)
+}
 
 fn ground(end: f32, squared: f32, f: f32) -> Option<(f32, f32)> {
     if !(end > 0. && end < 1e9 && squared > 0. && squared < 1e9) {
@@ -117,11 +134,21 @@ fn effect(g: &mut GuestCtx<'_>, site: &str, factor: f32) {
 /// Main-thread settings shared with the foliage and scene workers.
 pub struct Detail {
     revision: usize,
+    market: Option<bool>, // None unless the player selected Auto (Market 60%).
     effects: [Arc<AtomicU32>; 2],
     factors: [Arc<AtomicU32>; 3],
     dof_off: Option<SiteHandler>,
 }
 impl Detail {
+    // Change the worker's factor only. Leave the saved choice and the other distances alone.
+    fn follow_market(&mut self, market: bool) {
+        if self.market.is_some_and(|previous| previous != market) {
+            let factor = distance_factor(FOLIAGE, MARKET_AUTO, view::current(), market);
+            self.factors[FOLIAGE].store(factor.to_bits(), Ordering::Relaxed);
+            self.market = Some(market);
+        }
+    }
+
     fn refresh(&mut self, cx: &mut ModCx<'_>) {
         self.revision = view::revision();
         for ((key, _), factor) in EFFECTS.into_iter().zip(&self.effects) {
@@ -137,8 +164,11 @@ impl Detail {
                 Ok(SettingValue::Int(c)) => c,
                 _ => auto,
             };
-            let n = usize::try_from(view::resolve(i, choice, view::current())).unwrap_or(usize::MAX);
-            f.store(FACTORS[i].get(n).copied().unwrap_or(1.).to_bits(), Ordering::Relaxed);
+            if i == FOLIAGE {
+                self.market = (choice == MARKET_AUTO).then(in_market);
+            }
+            let factor = distance_factor(i, choice, view::current(), self.market == Some(true));
+            f.store(factor.to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -185,6 +215,8 @@ impl Mod for Detail {
     fn frame(&mut self, cx: &mut ModCx<'_>) {
         if self.revision != view::revision() {
             self.refresh(cx);
+        } else if self.market.is_some() {
+            self.follow_market(in_market());
         }
     }
     fn setting_changed(&mut self, cx: &mut ModCx<'_>, key: &str) {
@@ -201,6 +233,42 @@ impl Mod for Detail {
 api::native_mod!(Detail::default(), keys: [
     "lod_distance", "foliage_distance", "ground_detail_distance", "view_distance_preset", "bloom_resolution", "depth_of_field", "fog_resolution_limit"
 ]);
+#[test]
+fn market_choice_reaches_the_workers_and_restores_auto() {
+    use api::settings::SettingKind;
+    let m = manifest();
+    let row = m.settings.iter().find(|s| s.key.as_ref() == "foliage_distance").unwrap();
+    assert_eq!(row.default, SettingValue::Int(5));
+    let SettingKind::Choice { choices, .. } = &row.kind else { panic!("expected a distance choice") };
+    assert_eq!(choices[6], "Auto (Market 60%)");
+
+    let mut detail = Detail { market: Some(false), ..Detail::default() };
+    let worker = detail.factors[FOLIAGE].clone();
+    for market in [true, false, true, false] {
+        detail.follow_market(market);
+        let auto = distance_factor(FOLIAGE, 5, view::current(), false);
+        assert_eq!(f32::from_bits(worker.load(Ordering::Relaxed)), if market { 0.6 } else { auto });
+    }
+    detail.market = None;
+    worker.store(0.75f32.to_bits(), Ordering::Relaxed);
+    detail.follow_market(true);
+    assert_eq!(f32::from_bits(worker.load(Ordering::Relaxed)), 0.75);
+}
+
+#[test]
+fn market_distance_follows_the_map_without_changing_manual_choices() {
+    let foliage_factor = |choice, tier, market| distance_factor(FOLIAGE, choice, tier, market);
+    for tier in 0..6 {
+        let auto = FACTORS[1][usize::try_from(view::resolve(1, 5, tier)).unwrap()];
+        for market in [false, true] {
+            assert_eq!(foliage_factor(6, tier, market), if market { 0.6 } else { auto });
+            assert_eq!(foliage_factor(5, tier, market), auto);
+            assert_eq!(foliage_factor(0, tier, market), 0.6);
+            assert_eq!(foliage_factor(1, tier, market), 0.75);
+        }
+    }
+}
+
 #[test]
 fn ground_keeps_fade_shape() {
     assert_eq!(ground(35., 125., 4.), Some((140., 2000.)));

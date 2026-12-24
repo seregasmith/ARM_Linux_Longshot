@@ -57,10 +57,13 @@ textWhen = [
   { when = "value == 5 && (view.tier == 3 || view.tier == 4 || view.tier == 5)", text = "Auto (150%)" },
 ]
 type = "choice"
-options = ["60%", "75%", "Game's", "125%", "150%", "Auto"]
+options = ["60%", "75%", "Game's", "125%", "150%", "Auto", "Auto (Market 60%)"]
 default = 5
 label = "Tree and bush distance"
 help = "How far trees, bushes and their low tree shadows reach."
+hintWhen = [
+  { when = "value == 6", text = "Use 60% in Castle Market as a child and Auto elsewhere." },
+]
 store = "options"
 presetExempt = true
 place = { tab = "sim_turf_settings", section = "vegetation", order = 2 }

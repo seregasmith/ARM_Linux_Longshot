@@ -137,6 +137,17 @@ impl Destination {
     pub fn has_map(&self, map: &str) -> bool {
         self.child.is_some_and(|a| a.map == map) || self.adult.is_some_and(|a| a.map == map)
     }
+
+    /// Check the map and age together, without copying the map name on each frame.
+    #[must_use]
+    pub fn is_current(&self, child: bool) -> bool {
+        self.matches_place(child, &lock(&WHERE))
+    }
+
+    fn matches_place(&self, child: bool, place: &Where) -> bool {
+        place.situation.is_some_and(|s| !s.loading && s.child == child)
+            && self.arrival(child).is_some_and(|a| a.map == place.map)
+    }
 }
 
 const fn both(name: &'static str, child: Arrival, adult: Arrival) -> Destination {
@@ -1879,6 +1890,25 @@ pub fn prep_step(want_child: Option<bool>, start_map: &str) -> Prep {
 mod tests {
     use super::*;
     use host_sys::fake;
+
+    #[test]
+    fn current_destination_requires_a_loaded_map_and_the_matching_age() {
+        let market = &DESTINATIONS[MARKET];
+        let mut place = Where::default();
+        assert!(!market.matches_place(true, &place));
+        place.map = market.child.unwrap().map.to_owned();
+        let mut s = Situation { child: true, ..Situation::default() };
+        place.situation = Some(s);
+        assert!(market.matches_place(true, &place));
+        assert!(!market.matches_place(false, &place));
+        s.loading = true;
+        place.situation = Some(s);
+        assert!(!market.matches_place(true, &place));
+        s.loading = false;
+        place.situation = Some(s);
+        place.map = "KakarikoVillage_Child".to_owned();
+        assert!(!market.matches_place(true, &place));
+    }
 
     #[test]
     fn the_first_nights_lock_is_cleared_away_from_the_temple_and_the_ruined_market() {

@@ -212,8 +212,10 @@ sudden changes in motion. Rendering stayed at 1536 × 864 with GSR 2.
 ## Early rejection with shorter tree and bush distance
 
 Use [test B](market-long-view.md#what-saved-gpu-time) with VRS off.
-For the fastest tested combination, set Tree and bush distance to
-60% and `RX_VK_OCC_MIN_SAMPLES=64`. Keep Object detail distance on Auto.
+For the fastest tested combination in child Market, use
+[Auto (Market 60%)](market-long-view.md#kakariko-village-artefacts)
+and `RX_VK_OCC_MIN_SAMPLES=64`. Keep Object detail distance on Auto.
+The cutoff now applies only in child Market.
 A precise depth test with fewer than `RX_VK_OCC_MIN_SAMPLES` samples
 reports zero. The game can then omit the object before vertex work
 one or two frames later. The bounding box still needs a depth test.

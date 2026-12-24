@@ -1500,6 +1500,28 @@ unsigned occ_test_min_samples(const char* value) {
 uint64_t occ_test_count(uint64_t sum, unsigned minimum, bool precise, bool color) {
     return precise && !color && sum < minimum ? 0 : sum;
 }
+// Only the child Market was measured for this trade. Even a small count can belong to a nearby object in the Village.
+// Sample the host's map once per frame on the replay thread. On entry, leave outstanding queries at their real counts.
+struct OccSampleTest {
+    uint64_t frame = UINT64_MAX;
+    uint64_t first = UINT64_MAX;
+
+    void update(uint64_t now, uint64_t next) {
+        if (now == frame) return;
+        frame = now;
+        char map[100]{};
+        int64_t movies[5]{};
+        float pose[5]{};
+        int has_pose = 0;
+        if (host && host->perf_info) host->perf_info(map, sizeof map, movies, pose, &has_pose);
+        if (std::strcmp(map, "Market_Child (child)") != 0) first = UINT64_MAX;
+        else if (first == UINT64_MAX) first = next;
+    }
+
+    unsigned minimum(uint64_t query, unsigned requested) const {
+        return query >= first ? requested : 0;
+    }
+};
 /// The reports whose queries are done, written into the game's slots (the replay thread, as a recording begins). The
 /// queries of every waiting report are asked for at once, as one run of the ring (two calls where it wraps), without a wait;
 /// the reports from the oldest on whose queries have all ended (or whose submission the GPU has finished: a query never begun
@@ -1508,6 +1530,9 @@ uint64_t occ_test_count(uint64_t sum, unsigned minimum, bool precise, bool color
 /// recordings late, about two frames, often after the game had read the slot.)
 void occ_collect() {
     if (!occ_pool) return;
+    static const unsigned requested = occ_test_min_samples(std::getenv("RX_VK_OCC_MIN_SAMPLES"));
+    static OccSampleTest test;
+    if (requested && dev.occlusion_precise) test.update(texture_frame_no(), occ_next_all);
     uint64_t done = 0;
     bool have_done = false;
     if (!occ_freeing.empty()) {   // (the queries read before, whose submissions the GPU has finished: reset)
@@ -1619,8 +1644,7 @@ void occ_collect() {
             static const bool dry = env_on("RX_VK_OCC_DRY");   // (a test: the queries made and read, the reports left at 4096)
             if (ts == o.ts && e.addr == o.addr && e.seq == o.seq) {
                 if (!dry) {
-                    static const unsigned minimum = occ_test_min_samples(std::getenv("RX_VK_OCC_MIN_SAMPLES"));
-                    const uint64_t report = occ_test_count(sum, minimum, dev.occlusion_precise, o.color);
+                    const uint64_t report = occ_test_count(sum, test.minimum(o.first, requested), dev.occlusion_precise, o.color);
                     guest_cpu_write(o.addr, &report, 8);
                 }
                 // Keep the statistics on the original samples in both arms.
