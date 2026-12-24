@@ -222,9 +222,14 @@ Leave `RX_VK_OCC_MIN_SAMPLES` unset for accurate visibility counts.
 The [64-sample test](market-long-view.md) can hide parts of distant characters.
 The installed profile uses **Auto (Market 60%)** for tree and bush
 distance. This restores Auto in Kakariko and all other areas.
-Select the same menu choice for a new profile. Plain **60%** applies everywhere.
+On a fresh Odin 3 install, Linux Setup sets the handheld profile to
+1536 × 864 at 100%, GSR 2 and **Auto (Market 60%)**. It leaves
+`config/longshot_env.txt` empty. A rebuild keeps existing settings.
+For a separate profile, select the same menu options. Plain **60%** applies everywhere.
 
 Optional local shader hints stay on the device in `config/odin3-pipelines.txt`.
+On a fresh install, Setup copies them from
+`~/.local/share/longshot-odin3/odin3-pipelines.txt` if available.
 The three lines hold the address schedule, deferred programs and warm
 pipelines in that order. Without this file the renderer uses normal discovery.
 

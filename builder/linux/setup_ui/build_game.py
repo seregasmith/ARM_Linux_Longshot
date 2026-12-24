@@ -15,9 +15,55 @@ def say(key, value):
     print(f"@@{key} {value}", flush=True)
 
 
+def odin3_defaults(out, compatible=Path("/proc/device-tree/compatible")):
+    try:
+        if b"ayn,odin3" not in compatible.read_bytes().split(b"\0"):
+            return
+    except OSError:
+        return
+
+    settings = out / "profile/settings"
+    config = out / "config"
+    if any(p.is_symlink() for p in (out / "profile", settings, config)):
+        return
+
+    def create(path, data):
+        try:
+            with path.open("xb") as file:
+                file.write(data)
+        except FileExistsError:
+            pass
+
+    settings.mkdir(parents=True, exist_ok=True)
+    config.mkdir(exist_ok=True)
+    # The saved resolution is a scale (1 = 100%). Foliage 6 limits only Market.
+    create(settings / "settings.toml", b"""["system/graphics"]
+quality_preset = "handheld"
+handheld_profile = "handheld"
+resolution = 1
+dlss = "snapdragon-gsr-2"
+
+["system/detail"]
+foliage_distance = 6
+""")
+    create(config / "longshot_env.txt", b"")
+    # Keep optional hints on this device. The launcher validates their contents.
+    hints = Path.home() / ".local/share/longshot-odin3/odin3-pipelines.txt"
+    try:
+        if hints.is_file() and not hints.is_symlink():
+            with hints.open("rb") as file:
+                data = file.read(1025)
+            if 0 < len(data) <= 1024:
+                create(config / hints.name, data)
+    except OSError as error:
+        print(f"Could not copy optional Odin 3 hints: {error}", flush=True)
+
+
 def build(args, rest):
     if args.shader_dump:
         shader_dump.inspect_dump(args.shader_dump)
+    fresh = not any((args.out / name).exists() for name in (
+        "profile", "config", "settings", "settings.ini", "settings.toml", "longshot_options.ini", "longshot"))
     cache = args.out / "cache"
     cache.mkdir(parents=True, exist_ok=True)
     cmd = [args.builder, "dev", "build", "--game", str(args.game), "--out", str(args.out), "--output", "json", *rest]
@@ -61,6 +107,8 @@ def build(args, rest):
                 raise
         if child.returncode or finished is None:
             return child.returncode or 1
+        if fresh:
+            odin3_defaults(args.out)
         if args.shader_dump:
             say("stage", "shaders Restoring shader dump")
             shader_dump.restore(args.out, args.shader_dump, already_locked=True,
