@@ -17,6 +17,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub mod def;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod odin3;
 
 /// The switch table, read from gpu/vk/switches.def at the builder's compile time (build.rs, [`def`]).
 pub mod switches {
@@ -297,6 +299,12 @@ pub fn resolve(get: &dyn Fn(&str) -> Option<OsString>, cwd: &Path, game: Option<
     };
     if let (Some((path, _)), Some((Err(e), _))) = (&file, &read) {
         env.notes.insert(0, format!("env: {}: not read ({e}): no switches taken from it", path.display()));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(game) = game
+        && let Ok(ids) = std::fs::read("/proc/device-tree/compatible")
+    {
+        odin3::defaults(&mut env, get, game, &ids);
     }
     env
 }

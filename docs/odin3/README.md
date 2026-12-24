@@ -212,6 +212,18 @@ These tests cannot identify a change specific to the v4.2.0 tag.
 
 ## Odin 3 defaults
 
+On ARM64 Linux the builder checks for `ayn,odin3` in the device tree.
+Leave `config/longshot_env.txt` empty. The [launch defaults](../../builder/crates/build-core/src/game_env/odin3.rs)
+enable threaded rendering, synchronous pipeline creation and short vertex
+variants. They disable startup shader preparation. Capture spares, render
+targets and textures use budgets of 64, 32 and 1536 MiB. Explicit switches
+take priority. The saved profile controls resolution, GSR and foliage.
+The visibility cutoff stays off.
+
+Optional local shader hints stay on the device in `config/odin3-pipelines.txt`.
+The three lines hold the address schedule, deferred programs and warm
+pipelines in that order. Without this file the renderer uses normal discovery.
+
 The [device policy](../../gpu/vk/device_policy.h) selects two defaults for Mesa Turnip
 on Adreno 830 (`5143:44050000`). Other devices keep their previous defaults.
 
@@ -220,7 +232,7 @@ on Adreno 830 (`5143:44050000`). Other devices keep their previous defaults.
 | `RX_VK_FALLBACK_LATER_PHIS` | 10000 | 1 | Build mesh fallback compute pipelines at first use if a compute stage has more than one phi instruction. |
 | `RX_VK_RECORDER_PARTS` | 1 | 0 | With threaded recording, wait for the recorder at the end of each part. |
 
-The Threaded rendering menu setting still controls the recorder. The test profile used On.
+The Odin 3 launch defaults select the threaded recorder. The test profile used On.
 The existing defaults for slot begin, fallback batching and fallback overlap already
 matched the test profile. The slot begin switch only applies with parts enabled.
 Shader preparation runs still build all the programs they reach.
