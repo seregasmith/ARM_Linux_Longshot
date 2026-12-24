@@ -1,6 +1,6 @@
 # Odin 3 on Armada OS — December 2026 Turnip tests
 
-Last updated 23 December 2026. Target hardware was an AYN Odin 3 running ARM64 Linux with Mesa Turnip
+Last updated 24 December 2026. Target hardware was an AYN Odin 3 running ARM64 Linux with Mesa Turnip
 27.0.0-devel. Keep the handheld preset and the fixed **1536 × 864** game picture. Gamescope reported a
 1920 × 1080 display. Use the game picture to check the render resolution.
 
@@ -218,7 +218,11 @@ enable threaded rendering, synchronous pipeline creation and short vertex
 variants. They disable startup shader preparation. Capture spares, render
 targets and textures use budgets of 64, 32 and 1536 MiB. Explicit switches
 take priority. The saved profile controls resolution, GSR and foliage.
-The visibility cutoff stays off.
+On Odin 3 the launcher sets `RX_VK_OCC_MIN_SAMPLES=64`. The renderer
+uses the cutoff only in child Castle Market. Set it to 0 to disable it.
+The installed profile uses **Auto (Market 60%)** for tree and bush
+distance. This restores Auto in Kakariko and all other areas.
+Select the same menu choice for a new profile. Plain **60%** applies everywhere.
 
 Optional local shader hints stay on the device in `config/odin3-pipelines.txt`.
 The three lines hold the address schedule, deferred programs and warm

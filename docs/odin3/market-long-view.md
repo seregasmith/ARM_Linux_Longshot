@@ -1,5 +1,21 @@
 # Castle Market long view on Odin 3
 
+## Empty launch file, 24 December
+
+The first empty-file launcher left the cutoff off. The test also forced
+ordinary Auto. The updated launcher and saved profile restore both reductions.
+
+| Child Market entrance | Draws/frame | GPU ms | FPS |
+|---|---:|---:|---:|
+| Auto, cutoff off | 2735 | 53.18 | 16.96 |
+| Auto (Market 60%), cutoff 64 | 2487 | 46.18 | 18.97 |
+
+GPU time fell 13.2%. Each private launch had five complete 120-frame
+intervals at 1050 MHz, 1536 × 864 and GSR 2. Camera yaw matched.
+Positions differed by 5 cm. The installed game separately measured
+39.82 ms in Market and 43.14 ms in Kakariko. Two Village views with
+moving scenery could not rule out flicker.
+
 ## Kakariko Village artefacts
 
 Both controls changed visible detail. At the entrance, 60% tree and bush
@@ -12,8 +28,8 @@ or confirm the cause of flicker.
 At the Village entrance, restoring Auto and actual counts cost 3.69 ms
 of GPU time (38.90 → 42.59 ms, 22.02 → 20.13 FPS) across two launches.
 
-With the updated game and renderer, select **Auto (Market 60%)** for
-Tree and bush distance and set `RX_VK_OCC_MIN_SAMPLES=64`. For one run,
+The updated Odin 3 launcher sets `RX_VK_OCC_MIN_SAMPLES=64`.
+Select **Auto (Market 60%)** for Tree and bush distance. For one run,
 use `system/detail:foliage_distance=6` in `LONGSHOT_SET` instead of the
 menu choice. Replace any existing override for this key.
 Only child Market gets both changes. Other maps use Auto and actual
@@ -25,7 +41,7 @@ On Odin 3 at 1536 × 864 and GSR 2, one Market run with VRS off gave
 alone and 40.53 ms with both (−16.2%, 17.58 → 20.92 FPS). Peak RSS was
 5626 → 5628 MiB. Peak GPU allocation was 5263 → 5231 MiB.
 The test script applied the settings. Travel tests stopped when free
-memory was low. The automatic change still needs an in-game check.
+memory was low.
 
 ## Camera
 
@@ -65,8 +81,8 @@ The player screenshot already shows the render thread active.
   Launch variation prevents assigning that increase to VRS alone.
 
 Shorter distances can remove distant trees and shadows. VRS can soften
-detail. Keep effects on and the [visibility threshold](geometry-visibility.md#castle-market-on-430)
-off. We did not check image quality in motion. Six launches stopped
+detail. These older tests used no [visibility threshold](geometry-visibility.md#castle-market-on-430).
+We did not check image quality in motion. Six launches stopped
 during warm-up. Available RAM fell below 850 MiB in four monitored failures.
 
 Keep the existing shader. At Auto with 2×2 shading, a page lookup change

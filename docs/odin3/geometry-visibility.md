@@ -242,7 +242,7 @@ to 1.35 million at 60% and 1.25 million at 60% with 64 samples.
 Fragment calls changed by about 1%. Each step had three counter frames.
 At 32 and 48, vertex counts were within or above the 60% control range.
 
-**Keep this optional.** A small visible part of a nearby object can
+**Check nearby objects in Market.** A small visible part of a nearby object can
 also disappear. In a separate fixed-camera check with smaller textures,
 0.033–0.044% of pixels changed at 64 versus 0.013% with the cutoff off.
 Compare four captures with the groups immediately before and after.
